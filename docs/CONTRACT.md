@@ -30,12 +30,12 @@ src/bioagents/
   tools/      piece 0.4    registry + validation
   steplog/    piece 0.5    step logger, sinks, redaction, run recorder
   db/         piece 0.2    connection, migrations runner, migrations/*.sql
-  retrieval/  piece 0.6    embedder, search, vector_tool, citation guard   (Wave 2)
+  retrieval/  piece 0.6    embedder, search, session, citation guard, tools (Wave 2)
   agent/      piece 0.7    agent loop                                       (Wave 2)
   literature/ piece 1.1    PubMed + PMC fetcher/parser                      (Wave 2)
 tests/<same names>/        written by test-writer, never by builders
 ```
-Wave 1 = pieces 0.2, 0.3, 0.4, 0.5 (independent, built in parallel). Wave 2 interfaces (0.6, 0.7, 1.1) are added to this file by the coordinator before Wave 2 starts.
+Wave 1 = pieces 0.2, 0.3, 0.4, 0.5 (independent, built in parallel). Wave 2 = pieces 0.6, 0.7, 1.1 (section 9). Wave 3 = pieces 1.2 (chunk/embed/ingest), 1.3 (literature Q&A agent), 1.4 (citation & quote agent); their interfaces are added before Wave 3 starts.
 
 ## 4. Piece 0.3: `bioagents.llm`
 
@@ -146,6 +146,8 @@ class ToolRegistry:
     def execute(self, name: str, raw_input: Any, ctx: ToolContext) -> ToolResult   # NEVER raises
 ```
 `execute` rules (rule 4): unknown tool -> `ok=False, error_kind="unknown_tool"`; `raw_input` must be a dict; validate with `input_model.model_validate` -> on `ValidationError` return `ok=False, error_kind="invalid_arguments"` with a concise per-field message (`field: problem`), no stack trace, and the tool function is NOT called; run `fn` in a worker thread with `timeout_s` -> `error_kind="timeout"`; any exception from `fn` -> `error_kind="exception"` with `"<ExceptionType>: <message truncated to 500 chars>"`; on success `content` = JSON of the (pydantic-serialisable) result, truncated to 20,000 characters with a visible `...[truncated]` marker. `duration_ms` always set.
+
+Tool input models must NOT use free-form `dict` fields (strict mode turns them into empty objects in the advertised schema); use typed sub-models, lists or enums instead. (Decision after piece 0.4.)
 
 `specs()`: JSON schema from `input_model.model_json_schema()` with `additionalProperties: false` on every object, and `strict=True`. Strict mode accepts only a subset of JSON Schema (for example numeric range keywords may be rejected): check the strict-tool section of the Claude docs (section 7) and remove unsupported keywords from the ADVERTISED schema only; pydantic keeps enforcing them in `execute`.
 
@@ -289,13 +291,133 @@ CREATE TABLE citations (
 ```
 `apply_migrations` itself creates the bookkeeping table before applying anything: `CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())`. It is not part of `0001_init.sql`. Genes and the dossier arrive in a later migration (0002).
 
-## 9. Testing rules (for test-writer)
+## 9. Wave 2 interfaces
+
+Pieces 0.6, 0.7, 1.1 are built in parallel. Conventions from section 1 apply. Each piece imports only the packages listed in its "may import" line.
+
+### 9.1 Piece 0.6: `bioagents.retrieval` (may import: config, db, llm.types, tools, steplog)
+
+Files: `embedder.py`, `search.py`, `session.py`, `guard.py`, `tools.py`, `__init__.py`.
+
+```python
+# embedder.py
+class Embedder(Protocol):
+    dim: int
+    def embed(self, texts: list[str]) -> list[list[float]]: ...      # same order as input; every vector has len == dim
+class OpenAIEmbedder:        # model from Settings.embedding_model, dimensions=Settings.embedding_dim (1536)
+    def __init__(self, api_key: str | None = None, client: Any | None = None, model: str = "text-embedding-3-large",
+                 dim: int = 1536, batch_size: int = 64, timeout_s: float = 60.0,
+                 retry: RetryPolicy = RetryPolicy(), sleep=time.sleep, rng=random.random): ...
+class FakeEmbedder:          # deterministic: same text -> same unit vector; different texts -> different vectors; no network
+    def __init__(self, dim: int = 1536): ...
+```
+`OpenAIEmbedder`: the installed `openai` package is 3.x, whose API you do not know: READ its installed source/docs before writing (rule 10). Same retry rules as the LLM client (exponential backoff on timeouts, 429, 5xx; none on 400/401), timeout on every call, `max_retries=0` on the SDK client, reject empty input lists and empty strings (raise `ValueError`), never log the key. Reuse `bioagents.llm.retry.compute_delay`; map failures onto `bioagents.llm.errors` types.
+
+```python
+# search.py
+class RetrievedChunk(BaseModel):
+    chunk_id: int; document_id: int; text: str; section: str; evidence_tier: str
+    score: float                       # cosine similarity in [-1, 1] for vector hits; RRF score for hybrid
+    title: str; pmid: str | None; pmcid: str | None; doi: str | None; pub_year: int; journal: str | None
+def vector_search(conn, query_embedding: list[float], *, k: int = 5, evidence_tiers: Sequence[str] = ("literature",),
+                  min_year: int = 2020, gene_id: str | None = None, document_id: int | None = None) -> list[RetrievedChunk]
+def keyword_search(conn, query: str, *, k: int = 5, (same filters)) -> list[RetrievedChunk]    # Postgres full-text (plainto_tsquery), ts_rank
+def hybrid_search(conn, embedder: Embedder, query: str, *, k: int = 5, (same filters)) -> list[RetrievedChunk]
+```
+Validate: `1 <= k <= 20`, `len(query_embedding) == 1536`, tiers subset of the three allowed values, `min_year >= 2020`. Parameterised SQL only. Hybrid = reciprocal rank fusion (constant 60) of the top `3*k` of each, then top `k`. Similarity = `1 - (embedding <=> q)`. Chunks with a NULL embedding are never returned by vector search.
+
+```python
+# session.py
+class RetrievalSession:            # one per agent run; the source of truth for "what was actually retrieved"
+    def record(self, chunks: Iterable[RetrievedChunk]) -> None
+    @property
+    def retrieved_ids(self) -> frozenset[int]
+    def get(self, chunk_id: int) -> RetrievedChunk | None       # full text as retrieved
+    def all(self) -> list[RetrievedChunk]                       # in first-retrieved order, de-duplicated
+```
+```python
+# guard.py  (rule 5; pure functions, no DB, no LLM)
+def normalize_text(s: str) -> str            # NFKC; curly quotes/apostrophes -> straight; collapse all whitespace runs to one space; strip. Dashes and minus signs are NOT altered.
+class IdCheck(BaseModel): ok: bool; missing: list[int]
+def check_cited_ids(cited: Iterable[int], retrieved: Iterable[int]) -> IdCheck       # ok only if every cited id is in retrieved AND cited is non-empty
+class QuoteCheck(BaseModel):
+    ok: bool; reason: Literal["ok","empty","too_long","ellipsis","not_found"]; word_count: int
+def verify_quote(quote: str, chunk_text: str, max_words: int = 40) -> QuoteCheck
+```
+`verify_quote`: after `normalize_text` on both, the quote must be a contiguous, case-sensitive substring of the chunk. Reject: empty/whitespace (`empty`), more than `max_words` whitespace-separated words (`too_long`), containing `...` or the single character `…` (`ellipsis`, because that means non-contiguous text), not found (`not_found`). Quote marks wrapped around the whole quote (straight or curly) are stripped before checking.
+
+```python
+# tools.py  -- factories returning bioagents.tools.Tool objects
+def make_vector_search_tool(conn_factory: Callable[[], Connection], embedder: Embedder, session: RetrievalSession) -> Tool
+def make_get_chunk_tool(conn_factory, session) -> Tool
+def make_document_metadata_tool(conn_factory) -> Tool
+```
+- `vector_search` (tool name): input model `query: str (1..500 chars)`, `k: int = 5 (1..10)`, `gene_id: str | None`, `year_from: int | None (2020..2100)`. Runs `hybrid_search`, records ALL returned chunks in the session, returns a list of dicts `{chunk_id, title, pmid, doi, pub_year, section, evidence_tier, score, text}` (text capped at 2000 chars in the tool output only; the session keeps the full text). If nothing is found it returns an empty list, not an error.
+- `get_chunk`: input `chunk_id: int (>=1)`; fetches that chunk, records it, returns the same dict shape; unknown id -> a clean error result (raise `ValueError("chunk not found")` inside the tool function).
+- `get_document_metadata`: input exactly one of `document_id: int | None`, `pmid: str | None` (validator rejects zero or two); returns `{document_id, title, authors, journal, pub_year, pub_date, doi, pmid, pmcid, license, url}`. This is the source for metadata facts (for example publication year); citations of kind `metadata` point at these documents.
+- Each tool opens its own connection from `conn_factory`, closes it afterwards, and never lets a DB exception message include the DSN.
+
+### 9.2 Piece 0.7: `bioagents.agent` (may import: config, llm, tools, steplog)
+
+Files: `loop.py`, `__init__.py`.
+
+```python
+class LoopConfig(BaseModel):
+    model: str; system: str
+    max_steps: int = Field(default=12, ge=1, le=50)
+    max_tokens: int = Field(default=16000, ge=1, le=16000)
+    effort: Literal["low","medium","high","xhigh","max"] | None = None
+    llm_timeout_s: float = Field(default=120.0, gt=0)
+class AgentResult(BaseModel):
+    status: Literal["ok","max_steps","refused","error"]
+    final_text: str; steps: int; error: str | None = None
+    messages: list[Message]                  # full transcript incl. assistant_content blocks verbatim
+    usage: Usage                             # summed over all calls
+def run_agent(llm: LLMClient, registry: ToolRegistry, task: str, config: LoopConfig, ctx: ToolContext,
+              logger: StepLogger | None = None, history: Sequence[Message] = ()) -> AgentResult
+```
+Behaviour (rules 3, 4, 6):
+- One *step* = one `llm.complete` call plus the execution of the tool calls it returned. Never more than `max_steps` LLM calls. Each call gets `timeout_s = llm_timeout_s`. The caller passes an `LLMClient` that already includes retries (`RetryingClient`); the loop does not retry.
+- Start: `history + [user: task]`. After every response append `assistant_content` VERBATIM as the assistant message. `stop_reason`: `end_turn` -> status `ok`, `final_text = response.text`; `tool_use` -> execute every `tool_call` in order with `registry.execute(name, input, ctx)` (never raises), then append ONE user message containing all `tool_result` blocks (`{"type":"tool_result","tool_use_id":...,"content": result.content,"is_error": not result.ok}`); `pause_turn` -> append the assistant message and call again without adding a user message; `refusal` -> status `refused` with `final_text = response.text` and the stop_details in `error`; `max_tokens` or `other` -> status `error`, `error` says which.
+- An `LLMError` raised by `llm.complete` -> status `error`, `error = "<ErrorType>: <message>"`; the loop never raises for LLM, tool or logging failures. Reaching `max_steps` without `end_turn` -> status `max_steps`, `final_text` = text of the last response.
+- Logging when `logger` is given: one `llm` step per call (inputs: model, number of messages; output: text length and stop_reason; meta: usage), one `tool` step per tool call (inputs: the raw tool input, output: the ToolResult content, error: its error_kind). Redaction is the logger's job.
+- Tool specs come from `registry.specs()` on every request.
+
+### 9.3 Piece 1.1: `bioagents.literature` (may import: config, db? no; only config)
+
+Files: `models.py`, `ncbi.py`, `pubmed.py`, `pmc.py`, `__init__.py`. Pure fetch-and-parse; no database writes (storing is piece 1.2).
+
+```python
+# models.py
+class Author(BaseModel): family: str; given: str = ""
+class Section(BaseModel): name: str; text: str            # name in {abstract, introduction, methods, results, discussion, other}
+class Article(BaseModel):
+    pmid: str | None; pmcid: str | None; doi: str | None; title: str
+    authors: list[Author]; journal: str | None; pub_year: int; pub_date: date | None
+    abstract_sections: list[Section]                      # structured abstract labels preserved; plain abstract = one "abstract" section
+    license: str | None = None; has_full_text: bool = False; url: str | None = None
+# ncbi.py
+class NCBIClient:
+    def __init__(self, email: str, api_key: str | None = None, transport: httpx.BaseTransport | None = None,
+                 timeout_s: float = 30.0, retry: RetryPolicy = RetryPolicy(), min_interval_s: float | None = None,
+                 sleep=time.sleep, clock=time.monotonic, rng=random.random)
+    def get(self, path: str, params: dict[str, str]) -> httpx.Response     # adds tool + email (+ api_key) ; rate limited; retries 429/5xx/timeouts with the shared backoff; raises on 4xx
+# pubmed.py
+def search_pubmed(client: NCBIClient, query: str, *, max_results: int = 10, min_year: int = 2020) -> list[str]   # PMIDs
+def fetch_articles(client: NCBIClient, pmids: Sequence[str]) -> list[Article]
+# pmc.py
+def pmc_open_access_info(client: NCBIClient, pmcid: str) -> OAInfo | None     # licence + whether full text may be reused; None if not in the OA subset
+def fetch_pmc_sections(client: NCBIClient, pmcid: str) -> list[Section]       # parsed JATS body sections
+```
+Rules: `max_results` validated `1..10` (owner's cap), `min_year` validated `>= 2020` and enforced both in the NCBI query (publication-date range) and again on the parsed articles (drop any older). Rate limit: the default minimum interval between requests must respect NCBI's documented limit for requests without an API key (VERIFY the number in NCBI's current E-utilities documentation and cite the URL in a code comment), and its higher limit when an API key is present. Identify the client with the `tool` and `email` parameters NCBI requires. `base URL`s and parameter names must be taken from NCBI's live documentation, not from memory (rule 10): E-utilities (esearch, efetch for db=pubmed, XML) and the PMC Open Access Web Service / PMC full-text XML (JATS). The parsers must tolerate missing fields (no DOI, no abstract, no authors, collective authors, MedlineDate publication dates, structured abstracts, inline markup such as italics or sub/superscripts, which must be flattened to text). Only return full text for PMC articles whose licence permits reuse as documented by PMC's Open Access subset; otherwise fall back to the abstract. Never fabricate or guess a DOI.
+
+## 10. Testing rules (for test-writer)
 
 - No network, no API keys, no real LLM: use `FakeLLMClient`, `httpx.MockTransport`, injected `sleep`/`clock`.
 - One test file per module; names `tests/<package>/test_<module>.py`.
 - Cover the normal path, edge cases, and the rule-specific behaviour in each piece's text above (backoff schedule, no retry on bad request, validation before execution, redaction, migration idempotence).
 - DB tests use `bioagents_test` and are marked `db`.
 
-## 10. Out of scope for Waves 1-2
+## 11. Out of scope for Waves 1-2
 
 Streaming responses, async code, the agents themselves (1-19), API endpoints, UI, the gene dossier tables, Claude built-in citations, prompt caching. Do not add them.
