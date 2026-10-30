@@ -583,7 +583,7 @@ class TestLogging:
     def test_llm_step_duration_comes_from_the_injected_clock(self, registry: ToolRegistry, ctx: ToolContext,
                                                               config: LoopConfig, sink: MemorySink,
                                                               logger: StepLogger) -> None:
-        clock = SequenceClock(10.0, 10.25)
+        clock = SequenceClock(0.0, 10.0, 10.25)  # run start, LLM call start, LLM call end
         run(FakeLLMClient([text_response("x")]), registry, config, ctx, logger=logger, clock=clock)
         assert sink.records[0].duration_ms == 250
 

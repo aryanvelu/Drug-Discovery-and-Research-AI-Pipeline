@@ -5,6 +5,7 @@ import json
 import logging
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -25,6 +26,7 @@ class LoopConfig(BaseModel):
     max_tokens: int = Field(default=16000, ge=1, le=16000)
     effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
     llm_timeout_s: float = Field(default=120.0, gt=0)
+    max_wall_s: float = Field(default=900.0, gt=0)
 
 
 class AgentResult(BaseModel):
@@ -99,11 +101,29 @@ def _execute_tool(registry: ToolRegistry, call: ToolCall, ctx: ToolContext) -> T
 
 
 def _run_tools(
-    registry: ToolRegistry, calls: list[ToolCall], ctx: ToolContext, logger: StepLogger | None
-) -> Message:
-    """Execute every call in order and return ONE user message holding all tool_result blocks."""
+    registry: ToolRegistry,
+    calls: list[ToolCall],
+    ctx: ToolContext,
+    logger: StepLogger | None,
+    clock: Callable[[], float],
+    start: float,
+    max_wall_s: float,
+) -> tuple[Message, bool]:
+    """Execute calls in order and return ONE user message holding a tool_result per call, plus a timed-out flag.
+
+    Elapsed time (clock() - start) is checked against max_wall_s before each call. Once it has passed, this and every remaining
+    call are answered with an is_error "skipped: time limit" result so the transcript stays valid for the API.
+    """
     blocks: list[dict[str, Any]] = []
+    timed_out = False
     for call in calls:
+        if not timed_out and clock() - start > max_wall_s:
+            timed_out = True
+        if timed_out:
+            blocks.append(
+                {"type": "tool_result", "tool_use_id": call.id, "content": "skipped: time limit", "is_error": True}
+            )
+            continue
         result = _execute_tool(registry, call, ctx)
         _safe_log(
             logger,
@@ -122,7 +142,7 @@ def _run_tools(
                 "is_error": not result.ok,
             }
         )
-    return Message(role="user", content=blocks)
+    return Message(role="user", content=blocks), timed_out
 
 
 def _refusal_detail(response: LLMResponse) -> str:
@@ -131,15 +151,50 @@ def _refusal_detail(response: LLMResponse) -> str:
     return "refusal: " + json.dumps(response.stop_details, default=str)
 
 
+_WALL_ERROR = "max_wall_s exceeded"
+
+
+@dataclass
+class _StepOutcome:
+    """What one step produced: the final result (None means keep looping) and the text of its response."""
+
+    result: AgentResult | None
+    text: str
+
+
 def _finish(
     status: Literal["ok", "max_steps", "refused", "error"],
     final_text: str,
     error: str | None,
     messages: list[Message],
     usage: Usage,
+    steps: int,
 ) -> AgentResult:
-    # steps is filled in by run_agent, which owns the counter.
-    return AgentResult(status=status, final_text=final_text, steps=0, error=error, messages=messages, usage=usage)
+    return AgentResult(
+        status=status, final_text=final_text, steps=steps, error=error, messages=messages, usage=usage
+    )
+
+
+def _wall_clock_exceeded(
+    logger: StepLogger | None,
+    config: LoopConfig,
+    elapsed_s: float,
+    final_text: str,
+    messages: list[Message],
+    usage: Usage,
+    steps: int,
+) -> AgentResult:
+    _safe_log(
+        logger,
+        kind="guard",
+        name="max_wall_s",
+        inputs={"max_wall_s": config.max_wall_s},
+        output=None,
+        error=_WALL_ERROR,
+        duration_ms=0,
+        meta={"elapsed_s": elapsed_s},
+    )
+    return _finish("error", final_text, _WALL_ERROR, messages, usage, steps)
 
 
 def _step(
@@ -151,8 +206,11 @@ def _step(
     messages: list[Message],
     clock: Callable[[], float],
     usage: Usage,
-) -> tuple[AgentResult | None, str]:
-    """Do one LLM call plus its tool calls. Returns (final result or None to continue, text of the response)."""
+    steps: int,
+    t0: float,
+    start: float,
+) -> _StepOutcome:
+    """Do one LLM call (started at clock reading t0) plus its tool calls; steps counts this call."""
     request = LLMRequest(
         model=config.model,
         system=config.system,
@@ -162,13 +220,12 @@ def _step(
         effort=config.effort,
         timeout_s=config.llm_timeout_s,
     )
-    t0 = clock()
     try:
         response = llm.complete(request)
     except Exception as exc:  # noqa: BLE001 - an LLMError, but also any client bug: the loop never raises
         detail = f"{type(exc).__name__}: {exc}"
         _log_llm_step(logger, config, len(messages), None, detail, int((clock() - t0) * 1000))
-        return _finish("error", "", detail, messages, usage), ""
+        return _StepOutcome(_finish("error", "", detail, messages, usage, steps), "")
     _log_llm_step(logger, config, len(messages), response, None, int((clock() - t0) * 1000))
     _add_usage(usage, response.usage)
     messages.append(Message(role="assistant", content=response.assistant_content))  # verbatim, thinking included
@@ -176,18 +233,25 @@ def _step(
     reason = response.stop_reason
     text = response.text
     if reason == "end_turn":
-        return _finish("ok", text, None, messages, usage), text
+        return _StepOutcome(_finish("ok", text, None, messages, usage, steps), text)
     if reason == "refusal":
-        return _finish("refused", text, _refusal_detail(response), messages, usage), text
+        return _StepOutcome(_finish("refused", text, _refusal_detail(response), messages, usage, steps), text)
     if reason in ("max_tokens", "other"):
-        return _finish("error", text, f"model stopped with stop_reason '{reason}'", messages, usage), text
+        error = f"model stopped with stop_reason '{reason}'"
+        return _StepOutcome(_finish("error", text, error, messages, usage, steps), text)
     if reason == "tool_use":
         if not response.tool_calls:
             error = "stop_reason 'tool_use' but the response has no tool calls"
-            return _finish("error", text, error, messages, usage), text
-        messages.append(_run_tools(registry, response.tool_calls, ctx, logger))
+            return _StepOutcome(_finish("error", text, error, messages, usage, steps), text)
+        tool_message, timed_out = _run_tools(
+            registry, response.tool_calls, ctx, logger, clock, start, config.max_wall_s
+        )
+        messages.append(tool_message)
+        if timed_out:
+            result = _wall_clock_exceeded(logger, config, clock() - start, text, messages, usage, steps)
+            return _StepOutcome(result, text)
     # tool_use (after tools ran) and pause_turn both continue; pause_turn adds no user message.
-    return None, text
+    return _StepOutcome(None, text)
 
 
 def run_agent(
@@ -201,16 +265,21 @@ def run_agent(
     clock: Callable[[], float] = time.monotonic,
 ) -> AgentResult:
     """Run the bounded LLM and tool loop for one task; never raises, failures come back in the result."""
+    start = clock()
     messages: list[Message] = [*history, Message(role="user", content=task)]
     usage = Usage()
     steps = 0
     last_text = ""
     try:
         while steps < config.max_steps:
+            now = clock()  # doubles as the start time of the LLM call below
+            if now - start > config.max_wall_s:
+                return _wall_clock_exceeded(logger, config, now - start, last_text, messages, usage, steps)
             steps += 1
-            final, last_text = _step(llm, registry, config, ctx, logger, messages, clock, usage)
-            if final is not None:
-                return final.model_copy(update={"steps": steps})
+            outcome = _step(llm, registry, config, ctx, logger, messages, clock, usage, steps, now, start)
+            last_text = outcome.text
+            if outcome.result is not None:
+                return outcome.result
         return AgentResult(
             status="max_steps",
             final_text=last_text,
