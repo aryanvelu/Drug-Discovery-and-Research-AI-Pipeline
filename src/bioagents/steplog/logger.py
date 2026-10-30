@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from .record import StepRecord, utcnow
-from .redact import redact_default
+from .redact import encodable_text, redact_default
 from .sinks import StepSink
 
 _log = logging.getLogger(__name__)
@@ -90,7 +90,7 @@ class StepLogger:
             run_id=self.run_id,
             step_index=index,
             kind=kind,
-            name=name,
+            name=encodable_text(name),  # not secret-masked, but must stay encodable for every sink
             inputs=safe_inputs,
             output=self._scrub(output),
             error=safe_error,
