@@ -383,7 +383,7 @@ Behaviour (rules 3, 4, 6):
 - Logging when `logger` is given: one `llm` step per call (inputs: model, number of messages; output: text length and stop_reason; meta: usage), one `tool` step per tool call (inputs: the raw tool input, output: the ToolResult content, error: its error_kind). Redaction is the logger's job.
 - Tool specs come from `registry.specs()` on every request.
 
-### 9.3 Piece 1.1: `bioagents.literature` (may import: config, db? no; only config)
+### 9.3 Piece 1.1: `bioagents.literature` (may import: config, llm.retry, llm.errors; no db)
 
 Files: `models.py`, `ncbi.py`, `pubmed.py`, `pmc.py`, `__init__.py`. Pure fetch-and-parse; no database writes (storing is piece 1.2).
 
