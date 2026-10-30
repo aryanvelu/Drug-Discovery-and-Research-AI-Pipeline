@@ -82,7 +82,11 @@ class JsonlSink:
 
 
 class PostgresSink:
-    """Inserts each record into the run_steps table, committing after every insert."""
+    """Inserts each record into the run_steps table, committing after every insert.
+
+    Expect one StepLogger per run: step_index restarts at 0 for each logger, so two loggers writing the same
+    run_id would collide on (run_id, step_index). Call close() when the run is done.
+    """
 
     def __init__(self, conn_factory: Callable[[], Connection]) -> None:
         self._factory = conn_factory
@@ -125,3 +129,13 @@ class PostgresSink:
             self._conn = None
         if getattr(conn, "closed", False):
             self._conn = None
+
+    def close(self) -> None:
+        """Close and forget the connection; safe to call twice (a later write reconnects)."""
+        with self._lock:
+            conn, self._conn = self._conn, None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                _log.warning("closing the PostgresSink connection failed")

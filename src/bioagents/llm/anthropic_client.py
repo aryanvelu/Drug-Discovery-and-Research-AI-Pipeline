@@ -6,6 +6,7 @@ from typing import Any
 
 import anthropic
 
+from bioagents.config import load_settings
 from bioagents.llm.errors import (
     LLMAuthError,
     LLMBadRequestError,
@@ -34,6 +35,10 @@ def _retry_after(exc: anthropic.APIStatusError) -> float | None:
 def _translate_error(exc: Exception) -> LLMError | None:
     """Map an SDK exception to our error types (most specific first); None if it is not an SDK error."""
     msg = str(exc)
+    # This SDK version builds a keyless client without complaint and only raises a TypeError when a request is
+    # made ("Could not resolve authentication method"). Report it as the auth failure it is; the SDK text is not echoed.
+    if isinstance(exc, TypeError) and "authentication method" in msg:
+        return LLMAuthError("no Anthropic API key configured")
     # APITimeoutError subclasses APIConnectionError, so it must be checked first.
     if isinstance(exc, anthropic.APITimeoutError):
         return LLMTimeoutError(msg)
@@ -44,7 +49,9 @@ def _translate_error(exc: Exception) -> LLMError | None:
     if isinstance(exc, (anthropic.AuthenticationError, anthropic.PermissionDeniedError)):
         return LLMAuthError(msg)
     if isinstance(exc, anthropic.APIStatusError):
-        if exc.status_code >= 500:
+        if exc.status_code == 408:  # request timeout; the SDK retries it too
+            return LLMTimeoutError(msg, retry_after_s=_retry_after(exc))
+        if exc.status_code == 409 or exc.status_code >= 500:  # 409 conflict is transient; the SDK retries it too
             return LLMServerError(msg, retry_after_s=_retry_after(exc))
         # 400, 404, 422 and any other 4xx: the request itself is the problem.
         return LLMBadRequestError(msg)
@@ -58,7 +65,15 @@ class AnthropicClient:
 
     def __init__(self, api_key: str | None = None, client: Any | None = None) -> None:
         # max_retries=0: RetryingClient owns retries so waits do not multiply.
-        self._client = client if client is not None else anthropic.Anthropic(api_key=api_key, max_retries=0)
+        if client is None:
+            if api_key is None:
+                secret = load_settings().anthropic_api_key
+                api_key = secret.get_secret_value() if secret is not None else None
+            try:
+                client = anthropic.Anthropic(api_key=api_key, max_retries=0)
+            except anthropic.AnthropicError as exc:  # no key anywhere; never echo key text
+                raise LLMAuthError("no Anthropic API key configured") from exc
+        self._client = client
 
     def complete(self, request: LLMRequest) -> LLMResponse:
         """Send one non-streaming request and return a normalised response; SDK errors become LLMError subclasses."""

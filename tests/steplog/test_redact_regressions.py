@@ -82,3 +82,55 @@ def test_lone_surrogate_step_survives_jsonl_write_through_the_logger(tmp_path):
 
 def test_secret_glued_to_preceding_text_with_anthropic_prefix_is_still_masked():
     assert "QQQQ" not in redact_default("xxxx" + "sk-ant-" + "Q" * 40)
+
+
+# ---------- passwords in connection strings and free text ----------
+
+
+@pytest.mark.parametrize(
+    "text, leaked",
+    [
+        ("postgresql://postgres:hunter2@127.0.0.1:5432/bioagents", "hunter2"),
+        ("connect failed for postgresql://app:ab%2Fcd%3Aef%40x@db:5432/x", "ab%2Fcd"),
+        ("DSN=postgres://user:p/a:ss@host/db and more text", "p/a:ss"),
+        ("password=hunter2", "hunter2"),
+        ("Password: hunter2 was rejected", "hunter2"),
+        ("PGPASSWORD=hunter2 psql", "hunter2"),
+        ("password  =  hunter2", "hunter2"),
+    ],
+)
+def test_passwords_in_strings_are_masked(text, leaked):
+    out = redact_default(text)
+    assert leaked not in out
+    assert REDACTED in out
+
+
+def test_connection_string_keeps_user_and_host_for_debugging():
+    out = redact_default("postgresql://postgres:hunter2@127.0.0.1:5432/bioagents")
+    assert out == f"postgresql://postgres:{REDACTED}@127.0.0.1:5432/bioagents"
+
+
+def test_password_masking_works_inside_nested_values():
+    out = redact_default({"error": ["could not connect to postgresql://u:hunter2@h/db"]})
+    assert "hunter2" not in str(out)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The password must be rotated every 90 days.",
+        "Reset your password",
+        "password: ",
+        "password policy: strict",
+        "postgresql://postgres@127.0.0.1:5432/bioagents",
+        "https://example.org:8080/path",
+        "contact user@example.org",
+    ],
+)
+def test_ordinary_text_with_the_word_password_or_urls_is_untouched(text):
+    assert redact_default(text) == text
+
+
+def test_sk_boundary_behaviour_is_unchanged():
+    assert redact_default("risk-assessment-for-neurodegeneration") == "risk-assessment-for-neurodegeneration"
+    assert TOKEN not in redact_default(f"key {TOKEN}")

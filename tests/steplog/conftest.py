@@ -59,6 +59,10 @@ class FakeConnection:
     def cursor(self) -> FakeCursor:
         return FakeCursor(self)
 
+    def close(self) -> None:
+        self.closed = True
+        self.events.append("close")
+
     def commit(self) -> None:
         if self.commit_error is not None:
             raise self.commit_error
