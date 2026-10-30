@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 import psycopg
 from pgvector.psycopg import register_vector
@@ -25,11 +26,20 @@ def register_vector_types(conn: psycopg.Connection) -> bool:
     return True
 
 
-def connect(settings: Settings | None = None, dsn: str | None = None) -> psycopg.Connection:
-    """Open a connection (autocommit off, rows as dicts, pgvector adapters registered); `dsn` wins over settings."""
+def connect(
+    settings: Settings | None = None, dsn: str | None = None, statement_timeout_ms: int | None = 30000
+) -> psycopg.Connection:
+    """Open a connection (autocommit off, rows as dicts, pgvector adapters registered); `dsn` wins over settings.
+
+    Gives up connecting after 10 s and cancels any statement running longer than `statement_timeout_ms`
+    (None: no server-side limit).
+    """
     if dsn is None:
         dsn = (settings or load_settings()).dsn()
-    conn = psycopg.connect(dsn, autocommit=False, row_factory=dict_row)
+    kwargs: dict[str, Any] = {"autocommit": False, "row_factory": dict_row, "connect_timeout": 10}
+    if statement_timeout_ms is not None:
+        kwargs["options"] = f"-c statement_timeout={int(statement_timeout_ms)}"
+    conn = psycopg.connect(dsn, **kwargs)
     try:
         register_vector_types(conn)
     except Exception:

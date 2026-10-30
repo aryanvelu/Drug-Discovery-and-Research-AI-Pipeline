@@ -154,3 +154,26 @@ def test_register_vector_types_does_not_swallow_other_errors(monkeypatch: pytest
     monkeypatch.setattr(conn_mod, "register_vector", broken)
     with pytest.raises(psycopg.OperationalError):
         conn_mod.register_vector_types(FakePsycopgConnection())
+
+
+# ------------------------------------------------------------------------------------- timeouts
+
+def test_connect_sets_connect_and_statement_timeouts_by_default(fake_psycopg) -> None:
+    conn_mod.connect(dsn="postgresql://u@h:1/db")
+    _, kwargs = fake_psycopg["calls"][0]
+    assert kwargs["connect_timeout"] == 10
+    assert kwargs["options"] == "-c statement_timeout=30000"
+    assert kwargs["autocommit"] is False and kwargs["row_factory"] is dict_row
+
+
+def test_connect_statement_timeout_is_configurable(fake_psycopg) -> None:
+    conn_mod.connect(dsn="postgresql://u@h:1/db", statement_timeout_ms=5000)
+    _, kwargs = fake_psycopg["calls"][0]
+    assert kwargs["options"] == "-c statement_timeout=5000"
+
+
+def test_connect_statement_timeout_none_passes_no_options(fake_psycopg) -> None:
+    conn_mod.connect(dsn="postgresql://u@h:1/db", statement_timeout_ms=None)
+    _, kwargs = fake_psycopg["calls"][0]
+    assert "options" not in kwargs
+    assert kwargs["connect_timeout"] == 10

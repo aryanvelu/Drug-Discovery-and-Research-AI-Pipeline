@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import random
 import time
 from collections.abc import Callable
@@ -33,9 +34,23 @@ def compute_delay(
     """Seconds to wait before retry `retry_number` (1-based): capped exponential, jittered, at least retry_after_s."""
     delay = min(policy.max_delay_s, policy.base_delay_s * 2 ** (retry_number - 1))
     delay *= 1 + policy.jitter * (2 * rng_value - 1)
-    if retry_after_s is not None:
+    if _usable(retry_after_s):
         delay = max(delay, retry_after_s)
     return delay
+
+
+def _usable(retry_after_s: float | None) -> bool:
+    """True for a finite, non-negative server-requested wait."""
+    return retry_after_s is not None and math.isfinite(retry_after_s) and retry_after_s >= 0
+
+
+def retry_wait(
+    policy: RetryPolicy, retry_number: int, rng_value: float, retry_after_s: float | None = None
+) -> float | None:
+    """Seconds to wait before a retry, or None if the server asks for longer than policy.max_delay_s (give up)."""
+    if _usable(retry_after_s) and retry_after_s > policy.max_delay_s:
+        return None
+    return compute_delay(policy, retry_number, rng_value, retry_after_s)
 
 
 class RetryingClient:
@@ -64,7 +79,13 @@ class RetryingClient:
             except RetryableLLMError as exc:
                 if attempt >= self._policy.max_attempts:
                     raise
-                delay = compute_delay(self._policy, attempt, self._rng(), exc.retry_after_s)
+                delay = retry_wait(self._policy, attempt, self._rng(), exc.retry_after_s)
+                if delay is None:
+                    logger.warning(
+                        "LLM call failed (%s); server asked for %.0fs, longer than the %.0fs limit; not retrying",
+                        type(exc).__name__, exc.retry_after_s, self._policy.max_delay_s,
+                    )
+                    raise
                 logger.warning(
                     "LLM call failed (%s); retry %d/%d in %.2fs",
                     type(exc).__name__, attempt, self._policy.max_attempts - 1, delay,

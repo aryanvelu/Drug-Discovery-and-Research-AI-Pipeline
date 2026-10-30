@@ -30,6 +30,9 @@ _SECRET_VALUE = re.compile(
     r"|(?<![A-Za-z0-9])sk-[A-Za-z0-9_\-]{20,}"
     r"|Bearer\s+[A-Za-z0-9._~+/=\-]+"
 )
+# Passwords: the part between "user:" and "@" in a connection string, and "password=value" / "password: value" in text.
+_URL_PASSWORD = re.compile(r"(?P<head>://[^\s/:@]*:)(?P<pw>[^\s@]*)(?=@)")
+_PASSWORD_ASSIGNMENT = re.compile(r"(?i)(?P<head>password\s*[=:]\s*)(?P<val>\S+)")
 
 
 def _encodable(value: str) -> str:
@@ -64,7 +67,9 @@ def encodable_tree(value: Any, _depth: int = 0) -> Any:
 
 def _redact_str(value: str) -> str:
     # Mask secrets on the full string first, so truncation cannot leave a partial secret behind.
-    value = _SECRET_VALUE.sub(REDACTED, value).replace("\x00", "")  # Postgres rejects NUL
+    value = _SECRET_VALUE.sub(REDACTED, value)
+    value = _URL_PASSWORD.sub(lambda m: m["head"] + REDACTED, value)
+    value = _PASSWORD_ASSIGNMENT.sub(lambda m: m["head"] + REDACTED, value).replace("\x00", "")  # Postgres rejects NUL
     value = _encodable(value)
     if len(value) > MAX_STRING_CHARS:
         omitted = len(value) - MAX_STRING_CHARS

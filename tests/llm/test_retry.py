@@ -20,7 +20,7 @@ from bioagents.llm import (
     RetryPolicy,
     text_response,
 )
-from bioagents.llm.retry import compute_delay
+from bioagents.llm.retry import compute_delay, retry_wait
 
 HALF = lambda: 0.5  # noqa: E731  (rng that adds no jitter)
 
@@ -261,3 +261,57 @@ class TestOnRetryHook:
             RetryingClient(inner, sleep=sleeps.append, rng=HALF).complete(req)
         assert any("LLMTimeoutError" in r.getMessage() for r in caplog.records)
         assert "PRIVATE-SYSTEM-PROMPT" not in caplog.text
+
+
+class TestRetryWait:
+    """retry_wait: give up at once when the server asks for longer than max_delay_s; ignore junk values."""
+
+    POLICY = RetryPolicy(max_delay_s=30.0)
+
+    def test_returns_compute_delay_when_within_limit(self):
+        assert retry_wait(self.POLICY, 2, 0.5, 10.0) == compute_delay(self.POLICY, 2, 0.5, 10.0) == 10.0
+        assert retry_wait(self.POLICY, 2, 0.5, None) == 2.0
+
+    def test_exactly_at_the_limit_is_still_waited(self):
+        assert retry_wait(self.POLICY, 1, 0.5, 30.0) == 30.0
+
+    def test_longer_than_limit_returns_none(self):
+        assert retry_wait(self.POLICY, 1, 0.5, 3600.0) is None
+
+    @pytest.mark.parametrize("bad", [float("inf"), float("-inf"), float("nan"), -5.0])
+    def test_junk_values_are_ignored(self, bad):
+        assert retry_wait(self.POLICY, 2, 0.5, bad) == 2.0
+        assert compute_delay(self.POLICY, 2, 0.5, bad) == 2.0
+
+    def test_compute_delay_still_allows_a_finite_wait_above_the_cap(self):
+        assert compute_delay(self.POLICY, 1, 0.5, 100.0) == 100.0
+
+
+class TestRetryingClientLongRetryAfter:
+    def test_retry_after_of_an_hour_is_reraised_immediately(self, make_request, sleeps):
+        err = LLMRateLimitError("429", retry_after_s=3600.0)
+        inner = FakeLLMClient([err, text_response("never reached")])
+        client = RetryingClient(inner, policy=RetryPolicy(max_delay_s=30.0), sleep=sleeps.append, rng=HALF)
+        with pytest.raises(LLMRateLimitError) as info:
+            client.complete(make_request())
+        assert info.value is err
+        assert sleeps == []
+        assert len(inner.requests) == 1
+
+    def test_on_retry_hook_is_not_called_when_giving_up(self, make_request, sleeps):
+        calls = []
+        inner = FakeLLMClient([LLMRateLimitError("429", retry_after_s=3600.0)])
+        client = RetryingClient(
+            inner, policy=RetryPolicy(max_delay_s=30.0), sleep=sleeps.append, rng=HALF,
+            on_retry=lambda *a: calls.append(a),
+        )
+        with pytest.raises(LLMRateLimitError):
+            client.complete(make_request())
+        assert calls == []
+
+    @pytest.mark.parametrize("bad", [float("inf"), float("nan"), -1.0])
+    def test_junk_retry_after_is_ignored_and_backoff_is_used(self, bad, make_request, sleeps):
+        inner = FakeLLMClient([LLMRateLimitError("429", retry_after_s=bad), text_response("ok")])
+        client = RetryingClient(inner, policy=RetryPolicy(max_delay_s=30.0), sleep=sleeps.append, rng=HALF)
+        assert client.complete(make_request()).text == "ok"
+        assert sleeps == [1.0]

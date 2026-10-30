@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from urllib.parse import quote
 
 from dotenv import dotenv_values
 from pydantic import BaseModel, Field, SecretStr
@@ -34,7 +35,7 @@ class Settings(BaseModel):
         """Connection string including the password (never log this)."""
         url = self.database_url
         if self.postgres_password and "@" in url and "://postgres@" in url:
-            pw = self.postgres_password.get_secret_value()
+            pw = quote(self.postgres_password.get_secret_value(), safe="")  # keep "/", ":", "@" from breaking the URL
             url = url.replace("://postgres@", f"://postgres:{pw}@", 1)
         return url
 

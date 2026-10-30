@@ -397,3 +397,46 @@ def test_db_unknown_run_id_violates_foreign_key_and_sink_recovers(migrated_dsn, 
         for c in opened:
             c.close()
     assert count["n"] == 1
+
+
+# ---------- PostgresSink.close ----------
+
+
+def test_postgres_sink_close_closes_the_connection(conn_factory, make_record):
+    sink = PostgresSink(conn_factory)
+    sink.write(make_record(step_index=0))
+    conn = conn_factory.connections[0]
+    sink.close()
+    assert conn.closed is True
+
+
+def test_postgres_sink_close_twice_and_before_any_write_is_safe(conn_factory, make_record):
+    sink = PostgresSink(conn_factory)
+    sink.close()  # never connected
+    sink.write(make_record(step_index=0))
+    sink.close()
+    sink.close()
+    assert len(conn_factory.connections) == 1
+    assert conn_factory.connections[0].events.count("close") == 1
+
+
+def test_postgres_sink_reconnects_on_write_after_close(conn_factory, make_record):
+    sink = PostgresSink(conn_factory)
+    sink.write(make_record(step_index=0))
+    sink.close()
+    sink.write(make_record(step_index=1))
+    assert len(conn_factory.connections) == 2
+    assert len(conn_factory.connections[1].executed) == 1
+
+
+def test_postgres_sink_close_forgets_the_connection_even_if_close_fails(conn_factory, make_record):
+    sink = PostgresSink(conn_factory)
+    sink.write(make_record(step_index=0))
+
+    def boom() -> None:
+        raise RuntimeError("already gone")
+
+    conn_factory.connections[0].close = boom
+    sink.close()  # must not raise
+    sink.write(make_record(step_index=1))
+    assert len(conn_factory.connections) == 2

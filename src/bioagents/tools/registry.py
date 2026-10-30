@@ -195,7 +195,7 @@ class ToolRegistry:
                 f"Invalid arguments for {label}: expected a JSON object, got {type(raw_input).__name__}",
             )
         try:
-            args = tool.input_model.model_validate(raw_input)
+            args = tool.input_model.model_validate(raw_input, strict=True)
         except ValidationError as exc:
             return self._fail(label, "invalid_arguments", f"Invalid arguments for {label}:\n{_format_validation_error(exc)}")
         except Exception as exc:  # a custom validator raised something that is not a ValueError

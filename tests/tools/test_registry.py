@@ -1183,3 +1183,45 @@ class TestExecuteLoggingAndConcurrency:
                 assert isinstance(result, ToolResult)
                 assert result.ok is False
                 assert result.error_kind in {"unknown_tool", "invalid_arguments"}
+
+
+class _LaxArgs(BaseModel):
+    """A model that is NOT strict on its own: pydantic would happily coerce "5" to 5 and True to 1."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    n: int
+    flag: bool = False
+
+
+class TestStrictValidation:
+    def test_string_for_int_field_is_rejected_even_if_model_is_not_strict(self, registry, ctx, make_tool):
+        # sanity: this model really does coerce in lax mode
+        assert _LaxArgs.model_validate({"n": "5"}).n == 5
+        rec = Recorder()
+        registry.register(make_tool(name="lax", input_model=_LaxArgs, fn=rec))
+        result = registry.execute("lax", {"n": "5"}, ctx)
+        assert result.ok is False
+        assert result.error_kind == "invalid_arguments"
+        assert result.content.startswith("Invalid arguments for lax:\n")
+        assert "n:" in result.content
+        assert rec.calls == []
+
+    def test_bool_for_int_field_is_rejected(self, registry, ctx, make_tool):
+        rec = Recorder()
+        registry.register(make_tool(name="lax", input_model=_LaxArgs, fn=rec))
+        result = registry.execute("lax", {"n": True}, ctx)
+        assert result.error_kind == "invalid_arguments"
+        assert rec.calls == []
+
+    def test_int_for_bool_field_is_rejected(self, registry, ctx, make_tool):
+        registry.register(make_tool(name="lax", input_model=_LaxArgs, fn=Recorder()))
+        result = registry.execute("lax", {"n": 1, "flag": 1}, ctx)
+        assert result.error_kind == "invalid_arguments"
+
+    def test_correctly_typed_input_still_runs(self, registry, ctx, make_tool):
+        rec = Recorder()
+        registry.register(make_tool(name="lax", input_model=_LaxArgs, fn=rec))
+        result = registry.execute("lax", {"n": 5, "flag": True}, ctx)
+        assert result.ok is True
+        assert rec.calls[0][0] == _LaxArgs(n=5, flag=True)

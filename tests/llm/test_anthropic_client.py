@@ -7,6 +7,8 @@ import anthropic
 import httpx2
 import pytest
 
+from bioagents.config import Settings
+from bioagents.llm import anthropic_client as client_mod
 from bioagents.llm import (
     AnthropicClient,
     LLMAuthError,
@@ -148,6 +150,8 @@ class TestConstruction:
         assert seen["api_key"] == "sk-ant-whatever"
 
     def test_api_key_defaults_to_none_so_the_sdk_reads_the_environment(self, monkeypatch):
+        # With no key in the settings either, None is passed on and the SDK looks in the environment itself.
+        monkeypatch.setattr(client_mod, "load_settings", lambda: Settings())
         seen: dict = {}
 
         class Spy:
@@ -174,7 +178,7 @@ class TestConstruction:
 
 
 class TestExceptionMapping:
-    @pytest.mark.parametrize("status", [400, 404, 409, 413, 422])
+    @pytest.mark.parametrize("status", [400, 404, 413, 422])
     def test_other_client_errors_are_bad_requests(self, status, fake_sdk, status_error, make_request):
         sdk = fake_sdk(status_error(status))
         with pytest.raises(LLMBadRequestError) as info:
@@ -434,3 +438,72 @@ class TestApiKeyIsNeverExposed:
         sdk = fake_sdk(make_message())
         AnthropicClient(api_key=self.SECRET, client=sdk).complete(make_request())
         assert self.SECRET not in repr(sdk.calls)
+
+
+class TestKeyFromSettings:
+    def test_key_only_in_settings_is_used(self, monkeypatch):
+        seen: dict = {}
+
+        class Spy:
+            def __init__(self, **kwargs):
+                seen.update(kwargs)
+
+        monkeypatch.setattr(anthropic, "Anthropic", Spy)
+        monkeypatch.setattr(client_mod, "load_settings", lambda: Settings(anthropic_api_key="sk-ant-from-settings"))
+        AnthropicClient()
+        assert seen["api_key"] == "sk-ant-from-settings"
+        assert seen["max_retries"] == 0
+
+    def test_explicit_key_beats_settings(self, monkeypatch):
+        seen: dict = {}
+
+        class Spy:
+            def __init__(self, **kwargs):
+                seen.update(kwargs)
+
+        monkeypatch.setattr(anthropic, "Anthropic", Spy)
+        monkeypatch.setattr(client_mod, "load_settings", lambda: Settings(anthropic_api_key="sk-ant-from-settings"))
+        AnthropicClient(api_key="sk-ant-explicit")
+        assert seen["api_key"] == "sk-ant-explicit"
+
+    def test_no_key_anywhere_raises_llm_auth_error_without_key_text(self, monkeypatch, make_request):
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+        monkeypatch.setattr(client_mod, "load_settings", lambda: Settings())
+        # The installed SDK builds a keyless client and fails at request time (a TypeError before any network
+        # access), older/newer SDKs may fail at construction; either way the caller sees LLMAuthError.
+        with pytest.raises(LLMAuthError) as info:
+            AnthropicClient().complete(make_request())
+        assert str(info.value) == "no Anthropic API key configured"
+        assert "sk-" not in str(info.value)
+        assert not isinstance(info.value, RetryableLLMError)
+
+    def test_sdk_error_is_translated_and_message_has_no_key(self, monkeypatch):
+        def boom(**kwargs):
+            raise anthropic.AnthropicError("bad key sk-ant-SECRETVALUE")
+
+        monkeypatch.setattr(anthropic, "Anthropic", boom)
+        monkeypatch.setattr(client_mod, "load_settings", lambda: Settings(anthropic_api_key="sk-ant-SECRETVALUE"))
+        with pytest.raises(LLMAuthError) as info:
+            AnthropicClient()
+        assert "SECRETVALUE" not in str(info.value)
+
+
+class TestRetryableStatusCodes:
+    def test_408_is_a_retryable_timeout(self, fake_sdk, status_error, make_request):
+        sdk = fake_sdk(status_error(408))
+        with pytest.raises(LLMTimeoutError) as info:
+            AnthropicClient(client=sdk).complete(make_request())
+        assert isinstance(info.value, RetryableLLMError)
+
+    def test_409_is_a_retryable_server_error(self, fake_sdk, status_error, make_request):
+        sdk = fake_sdk(status_error(409))
+        with pytest.raises(LLMServerError) as info:
+            AnthropicClient(client=sdk).complete(make_request())
+        assert isinstance(info.value, RetryableLLMError)
+
+    def test_408_keeps_retry_after(self, fake_sdk, status_error, make_request):
+        sdk = fake_sdk(status_error(408, headers={"retry-after": "7"}))
+        with pytest.raises(LLMTimeoutError) as info:
+            AnthropicClient(client=sdk).complete(make_request())
+        assert info.value.retry_after_s == 7.0
