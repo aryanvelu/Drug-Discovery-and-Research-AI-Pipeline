@@ -94,7 +94,7 @@ def _format_validation_error(exc: ValidationError) -> str:
     """One 'field: problem' line per error; no input values, no stack trace."""
     lines = []
     for err in exc.errors(include_url=False, include_input=False, include_context=False)[:_MAX_VALIDATION_LINES]:
-        field = ".".join(str(part) for part in err["loc"]) or "(arguments)"
+        field = _short(".".join(str(part) for part in err["loc"]) or "(arguments)")
         lines.append(f"{field}: {err['msg']}")
     extra = exc.error_count() - len(lines)
     if extra > 0:
