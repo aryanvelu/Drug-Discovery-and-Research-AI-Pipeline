@@ -85,7 +85,7 @@ def test_vector_search_results_carry_document_metadata(seeder, db_conn) -> None:
     assert hit.chunk_id == chunk_id and hit.document_id == doc
     assert hit.text == "The TREM2 R47H variant." and hit.section == "results" and hit.evidence_tier == "literature"
     assert hit.title == "TREM2 R47H and microglial function"
-    assert hit.pmid == f"T06-{seeder.token}-1" and hit.pmcid == f"PMCT06{seeder.token}"
+    assert hit.pmid is None and hit.pmcid == f"PMCT06{seeder.token}"  # seeder gives a PMID only when no PMCID is passed
     assert hit.doi == "10.1000/t06.metadata" and hit.pub_year == 2023 and hit.journal == "Journal of T06"
 
 
