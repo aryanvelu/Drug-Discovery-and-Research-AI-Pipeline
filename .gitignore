@@ -1,0 +1,22 @@
+.venv
+.env
+.env.*
+!.env.example
+__pycache__/
+.pytest_cache/
+*.pyc
+# Claude Code: per-subagent git worktrees and personal permission approvals
+.claude/worktrees/
+.claude/settings.local.json
+# Private explainer for the owner
+LOCAL_NOTES.md
+# Model-lab artifacts: datasets, checkpoints, run outputs never go to git
+ml/data/
+ml/runs/
+ml/checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.gguf
+/data/

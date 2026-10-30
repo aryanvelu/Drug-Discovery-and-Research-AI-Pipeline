@@ -1,0 +1,24 @@
+[project]
+name = "bioagents"
+version = "0.1.0"
+description = "Drug Discovery and Research AI Pipeline"
+requires-python = ">=3.12"
+dependencies = [
+    "anthropic==1.17.0",
+    "openai>=3.31",
+    "psycopg[binary]>=3.3",
+    "pgvector>=0.5",
+    "pydantic>=2.14",
+    "python-dotenv>=1.2",
+    "httpx>=0.28",
+    "fastapi>=0.143",
+    "uvicorn>=0.54",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"
+markers = [
+    "db: needs the local Postgres (skipped unless RUN_DB_TESTS=1)",
+]

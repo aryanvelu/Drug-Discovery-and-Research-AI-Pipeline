@@ -1,0 +1,301 @@
+# Contract: shared core and literature pipeline (Waves 1-3)
+
+Source of truth for file paths, names, signatures, errors and the DB schema. Builders implement it exactly; test-writers test against it. If something is wrong or ambiguous, report it; do not improvise. Design choices are listed with their tradeoff so they can be reviewed and changed here once, before code depends on them.
+
+## 1. Conventions
+
+- Python 3.14 (venv at `.venv`), package `bioagents` in `src/bioagents/`, imported with `PYTHONPATH=src` (no editable install: parallel worktrees would clash). Pytest is configured in `pyproject.toml` (`pythonpath = ["src"]`).
+- `from __future__ import annotations` in every module. Type hints everywhere. pydantic v2 for data models. Standard `logging` for diagnostics (never `print`).
+- **Synchronous code**, not async. Tradeoff: simpler to test and reason about; FastAPI runs sync endpoints in a thread pool; revisit only if throughput demands it.
+- Time, sleep and randomness are injectable parameters with defaults (`sleep=time.sleep`, `clock=time.monotonic`, `rng=random.random`).
+- No network or DB access at import time. No secrets in code or logs. Settings come from `bioagents.config.load_settings()` (already written: `Settings`, `EMBEDDING_DIM = 1536`, `MIN_PUB_YEAR = 2020`).
+- Each piece owns exactly one directory (section 3). No piece edits another's files.
+- Dependencies are fixed by `pyproject.toml`. HTTP client for our own calls is `httpx` (tests use `httpx.MockTransport`).
+- DB tests are marked `@pytest.mark.db` and skipped unless `RUN_DB_TESTS=1` (set only in the main checkout, which has `.env`). Everything else must run with no DB, no network and no API keys.
+
+## 2. Model and provider choices (config, never hard-coded in logic)
+
+| Role | Default | Where |
+|---|---|---|
+| Agent loops, bulk steps | `claude-haiku-5-5` | `Settings.agent_model` |
+| Hard reasoning | `claude-opus-5-5` | `Settings.reasoning_model` |
+| Embeddings | OpenAI `text-embedding-3-large`, `dimensions=1536` | `Settings.embedding_model`, behind the `Embedder` interface |
+
+## 3. Layout and ownership
+
+```
+src/bioagents/
+  config.py                 (done)
+  llm/        piece 0.3    types, errors, retry, anthropic client, fake client
+  tools/      piece 0.4    registry + validation
+  steplog/    piece 0.5    step logger, sinks, redaction, run recorder
+  db/         piece 0.2    connection, migrations runner, migrations/*.sql
+  retrieval/  piece 0.6    embedder, search, vector_tool, citation guard   (Wave 2)
+  agent/      piece 0.7    agent loop                                       (Wave 2)
+  literature/ piece 1.1    PubMed + PMC fetcher/parser                      (Wave 2)
+tests/<same names>/        written by test-writer, never by builders
+```
+Wave 1 = pieces 0.2, 0.3, 0.4, 0.5 (independent, built in parallel). Wave 2 interfaces (0.6, 0.7, 1.1) are added to this file by the coordinator before Wave 2 starts.
+
+## 4. Piece 0.3: `bioagents.llm`
+
+Files: `types.py`, `errors.py`, `retry.py`, `anthropic_client.py`, `fake.py`, `__init__.py` (re-exports the names below).
+
+```python
+# types.py
+class ToolSpec(BaseModel):            # what we advertise to the model
+    name: str; description: str; input_schema: dict[str, Any]; strict: bool = True
+class Message(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str | list[dict[str, Any]]   # block dicts exactly as the provider sent/expects
+class Usage(BaseModel):
+    input_tokens: int = 0; output_tokens: int = 0
+    cache_read_tokens: int = 0; cache_write_tokens: int = 0
+class ToolCall(BaseModel):
+    id: str; name: str; input: dict[str, Any]
+class LLMRequest(BaseModel):
+    model: str; system: str; messages: list[Message]
+    tools: list[ToolSpec] = []
+    max_tokens: int = 16000             # validated: 1..16000 (non-streaming only in v1)
+    effort: Literal["low","medium","high","xhigh","max"] | None = None
+    timeout_s: float = 120.0            # validated: > 0
+class LLMResponse(BaseModel):
+    text: str                           # all text blocks joined
+    tool_calls: list[ToolCall]
+    stop_reason: Literal["end_turn","tool_use","max_tokens","refusal","pause_turn","other"]
+    usage: Usage; model: str
+    assistant_content: list[dict[str, Any]]   # raw blocks incl. thinking; append VERBATIM as the next assistant message
+    stop_details: dict[str, Any] | None = None  # refusal category etc.
+
+class LLMClient(Protocol):
+    def complete(self, request: LLMRequest) -> LLMResponse: ...
+```
+
+```python
+# errors.py
+class LLMError(Exception): ...
+class RetryableLLMError(LLMError):   retry_after_s: float | None = None
+class LLMTimeoutError(RetryableLLMError); class LLMRateLimitError(RetryableLLMError)
+class LLMServerError(RetryableLLMError); class LLMConnectionError(RetryableLLMError)
+class LLMBadRequestError(LLMError); class LLMAuthError(LLMError)   # never retried
+```
+A refusal is NOT an exception: it is `stop_reason == "refusal"` on a normal response; the agent loop decides what to do.
+
+```python
+# retry.py
+@dataclass(frozen=True)
+class RetryPolicy:
+    max_attempts: int = 4; base_delay_s: float = 1.0; max_delay_s: float = 30.0; jitter: float = 0.2
+class RetryingClient:               # implements LLMClient
+    def __init__(self, inner: LLMClient, policy: RetryPolicy = RetryPolicy(),
+                 sleep: Callable[[float], None] = time.sleep, rng: Callable[[], float] = random.random,
+                 on_retry: Callable[[int, RetryableLLMError, float], None] | None = None): ...
+```
+Delay before retry n (1-based) = `min(max_delay_s, base_delay_s * 2**(n-1))`, multiplied by `1 + jitter*(2*rng()-1)`, and never less than `retry_after_s` if the error carries one. Only `RetryableLLMError` is retried; after `max_attempts` the last error is re-raised. (Rule 3: exponential backoff.)
+
+```python
+# anthropic_client.py
+class AnthropicClient:              # implements LLMClient
+    def __init__(self, api_key: str | None = None, client: Any | None = None): ...
+```
+- Builds `anthropic.Anthropic(api_key=..., max_retries=0)`: the SDK must NOT retry (we own retries and timeouts so waits do not multiply). `client` can be injected for tests. Per call use the request's `timeout_s`.
+- Calls `client.messages.create(model, max_tokens, system, messages, tools, timeout)`; adds `output_config={"effort": e}` only when `effort` is set.
+- **Never send** `temperature`, `top_p`, `top_k`, an assistant prefill, `thinking: disabled`, `budget_tokens`, or a forced `tool_choice`. Tools go with `tool_choice` omitted (auto) and `strict: true`. Leave `thinking` omitted. See section 7 for why.
+- Map SDK exceptions with a most-specific-first chain to the errors above (timeout, 429 with `retry-after`, >=500, connection, 400/404/422 -> `LLMBadRequestError`, 401/403 -> `LLMAuthError`).
+- Fill `assistant_content` from the response content blocks (as plain dicts via the SDK's model dump), unmodified.
+- Map `stop_reason`; unknown values -> `"other"`. For a refusal copy `stop_details`.
+- Never log or include the API key in any message.
+
+```python
+# fake.py
+class FakeLLMClient:                # implements LLMClient; for every test in the project
+    def __init__(self, script: list[LLMResponse | Exception]): ...
+    requests: list[LLMRequest]      # every request received, in order
+    def complete(self, request): ...   # pops the next scripted item; raises it if it is an Exception; raises AssertionError("fake LLM script exhausted") when empty
+def text_response(text: str, **kw) -> LLMResponse            # helper: end_turn, no tools
+def tool_call_response(*calls: ToolCall, text: str = "") -> LLMResponse   # helper: stop_reason "tool_use"
+```
+
+## 5. Piece 0.4: `bioagents.tools`
+
+Files: `registry.py`, `types.py`, `__init__.py`.
+
+```python
+class ToolContext(BaseModel):       # passed to every tool function
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    run_id: str; settings: Settings | None = None; extra: dict[str, Any] = {}
+
+class Tool(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    name: str                       # ^[a-z][a-z0-9_]{0,63}$
+    description: str                # non-empty
+    input_model: type[BaseModel]    # MUST set extra="forbid"; registry rejects it otherwise
+    fn: Callable[[BaseModel, ToolContext], Any]
+    timeout_s: float = 30.0
+
+class ToolResult(BaseModel):
+    tool_name: str; ok: bool; content: str   # content is what the model sees (JSON string or error text)
+    data: Any = None                         # python value on success
+    error_kind: Literal["unknown_tool","invalid_arguments","timeout","exception"] | None = None
+    duration_ms: int = 0
+
+class ToolRegistry:
+    def register(self, tool: Tool) -> None            # duplicate name -> ValueError
+    def get(self, name: str) -> Tool | None
+    def specs(self) -> list[ToolSpec]                 # ToolSpec from bioagents.llm.types
+    def execute(self, name: str, raw_input: Any, ctx: ToolContext) -> ToolResult   # NEVER raises
+```
+`execute` rules (rule 4): unknown tool -> `ok=False, error_kind="unknown_tool"`; `raw_input` must be a dict; validate with `input_model.model_validate` -> on `ValidationError` return `ok=False, error_kind="invalid_arguments"` with a concise per-field message (`field: problem`), no stack trace, and the tool function is NOT called; run `fn` in a worker thread with `timeout_s` -> `error_kind="timeout"`; any exception from `fn` -> `error_kind="exception"` with `"<ExceptionType>: <message truncated to 500 chars>"`; on success `content` = JSON of the (pydantic-serialisable) result, truncated to 20,000 characters with a visible `...[truncated]` marker. `duration_ms` always set.
+
+`specs()`: JSON schema from `input_model.model_json_schema()` with `additionalProperties: false` on every object, and `strict=True`. Strict mode accepts only a subset of JSON Schema (for example numeric range keywords may be rejected): check the strict-tool section of the Claude docs (section 7) and remove unsupported keywords from the ADVERTISED schema only; pydantic keeps enforcing them in `execute`.
+
+## 6. Piece 0.5: `bioagents.steplog`
+
+Files: `record.py`, `redact.py`, `sinks.py`, `logger.py`, `runs.py`, `__init__.py`.
+
+```python
+class StepRecord(BaseModel):
+    run_id: str; step_index: int
+    kind: Literal["llm","tool","guard"]; name: str
+    inputs: dict[str, Any]; output: Any = None; error: str | None = None
+    duration_ms: int; started_at: datetime
+    meta: dict[str, Any] = {}       # model, token usage, stop_reason, ...
+
+class StepSink(Protocol):
+    def write(self, record: StepRecord) -> None: ...
+class MemorySink: records: list[StepRecord]
+class JsonlSink: def __init__(self, path: Path)         # appends one JSON line per record, flushes
+class PostgresSink: def __init__(self, conn_factory: Callable[[], Connection])   # inserts into run_steps
+
+class StepLogger:
+    def __init__(self, run_id: str, sinks: Sequence[StepSink], redact: Callable[[Any], Any] = redact_default,
+                 clock: Callable[[], float] = time.monotonic, now: Callable[[], datetime] = utcnow)
+    def log(self, kind, name, inputs, output=None, error=None, duration_ms=0, meta=None) -> StepRecord
+    @contextmanager
+    def timed(self, kind, name, inputs) -> Iterator[StepHandle]   # handle.set_output(x), handle.set_meta(**kw); records duration and any exception (re-raised)
+```
+`step_index` auto-increments from 0 per logger. A failing sink must never crash the agent: catch, `logging.exception`, continue with the other sinks.
+
+`redact_default(value)`: recursively masks dict values whose key matches `(?i)(api[_-]?key|token|secret|password|authorization|credential)` and any string containing `sk-ant-...`, `sk-...` (20+ chars), or `Bearer <token>`; truncates strings over 10,000 chars with a marker. Applied to `inputs`, `output`, `error`, `meta` before every sink write.
+
+`runs.py`: `create_run(conn, agent: str, model: str, config: dict, input: dict) -> str` (UUID string), `finish_run(conn, run_id, status: Literal["ok","error","max_steps","refused"], output: dict | None)`.
+
+## 7. Claude API rules (apply to `AnthropicClient` and anything that calls Claude)
+
+Reference (authoritative over memory): `/private/tmp/claude-501/bundled-skills/2.1.301/aa6803245adde85f708b411c645c0a6a/claude-api/` -> `python/claude-api/README.md`, `python/claude-api/tool-use.md`, `shared/tool-use-concepts.md`, `shared/error-codes.md`. If that folder is missing, use https://github.com/anthropics/anthropic-sdk-python and https://docs.claude.com. SDK is `anthropic==1.17.0` (1.x; 2.x exists but is not what these docs cover).
+
+- Models: `claude-haiku-5-5` (loops), `claude-opus-5-5` (hard reasoning). Never add date suffixes.
+- Haiku 5.5 and Opus 5.5: no `temperature`/`top_p`/`top_k` (400), no prefill (400), no `thinking: disabled`/`budget_tokens` (400); thinking stays at its default. Forced `tool_choice` `any`/`tool` is a 400 on Opus 5.5: use auto + `strict: true`.
+- In a tool loop, append `response.assistant_content` back unchanged (thinking blocks included) and return all `tool_result` blocks for one assistant turn in ONE user message.
+- Always read `stop_reason` before `content`; `"refusal"` is a normal 200 response.
+- Parse tool inputs as JSON data, never by string matching.
+- Typed exceptions: `anthropic.APITimeoutError`, `RateLimitError`, `APIConnectionError`, `InternalServerError`/status >=500, `BadRequestError`, `AuthenticationError`, `PermissionDeniedError`, `NotFoundError` (check exact names in `shared/error-codes.md`).
+
+## 8. Piece 0.2: `bioagents.db`
+
+Files: `connection.py`, `migrate.py`, `migrations/0001_init.sql`, `__init__.py`.
+
+```python
+def connect(settings: Settings | None = None, dsn: str | None = None) -> psycopg.Connection   # autocommit=False, row_factory=dict_row; registers pgvector adapters
+def apply_migrations(conn, directory: Path | None = None) -> list[str]   # applies *.sql in filename order inside a transaction each, records in schema_migrations, skips applied, returns newly applied versions; idempotent
+def applied_versions(conn) -> list[str]
+```
+Migrations are plain `.sql` files named `NNNN_description.sql`; no migration framework (tradeoff: none to learn, less tooling; revisit if migrations get complex). Applied migrations are never edited; changes go in new files.
+
+`0001_init.sql` (exactly this schema; types and constraints are part of the contract):
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
+
+CREATE TABLE documents (
+  id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  source        TEXT NOT NULL CHECK (source IN ('pubmed','pmc')),
+  pmid          TEXT UNIQUE,
+  pmcid         TEXT UNIQUE,
+  doi           TEXT,
+  title         TEXT NOT NULL,
+  authors       JSONB NOT NULL DEFAULT '[]',          -- [{"family": "...", "given": "..."}]
+  journal       TEXT,
+  pub_year      INT  NOT NULL CHECK (pub_year >= 2020),
+  pub_date      DATE,
+  abstract      TEXT,
+  license       TEXT,
+  has_full_text BOOLEAN NOT NULL DEFAULT FALSE,
+  url           TEXT,
+  fetched_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CHECK (pmid IS NOT NULL OR pmcid IS NOT NULL)
+);
+
+CREATE TABLE chunks (
+  id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,   -- this is the citable "chunk ID"
+  document_id   BIGINT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+  chunk_index   INT NOT NULL,
+  section       TEXT NOT NULL,                                     -- abstract, introduction, methods, results, discussion, other
+  text          TEXT NOT NULL,
+  evidence_tier TEXT NOT NULL CHECK (evidence_tier IN ('literature','database','computational_prediction')),
+  gene_ids      TEXT[] NOT NULL DEFAULT '{}',
+  embedding     vector(1536),
+  token_count   INT,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (document_id, chunk_index)
+);
+CREATE INDEX chunks_embedding_hnsw ON chunks USING hnsw (embedding vector_cosine_ops);
+CREATE INDEX chunks_gene_ids_gin  ON chunks USING gin (gene_ids);
+CREATE INDEX chunks_text_fts      ON chunks USING gin (to_tsvector('english', text));
+
+CREATE TABLE runs (
+  id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  agent       TEXT NOT NULL,
+  model       TEXT NOT NULL,
+  status      TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running','ok','error','max_steps','refused')),
+  config      JSONB NOT NULL DEFAULT '{}',
+  input       JSONB NOT NULL DEFAULT '{}',
+  output      JSONB,
+  started_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  finished_at TIMESTAMPTZ
+);
+
+CREATE TABLE run_steps (
+  id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  run_id      UUID NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  step_index  INT  NOT NULL,
+  kind        TEXT NOT NULL CHECK (kind IN ('llm','tool','guard')),
+  name        TEXT NOT NULL,
+  inputs      JSONB NOT NULL DEFAULT '{}',
+  output      JSONB,
+  error       TEXT,
+  duration_ms INT NOT NULL,
+  meta        JSONB NOT NULL DEFAULT '{}',
+  started_at  TIMESTAMPTZ NOT NULL,
+  UNIQUE (run_id, step_index)
+);
+
+CREATE TABLE citations (
+  id               BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  run_id           UUID   NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  document_id      BIGINT NOT NULL REFERENCES documents(id),
+  chunk_id         BIGINT REFERENCES chunks(id),
+  kind             TEXT NOT NULL CHECK (kind IN ('quote','metadata')),
+  claim            TEXT NOT NULL,
+  quote            TEXT,
+  quote_word_count INT,
+  ref_number       INT NOT NULL,
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CHECK (
+    (kind = 'quote' AND chunk_id IS NOT NULL AND quote IS NOT NULL AND quote_word_count BETWEEN 1 AND 40)
+    OR (kind = 'metadata' AND quote IS NULL)
+  )
+);
+```
+`apply_migrations` itself creates the bookkeeping table before applying anything: `CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())`. It is not part of `0001_init.sql`. Genes and the dossier arrive in a later migration (0002).
+
+## 9. Testing rules (for test-writer)
+
+- No network, no API keys, no real LLM: use `FakeLLMClient`, `httpx.MockTransport`, injected `sleep`/`clock`.
+- One test file per module; names `tests/<package>/test_<module>.py`.
+- Cover the normal path, edge cases, and the rule-specific behaviour in each piece's text above (backoff schedule, no retry on bad request, validation before execution, redaction, migration idempotence).
+- DB tests use `bioagents_test` and are marked `db`.
+
+## 10. Out of scope for Waves 1-2
+
+Streaming responses, async code, the agents themselves (1-19), API endpoints, UI, the gene dossier tables, Claude built-in citations, prompt caching. Do not add them.
