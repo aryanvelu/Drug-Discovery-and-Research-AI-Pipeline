@@ -6,7 +6,7 @@ Two tracks:
 - **Track A, the platform:** the agents, shared core, API and UI below.
 - **Track B, the model lab:** training our own models for the computation and discovery agents (6-19): tokenizers, supervised and unsupervised models, LSTM/Transformer SMILES generators, reinforcement learning, and a fine-tuned open-source LLM. Research first, training only after the approvals listed under "Track B".
 
-**Status:** contract written, shared core being built in waves by subagents. The files in `.claude/` are helpers for *building* the project, not part of the app. `docs/CONTRACT.md` is the source of truth for interfaces and the DB schema.
+**Status (2026-10-30):** shared core built and tested (db, llm, tools, steplog, retrieval + citation guard, agent loop, PubMed/PMC fetcher; ~2,470 tests). Next: pieces 1.2 (chunk/embed/ingest), 1.3 (literature Q&A agent), 1.4 (citation & quote agent), then 1.5-1.6 (API, UI). The files in `.claude/` are helpers for *building* the project, not part of the app. `docs/CONTRACT.md` is the source of truth for interfaces and the DB schema.
 
 ## Project rules (apply to every task)
 
