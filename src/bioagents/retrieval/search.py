@@ -100,6 +100,9 @@ def _run_vector(conn: Connection[Any], query_embedding: Sequence[float], limit: 
         "LIMIT %(limit)s"
     )
     with conn.cursor() as cur:
+        # The HNSW index filters after the scan; iterative scan keeps going until LIMIT rows pass the filters.
+        # Transaction-local (is_local = true), so nothing leaks to other statements. Needs pgvector >= 0.8.
+        cur.execute("SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true)")
         cur.execute(sql, {**params, "q": Vector([float(x) for x in query_embedding]), "limit": limit})
         rows = cur.fetchall()
     return _ordered([_to_chunk(row) for row in rows])
