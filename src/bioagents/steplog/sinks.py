@@ -12,14 +12,21 @@ from typing import TYPE_CHECKING, Any, Protocol
 from psycopg.types.json import Jsonb
 
 from .record import StepRecord
+from .redact import encodable_text, encodable_tree
 
 if TYPE_CHECKING:
     from psycopg import Connection
 
 _log = logging.getLogger(__name__)
 
-# default=str keeps a sink from failing on a stray non-JSON value from a custom redactor.
-_dumps = partial(json.dumps, default=str)
+
+def _fallback(value: Any) -> str:
+    # Keeps a sink from failing on a stray non-JSON value from a custom redactor; the text must stay encodable too.
+    return encodable_text(str(value))
+
+
+# Strings are already made encodable by encodable_tree; _fallback covers values json.dumps cannot handle itself.
+_dumps = partial(json.dumps, default=_fallback)
 
 _INSERT_STEP = (
     "INSERT INTO run_steps "
@@ -54,7 +61,18 @@ class JsonlSink:
 
     def write(self, record: StepRecord) -> None:
         """Append the record as one JSON line, creating the file and parent folders if needed."""
-        line = record.model_dump_json(fallback=str)
+        # Clean the strings before pydantic sees them (it raises on a lone surrogate, even in dict keys),
+        # then once more after, because the str() fallback can produce new ones.
+        clean = record.model_copy(update={
+            "run_id": encodable_text(record.run_id),
+            "name": encodable_text(record.name),
+            "inputs": encodable_tree(record.inputs),
+            "output": encodable_tree(record.output),
+            "error": None if record.error is None else encodable_text(record.error),
+            "meta": encodable_tree(record.meta),
+        })
+        data = encodable_tree(clean.model_dump(mode="json", fallback=str))
+        line = json.dumps(data, ensure_ascii=False, default=_fallback)
         with self._lock:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             # errors="replace": a lone surrogate in a string must not lose the whole line.
@@ -77,12 +95,13 @@ class PostgresSink:
             record.run_id,
             record.step_index,
             record.kind,
-            record.name,
-            Jsonb(record.inputs, dumps=_dumps),
-            None if record.output is None else Jsonb(record.output, dumps=_dumps),  # SQL NULL, not JSON null
-            record.error,
+            encodable_text(record.name),
+            Jsonb(encodable_tree(record.inputs), dumps=_dumps),
+            # SQL NULL, not JSON null
+            None if record.output is None else Jsonb(encodable_tree(record.output), dumps=_dumps),
+            None if record.error is None else encodable_text(record.error),
             record.duration_ms,
-            Jsonb(record.meta, dumps=_dumps),
+            Jsonb(encodable_tree(record.meta), dumps=_dumps),
             record.started_at,
         )
         with self._lock:

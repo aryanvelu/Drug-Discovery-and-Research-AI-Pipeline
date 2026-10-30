@@ -37,6 +37,31 @@ def _encodable(value: str) -> str:
     return value.encode("utf-8", "replace").decode("utf-8")
 
 
+def encodable_text(value: str) -> str:
+    """Return value with NUL characters removed and lone surrogates replaced; never raises."""
+    return _encodable(value.replace("\x00", ""))
+
+
+def encodable_tree(value: Any, _depth: int = 0) -> Any:
+    """Return a copy of a JSON-like structure in which every string (including dict keys) is UTF-8 encodable.
+
+    Only str, dict, list and tuple are rebuilt; other values are returned as they are. Never mutates the input.
+    Sinks use this so a stray surrogate or NUL cannot make a write fail, even when called without StepLogger.
+    """
+    if isinstance(value, str):
+        return encodable_text(value)
+    if isinstance(value, (dict, list, tuple)) and _depth >= _MAX_DEPTH:
+        return "[MAX_DEPTH]"  # same marker as redaction; also keeps recursion bounded
+    if isinstance(value, dict):
+        return {
+            (encodable_text(k) if isinstance(k, str) else k): encodable_tree(v, _depth + 1)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [encodable_tree(v, _depth + 1) for v in value]
+    return value
+
+
 def _redact_str(value: str) -> str:
     # Mask secrets on the full string first, so truncation cannot leave a partial secret behind.
     value = _SECRET_VALUE.sub(REDACTED, value).replace("\x00", "")  # Postgres rejects NUL
