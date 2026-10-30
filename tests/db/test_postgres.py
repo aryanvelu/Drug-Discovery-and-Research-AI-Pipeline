@@ -295,7 +295,7 @@ def test_vector_round_trip(migrated_conn: psycopg.Connection) -> None:
     values = [i / EMBEDDING_DIM for i in range(EMBEDDING_DIM)]
     chunk = insert_chunk(migrated_conn, doc, embedding=Vector(values))
     row = migrated_conn.execute("SELECT embedding FROM chunks WHERE id = %s", (chunk,)).fetchone()
-    stored = [float(x) for x in row["embedding"]]
+    stored = [float(x) for x in row["embedding"].to_list()]
     assert len(stored) == EMBEDDING_DIM
     assert stored == pytest.approx(values, rel=1e-5, abs=1e-6)  # pgvector stores float32
 

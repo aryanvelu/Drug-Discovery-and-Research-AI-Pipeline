@@ -75,7 +75,7 @@ CREATE TABLE citations (
   ref_number       INT NOT NULL,
   created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
   CHECK (
-    (kind = 'quote' AND chunk_id IS NOT NULL AND quote IS NOT NULL AND quote_word_count BETWEEN 1 AND 40)
+    (kind = 'quote' AND chunk_id IS NOT NULL AND quote IS NOT NULL AND quote_word_count IS NOT NULL AND quote_word_count BETWEEN 1 AND 40)
     OR (kind = 'metadata' AND quote IS NULL)
   )
 );
