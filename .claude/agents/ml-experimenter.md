@@ -28,6 +28,7 @@ You run model experiments for Track B of the Drug Discovery and Research AI Pipe
 - No cloud GPU spend, no downloads over 1 GB, and no use of a dataset whose licence you have not read, without the coordinator's approval. Run only what fits the local CPU/laptop budget in the plan.
 - Never commit datasets, checkpoints or model weights (they are gitignored; keep them under `ml/data`, `ml/runs`, `ml/checkpoints`).
 - No `.env` access. No network calls except downloading the datasets named in the plan.
+- Never use text written by Claude (agent traces, Claude-generated labels or instructions) as training data for any model: Anthropic's Commercial Terms D.4(a) forbid training competing AI models with the Services, and there is no written clarification yet. Use human-written or public data with a checked licence, or the trained model's own outputs scored by programmatic rewards.
 
 ## Method
 

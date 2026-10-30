@@ -116,9 +116,9 @@ Goal: models trained by us for the computation and discovery agents, aimed at ne
 3. Unsupervised and self-supervised: SMILES language-model pretraining, autoencoders/VAEs, clustering.
 4. Generative models: LSTM baseline, then Transformer, producing SMILES.
 5. **Reinforcement learning** (the main one): policy-gradient fine-tuning of the generator against a reward built from predicted activity, ADMET/brain-penetration, drug-likeness and synthesizability. Reward design is reviewed by me; rewards that maximise toxicity are never allowed.
-6. Fine-tuning an open-source LLM (LoRA/QLoRA) on our own verified agent traces (the step logs and citation checks are training data; the citation verifier is a programmatic reward). Only after enough traces exist and the licence is checked.
+6. Fine-tuning an open-source LLM (LoRA/QLoRA). **Legal blocker:** Anthropic's Commercial Terms D.4(a) (effective 2025-06-17, checked 2026-10-29) forbid using the Services "to train competing AI models" and make no exception for outputs. Until Anthropic clarifies in writing, never train on text written by Claude (including our agent traces). Allowed: the open model's own outputs scored by the citation verifier as a programmatic reward, human-written data, and public data with a checked licence. Only after the question is answered, enough verified data exists, and the open model's licence is checked.
 
-Rules: research in `research/06-model-lab.md` first; no cloud GPU spend, large downloads, or dataset licence assumptions without my approval; generated molecules are computational predictions only, never claims of efficacy; weights and datasets are never committed.
+Rules: research is in `research/06-model-lab.md` (read it first); no cloud GPU spend, large downloads, or dataset licence assumptions without my approval; generated molecules are computational predictions only, never claims of efficacy; weights and datasets are never committed.
 
 ## Decided vs open
 
