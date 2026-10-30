@@ -324,7 +324,7 @@ def vector_search(conn, query_embedding: list[float], *, k: int = 5, evidence_ti
 def keyword_search(conn, query: str, *, k: int = 5, (same filters)) -> list[RetrievedChunk]    # Postgres full-text (plainto_tsquery), ts_rank
 def hybrid_search(conn, embedder: Embedder, query: str, *, k: int = 5, (same filters)) -> list[RetrievedChunk]
 ```
-Validate: `1 <= k <= 20`, `len(query_embedding) == 1536`, tiers subset of the three allowed values, `min_year >= 2020`. Parameterised SQL only. Hybrid = reciprocal rank fusion (constant 60) of the top `3*k` of each, then top `k`. Similarity = `1 - (embedding <=> q)`. Chunks with a NULL embedding are never returned by vector search.
+Validate: `1 <= k <= 20`, `len(query_embedding) == 1536`, tiers subset of the three allowed values, `min_year >= 2020`. Parameterised SQL only. Because pgvector's HNSW index filters after the index scan, `vector_search` must first run `SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true)` (transaction-local; pgvector >= 0.8) so filtered queries still return up to `k` hits. Hybrid = reciprocal rank fusion (constant 60) of the top `3*k` of each, then top `k`. Similarity = `1 - (embedding <=> q)`. Chunks with a NULL embedding are never returned by vector search.
 
 ```python
 # session.py
@@ -337,14 +337,14 @@ class RetrievalSession:            # one per agent run; the source of truth for 
 ```
 ```python
 # guard.py  (rule 5; pure functions, no DB, no LLM)
-def normalize_text(s: str) -> str            # NFKC; curly quotes/apostrophes -> straight; collapse all whitespace runs to one space; strip. Dashes and minus signs are NOT altered.
-class IdCheck(BaseModel): ok: bool; missing: list[int]
-def check_cited_ids(cited: Iterable[int], retrieved: Iterable[int]) -> IdCheck       # ok only if every cited id is in retrieved AND cited is non-empty
+def normalize_text(s: str) -> str            # first map superscript/subscript digits and signs to explicit forms (e.g. "10²" -> "10^2", "H₂O" -> "H_2O") so NFKC cannot fold them into plain digits; map prime marks (′ -> ', ″ -> "); then NFKC; curly quotes/apostrophes -> straight; collapse all whitespace runs to one space; strip. Dashes and minus signs are NOT altered.
+class IdCheck(BaseModel): ok: bool; missing: list[int]; invalid: list[str] = []
+def check_cited_ids(cited: Iterable[Any], retrieved: Iterable[int]) -> IdCheck       # NEVER raises. ok only if cited is non-empty, every item is a plain int (bool and everything else are invalid: listed by repr in `invalid`) and every id is in retrieved
 class QuoteCheck(BaseModel):
     ok: bool; reason: Literal["ok","empty","too_long","ellipsis","not_found"]; word_count: int
 def verify_quote(quote: str, chunk_text: str, max_words: int = 40) -> QuoteCheck
 ```
-`verify_quote`: after `normalize_text` on both, the quote must be a contiguous, case-sensitive substring of the chunk. Reject: empty/whitespace (`empty`), more than `max_words` whitespace-separated words (`too_long`), containing `...` or the single character `…` (`ellipsis`, because that means non-contiguous text), not found (`not_found`). Quote marks wrapped around the whole quote (straight or curly) are stripped before checking.
+`verify_quote`: after `normalize_text` on both, the quote must be a contiguous, case-sensitive substring of the chunk **that starts and ends on word boundaries**: if the quote's first character is a letter or digit, the character just before the match must not be a letter or digit (and likewise after the last character). Check every occurrence, not just the first. This stops "significant" from verifying against "insignificant". Reject: empty/whitespace (`empty`), more than `max_words` whitespace-separated words (`too_long`), containing `...` or the single character `…` (`ellipsis`, because that means non-contiguous text), not found (`not_found`). Quote marks wrapped around the whole quote (straight or curly) are stripped before checking.
 
 ```python
 # tools.py  -- factories returning bioagents.tools.Tool objects
