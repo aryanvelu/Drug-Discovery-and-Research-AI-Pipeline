@@ -24,15 +24,23 @@ _COUNTER_KEYS = frozenset({
     "total_tokens", "max_tokens", "token_count",
 })
 _SECRET_VALUE = re.compile(
+    # Generic "sk-" must not follow a letter or digit, so words like "risk-assessment-..." are left alone.
+    # The literal "sk-ant-" prefix is distinctive enough to stay unbounded (a secret glued to text is still masked).
     r"sk-ant-[A-Za-z0-9_\-]+"
-    r"|sk-[A-Za-z0-9_\-]{20,}"
+    r"|(?<![A-Za-z0-9])sk-[A-Za-z0-9_\-]{20,}"
     r"|Bearer\s+[A-Za-z0-9._~+/=\-]+"
 )
+
+
+def _encodable(value: str) -> str:
+    # Lone surrogates cannot be encoded as UTF-8, which would make JSON/Postgres sinks raise and lose the step.
+    return value.encode("utf-8", "replace").decode("utf-8")
 
 
 def _redact_str(value: str) -> str:
     # Mask secrets on the full string first, so truncation cannot leave a partial secret behind.
     value = _SECRET_VALUE.sub(REDACTED, value).replace("\x00", "")  # Postgres rejects NUL
+    value = _encodable(value)
     if len(value) > MAX_STRING_CHARS:
         omitted = len(value) - MAX_STRING_CHARS
         value = f"{value[:MAX_STRING_CHARS]}...[truncated {omitted} chars]"
@@ -62,7 +70,7 @@ def _walk_safe(value: Any, depth: int, seen: set[int]) -> Any:
 def _walk_items(items: Any, depth: int, seen: set[int]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, val in items:
-        name = key if isinstance(key, str) else _redact_str(_safe_str(key))
+        name = _encodable(key) if isinstance(key, str) else _redact_str(_safe_str(key))
         out[name] = REDACTED if _key_is_secret(name, val) else _walk_safe(val, depth + 1, seen)
     return out
 
