@@ -469,12 +469,20 @@ class TestVerifyQuoteProperties:
     """Property-style checks over every whitespace-token span of the realistic passage."""
 
     TOKENS = CHUNK.split()
+    # Rule 5 sign rule: a span that starts with a number right after a sign or comparison character ("< 0.05)")
+    # cuts the number out of its comparison and is rejected on purpose; see test_guard_signs_and_dashes.py.
+    SIGNS = "-+\u2212\u00b1<>\u2264\u2265~\u2248"
+
+    def cuts_a_signed_number(self, index: int) -> bool:
+        return index > 0 and self.TOKENS[index][0].isdigit() and self.TOKENS[index - 1][-1] in self.SIGNS
 
     def spans(self, rng: random.Random, n: int, min_len: int = 1, max_len: int = 40) -> list[list[str]]:
         out = []
-        for _ in range(n):
+        while len(out) < n:
             length = rng.randint(min_len, min(max_len, len(self.TOKENS)))
             start = rng.randint(0, len(self.TOKENS) - length)
+            if self.cuts_a_signed_number(start):
+                continue
             out.append(self.TOKENS[start : start + length])
         return out
 
@@ -487,8 +495,10 @@ class TestVerifyQuoteProperties:
             assert result.word_count == len(tokens)
 
     def test_every_single_token_of_the_chunk_verifies(self) -> None:
-        for token in self.TOKENS:
-            if any(ch.isalnum() for ch in token):
+        for index, token in enumerate(self.TOKENS):
+            if self.cuts_a_signed_number(index):
+                assert not verify_quote(token, CHUNK).ok, token  # "0.05)" out of "p < 0.05)" changes the meaning
+            elif any(ch.isalnum() for ch in token):
                 assert verify_quote(token, CHUNK).ok, token
             else:  # a punctuation-only token (such as "<") is not a quote: it needs a letter or digit
                 assert verify_quote(token, CHUNK).reason == "no_text", token

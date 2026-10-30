@@ -37,8 +37,14 @@ _PRIME_MAP = str.maketrans({"′": "'", "″": '"'})
 _WHITESPACE_RUN = re.compile(r"\s+")  # str patterns are Unicode-aware: also matches NBSP, tabs, newlines
 _WRAPPING_MARKS = {'"', "'"}
 # Characters that can join two alphanumerics into one token ("non-significant", "0.5", "can't", "and/or").
-# By the time they are checked the text is normalised, so the typographic apostrophe is already "'".
-_WORD_JOINERS = frozenset("-.,'/’")
+# By the time they are checked the text is normalised, so the typographic apostrophe is already "'" and the
+# non-breaking hyphen U+2011 is already U+2010 (NFKC), but all the Unicode hyphens and dashes are listed anyway:
+# U+2010 hyphen, U+2011 non-breaking hyphen, U+2012 figure dash, U+2013 en dash, U+2014 em dash,
+# U+2015 horizontal bar, and U+2212 minus sign ("non\u2013significant", "non\u2212significant").
+_WORD_JOINERS = frozenset("-.,'/’\u2010\u2011\u2012\u2013\u2014\u2015\u2212")
+# A number must not be cut out of a signed or compared value: "5 mV" is not "\u22125 mV", "0.05" is not "p < 0.05".
+# Checked against the character before a quote that starts with a digit (skipping one space).
+_SIGN_CHARS = frozenset("-+\u2212\u00b1<>\u2264\u2265~\u2248")
 # NFKC turns U+2026 into "...", so by the time we look, "…" is already "...". U+22EF (midline
 # ellipsis) is not changed by NFKC, so it is listed explicitly.
 _ELLIPSIS_MARKERS = ("...", "…", "⋯")
@@ -124,8 +130,9 @@ def _strip_wrapping_marks(text: str) -> str:
 def _continues_word(haystack: str, neighbour: int, beyond: int) -> bool:
     """True if the character at `neighbour` belongs to the same word as the match edge next to it.
 
-    That is the case for a letter or digit, and for a joiner (- . , ' /) with a letter or digit right behind it:
-    "non-significant", "0.5", "can't". A joiner followed by a space or the end of the text does not join.
+    That is the case for a letter or digit, and for a joiner (- . , ' / and the Unicode hyphens, dashes and minus
+    sign) with a letter or digit right behind it: "non-significant", "0.5", "can't". A joiner followed by a space
+    or the end of the text does not join.
     """
     if not 0 <= neighbour < len(haystack):
         return False
@@ -135,17 +142,28 @@ def _continues_word(haystack: str, neighbour: int, beyond: int) -> bool:
     return char in _WORD_JOINERS and 0 <= beyond < len(haystack) and haystack[beyond].isalnum()
 
 
+def _preceded_by_sign(haystack: str, start: int) -> bool:
+    """True if the text just before `start` (skipping one space) is a sign or comparison character."""
+    i = start - 1
+    if i >= 0 and haystack[i] == " ":
+        i -= 1
+    return i >= 0 and haystack[i] in _SIGN_CHARS
+
+
 def _on_word_boundaries(needle: str, haystack: str) -> bool:
     """True if some occurrence of `needle` in `haystack` does not start or end in the middle of a word.
 
-    The side is only checked when the quote's own edge character is a letter or digit.
+    The side is only checked when the quote's own edge character is a letter or digit. A quote that starts with
+    a digit must also not be preceded by a sign or comparison character (see `_SIGN_CHARS`).
     """
     check_before = needle[0].isalnum()
+    check_sign = needle[0].isdigit()
     check_after = needle[-1].isalnum()
     start = haystack.find(needle)
     while start != -1:
         end = start + len(needle)
         before_ok = not (check_before and _continues_word(haystack, start - 1, start - 2))
+        before_ok = before_ok and not (check_sign and _preceded_by_sign(haystack, start))
         after_ok = not (check_after and _continues_word(haystack, end, end + 1))
         if before_ok and after_ok:
             return True
@@ -157,7 +175,7 @@ def verify_quote(quote: str, chunk_text: str, max_words: int = 40) -> QuoteCheck
     """Check that `quote` is a short, contiguous, case-sensitive piece of `chunk_text` (both normalised alike).
 
     The match must start and end on word boundaries, so "significant" does not verify against "insignificant" or
-    "non-significant", and "5 mg" does not verify against "0.5 mg". A quote needs at least one letter or digit.
+    "non-significant", and "5 mg" does not verify against "0.5 mg" or "\u22125 mg". A quote needs at least one letter or digit.
     """
     if max_words < 1:
         raise ValueError("max_words must be >= 1")
