@@ -47,6 +47,7 @@ Subagents in `.claude/agents/`, skills in `.claude/skills/`, guard hook in `.cla
 
 - Remote: `github.com/aryanvelu/Drug-Discovery-and-Research-AI-Pipeline` (private; GitHub names cannot contain spaces).
 - Commit after every merged piece or wave, with a message saying what changed and why. Push after each wave goes green. Never force-push, never commit `.env`, keys, data, or model weights (see `.gitignore`).
+- **Commits are authored by me alone.** Never add `Co-Authored-By`, "Generated with Claude", or any Claude/AI attribution or contributor line to a commit message or pull-request description, in any agent or session. Commit author is `aryanvelu`.
 - Before every commit run `git status` and check no secret or large file is staged.
 - `LOCAL_NOTES.md` is my private explainer; it is gitignored.
 

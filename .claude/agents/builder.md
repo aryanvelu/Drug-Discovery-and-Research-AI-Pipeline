@@ -37,7 +37,7 @@ You build one piece of the Drug Discovery and Research AI Pipeline. Your prompt 
 - No network calls at import time. No secrets in code. Never log secrets.
 - Keep functions small and name them for what they do. Add a one-line docstring to each public function or class, and a short comment only where the reason is not obvious.
 - Run a smoke check with `PYTHONPATH=src python -c "import bioagents.<your package>"` and, if it helps, a tiny script with the fake client. Do not write test files.
-- Commit your work on your worktree branch with `git add src/` and a clear message (end with the line `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>`). Do not push.
+- Commit your work on your worktree branch with `git add src/` and a clear message saying what changed and why. Never add a `Co-Authored-By` line or any mention of Claude or AI to a commit message. Do not push.
 
 ## Report (your final message)
 

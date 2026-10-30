@@ -39,4 +39,4 @@ You run model experiments for Track B of the Drug Discovery and Research AI Pipe
 
 ## Report
 
-The plan id, what was run, the numbers (mean +/- std), whether the baseline was beaten, samples of outputs for generative runs, what could be wrong, and the recommended next rung. Commit on your worktree branch with `git add ml/` (end the message with `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>`); do not push.
+The plan id, what was run, the numbers (mean +/- std), whether the baseline was beaten, samples of outputs for generative runs, what could be wrong, and the recommended next rung. Commit on your worktree branch with `git add ml/` and a clear message; never add a `Co-Authored-By` line or any mention of Claude or AI to a commit message; do not push.
