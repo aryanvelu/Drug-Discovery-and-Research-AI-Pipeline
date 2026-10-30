@@ -332,7 +332,7 @@ class TestVectorSearchResults:
         assert len(result.data) == 2 and len(session.retrieved_ids) == 2
 
     def test_results_are_best_first(self) -> None:
-        rows = [make_row(1, score=0.1), make_row(2, score=0.9), make_row(3, score=0.5)]
+        rows = [make_row(1, score=0.3), make_row(2, score=0.9), make_row(3, score=0.5)]
         registry, *_ = setup_search(rows_vector=rows)
         result = registry.execute("vector_search", {"query": "x"}, CTX)
         assert [i["chunk_id"] for i in result.data] == [2, 3, 1]
@@ -403,14 +403,17 @@ class TestTextCap:
         assert stored is not None
         assert verify_quote("The final sentence about tau P301L.", stored.text).ok  # beyond the 2000-char cap
 
-    def test_ten_large_chunks_keep_the_registry_content_bounded_and_the_data_complete(self) -> None:
+    def test_ten_large_chunks_are_cut_to_what_fits_and_only_those_are_recorded(self) -> None:
+        # 10 chunks of 2000 characters of text do not fit in the registry's 20,000 characters, so the tool returns the
+        # best-ranked prefix that fits in 19,000 and records only that prefix (the model never sees the rest).
         rows = [make_row(i, text="z" * 5000, score=1 - i / 100) for i in range(1, 11)]
         registry, session, *_ = setup_search(rows_vector=rows)
         result = registry.execute("vector_search", {"query": "x", "k": 10}, CTX)
-        assert result.ok and len(result.data) == 10
+        assert result.ok and 0 < len(result.data) < 10
         assert all(len(item["text"]) == 2000 for item in result.data)
-        assert len(result.content) <= MAX_CONTENT_CHARS  # the registry's own cap on what the model sees
-        assert all(len(c.text) == 5000 for c in session.all()) and len(session.all()) == 10
+        assert len(result.content) <= 19_000 and json.loads(result.content) == result.data  # valid, uncut JSON
+        assert session.retrieved_ids == frozenset(item["chunk_id"] for item in result.data)
+        assert all(len(c.text) == 5000 for c in session.all())  # what is recorded keeps its full text
 
 
 class TestGetChunkResults:

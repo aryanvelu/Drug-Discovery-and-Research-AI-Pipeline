@@ -128,10 +128,9 @@ class TestNormalizeText:
         assert len(forms) == 4
 
     @pytest.mark.parametrize("invisible", ["​", "‌", "‍", "﻿", "­", "⁠"])
-    def test_zero_width_and_invisible_characters_are_not_removed(self, invisible: str) -> None:
-        # Not whitespace and not folded by NFKC: they survive, so a quote with one differs from one without.
-        assert normalize_text(f"TREM2{invisible}R47H") == f"TREM2{invisible}R47H"
-        assert normalize_text(f"TREM2{invisible}R47H") != normalize_text("TREM2R47H")
+    def test_zero_width_and_invisible_characters_are_removed(self, invisible: str) -> None:
+        # Category Cf (format) characters are removed, so "in<soft hyphen>significant" becomes "insignificant".
+        assert normalize_text(f"TREM2{invisible}R47H") == "TREM2R47H"
 
     def test_plain_ascii_is_unchanged(self) -> None:
         text = "The quick brown fox, jumping over 13 lazy dogs (n = 5)."
@@ -243,12 +242,13 @@ class TestVerifyQuoteBasics:
 
     def test_greek_letters_count_as_letters_for_word_boundaries(self) -> None:
         assert not verify_quote("synuclein", "αsynuclein").ok  # a Greek letter right before blocks the match
-        assert verify_quote("synuclein inclusions", CHUNK).ok  # preceded by "-", which is a boundary
+        # "-" followed by a letter joins words ("α-synuclein" is one term), so "synuclein" alone is a partial word.
+        assert verify_quote("synuclein inclusions", CHUNK).reason == "not_found"
         assert verify_quote("α-synuclein inclusions", CHUNK).ok
 
     def test_overlapping_occurrences_are_considered(self) -> None:
-        # The first occurrence ("xa-a") starts mid-word; the overlapping one ("a-a" at index 3) is valid.
-        assert verify_quote("a-a", "xa-a-a").ok
+        # The first occurrence ("xa a") starts mid-word; the overlapping one ("a a" at index 3) is valid.
+        assert verify_quote("a a", "xa a a").ok
 
     def test_line_break_hyphenation_is_not_repaired(self) -> None:
         chunk = "Microglia showed signifi-\ncant changes."
@@ -318,10 +318,12 @@ class TestVerifyQuoteNormalisation:
         assert verify_quote("fold change of −1.5 relative", CHUNK).ok
 
     @pytest.mark.parametrize("invisible", ["​", "‌", "‍", "﻿", "­"])
-    def test_invisible_character_in_one_side_only_prevents_a_match(self, invisible: str) -> None:
+    def test_invisible_character_is_ignored_on_either_side(self, invisible: str) -> None:
+        # Invisible format characters are removed from quote and chunk alike; a space is not an invisible character.
         with_it = f"The TREM2{invisible}R47H variant"
         assert verify_quote("TREM2 R47H variant", with_it).reason == "not_found"
-        assert verify_quote("TREM2R47H variant", with_it).reason == "not_found"
+        assert verify_quote("TREM2R47H variant", with_it).ok
+        assert verify_quote(f"TREM2{invisible}R47H variant", "The TREM2R47H variant").ok
         assert verify_quote(f"TREM2{invisible}R47H variant", "The TREM2 R47H variant").reason == "not_found"
 
     def test_invisible_character_present_in_both_still_matches(self) -> None:
@@ -329,8 +331,10 @@ class TestVerifyQuoteNormalisation:
         assert verify_quote("TREM2​R47H variant", text).ok
 
     def test_zero_width_space_hidden_in_a_quoted_word_cannot_borrow_a_longer_word(self) -> None:
-        # "significant" with an invisible character inside is a different string from the chunk's word.
-        assert verify_quote("signifi​cant", "The effect was significant.").reason == "not_found"
+        # An invisible character inside a quoted word is removed, so the quote is "significant" and verifies
+        # against the chunk's own word, but never against a longer word that merely contains it.
+        assert verify_quote("signifi​cant", "The effect was significant.").ok
+        assert verify_quote("signifi​cant", "The effect was insignificant.").reason == "not_found"
 
 
 class TestVerifyQuoteWrappingMarks:
@@ -484,7 +488,10 @@ class TestVerifyQuoteProperties:
 
     def test_every_single_token_of_the_chunk_verifies(self) -> None:
         for token in self.TOKENS:
-            assert verify_quote(token, CHUNK).ok, token
+            if any(ch.isalnum() for ch in token):
+                assert verify_quote(token, CHUNK).ok, token
+            else:  # a punctuation-only token (such as "<") is not a quote: it needs a letter or digit
+                assert verify_quote(token, CHUNK).reason == "no_text", token
 
     def test_token_spans_verify_when_whitespace_is_scrambled(self) -> None:
         rng = random.Random(7)

@@ -15,7 +15,7 @@ Facts below were read from NCBI's live documentation on 2026-10-29 (rule 10), no
 * Large jobs should run off-peak (weekends, or 21:00-05:00 US Eastern on weekdays); ours are at most ~10
   papers per call, so no scheduling is needed.
 
-Errors reuse bioagents.llm.errors so the shared backoff (bioagents.llm.retry.compute_delay) applies as is.
+Errors reuse bioagents.llm.errors so the shared backoff (bioagents.llm.retry.retry_wait) applies as is.
 """
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ from bioagents.llm.errors import (
     LLMTimeoutError,
     RetryableLLMError,
 )
-from bioagents.llm.retry import RetryPolicy, compute_delay
+from bioagents.llm.retry import RetryPolicy, retry_wait
 
 logger = logging.getLogger(__name__)
 
@@ -154,7 +154,13 @@ class NCBIClient:
             except RetryableLLMError as exc:
                 if attempt >= self._retry.max_attempts:
                     raise
-                delay = compute_delay(self._retry, attempt, self._rng(), exc.retry_after_s)
+                delay = retry_wait(self._retry, attempt, self._rng(), exc.retry_after_s)
+                if delay is None:  # NCBI asked for longer than policy.max_delay_s: give up, do not wait
+                    logger.warning(
+                        "NCBI %s failed (%s); server asked for %.0fs, longer than the %.0fs limit; not retrying",
+                        path, type(exc).__name__, exc.retry_after_s, self._retry.max_delay_s,
+                    )
+                    raise
                 # Log the script name and error type only: never the query string, which holds the API key.
                 logger.warning(
                     "NCBI %s failed (%s); retry %d/%d in %.2fs",

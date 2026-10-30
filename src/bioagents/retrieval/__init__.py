@@ -5,6 +5,7 @@ from bioagents.retrieval.embedder import Embedder, FakeEmbedder, OpenAIEmbedder
 from bioagents.retrieval.guard import (
     IdCheck,
     QuoteCheck,
+    check_cited_documents,
     check_cited_ids,
     normalize_text,
     verify_quote,
@@ -30,6 +31,7 @@ __all__ = [
     "QuoteCheck",
     "RetrievalSession",
     "RetrievedChunk",
+    "check_cited_documents",
     "check_cited_ids",
     "hybrid_search",
     "keyword_search",

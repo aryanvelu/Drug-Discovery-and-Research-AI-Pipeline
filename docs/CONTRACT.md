@@ -311,7 +311,7 @@ class OpenAIEmbedder:        # model from Settings.embedding_model, dimensions=S
 class FakeEmbedder:          # deterministic: same text -> same unit vector; different texts -> different vectors; no network
     def __init__(self, dim: int = 1536): ...
 ```
-`OpenAIEmbedder`: the installed `openai` package is 3.x, whose API you do not know: READ its installed source/docs before writing (rule 10). Same retry rules as the LLM client (exponential backoff on timeouts, 429, 5xx; none on 400/401), timeout on every call, `max_retries=0` on the SDK client, reject empty input lists and empty strings (raise `ValueError`), never log the key. Reuse `bioagents.llm.retry.compute_delay`; map failures onto `bioagents.llm.errors` types.
+`OpenAIEmbedder`: the installed `openai` package is 3.x, whose API you do not know: READ its installed source/docs before writing (rule 10). Same retry rules as the LLM client (exponential backoff on timeouts, 429, 5xx; none on 400/401), timeout on every call, `max_retries=0` on the SDK client, reject empty input lists and empty strings (raise `ValueError`), never log the key. Reuse `bioagents.llm.retry.retry_wait(policy, retry_number, rng_value, retry_after_s)`: when it returns `None` (a finite `Retry-After` above `policy.max_delay_s`) the error is re-raised at once, without sleeping; non-finite or negative `Retry-After` values are ignored (as `compute_delay` already does). Map failures onto `bioagents.llm.errors` types.
 
 ```python
 # search.py
@@ -320,41 +320,53 @@ class RetrievedChunk(BaseModel):
     score: float                       # cosine similarity in [-1, 1] for vector hits; RRF score for hybrid
     title: str; pmid: str | None; pmcid: str | None; doi: str | None; pub_year: int; journal: str | None
 def vector_search(conn, query_embedding: list[float], *, k: int = 5, evidence_tiers: Sequence[str] = ("literature",),
-                  min_year: int = 2020, gene_id: str | None = None, document_id: int | None = None) -> list[RetrievedChunk]
-def keyword_search(conn, query: str, *, k: int = 5, (same filters)) -> list[RetrievedChunk]    # Postgres full-text (plainto_tsquery), ts_rank
-def hybrid_search(conn, embedder: Embedder, query: str, *, k: int = 5, (same filters)) -> list[RetrievedChunk]
+                  min_year: int = 2020, gene_id: str | None = None, document_id: int | None = None,
+                  min_score: float | None = None) -> list[RetrievedChunk]
+def keyword_search(conn, query: str, *, k: int = 5, (same filters, no min_score)) -> list[RetrievedChunk]    # Postgres full-text (plainto_tsquery), ts_rank
+def hybrid_search(conn, embedder: Embedder, query: str, *, k: int = 5, (same filters), min_score: float | None = None) -> list[RetrievedChunk]
 ```
+`min_score` is a relevance floor (project rule 5: "nothing relevant found" must be possible). In `vector_search` it drops hits whose similarity is below it. In `hybrid_search` it applies to the vector leg only, before fusion; keyword hits are not affected (ts_rank is not a similarity). `None` means no floor; otherwise it must be a number in `[-1, 1]` (else `ValueError`). `Settings.retrieval_min_score` (default `0.25`) is the value the tools use; it is UNCALIBRATED and must be tuned on the evaluation set in piece 1.3.
+
 Validate: `1 <= k <= 20`, `len(query_embedding) == 1536`, tiers subset of the three allowed values, `min_year >= 2020`. Parameterised SQL only. Because pgvector's HNSW index filters after the index scan, `vector_search` must first run `SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true)` (transaction-local; pgvector >= 0.8) so filtered queries still return up to `k` hits. Hybrid = reciprocal rank fusion (constant 60) of the top `3*k` of each, then top `k`. Similarity = `1 - (embedding <=> q)`. Chunks with a NULL embedding are never returned by vector search.
 
 ```python
 # session.py
 class RetrievalSession:            # one per agent run; the source of truth for "what was actually retrieved"
-    def record(self, chunks: Iterable[RetrievedChunk]) -> None
+    def record(self, chunks: Iterable[RetrievedChunk]) -> None  # also records the chunks' document ids
+    def record_document(self, document_id: int) -> None         # a document whose metadata the model has seen
     @property
     def retrieved_ids(self) -> frozenset[int]
+    @property
+    def retrieved_document_ids(self) -> frozenset[int]          # from record() and record_document()
     def get(self, chunk_id: int) -> RetrievedChunk | None       # full text as retrieved
     def all(self) -> list[RetrievedChunk]                       # in first-retrieved order, de-duplicated
 ```
+A chunk or document may be recorded only if the model actually saw it in a tool result (see the tool rules below): a chunk must be citable only if the model saw it.
 ```python
 # guard.py  (rule 5; pure functions, no DB, no LLM)
-def normalize_text(s: str) -> str            # first map superscript/subscript digits and signs to explicit forms (e.g. "10²" -> "10^2", "H₂O" -> "H_2O") so NFKC cannot fold them into plain digits; map prime marks (′ -> ', ″ -> "); then NFKC; curly quotes/apostrophes -> straight; collapse all whitespace runs to one space; strip. Dashes and minus signs are NOT altered.
+def normalize_text(s: str) -> str            # first remove invisible format characters (Unicode category Cf: zero-width space/joiner/non-joiner, soft hyphen, BOM, directional marks, word joiner) so "in<soft hyphen>significant" becomes "insignificant"; then map superscript/subscript digits and signs to explicit forms (e.g. "10²" -> "10^2", "H₂O" -> "H_2O") so NFKC cannot fold them into plain digits; map prime marks (′ -> ', ″ -> "); then NFKC; curly quotes/apostrophes -> straight; collapse all whitespace runs to one space; strip. Dashes and minus signs are NOT altered.
 class IdCheck(BaseModel): ok: bool; missing: list[int]; invalid: list[str] = []
-def check_cited_ids(cited: Iterable[Any], retrieved: Iterable[int]) -> IdCheck       # NEVER raises. ok only if cited is non-empty, every item is a plain int (bool and everything else are invalid: listed by repr in `invalid`) and every id is in retrieved
+def check_cited_ids(cited: Iterable[Any], retrieved: Iterable[int]) -> IdCheck       # NEVER raises (also not for a non-iterable `cited` such as None or an int: ok=False and its repr in `invalid`). ok only if cited is non-empty, every item is a plain int (bool and everything else are invalid: listed by repr in `invalid`) and every id is in retrieved
+def check_cited_documents(cited: Iterable[Any], known: Iterable[int]) -> IdCheck     # same semantics, for document ids (citations of kind `metadata`) against RetrievalSession.retrieved_document_ids
 class QuoteCheck(BaseModel):
-    ok: bool; reason: Literal["ok","empty","too_long","ellipsis","not_found"]; word_count: int
+    ok: bool; reason: Literal["ok","empty","too_long","ellipsis","no_text","not_found"]; word_count: int
 def verify_quote(quote: str, chunk_text: str, max_words: int = 40) -> QuoteCheck
 ```
-`verify_quote`: after `normalize_text` on both, the quote must be a contiguous, case-sensitive substring of the chunk **that starts and ends on word boundaries**: if the quote's first character is a letter or digit, the character just before the match must not be a letter or digit (and likewise after the last character). Check every occurrence, not just the first. This stops "significant" from verifying against "insignificant". Reject: empty/whitespace (`empty`), more than `max_words` whitespace-separated words (`too_long`), containing `...` or the single character `…` (`ellipsis`, because that means non-contiguous text), not found (`not_found`). Quote marks wrapped around the whole quote (straight or curly) are stripped before checking.
+`verify_quote`: after `normalize_text` on both, the quote must be a contiguous, case-sensitive substring of the chunk **that starts and ends on word boundaries**: if the quote's first character is a letter or digit, the character just before the match must not be a letter or digit (and likewise after the last character). A neighbouring character that is one of `- . , ' / ’` also counts as inside the word when the character beyond it is a letter or digit, so "significant" does not verify against "non-significant", "5 mg" not against "0.5 mg", and "can" not against "can't"; a joiner followed by a space or the end of the text is a boundary. Check every occurrence, not just the first. This stops "significant" from verifying against "insignificant". Reject: empty/whitespace (`empty`), more than `max_words` whitespace-separated words (`too_long`), containing `...` or the single character `…` (`ellipsis`, because that means non-contiguous text), containing no letter or digit at all (`no_text`, checked after the other three; punctuation alone would match almost anywhere), not found (`not_found`). Quote marks wrapped around the whole quote (straight or curly) are stripped before checking.
 
 ```python
 # tools.py  -- factories returning bioagents.tools.Tool objects
-def make_vector_search_tool(conn_factory: Callable[[], Connection], embedder: Embedder, session: RetrievalSession) -> Tool
-def make_get_chunk_tool(conn_factory, session) -> Tool
-def make_document_metadata_tool(conn_factory) -> Tool
+def make_vector_search_tool(conn_factory: Callable[[], Connection], embedder: Embedder, session: RetrievalSession,
+                            min_score: float | None = None, settings: Settings | None = None,
+                            monotonic: Callable[[], float] = time.monotonic) -> Tool
+def make_get_chunk_tool(conn_factory, session, monotonic=time.monotonic) -> Tool
+def make_document_metadata_tool(conn_factory, session: RetrievalSession | None = None, monotonic=time.monotonic) -> Tool
 ```
-- `vector_search` (tool name): input model `query: str (1..500 chars)`, `k: int = 5 (1..10)`, `gene_id: str | None`, `year_from: int | None (2020..2100)`. Runs `hybrid_search`, records ALL returned chunks in the session, returns a list of dicts `{chunk_id, title, pmid, doi, pub_year, section, evidence_tier, score, text}` (text capped at 2000 chars in the tool output only; the session keeps the full text). If nothing is found it returns an empty list, not an error.
-- `get_chunk`: input `chunk_id: int (>=1)`; fetches that chunk, records it, returns the same dict shape; unknown id -> a clean error result (raise `ValueError("chunk not found")` inside the tool function).
-- `get_document_metadata`: input exactly one of `document_id: int | None`, `pmid: str | None` (validator rejects zero or two); returns `{document_id, title, authors, journal, pub_year, pub_date, doi, pmid, pmcid, license, url}`. This is the source for metadata facts (for example publication year); citations of kind `metadata` point at these documents.
+- `vector_search` (tool name): input model `query: str (1..500 chars)`, `k: int = 5 (1..10)`, `gene_id: str | None`, `year_from: int | None (2020..2100)`. Runs `hybrid_search` with the relevance floor (`min_score` argument, else `settings.retrieval_min_score`, else the constant default 0.25; nothing is read from the environment, and the model cannot change it), and returns a list of dicts `{chunk_id, title, pmid, doi, pub_year, section, evidence_tier, score, text}` (text capped at 2000 chars in the tool output only; the session keeps the full text). If nothing passes the floor it returns an empty list, not an error, and its description says an empty list means nothing relevant was found.
+- Output budget: the registry cuts tool content at 20,000 characters, so the tool builds its output incrementally and includes a chunk only while the JSON of the list so far stays within 19,000 characters (best-ranked first). It records in the session ONLY the chunks that are in the output. If even the first chunk does not fit, it raises an error (an empty list would wrongly mean "nothing found"). `get_chunk` and `get_document_metadata` follow the same budget (`get_document_metadata` drops trailing authors until it fits).
+- Timeout and deadline: `vector_search` has `timeout_s = 300` (the query embedding alone can take about 250 s in the worst case). Each retrieval tool computes `deadline = monotonic() + timeout_s - 2` when it starts and, if the deadline has passed when it would record, records nothing and raises `TimeoutError`: the registry abandons a worker thread that outlives its timeout but cannot stop it, and a late `session.record` would make a chunk citable that the model was told never arrived.
+- `get_chunk`: input `chunk_id: int (>=1)`; fetches that chunk only if its `evidence_tier` is `literature` (any other tier behaves as an unknown id: computational predictions are never retrieved as literature), records it, returns the same dict shape; unknown id -> a clean error result (raise `ValueError("chunk not found")` inside the tool function).
+- `get_document_metadata`: input exactly one of `document_id: int | None`, `pmid: str | None` (validator rejects zero or two); returns `{document_id, title, authors, journal, pub_year, pub_date, doi, pmid, pmcid, license, url}`. This is the source for metadata facts (for example publication year); citations of kind `metadata` point at these documents. With a `session`, the document id is recorded when the metadata is returned before the deadline (`session.record_document`); chunks recorded by `vector_search` and `get_chunk` also record their document ids. Check metadata citations with `check_cited_documents`.
 - Each tool opens its own connection from `conn_factory`, closes it afterwards, and never lets a DB exception message include the DSN.
 
 ### 9.2 Piece 0.7: `bioagents.agent` (may import: config, llm, tools, steplog)
@@ -401,7 +413,7 @@ class NCBIClient:
     def __init__(self, email: str, api_key: str | None = None, transport: httpx.BaseTransport | None = None,
                  timeout_s: float = 30.0, retry: RetryPolicy = RetryPolicy(), min_interval_s: float | None = None,
                  sleep=time.sleep, clock=time.monotonic, rng=random.random)
-    def get(self, path: str, params: dict[str, str]) -> httpx.Response     # adds tool + email (+ api_key) ; rate limited; retries 429/5xx/timeouts with the shared backoff; raises on 4xx
+    def get(self, path: str, params: dict[str, str]) -> httpx.Response     # adds tool + email (+ api_key) ; rate limited; retries 429/5xx/timeouts with the shared backoff (bioagents.llm.retry.retry_wait: a finite Retry-After above retry.max_delay_s is NOT waited for, the error is re-raised at once; non-finite or negative values are ignored); raises on 4xx
 # pubmed.py
 def search_pubmed(client: NCBIClient, query: str, *, max_results: int = 10, min_year: int = 2020) -> list[str]   # PMIDs
 def fetch_articles(client: NCBIClient, pmids: Sequence[str]) -> list[Article]

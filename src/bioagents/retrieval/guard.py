@@ -36,14 +36,24 @@ _SUBSCRIPT_RUN = re.compile(f"[{_SUBSCRIPT_CHARS}]+")
 _PRIME_MAP = str.maketrans({"′": "'", "″": '"'})
 _WHITESPACE_RUN = re.compile(r"\s+")  # str patterns are Unicode-aware: also matches NBSP, tabs, newlines
 _WRAPPING_MARKS = {'"', "'"}
+# Characters that can join two alphanumerics into one token ("non-significant", "0.5", "can't", "and/or").
+# By the time they are checked the text is normalised, so the typographic apostrophe is already "'".
+_WORD_JOINERS = frozenset("-.,'/’")
 # NFKC turns U+2026 into "...", so by the time we look, "…" is already "...". U+22EF (midline
 # ellipsis) is not changed by NFKC, so it is listed explicitly.
 _ELLIPSIS_MARKERS = ("...", "…", "⋯")
 
 
+def _strip_format_chars(s: str) -> str:
+    """Remove invisible format characters (Unicode category Cf: zero-width space/joiner, soft hyphen, BOM, ...)."""
+    return "".join(ch for ch in s if unicodedata.category(ch) != "Cf")
+
+
 def normalize_text(s: str) -> str:
-    """Super/subscripts made explicit ("10²" -> "10^2", "H₂O" -> "H_2O"), primes to quotes, NFKC, curly quotes
-    to straight, whitespace runs collapsed to one space, stripped; dashes untouched."""
+    """Invisible format characters (category Cf) removed, super/subscripts made explicit ("10²" -> "10^2",
+    "H₂O" -> "H_2O"), primes to quotes, NFKC, curly quotes to straight, whitespace runs collapsed to one
+    space, stripped; dashes untouched."""
+    s = _strip_format_chars(s)
     s = _SUPERSCRIPT_RUN.sub(lambda m: "^" + m.group().translate(_SUPERSCRIPT_TABLE), s)
     s = _SUBSCRIPT_RUN.sub(lambda m: "_" + m.group().translate(_SUBSCRIPT_TABLE), s)
     s = s.translate(_PRIME_MAP)
@@ -60,12 +70,12 @@ class IdCheck(BaseModel):
     invalid: list[str] = []  # repr of every cited item that is not a plain int (bool counts as invalid)
 
 
-def check_cited_ids(cited: Iterable[Any], retrieved: Iterable[int]) -> IdCheck:
-    """Never raises. ok only if `cited` is non-empty, every item is a plain int and every ID was retrieved.
-
-    `missing` lists the valid ints that were not retrieved (sorted); `invalid` lists the other items by repr.
-    """
-    cited_list = list(cited)
+def _check_ids(cited: Any, known: Any) -> IdCheck:
+    """Shared by the chunk and document checks. Never raises, whatever `cited` or `known` is."""
+    try:
+        cited_list = list(cited)
+    except Exception:  # None, an int, an object whose iteration fails: nothing usable was cited
+        return IdCheck(ok=False, missing=[], invalid=[repr(cited)])
     valid: list[int] = []
     invalid: list[str] = []
     for item in cited_list:
@@ -74,16 +84,33 @@ def check_cited_ids(cited: Iterable[Any], retrieved: Iterable[int]) -> IdCheck:
             valid.append(item)
         else:
             invalid.append(repr(item))
-    retrieved_set = {r for r in retrieved if isinstance(r, int) and not isinstance(r, bool)}
-    missing = sorted({c for c in valid if c not in retrieved_set})
+    try:
+        known_set = {r for r in known if isinstance(r, int) and not isinstance(r, bool)}
+    except Exception:  # a non-iterable `known` knows nothing, so every cited ID is missing
+        known_set = set()
+    missing = sorted({c for c in valid if c not in known_set})
     return IdCheck(ok=bool(cited_list) and not invalid and not missing, missing=missing, invalid=invalid)
+
+
+def check_cited_ids(cited: Iterable[Any], retrieved: Iterable[int]) -> IdCheck:
+    """Never raises. ok only if `cited` is non-empty, every item is a plain int and every ID was retrieved.
+
+    `missing` lists the valid ints that were not retrieved (sorted); `invalid` lists the other items by repr.
+    A `cited` that is not iterable at all (None, an int, ...) gives ok=False with its repr in `invalid`.
+    """
+    return _check_ids(cited, retrieved)
+
+
+def check_cited_documents(cited: Iterable[Any], known: Iterable[int]) -> IdCheck:
+    """Same semantics as `check_cited_ids`, for document IDs (metadata citations) against the documents seen."""
+    return _check_ids(cited, known)
 
 
 class QuoteCheck(BaseModel):
     """Result of verifying one quote against its chunk text."""
 
     ok: bool
-    reason: Literal["ok", "empty", "too_long", "ellipsis", "not_found"]
+    reason: Literal["ok", "empty", "too_long", "ellipsis", "no_text", "not_found"]
     word_count: int
 
 
@@ -92,6 +119,20 @@ def _strip_wrapping_marks(text: str) -> str:
     while len(text) >= 2 and text[0] in _WRAPPING_MARKS and text[-1] in _WRAPPING_MARKS:
         text = text[1:-1].strip()
     return text
+
+
+def _continues_word(haystack: str, neighbour: int, beyond: int) -> bool:
+    """True if the character at `neighbour` belongs to the same word as the match edge next to it.
+
+    That is the case for a letter or digit, and for a joiner (- . , ' /) with a letter or digit right behind it:
+    "non-significant", "0.5", "can't". A joiner followed by a space or the end of the text does not join.
+    """
+    if not 0 <= neighbour < len(haystack):
+        return False
+    char = haystack[neighbour]
+    if char.isalnum():
+        return True
+    return char in _WORD_JOINERS and 0 <= beyond < len(haystack) and haystack[beyond].isalnum()
 
 
 def _on_word_boundaries(needle: str, haystack: str) -> bool:
@@ -104,8 +145,8 @@ def _on_word_boundaries(needle: str, haystack: str) -> bool:
     start = haystack.find(needle)
     while start != -1:
         end = start + len(needle)
-        before_ok = not (check_before and start > 0 and haystack[start - 1].isalnum())
-        after_ok = not (check_after and end < len(haystack) and haystack[end].isalnum())
+        before_ok = not (check_before and _continues_word(haystack, start - 1, start - 2))
+        after_ok = not (check_after and _continues_word(haystack, end, end + 1))
         if before_ok and after_ok:
             return True
         start = haystack.find(needle, start + 1)  # step by one so overlapping occurrences are seen too
@@ -115,7 +156,8 @@ def _on_word_boundaries(needle: str, haystack: str) -> bool:
 def verify_quote(quote: str, chunk_text: str, max_words: int = 40) -> QuoteCheck:
     """Check that `quote` is a short, contiguous, case-sensitive piece of `chunk_text` (both normalised alike).
 
-    The match must start and end on word boundaries, so "significant" does not verify against "insignificant".
+    The match must start and end on word boundaries, so "significant" does not verify against "insignificant" or
+    "non-significant", and "5 mg" does not verify against "0.5 mg". A quote needs at least one letter or digit.
     """
     if max_words < 1:
         raise ValueError("max_words must be >= 1")
@@ -128,6 +170,8 @@ def verify_quote(quote: str, chunk_text: str, max_words: int = 40) -> QuoteCheck
         return QuoteCheck(ok=False, reason="too_long", word_count=words)
     if any(marker in cleaned for marker in _ELLIPSIS_MARKERS):
         return QuoteCheck(ok=False, reason="ellipsis", word_count=words)
+    if not any(ch.isalnum() for ch in cleaned):
+        return QuoteCheck(ok=False, reason="no_text", word_count=words)  # punctuation only: would match almost anywhere
     haystack = normalize_text(chunk_text)
     # Fall back to the unstripped text: a quote such as `"a" and "b"` only looks wrapped but is not.
     if not any(_on_word_boundaries(candidate, haystack) for candidate in dict.fromkeys((cleaned, normalized))):

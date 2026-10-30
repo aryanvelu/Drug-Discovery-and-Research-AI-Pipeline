@@ -22,7 +22,7 @@ from bioagents.llm.errors import (
     LLMTimeoutError,
     RetryableLLMError,
 )
-from bioagents.llm.retry import RetryPolicy, compute_delay
+from bioagents.llm.retry import RetryPolicy, retry_wait
 
 logger = logging.getLogger(__name__)
 
@@ -131,7 +131,13 @@ class OpenAIEmbedder:
             except RetryableLLMError as exc:
                 if attempt >= self._retry.max_attempts:
                     raise
-                delay = compute_delay(self._retry, attempt, self._rng(), exc.retry_after_s)
+                delay = retry_wait(self._retry, attempt, self._rng(), exc.retry_after_s)
+                if delay is None:  # the server asked for longer than policy.max_delay_s: give up, do not wait
+                    logger.warning(
+                        "embedding call failed (%s); server asked for %.0fs, longer than the %.0fs limit; not retrying",
+                        type(exc).__name__, exc.retry_after_s, self._retry.max_delay_s,
+                    )
+                    raise
                 logger.warning(
                     "embedding call failed (%s); retry %d/%d in %.2fs",
                     type(exc).__name__, attempt, self._retry.max_attempts - 1, delay,

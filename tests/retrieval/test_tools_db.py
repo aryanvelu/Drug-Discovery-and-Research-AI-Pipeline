@@ -54,7 +54,7 @@ def test_vector_search_tool_end_to_end(seeder, factory) -> None:
     ids = [seeder.add_chunk(doc, i, t) for i, t in enumerate(texts)]
     session = RetrievalSession()
     registry = ToolRegistry()
-    registry.register(make_vector_search_tool(factory, FakeEmbedder(), session))
+    registry.register(make_vector_search_tool(factory, FakeEmbedder(), session, min_score=-1.0))
 
     result = registry.execute("vector_search", {"query": texts[0], "k": 3, "gene_id": seeder.gene}, CTX)
 
@@ -80,7 +80,7 @@ def test_vector_search_tool_filters_and_empty_result(seeder, factory) -> None:
     seeder.add_chunk(new, 0, "microglia in a newer paper")
     session = RetrievalSession()
     registry = ToolRegistry()
-    registry.register(make_vector_search_tool(factory, FakeEmbedder(), session))
+    registry.register(make_vector_search_tool(factory, FakeEmbedder(), session, min_score=-1.0))
 
     recent = registry.execute("vector_search", {"query": "microglia", "gene_id": seeder.gene, "year_from": 2023}, CTX)
     assert recent.ok and [i["pub_year"] for i in recent.data] == [2024]
@@ -97,7 +97,7 @@ def test_vector_search_tool_never_returns_predictions_or_database_entries(seeder
     seeder.add_chunk(doc, 1, "predicted microglia structure", tier="computational_prediction")
     seeder.add_chunk(doc, 2, "curated microglia record", tier="database")
     registry = ToolRegistry()
-    registry.register(make_vector_search_tool(factory, FakeEmbedder(), RetrievalSession()))
+    registry.register(make_vector_search_tool(factory, FakeEmbedder(), RetrievalSession(), min_score=-1.0))
     result = registry.execute("vector_search", {"query": "microglia", "k": 10, "gene_id": seeder.gene}, CTX)
     assert [i["chunk_id"] for i in result.data] == [lit]
 
@@ -108,7 +108,7 @@ def test_vector_search_tool_caps_text_but_the_session_keeps_it_all(seeder, facto
     cid = seeder.add_chunk(doc, 0, full)
     session = RetrievalSession()
     registry = ToolRegistry()
-    registry.register(make_vector_search_tool(factory, FakeEmbedder(), session))
+    registry.register(make_vector_search_tool(factory, FakeEmbedder(), session, min_score=-1.0))
     result = registry.execute("vector_search", {"query": "TREM2 R47H", "gene_id": seeder.gene}, CTX)
     (item,) = result.data
     assert item["chunk_id"] == cid and len(item["text"]) == 2000 and item["text"].endswith("...[truncated]")
@@ -117,7 +117,7 @@ def test_vector_search_tool_caps_text_but_the_session_keeps_it_all(seeder, facto
 
 def test_vector_search_tool_validation_failure_does_not_open_a_connection(seeder, factory) -> None:
     registry = ToolRegistry()
-    registry.register(make_vector_search_tool(factory, FakeEmbedder(), RetrievalSession()))
+    registry.register(make_vector_search_tool(factory, FakeEmbedder(), RetrievalSession(), min_score=-1.0))
     result = registry.execute("vector_search", {"query": "x", "k": "5"}, CTX)
     assert not result.ok and result.error_kind == "invalid_arguments" and factory.connections == []
 
@@ -222,7 +222,7 @@ def test_all_three_tools_share_one_session_and_make_chunks_citable(seeder, facto
     other = seeder.add_chunk(doc, 1, "completely different dopamine content", genes=[seeder.gene2])
     session = RetrievalSession()
     registry = ToolRegistry()
-    registry.register(make_vector_search_tool(factory, FakeEmbedder(), session))
+    registry.register(make_vector_search_tool(factory, FakeEmbedder(), session, min_score=-1.0))
     registry.register(make_get_chunk_tool(factory, session))
     registry.register(make_document_metadata_tool(factory))
 

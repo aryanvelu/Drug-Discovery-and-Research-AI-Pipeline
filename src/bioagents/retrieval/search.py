@@ -75,6 +75,19 @@ def _where_clauses(params: dict[str, Any]) -> list[str]:
     return clauses
 
 
+def _validate_min_score(min_score: float | None) -> None:
+    """None (no floor) or a finite number in [-1, 1], the range of cosine similarity."""
+    if min_score is None:
+        return
+    if isinstance(min_score, bool) or not isinstance(min_score, (int, float)) or not -1.0 <= min_score <= 1.0:
+        raise ValueError("min_score must be None or a number between -1 and 1")  # NaN fails the range test too
+
+
+def _above_floor(chunks: list[RetrievedChunk], min_score: float | None) -> list[RetrievedChunk]:
+    """Drop vector hits whose similarity is below `min_score` (they are sorted, so this only trims the tail)."""
+    return chunks if min_score is None else [c for c in chunks if c.score >= min_score]
+
+
 def _validate_embedding(query_embedding: Sequence[float]) -> None:
     """The vector must have the schema's dimension and contain only finite numbers."""
     if len(query_embedding) != EMBEDDING_DIM:
@@ -143,11 +156,16 @@ def vector_search(
     min_year: int = MIN_PUB_YEAR,
     gene_id: str | None = None,
     document_id: int | None = None,
+    min_score: float | None = None,
 ) -> list[RetrievedChunk]:
-    """Top-k chunks by cosine similarity (1 - cosine distance); chunks without an embedding never match."""
+    """Top-k chunks by cosine similarity (1 - cosine distance); chunks without an embedding never match.
+
+    With `min_score`, hits whose similarity is below it are dropped, so fewer than k (or none) may come back.
+    """
     _, params = _validate_filters(k, evidence_tiers, min_year, gene_id, document_id)
+    _validate_min_score(min_score)
     _validate_embedding(query_embedding)
-    return _run_vector(conn, query_embedding, k, params)
+    return _above_floor(_run_vector(conn, query_embedding, k, params), min_score)
 
 
 def keyword_search(
@@ -187,13 +205,19 @@ def hybrid_search(
     min_year: int = MIN_PUB_YEAR,
     gene_id: str | None = None,
     document_id: int | None = None,
+    min_score: float | None = None,
 ) -> list[RetrievedChunk]:
-    """Vector and keyword search fused by reciprocal rank fusion (constant 60) over the top 3*k of each."""
+    """Vector and keyword search fused by reciprocal rank fusion (constant 60) over the top 3*k of each.
+
+    `min_score` is a similarity floor for the vector leg only: vector hits below it are dropped before fusion.
+    Keyword hits are not affected (their ts_rank is not a similarity).
+    """
     _, params = _validate_filters(k, evidence_tiers, min_year, gene_id, document_id)
+    _validate_min_score(min_score)
     _validate_query(query)
     embedding = embedder.embed([query])[0]
     _validate_embedding(embedding)
     pool = _HYBRID_POOL_FACTOR * k
-    vector_hits = _run_vector(conn, embedding, pool, params)
+    vector_hits = _above_floor(_run_vector(conn, embedding, pool, params), min_score)
     keyword_hits = _run_keyword(conn, query, pool, params)
     return reciprocal_rank_fusion([vector_hits, keyword_hits], k)
