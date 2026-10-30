@@ -36,10 +36,13 @@ from bioagents.literature.ncbi import NCBIClient, local_name, xml_text
 
 logger = logging.getLogger(__name__)
 
-_PMCID_RE = re.compile(r"^(?:PMC)?(\d{1,10})$", re.IGNORECASE)
+_PMCID_RE = re.compile(r"(?:PMC)?([0-9]{1,10})", re.IGNORECASE)
 _XLINK_HREF = "{http://www.w3.org/1999/xlink}href"
 _CC_URL_RE = re.compile(
-    r"creativecommons\.org/(?:licenses/(?P<kind>[a-z-]+)/(?P<ver>\d(?:\.\d)?)|publicdomain/zero/(?P<zero>\d(?:\.\d)?))",
+    # Anchored at the start: the host must be exactly (www.)creativecommons.org, so look-alike hosts and URLs that
+    # merely contain the CC path in a query string or subdomain never count (this is the reuse gate: fail closed).
+    r"https?://(?:www\.)?creativecommons\.org/"
+    r"(?:licenses/(?P<kind>[a-z-]+)/(?P<ver>[0-9](?:\.[0-9])?)|publicdomain/zero/(?P<zero>[0-9](?:\.[0-9])?))",
     re.IGNORECASE,
 )
 _CC_KINDS = frozenset({"by", "by-sa", "by-nd", "by-nc", "by-nc-sa", "by-nc-nd"})
@@ -83,7 +86,7 @@ def _load(client: NCBIClient, pmcid: str, *, want_sections: bool) -> tuple[OAInf
 
 
 def _numeric_id(pmcid: str) -> str:
-    match = _PMCID_RE.match(pmcid.strip()) if isinstance(pmcid, str) else None
+    match = _PMCID_RE.fullmatch(pmcid.strip()) if isinstance(pmcid, str) else None
     if match is None:
         raise ValueError(f"not a PMCID: {pmcid!r}")
     return match.group(1)
@@ -149,7 +152,7 @@ def _license_url(article: ET.Element) -> str | None:
 
 def _recognise_cc(url: str | None) -> tuple[str | None, bool]:
     """(label such as "CC BY-NC 4.0", is_noncommercial); (None, False) for anything not a CC licence/CC0."""
-    match = _CC_URL_RE.search(url or "")
+    match = _CC_URL_RE.match((url or "").strip())
     if match is None:
         return None, False
     if match.group("zero"):
@@ -193,13 +196,19 @@ def parse_jats_sections(article: ET.Element) -> list[Section]:
 def _section_blocks(sec: ET.Element) -> list[str]:
     """Paragraph-level text of a <sec>; each nested subsection contributes its title line, then its text."""
     blocks: list[str] = []
-    for child in sec:
+    # Iterative depth-first walk (hostile documents can nest thousands of levels deep).
+    stack = [iter(sec)]
+    while stack:
+        child = next(stack[-1], None)
+        if child is None:
+            stack.pop()
+            continue
         name = local_name(str(child.tag))
         if name == "sec":
             title = _title(child)
             if title:
                 blocks.append(title)
-            blocks.extend(_section_blocks(child))
+            stack.append(iter(child))
         elif name not in _NOT_CONTENT:
             text = xml_text(child, _SKIP_TAGS)
             if text:

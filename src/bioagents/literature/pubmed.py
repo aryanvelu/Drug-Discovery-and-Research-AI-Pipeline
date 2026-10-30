@@ -29,8 +29,8 @@ _MAX_DATE = "3000"  # upper end of the publication-date range: effectively "up t
 _FETCH_BATCH = 50  # PMIDs per efetch request (keeps the GET URL short)
 _MAX_QUERY_CHARS = 1000
 
-_PMID_RE = re.compile(r"^\d{1,10}$")
-_PMCID_RE = re.compile(r"^PMC\d{1,10}$")
+_PMID_RE = re.compile(r"[0-9]{1,10}")  # always used with fullmatch; ASCII digits only
+_PMCID_RE = re.compile(r"PMC[0-9]{1,10}")
 _DOI_RE = re.compile(r"^10\.\d{4,9}/\S+$")
 _YEAR_RE = re.compile(r"\b(19|20)\d{2}\b")
 _MONTHS = {m: i for i, m in enumerate(
@@ -58,7 +58,7 @@ def search_pubmed(client: NCBIClient, query: str, *, max_results: int = 10, min_
     root = _parse_xml(response.content)
     _raise_on_error(root)
     ids = [(el.text or "").strip() for el in root.findall("./IdList/Id")]
-    return [i for i in ids if _PMID_RE.match(i)][:max_results]
+    return [i for i in ids if _PMID_RE.fullmatch(i)][:max_results]
 
 
 def fetch_articles(client: NCBIClient, pmids: Sequence[str], *, min_year: int = MIN_PUB_YEAR) -> list[Article]:
@@ -66,7 +66,7 @@ def fetch_articles(client: NCBIClient, pmids: Sequence[str], *, min_year: int = 
     _check_int("min_year", min_year, MIN_PUB_YEAR, 3000)
     wanted: list[str] = []
     for pmid in pmids:
-        if not isinstance(pmid, str) or not _PMID_RE.match(pmid):
+        if not isinstance(pmid, str) or not _PMID_RE.fullmatch(pmid):
             raise ValueError(f"not a PMID: {pmid!r}")
         if pmid not in wanted:
             wanted.append(pmid)
@@ -129,7 +129,7 @@ def _parse_article(element: ET.Element) -> Article | None:
     if citation is None or article is None:
         return None
     pmid = (citation.findtext("PMID") or "").strip()
-    pmid = pmid if _PMID_RE.match(pmid) else ""
+    pmid = pmid if _PMID_RE.fullmatch(pmid) else ""
     title = _child_text(article, "ArticleTitle")
     if not pmid or not title:
         logger.warning("skipping a PubMed record without PMID or title (PMID=%r)", pmid)
@@ -139,7 +139,7 @@ def _parse_article(element: ET.Element) -> Article | None:
         logger.warning("skipping PMID %s: no usable publication year", pmid)
         return None
     pmcid = _article_id(element, "pmc")
-    pmcid = pmcid.upper() if pmcid and _PMCID_RE.match(pmcid.upper()) else None
+    pmcid = pmcid.upper() if pmcid and _PMCID_RE.fullmatch(pmcid.upper()) else None
     return Article(
         pmid=pmid,
         pmcid=pmcid,
