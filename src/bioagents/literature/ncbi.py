@@ -25,7 +25,7 @@ import re
 import threading
 import time
 import xml.etree.ElementTree as ET
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 import httpx
 
@@ -50,7 +50,7 @@ TOOL_NAME = "bioagents-literature"  # NCBI: a string with no internal spaces ide
 MIN_INTERVAL_NO_KEY_S = 0.34
 MIN_INTERVAL_WITH_KEY_S = 0.11
 
-_PATH_RE = re.compile(r"^[a-z]+\.(fcgi|cgi)$")
+_PATH_RE = re.compile(r"[a-z]+\.(fcgi|cgi)")
 _RATE_LIMIT_BODY = b"api rate limit exceeded"
 _API_KEY_IN_TEXT = re.compile(r"(api_key=)[^&\s\"']+", re.IGNORECASE)
 
@@ -140,7 +140,7 @@ class NCBIClient:
 
     def get(self, path: str, params: dict[str, str]) -> httpx.Response:
         """GET an E-utility (e.g. "esearch.fcgi"); retries 429/5xx/timeouts with backoff, raises on other 4xx."""
-        if not _PATH_RE.match(path):
+        if not _PATH_RE.fullmatch(path):
             raise ValueError(f"not an E-utilities script name: {path!r}")
         full = dict(params)
         full["tool"] = TOOL_NAME  # set last so callers cannot override identification or the key
@@ -210,14 +210,20 @@ def xml_text(element: ET.Element, skip: frozenset[str] = frozenset()) -> str:
     Children whose local tag name is in `skip` are dropped together with their content, but the text that
     follows them is kept. Whitespace runs collapse to single spaces.
     """
-    parts: list[str] = []
-
-    def walk(node: ET.Element) -> None:
-        parts.append(node.text or "")
-        for child in node:
-            if local_name(str(child.tag)) not in skip:
-                walk(child)
+    parts: list[str] = [element.text or ""]
+    # Iterative walk (hostile documents can nest thousands of levels deep): each stack entry is the element being
+    # walked, whose tail is emitted once its children are exhausted, and an iterator over its children.
+    stack: list[tuple[ET.Element | None, Iterator[ET.Element]]] = [(None, iter(element))]
+    while stack:
+        owner, children = stack[-1]
+        child = next(children, None)
+        if child is None:
+            stack.pop()
+            if owner is not None:
+                parts.append(owner.tail or "")
+        elif local_name(str(child.tag)) in skip:
             parts.append(child.tail or "")
-
-    walk(element)
+        else:
+            parts.append(child.text or "")
+            stack.append((child, iter(child)))
     return " ".join("".join(parts).split())
