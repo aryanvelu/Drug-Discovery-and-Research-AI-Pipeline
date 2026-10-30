@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE eSearchResult PUBLIC "-//NLM//DTD esearch 20060628//EN" "https://eutils.ncbi.nlm.nih.gov/eutils/dtd/20060628/esearch.dtd">
+<eSearchResult><Count>17</Count><RetMax>10</RetMax><RetStart>0</RetStart><IdList>
+<Id>42460153</Id>
+<Id>41867223</Id>
+<Id>41478196</Id>
+<Id>41351686</Id>
+<Id>41053017</Id>
+<Id>41008629</Id>
+<Id>39489380</Id>
+<Id>38943188</Id>
+<Id>38701145</Id>
+<Id>37406134</Id>
+</IdList><TranslationSet><Translation>     <From>LRRK2</From>     <To>"lrrk2 protein, human"[Supplementary Concept] OR "lrrk2 protein, human"[All Fields] OR "lrrk2"[All Fields] OR "lrrk2's"[All Fields]</To>    </Translation></TranslationSet><QueryTranslation>"alzheimer disease"[Title] AND ("lrrk2 protein human"[Supplementary Concept] OR "lrrk2 protein human"[All Fields] OR "lrrk2"[All Fields] OR "lrrk2 s"[All Fields]) AND 2020/01/01:3000/12/31[Date - Publication]</QueryTranslation></eSearchResult>
