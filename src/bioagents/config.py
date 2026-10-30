@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, SecretStr
 
 EMBEDDING_DIM = 1536  # text-embedding-3-large shortened; must match vector(1536) in the schema
 MIN_PUB_YEAR = 2020   # literature scope: 2020-01-01 onwards
+DEFAULT_RETRIEVAL_MIN_SCORE = 0.25  # UNCALIBRATED starting value; see Settings.retrieval_min_score
 
 
 class Settings(BaseModel):
@@ -27,6 +28,10 @@ class Settings(BaseModel):
     reasoning_model: str = "claude-opus-5-5"    # hard reasoning only
     embedding_model: str = "text-embedding-3-large"
     embedding_dim: int = EMBEDDING_DIM
+
+    # Relevance floor for vector hits (cosine similarity). UNCALIBRATED: 0.25 is a placeholder and must be
+    # tuned on the evaluation set in piece 1.3 before anything relies on it.
+    retrieval_min_score: float = DEFAULT_RETRIEVAL_MIN_SCORE
 
     max_steps: int = 12
     llm_timeout_s: float = 120.0

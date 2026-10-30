@@ -559,7 +559,7 @@ class TestRetryableFailures:
             embedder.embed(["x"])
         assert info.value.retry_after_s is None
 
-    @pytest.mark.parametrize("header, expected_sleep", [("7", 7.0), ("2.5", 2.5), ("120", 120.0), ("0.1", 1.0), ("0", 1.0)])
+    @pytest.mark.parametrize("header, expected_sleep", [("7", 7.0), ("2.5", 2.5), ("30", 30.0), ("0.1", 1.0), ("0", 1.0)])
     def test_retry_after_is_honoured_but_never_shortens_the_backoff(self, header: str, expected_sleep: float) -> None:
         sleeps: list[float] = []
         embedder, _ = make_embedder([status_error(429, headers={"retry-after": header})], sleeps=sleeps)
@@ -586,11 +586,14 @@ class TestRetryableFailures:
         embedder.embed(["x"])
         assert sleeps == [1.0, 10.0, 4.0]
 
-    def test_retry_after_above_the_cap_is_still_honoured(self) -> None:
+    def test_retry_after_above_the_cap_is_not_waited_for(self) -> None:
+        # The server asks for longer than policy.max_delay_s (30 s): the error is raised at once, without sleeping.
         sleeps: list[float] = []
-        embedder, _ = make_embedder([status_error(429, headers={"retry-after": "100"})], sleeps=sleeps)
-        embedder.embed(["x"])
-        assert sleeps == [100.0]
+        embedder, client = make_embedder([status_error(429, headers={"retry-after": "100"})], sleeps=sleeps)
+        with pytest.raises(LLMRateLimitError) as info:
+            embedder.embed(["x"])
+        assert info.value.retry_after_s == 100.0
+        assert sleeps == [] and len(client.calls) == 1
 
     @pytest.mark.parametrize("status", [500, 502, 503, 504, 529, 599])
     def test_server_errors(self, status: int) -> None:
