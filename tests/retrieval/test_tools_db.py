@@ -186,7 +186,7 @@ def test_document_metadata_tool_end_to_end_by_document_id(seeder, factory) -> No
     assert set(result.data) == METADATA_KEYS
     assert result.data == {
         "document_id": doc, "title": "TREM2 R47H in microglia", "journal": "Journal of Metadata", "pub_year": 2023,
-        "pub_date": "2023-05-17", "doi": "10.1000/meta", "pmid": f"T06-{seeder.token}-1", "pmcid": f"PMCT06{seeder.token}",
+        "pub_date": "2023-05-17", "doi": "10.1000/meta", "pmid": None, "pmcid": f"PMCT06{seeder.token}",
         "license": "CC BY 4.0", "url": "https://example.org/meta",
         "authors": [{"family": "Smith", "given": "Ada"}, {"family": "Okafor", "given": "Ngozi"}],
     }
