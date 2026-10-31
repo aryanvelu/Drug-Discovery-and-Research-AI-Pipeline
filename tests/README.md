@@ -4,6 +4,7 @@ Automated tests for `src/bioagents`. They use a fake model client, so they never
 
 - `__init__.py`: lets tests import helpers from each other.
 - `agent/`: tests for the agent loop.
+- `agents/`: tests for the deployable agents: the shared claim models and agent 3 (citation and quote checking).
 - `config/`: tests for building the database address from settings.
 - `db/`: tests for the connection and migrations. Some need the real database.
 - `literature/`: tests for the PubMed and PMC fetcher, using saved sample files in `fixtures/`.

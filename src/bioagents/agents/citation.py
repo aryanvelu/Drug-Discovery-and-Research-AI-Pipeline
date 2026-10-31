@@ -195,10 +195,82 @@ def _evidence_texts(claim: Claim) -> list[str]:
     return [t for t in texts if isinstance(t, str)]
 
 
+# A metadata citation is evidence for one bibliographic fact and nothing else. Code, not the model's vote, decides
+# that the statement says only that fact: every word must come from the cited value, the field's own vocabulary or
+# this neutral list. Anything left over is unsupported content, so the claim is dropped (12.7, 12.8).
+_FIELD_WORDS: dict[str, frozenset[str]] = {
+    "pub_year": frozenset({"published", "publication", "publish", "year", "appeared", "dated", "date"}),
+    "journal": frozenset({"journal", "published", "publication", "publish", "appeared", "issue"}),
+    "title": frozenset({"title", "titled", "entitled", "called", "named", "names", "mentions", "about", "contains"}),
+    "doi": frozenset({"doi", "identifier"}),
+    "pmid": frozenset({"pmid", "pubmed", "identifier"}),
+    "pmcid": frozenset({"pmcid", "pmc", "identifier"}),
+}
+_NEUTRAL_WORDS = frozenset({
+    "a", "an", "the", "this", "that", "these", "those", "it", "its", "is", "are", "was", "were", "be", "been",
+    "of", "in", "on", "at", "to", "for", "from", "by", "with", "and", "or", "as", "has", "have", "had", "s",
+    "paper", "papers", "article", "articles", "study", "studies", "report", "reports", "work", "document",
+    "preprint", "manuscript", "author", "authors", "source", "record", "reference", "which", "whose", "no", "not",
+})
+_WORD = re.compile(r"[0-9A-Za-z][0-9A-Za-z.'-]*")
+
+
+def _words(text: str) -> list[str]:
+    """Lower-cased words of `text` after normalisation, apostrophes and trailing dots removed."""
+    return [m.group().strip(".'-").lower() for m in _WORD.finditer(normalize_text(text)) if m.group().strip(".'-")]
+
+
+def metadata_only_reason(claim: Claim) -> str | None:
+    """For a claim whose every citation is metadata, check it states only the cited bibliographic fact.
+
+    A journal name is no evidence for a scientific finding, so a statement carrying any other content word is
+    dropped. None means pass; a claim with at least one quote citation is not this function's business.
+    """
+    if not claim.citations or any(citation.kind != "metadata" for citation in claim.citations):
+        return None
+    allowed = set(_NEUTRAL_WORDS)
+    statement_words = _words(claim.statement)
+    for citation in claim.citations:
+        value_words = _words(citation.value or "")
+        if not value_words:
+            return f"statement does not state the cited {citation.field}"
+        # A short exact field (a year, a journal, an identifier) must be stated as it stands. A title is free text,
+        # so a statement may describe it in its own words, as long as every word comes from it.
+        if citation.field != "title" and not _contains_run(statement_words, value_words):
+            return f"statement does not state the cited {citation.field}"
+        allowed.update(value_words)
+        allowed.update(_FIELD_WORDS.get(citation.field or "", frozenset()))
+    extra = [word for word in statement_words if not _is_allowed(word, allowed)]
+    if extra:
+        return f"statement says more than the cited document record: {extra[0]}"
+    return None
+
+
+def _is_allowed(word: str, allowed: set[str]) -> bool:
+    """True if `word` is allowed, counting a shared stem of at least 4 characters ("microglia" for "microglial")."""
+    if word in allowed:
+        return True
+    return any(
+        min(len(word), len(other)) >= 4 and (word.startswith(other) or other.startswith(word))
+        for other in allowed
+    )
+
+
+def _contains_run(haystack: Sequence[str], needle: Sequence[str]) -> bool:
+    """True if `needle` appears as a consecutive run of words in `haystack`."""
+    span = len(needle)
+    return any(list(haystack[i:i + span]) == list(needle) for i in range(len(haystack) - span + 1))
+
+
 def verify_claim(claim: Claim, session: RetrievalSession, conn: Any) -> str | None:
     """Run the code checks (steps 1-4) in order; None means pass, otherwise the reason to drop. Never raises."""
     try:
-        reason = _check_ids(claim, session) or _check_quotes(claim, session) or _check_metadata(claim, conn)
+        reason = (
+            _check_ids(claim, session)
+            or _check_quotes(claim, session)
+            or _check_metadata(claim, conn)
+            or metadata_only_reason(claim)
+        )
         if reason:
             return reason
         if not numbers_supported(claim.statement, _evidence_texts(claim)):
@@ -260,7 +332,13 @@ def _support_payload(claim: Claim, session: RetrievalSession) -> str | None:
                 return None
             evidence.append({"type": "quote", "section": chunk.section, "text": citation.quote})
         else:
-            evidence.append({"type": "document_record", "field": citation.field, "value": citation.value})
+            # Also as one "field: value" string, the form 12.7 names, so the model cannot miss the pairing.
+            evidence.append({
+                "type": "document_record",
+                "field": citation.field,
+                "value": citation.value,
+                "text": f"{citation.field}: {citation.value}",
+            })
     return json.dumps({"statement": claim.statement, "evidence": evidence}, ensure_ascii=False)
 
 
