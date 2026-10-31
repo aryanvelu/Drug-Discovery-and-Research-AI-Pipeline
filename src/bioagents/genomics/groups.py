@@ -161,6 +161,9 @@ def _matching(samples: Sequence[SampleRecord], rule: GroupRule) -> list[SampleRe
     return [sample for sample in samples if sample_fields(sample).get(rule.field) in wanted]
 
 
+_MAX_LISTED_VALUES = 5  # values quoted in a block message; the rest are counted
+
+
 def _missing_values(counts: dict[str, dict[str, int]], rule: GroupRule) -> list[str]:
     """Requested values that do not appear verbatim under that field anywhere in the metadata."""
     present = counts.get(rule.field, {})
@@ -297,8 +300,13 @@ def propose_groups(
             continue
         missing = _missing_values(counts, rule)
         if missing:
+            # Name the first few verbatim and count the rest: 50 long values would make this one block larger
+            # than a tool result may be, and a block that cannot be shown is a block that cannot be acted on.
+            shown = ", ".join(repr(value) for value in missing[:_MAX_LISTED_VALUES])
+            extra = len(missing) - _MAX_LISTED_VALUES
+            more = f" and {extra} further value(s)" if extra > 0 else ""
             blocks.append(
-                f"the {role} value(s) {', '.join(repr(value) for value in missing)} do not appear verbatim "
+                f"the {role} value(s) {shown}{more} do not appear verbatim "
                 f"under {rule.field!r} in this metadata"
             )
     for covariate in covariate_list:

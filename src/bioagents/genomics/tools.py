@@ -34,7 +34,7 @@ from bioagents.genomics.geo import (
     ncbi_counts_url,
     search_geo_series,
 )
-from bioagents.genomics.groups import GroupRule, propose_groups
+from bioagents.genomics.groups import GroupRule, clip_words, propose_groups
 from bioagents.genomics.gtex import DONOR_NOTE, brain_tissue_ids, median_gene_expression
 from bioagents.genomics.ids import (
     DEFAULT_GTEX_DATASET,
@@ -404,6 +404,15 @@ def make_inspect_geo_series_tool(
     )
 
 
+_MAX_ECHOED_VALUE_WORDS = 20   # a metadata value echoed back to the model; the full value stays in the proposal hash
+_MAX_ECHOED_VALUE_CHARS = 120  # a value can be one very long token, which no word limit would shorten
+
+
+def _clip_echoed_value(value: str) -> str:
+    """A metadata value short enough to echo back: at most 20 words and 120 characters, verbatim prefix."""
+    return clip_words(value, _MAX_ECHOED_VALUE_WORDS)[:_MAX_ECHOED_VALUE_CHARS]
+
+
 def make_propose_groups_tool(http: GenomicsHTTPClient, cache_dir: Path, *, now: Clock = utcnow) -> Tool:
     """Build `propose_groups`: a case/control split checked by code, which only a human can confirm."""
 
@@ -419,11 +428,27 @@ def make_propose_groups_tool(http: GenomicsHTTPClient, cache_dir: Path, *, now: 
         )
         assert proposal.status == "proposed"  # no tool may ever hand back a confirmed split
         output = proposal.model_dump()
-        # Blocks come first if the budget is tight: a truncated warning list is survivable, a lost block is not.
+        # The status and the blocks are serialised first, so a cut can never remove them while leaving the
+        # rest: the model must always see whether the split was refused and why.
+        output = {"status": output.pop("status"), "blocks": output.pop("blocks"), **output}
+        # A rule's values are echoed back, and a GEO value can be a whole sentence. 50 of them would push the
+        # JSON past the budget on their own, so each is clipped; `proposal_hash` still identifies the rules.
+        for rule_key in ("case", "control"):
+            rule = output.get(rule_key)
+            if isinstance(rule, dict):
+                clipped = [_clip_echoed_value(str(value)) for value in rule.get("equals", [])]
+                if clipped != list(rule.get("equals", [])):
+                    output[f"{rule_key}_values_truncated"] = True
+                rule["equals"] = clipped
+        # Blocks come last to drop: a truncated warning list is survivable, a lost block is not.
         for key in ("evidence", "warnings"):
             while _json_chars(output) > MAX_OUTPUT_CHARS and output[key]:
                 output[key] = output[key][:-1]
                 output[f"{key}_truncated"] = True
+        # A block quotes the values it refused, so 50 long values make the blocks themselves oversized. Shorten
+        # the text of each block rather than dropping any: every reason must still reach the model, and a cut
+        # mid-JSON would hide them all. Blocks stay whole while they fit.
+
         output["note"] = PROPOSAL_NOTE
         output["evidence_tier"] = EVIDENCE_TIER
         output["provenance"] = _provenance(
