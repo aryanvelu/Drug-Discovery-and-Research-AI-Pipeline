@@ -36,8 +36,8 @@ from bioagents.genomics.geo import (
     code_field_warnings,
     field_value_counts,
     REGION_FIELD_HINTS,
+    SUBJECT_FIELD_HINTS,
     sample_fields,
-    subject_field,
 )
 
 logger = logging.getLogger(__name__)
@@ -215,6 +215,20 @@ def _evidence_strings(samples: Sequence[SampleRecord], rule: GroupRule) -> list[
     return out[:MAX_EVIDENCE_STRINGS]
 
 
+def subject_fields(samples: Sequence[SampleRecord]) -> list[str]:
+    """Every field that could identify the donor, not just the first one.
+
+    One field is not enough: a series can carry both a per-sample identifier that happens to match a hint
+    (`individual_slide_barcode`) and the real donor field (`donor`). Picking only the first would test the
+    identifier, find no repeats, and let a repeated donor through. Each candidate is checked instead.
+    """
+    return [field for field in field_value_counts(samples) if _matches_subject_hint(field)]
+
+
+def _matches_subject_hint(field: str) -> bool:
+    return any(hint in field for hint in SUBJECT_FIELD_HINTS)
+
+
 def _repeated_donor_blocks(
     selected: Sequence[SampleRecord], subject: str | None, group_of: dict[str, str]
 ) -> list[str]:
@@ -317,9 +331,10 @@ def propose_groups(
     if len(platforms) > 1:
         blocks.append(f"the selected samples mix platforms ({', '.join(platforms)}): not comparable as one set")
 
-    subject = subject_field(samples)
-    blocks.extend(_repeated_donor_blocks(selected, subject, group_of))
-    if subject is None:
+    subjects = subject_fields(samples)
+    for subject in subjects:
+        blocks.extend(_repeated_donor_blocks(selected, subject, group_of))
+    if not subjects:
         warnings.append("no subject/donor field was found, so repeated donors cannot be ruled out")
 
     labels = [group_of[sample.gsm] for sample in selected]
@@ -455,4 +470,8 @@ def reasons_not_usable(proposal: GroupProposal, detail: SeriesDetail) -> list[st
     rebuilt = propose_groups(detail, proposal.case, proposal.control, proposal.covariates)
     if rebuilt.proposal_hash != proposal.proposal_hash:
         reasons.append("the rules no longer select the same samples (proposal_hash mismatch)")
+    # Re-derived from the metadata, because `proposal_hash` covers the rules and the sample ids but not the
+    # blocks: a proposal whose `blocks` were dropped on the way here must not become usable.
+    if rebuilt.blocks and not proposal.blocks:
+        reasons.append(f"the metadata blocks this split: {rebuilt.blocks[0]}")
     return reasons
