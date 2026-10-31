@@ -627,3 +627,7 @@ def ask(llm, conn_factory, ncbi, embedder, question: str, *, settings: Settings,
 def main(argv: Sequence[str] | None = None) -> int
 ```
 `ask` runs the whole chain on one run id: `create_run` and commit (12.4 requires the run row to exist before `cite` stores citations), optional ingestion when `ingest_if_thin` and the index holds nothing for the gene, then `answer_question`, `cite`, and `curate(findings_from_answer(...))`. Every step is logged to Postgres through `StepLogger` with a `PostgresSink`, and `finish_run` records the final status. One `RetrievalSession` per run, passed to both agent 2 and agent 3, because it is the record of what the model actually saw. The curator runs only when the answer's status is `answered`; a curation rejection never changes the answer's status, it is reported. `python -m bioagents.agents.pipeline "question" [--gene APOE] [--ingest]` prints the cited answer, its references and what was written to the dossier.
+
+### 12.10 A literature finding needs a quote that mentions its gene (decided 2026-10-31)
+
+12.7's gene-tag rule was read two ways, so this settles it: `curate` rejects a literature finding unless at least one cited chunk carries the finding's `hgnc_id` in `gene_ids`. A finding cited only by `metadata` has no cited chunk, so it is rejected: a publication year is evidence for a bibliographic fact (12.8) and ties no gene to any statement. The strict reading is deliberate, because a finding in the dossier is read back later as established prior work.
