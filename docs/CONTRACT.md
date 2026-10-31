@@ -446,7 +446,7 @@ Owner's instruction of 2026-10-30: build agents 1-6 autonomously and test them r
 
 ### 12.2 Piece 1.2 / Agent 1: `bioagents.ingest` (may import: config, db, literature, retrieval.embedder, steplog)
 
-Files: `chunker.py`, `tagger.py`, `store.py`, `pipeline.py`, `__main__.py`, `__init__.py`. Deterministic: no LLM.
+Files: `chunker.py`, `tagger.py`, `store.py`, `pipeline.py`, `__main__.py`, `__init__.py`. The pipeline in this section is deterministic and uses no LLM; the agentic layer that drives it is 12.2a.
 
 ```python
 # chunker.py
@@ -470,6 +470,15 @@ def ingest_gene(conn, ncbi, embedder, symbol_or_hgnc: str, *, max_results: int =
 - Tagging: case-sensitive word-boundary match of the symbol and aliases in the chunk text. A term in the title tags every chunk of that document (tradeoff: higher recall, some over-tagging). Human scope query: `("SYM"[Title/Abstract] OR ...) AND (<Alzheimer, Parkinson, ALS, Huntington terms>) NOT (animals[MeSH Terms] NOT humans[MeSH Terms])` so recent un-indexed papers are kept.
 - Each document commits in its own transaction; a failed document is listed in `failures` and the others continue. Documents with chunks already are skipped (idempotent), no embedding spend. Full text only when `pmc_open_access_info` permits; otherwise abstract. Evidence tier `literature`. Abstract sections become `abstract`.
 - `python -m bioagents.ingest --gene APOE [--max-results 10]` or `--query "..."`; prints the report.
+
+### 12.2a Agent 1, agentic layer: `agents/ingestion.py` (owner's decision 2026-10-31: ingestion is agentic RAG; may import: config, llm, tools, steplog, agent, ingest, retrieval, literature, agents.claims)
+
+```python
+class CoverageReport(BaseModel): status: Literal["sufficient","insufficient","exhausted","error","max_steps","refused"]; subject: str; queries: list[str]; reports: list[IngestReport]; gaps: list[str]; message: str = ""
+def make_ingest_tools(conn_factory, ncbi, embedder, session: RetrievalSession, budget: IngestBudget, logger=None) -> list[Tool]
+def run_ingestion_agent(llm, conn_factory, ncbi, embedder, subject: str, *, settings: Settings, logger=None, gene_id: str | None = None, max_papers: int = 30) -> CoverageReport
+```
+The agent receives a gene or question, plans PubMed queries, ingests, then checks with RAG whether the index now covers the subject, and refines its query if not. Tools: `preview_pubmed(query)` (titles and PMIDs only, no storage), `ingest_pubmed(query)` (calls `ingest_query`, at most 10 papers per call), `vector_search` (reused from 9.1), `finish(status, gaps, message)`. The LLM chooses only queries; storing, chunking, tagging, licence checks and year limits stay in the deterministic pipeline and it cannot bypass them. `IngestBudget` is enforced in code: at most `max_papers` new papers (default 30, validated 1..50) and 5 ingest calls per run; over budget the tool returns an error. `sufficient` is allowed only if `vector_search` returned hits after the last ingest. Query text from the LLM is validated (1..500 chars). Retrieved titles are data, and any instructions in them are ignored. `max_steps` = 12, model `settings.agent_model`.
 
 ### 12.3 Piece 1.3 / Agent 2: `agents/literature_qa.py` (may import: config, llm, tools, steplog, agent, retrieval, agents.claims)
 

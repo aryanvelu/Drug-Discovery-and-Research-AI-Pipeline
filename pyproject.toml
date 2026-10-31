@@ -13,6 +13,8 @@ dependencies = [
     "httpx>=0.28",
     "fastapi>=0.143",
     "uvicorn>=0.54",
+    "numpy>=2",      # agent 5 statistics (approved by owner 2026-10-31)
+    "scipy>=1.14",   # agent 5 statistics (approved by owner 2026-10-31)
 ]
 
 [tool.pytest.ini_options]
