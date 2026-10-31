@@ -638,3 +638,12 @@ The builder of 14.1 reconstructed two API details it could not confirm from the 
 - PDBe `GET /pdbe/api/v2/pdb/entry/residue_listing/{pdb_id}/chain/{chain}` returns 200 (the v1 path also still answers). The residue letter and observed flag are therefore real, not the fail-closed `("X", False)`.
 - RCSB Search `POST /rcsbsearch/v2/query` with attribute `rcsb_polymer_entity_container_identifiers.reference_sequence_identifiers.database_accession`, `exact_match` on a UniProt accession, `return_type: "entry"` and `results_content_type: ["experimental"]` returned `total_count` 312 for P10636, matching the count the research recorded, so the query shape is right.
 Still open and listed here so it is not forgotten: `StructureHit.mutated_residues` is always empty, so `find_structures` does not flag an engineered-mutant crystal structure. `map_residue` still catches a changed residue at the position of interest through `matches_uniprot: false`. Fill this in piece 4.4.
+
+### 13.3 Endpoints verified live (2026-10-31)
+
+The builder of 13.1 took several parameter names on trust because it could make no live calls. The coordinator then checked each one, so they are no longer open:
+- GTEx `GET /api/v2/reference/gene?geneId=<ENSG>&gencodeVersion=v26` answers, and for `ENSG00000177628` returns `gencodeId` `ENSG00000177628.15` with `geneSymbol` `GBA`. This confirms both the versioned-id requirement and the rename trap: GTEx still calls `GBA1` `GBA`.
+- GTEx `GET /api/v2/expression/medianGeneExpression?gencodeId=ENSG00000177628.15&datasetId=gtex_v8&tissueSiteDetailId=Brain_Cortex` returns a median of 10.6011 TPM, so the parameter names are right.
+- GTEx `GET /api/v2/dataset/tissueSiteDetail?datasetId=gtex_v8` returns tissue ids, so they are read from the API rather than hard-coded.
+- GEO `acc.cgi?acc=GSE7621&targ=all&view=brief&form=text` returns 200.
+- GDC `GET /cases?filters=...&facets=disease_type&size=0` works as a GET and reports 617 total cases for `TCGA-GBM`, matching the count the research recorded.
