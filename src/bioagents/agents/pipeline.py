@@ -286,7 +286,7 @@ def ask(
             "guard",
             "index_check",
             {"gene": gene, "hgnc_id": hgnc_id, "ingest_if_thin": bool(ingest_if_thin)},
-            output={"thin": thin, "ingesting": thin},
+            output={"thin": thin},  # ingestion runs exactly when this is true
         )
         if thin:
             coverage = _run_ingestion(
