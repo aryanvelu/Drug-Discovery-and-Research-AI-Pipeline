@@ -284,7 +284,8 @@ def make_document_metadata_tool(
         else:
             where, value = "pmid = %(value)s", args.pmid
         with _database(conn_factory) as conn, conn.cursor() as cur:
-            cur.execute(f"SELECT {_DOCUMENT_COLUMNS} FROM documents WHERE {where}", {"value": value})
+            # source <> 'agent': the synthetic dossier documents are not papers and must never become citable (12.1).
+            cur.execute(f"SELECT {_DOCUMENT_COLUMNS} FROM documents WHERE {where} AND source <> 'agent'", {"value": value})
             row = cur.fetchone()
         if row is None:
             raise ValueError("document not found")
