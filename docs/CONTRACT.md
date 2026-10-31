@@ -631,3 +631,10 @@ def main(argv: Sequence[str] | None = None) -> int
 ### 12.10 A literature finding needs a quote that mentions its gene (decided 2026-10-31)
 
 12.7's gene-tag rule was read two ways, so this settles it: `curate` rejects a literature finding unless at least one cited chunk carries the finding's `hgnc_id` in `gene_ids`. A finding cited only by `metadata` has no cited chunk, so it is rejected: a publication year is evidence for a bibliographic fact (12.8) and ties no gene to any statement. The strict reading is deliberate, because a finding in the dossier is read back later as established prior work.
+
+### 14.4 Endpoints verified live (2026-10-31)
+
+The builder of 14.1 reconstructed two API details it could not confirm from the research, and both were then checked live by the coordinator, so they are no longer open:
+- PDBe `GET /pdbe/api/v2/pdb/entry/residue_listing/{pdb_id}/chain/{chain}` returns 200 (the v1 path also still answers). The residue letter and observed flag are therefore real, not the fail-closed `("X", False)`.
+- RCSB Search `POST /rcsbsearch/v2/query` with attribute `rcsb_polymer_entity_container_identifiers.reference_sequence_identifiers.database_accession`, `exact_match` on a UniProt accession, `return_type: "entry"` and `results_content_type: ["experimental"]` returned `total_count` 312 for P10636, matching the count the research recorded, so the query shape is right.
+Still open and listed here so it is not forgotten: `StructureHit.mutated_residues` is always empty, so `find_structures` does not flag an engineered-mutant crystal structure. `map_residue` still catches a changed residue at the position of interest through `matches_uniprot: false`. Fill this in piece 4.4.
