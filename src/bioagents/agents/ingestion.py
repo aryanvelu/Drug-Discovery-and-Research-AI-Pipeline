@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 
 from bioagents.agent import AgentResult, LoopConfig, run_agent
 from bioagents.config import Settings
+from bioagents.dossier.tools import make_dossier_lookup_tool
 from bioagents.ingest import IngestReport, ingest_query
 from bioagents.ingest.pipeline import HUMAN_SCOPE_EXCLUSION, MAX_RESULTS_CAP
 from bioagents.literature import NCBIClient, fetch_articles, search_pubmed
@@ -276,7 +277,7 @@ def make_ingest_tools(
     settings: Settings | None = None,
     gene_id: str | None = None,
 ) -> list[Tool]:
-    """Build the agent's tools: preview_pubmed, ingest_pubmed, vector_search and finish.
+    """Build the agent's tools: preview_pubmed, ingest_pubmed, vector_search, dossier_lookup and finish.
 
     `settings` supplies the relevance floor for vector_search. With `gene_id`, only searches filtered to that gene
     count as evidence for a `sufficient` conclusion.
@@ -286,6 +287,8 @@ def make_ingest_tools(
         _make_preview_tool(ncbi),
         _make_ingest_tool(conn_factory, ncbi, embedder, budget, logger),
         _with_hit_tracking(search_tool, budget, gene_id),
+        # Read-only prior work (contract 12.9); a dossier finding is never evidence of literature coverage.
+        make_dossier_lookup_tool(conn_factory),
         _make_finish_tool(budget),
     ]
 
