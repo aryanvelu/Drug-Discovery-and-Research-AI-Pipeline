@@ -477,7 +477,7 @@ def fetch_protein(http: StructureHttp, uniprot_id: str) -> Protein:
     entry = http.get_json(f"{UNIPROT_BASE}/uniprotkb/{accession}.json")
     data = entry.json()
     release = entry.headers.get("x-uniprot-release") or entry.headers.get("x-uniprot-release-date") or "unknown"
-    canonical_sequence = _sequence_from_entry(data)
+    canonical_sequence = _sequence_from_entry(data)  # also rejects an entry we could not parse
     isoform_ids = _isoform_ids(data, accession)
     if isoform is None:
         sequence = canonical_sequence

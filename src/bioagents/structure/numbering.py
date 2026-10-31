@@ -85,6 +85,8 @@ def _candidate_frames(protein: Protein, wild_type: str, position: int) -> list[s
         if back is not None:
             frames.append(back)
     for isoform in protein.isoforms:
+        if isoform.upper() == protein.uniprot_id.upper():
+            continue  # that is the sequence this check already used
         frames.append(
             f"isoform {isoform}: fetch it with fetch_protein and re-check "
             f"(this check used {protein.uniprot_id})"
