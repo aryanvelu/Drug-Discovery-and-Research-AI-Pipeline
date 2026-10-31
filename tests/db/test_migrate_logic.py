@@ -30,8 +30,8 @@ def test_default_dir_is_absolute_and_exists() -> None:
 def test_default_dir_does_not_depend_on_cwd(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)
     conn = FakeConnection()
-    assert apply_migrations(conn) == ["0001_init", "0002_genes_dossier"]
-    assert conn.committed_versions == ["0001_init", "0002_genes_dossier"]
+    assert apply_migrations(conn) == ["0001_init", "0002_genes_dossier", "0003_dossier_integrity"]
+    assert conn.committed_versions == ["0001_init", "0002_genes_dossier", "0003_dossier_integrity"]
 
 
 def test_default_migration_files_follow_naming_convention() -> None:

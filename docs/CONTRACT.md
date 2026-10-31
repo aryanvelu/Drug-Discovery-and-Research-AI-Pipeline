@@ -528,3 +528,12 @@ def findings_from_answer(answer: CitedAnswer, *, provenance: Provenance) -> list
 ### 12.6 Piece 2.2: `agents/pipeline.py`, built after 12.2-12.5 merge
 
 `ask(llm, conn_factory, embedder, question, *, settings, gene_id=None) -> CitedAnswer`: create run, Q&A, citation, curator, finish run, with every step logged to Postgres. `python -m bioagents.agents.pipeline "question"`.
+
+### 12.7 Rules added after review round 1 (binding on 12.1-12.5)
+
+- Migration `0003_dossier_integrity.sql` enforces in the database: a literature finding has citations and no chunk; a non-literature finding has a write-back chunk of its own tier on a `source='agent'` document; cited rows exist and, for literature findings, share the finding's `run_id` and have `citations.claim` equal to its statement; dossier documents hold no literature chunks and are unique per title; citations behind a finding cannot change.
+- 12.4: `cite()` stores `citations.claim` exactly equal to `VerifiedClaim.statement`. `check_support` receives metadata evidence as `field: value`; a claim with only metadata citations may state only that bibliographic fact; no evidence fails closed. `CitedAnswer.status` also allows `max_steps`.
+- 12.5: `curate` also rejects a literature finding whose gene is not tagged on a cited chunk, and converts insert errors for one finding (such as a non-UUID `run_id`) into a rejection without aborting the batch. The word check is `\b(prov(e|es|ed|en|ing)|proof|validat\w*|confirm\w*|establish\w*)\b`, case-insensitive, and applies to `computational_prediction` and `database` tiers. Dossier documents use `pub_year` = the current year.
+- 12.2: `retag_chunks` skips `source='agent'` documents.
+- 12.2a: `IngestBudget` is `max_papers` and `max_calls` (5) with remaining counts; `ingest_pubmed` caps `max_results` at the papers remaining, so a run cannot overshoot.
+- DB tests that write findings use a throw-away database (`temp_db_dsn`), because findings cannot be deleted.
