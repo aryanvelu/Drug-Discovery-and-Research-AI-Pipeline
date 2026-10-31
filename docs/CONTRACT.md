@@ -611,3 +611,19 @@ Running new structure predictions needs a rented GPU, which the owner has not ap
 ### 12.8 Metadata-only claims are limited in code (added after agent 3's tests, 2026-10-31)
 
 A journal name or a publication year is evidence for one bibliographic fact and for nothing else. A test showed that a claim citing only `journal = "Nature Neuroscience"` could assert any scientific finding, with the support model's vote as the only defence. `agents/citation.py` therefore runs `metadata_only_reason(claim)` as code step 5, before `check_support`: when every citation of a claim is `metadata`, each cited value must be stated (as a consecutive run of words for a short field such as a year, journal or identifier; by word for the free-text `title`), and every other word of the statement must come from a cited value, that field's small vocabulary, or a neutral list. Any remaining content word drops the claim. Words sharing a stem of at least 4 characters count as the same word, so "microglia" is allowed by a title containing "microglial". The check fails closed and may drop a valid but loosely worded claim; the agent can restate it.
+
+### 12.9 Every agent gets the dossier lookup (CLAUDE.md compliance, 2026-10-31)
+
+CLAUDE.md requires every agent to have `vector_tool` and a read-only dossier lookup, and to retrieve at its decision points. Sections 12.2a and 12.3 listed registries without it, so agents 1 and 2 could not see what the dossier already holds about a gene. Both now register `make_dossier_lookup_tool(conn_factory)` from 12.5 as well. It is read-only, its findings are never citable as literature (a finding is not a chunk, and `check_cited_ids` only accepts retrieved chunk ids), and its results carry each finding's evidence tier. Agent 2's system prompt must say that a dossier finding is prior work, not a source: a claim is still cited to a chunk or a document record.
+
+### 12.6 (restated) Piece 2.2: `agents/pipeline.py`
+
+```python
+class PipelineResult(BaseModel):
+    run_id: str; question: str; answer: CitedAnswer; coverage: CoverageReport | None = None
+    curation: CurationResult | None = None; status: Literal["ok","not_found","refused","error"]
+def ask(llm, conn_factory, ncbi, embedder, question: str, *, settings: Settings, gene: str | None = None,
+        ingest_if_thin: bool = False, logger: StepLogger | None = None) -> PipelineResult
+def main(argv: Sequence[str] | None = None) -> int
+```
+`ask` runs the whole chain on one run id: `create_run` and commit (12.4 requires the run row to exist before `cite` stores citations), optional ingestion when `ingest_if_thin` and the index holds nothing for the gene, then `answer_question`, `cite`, and `curate(findings_from_answer(...))`. Every step is logged to Postgres through `StepLogger` with a `PostgresSink`, and `finish_run` records the final status. One `RetrievalSession` per run, passed to both agent 2 and agent 3, because it is the record of what the model actually saw. The curator runs only when the answer's status is `answered`; a curation rejection never changes the answer's status, it is reported. `python -m bioagents.agents.pipeline "question" [--gene APOE] [--ingest]` prints the cited answer, its references and what was written to the dossier.
