@@ -197,18 +197,21 @@ def _collinearity_testable(samples: Sequence[SampleRecord], field: str) -> Liter
 
 
 def _evidence_strings(samples: Sequence[SampleRecord], rule: GroupRule) -> list[str]:
-    """Verbatim metadata lines that show why those samples matched, each at most 40 words."""
+    """Verbatim metadata lines that show why those samples matched, each at most 40 words.
+
+    The strings are the metadata text itself (whitespace collapsed, cut at 40 words), with nothing added,
+    so a reader can find them in the series record.
+    """
     out: list[str] = []
     wanted = set(rule.equals)
     for sample in samples[:MAX_EVIDENCE_STRINGS]:
         lines = [line for line in sample.characteristics if any(value in line for value in wanted)]
         if not lines and sample_fields(sample).get(rule.field) in wanted:
-            lines = [f"{rule.field}: {sample_fields(sample)[rule.field]}"]
+            lines = [sample_fields(sample)[rule.field]]
         for line in lines:
             clipped = clip_words(line)
-            label = f"{sample.gsm}: {clipped}"
-            if label not in out:
-                out.append(label)
+            if clipped and clipped not in out:
+                out.append(clipped)
     return out[:MAX_EVIDENCE_STRINGS]
 
 

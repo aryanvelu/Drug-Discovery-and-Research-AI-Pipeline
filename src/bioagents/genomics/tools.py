@@ -330,6 +330,23 @@ def _field_summary(detail: SeriesDetail) -> dict[str, Any]:
     return summary
 
 
+def _fit_fields(output: dict[str, Any], summary: dict[str, Any]) -> dict[str, Any]:
+    """Put as many metadata fields as the budget allows into the output; a huge series cannot overflow it."""
+    kept: dict[str, Any] = {}
+    truncated = False
+    for field, view in summary.items():
+        candidate = {**kept, field: view}
+        if _json_chars({**output, "fields": candidate}) > MAX_OUTPUT_CHARS:
+            truncated = True
+            break
+        kept = candidate
+    output["fields"] = kept
+    if truncated:
+        output["fields_truncated"] = True
+        logger.info("field summary did not fit the tool output budget; %d field(s) returned", len(kept))
+    return output
+
+
 def make_inspect_geo_series_tool(
     http: GenomicsHTTPClient, cache_dir: Path, *, now: Clock = utcnow
 ) -> Tool:
@@ -345,7 +362,6 @@ def make_inspect_geo_series_tool(
             "n_samples_parsed": len(detail.samples),
             "has_ncbi_counts": detail.has_ncbi_counts,
             "data_hash": detail.data_hash,
-            "fields": _field_summary(detail),
             "warnings": detail.warnings,
             "note": (
                 "Unnamed characteristics lines are kept as characteristic_<n>: the disease label sometimes "
@@ -358,6 +374,7 @@ def make_inspect_geo_series_tool(
                 now,
             ),
         }
+        _fit_fields(output, _field_summary(detail))
         _fit(output, "value_combinations", detail.value_combinations)
         return _fit(
             output,
@@ -402,6 +419,11 @@ def make_propose_groups_tool(http: GenomicsHTTPClient, cache_dir: Path, *, now: 
         )
         assert proposal.status == "proposed"  # no tool may ever hand back a confirmed split
         output = proposal.model_dump()
+        # Blocks come first if the budget is tight: a truncated warning list is survivable, a lost block is not.
+        for key in ("evidence", "warnings"):
+            while _json_chars(output) > MAX_OUTPUT_CHARS and output[key]:
+                output[key] = output[key][:-1]
+                output[f"{key}_truncated"] = True
         output["note"] = PROPOSAL_NOTE
         output["evidence_tier"] = EVIDENCE_TIER
         output["provenance"] = _provenance(
