@@ -647,3 +647,7 @@ The builder of 13.1 took several parameter names on trust because it could make 
 - GTEx `GET /api/v2/dataset/tissueSiteDetail?datasetId=gtex_v8` returns tissue ids, so they are read from the API rather than hard-coded.
 - GEO `acc.cgi?acc=GSE7621&targ=all&view=brief&form=text` returns 200.
 - GDC `GET /cases?filters=...&facets=disease_type&size=0` works as a GET and reports 617 total cases for `TCGA-GBM`, matching the count the research recorded.
+
+### 14.5 Structure ranking, noted after agent 6's tests (2026-10-31)
+
+`find_structures` passes `max_results` to the RCSB search as its row count, so the ids are cut by RCSB's own ranking before any resolution is known. Fetching metadata for every match is not an option: a single UniProt accession can have hundreds of entries (312 for P10636). The resolution sort therefore applies only inside the shortlist, and `find_structures(..., max_results=1)` can return a 2.0 A entry while a 1.8 A one exists. This is accepted for 14.1. Piece 4.4 must either ask for several slots and re-rank before measuring, or state in its result which entries were considered, so a verdict is never read as "the best available structure" when it is not.

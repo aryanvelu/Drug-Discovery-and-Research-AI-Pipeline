@@ -202,7 +202,17 @@ def make_resolve_protein_tool(http: StructureHttp, *, now: Now = _utcnow) -> Too
             "isoforms": protein.isoforms[:50],
             "signal_peptide_end": protein.signal_peptide_end,
             "evidence_tier": EVIDENCE_TIER,
-            "provenance": _provenance("UniProt REST", {"uniprot_id": protein.uniprot_id}, now),
+            # Contract 14.1: the sequence version and release belong in provenance, so a stored result says
+            # exactly which sequence the numbering was judged against. They stay at the top level too.
+            "provenance": _provenance(
+                "UniProt REST",
+                {
+                    "uniprot_id": protein.uniprot_id,
+                    "sequence_version": protein.sequence_version,
+                    "release": protein.release,
+                },
+                now,
+            ),
             "notes": (
                 "The full sequence stays on the server; only its length and first residues are shown. "
                 "Residue positions are 1-based UniProt numbering."
