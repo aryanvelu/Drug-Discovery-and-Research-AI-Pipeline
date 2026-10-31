@@ -162,7 +162,7 @@ def test_every_tool_result_carries_the_four_provenance_fields(registry, ctx):
 @pytest.mark.parametrize(
     "name, args, in_provenance",
     [
-        ("resolve_protein", {"uniprot_id": "P04062"}, False),
+        ("resolve_protein", {"uniprot_id": "P04062"}, True),
         ("check_residue_numbering", {"uniprot_id": "P04062", "wild_type": "N", "position": 409}, True),
         ("map_residue", {"pdb_id": "1ogs", "uniprot_id": "P04062", "uniprot_position": 409}, True),
     ],
@@ -170,18 +170,16 @@ def test_every_tool_result_carries_the_four_provenance_fields(registry, ctx):
 def test_the_uniprot_version_and_release_travel_with_every_sequence_result(registry, ctx, name, args, in_provenance):
     """Contract 14.1: "`sequence_version` plus release go in provenance".
 
-    `check_residue_numbering` and `map_residue` put them in `provenance.parameters`. `resolve_protein`
-    reports them as top-level fields instead, which is recorded here so the difference is deliberate and
-    visible rather than accidental.
+    All three sequence tools put them in `provenance.parameters`, so a stored result always records which
+    sequence a residue position was judged against. `resolve_protein` also repeats them at the top level,
+    where the model reads them.
     """
     _, payload = run(registry, ctx, name, args)
-    if in_provenance:
-        assert payload["provenance"]["parameters"]["sequence_version"] == 3
-        assert payload["provenance"]["parameters"]["release"] == h.UNIPROT_RELEASE
-    else:
+    assert payload["provenance"]["parameters"]["sequence_version"] == 3
+    assert payload["provenance"]["parameters"]["release"] == h.UNIPROT_RELEASE
+    if name == "resolve_protein":
         assert payload["sequence_version"] == 3
         assert payload["release"] == h.UNIPROT_RELEASE
-        assert "sequence_version" not in payload["provenance"]["parameters"]
 
 
 def test_the_registry_logs_the_tool_name_outcome_and_duration(registry, ctx, caplog):
@@ -230,7 +228,11 @@ def test_resolve_protein_is_database_tier_with_full_provenance(registry, ctx):
     provenance = payload["provenance"]
     assert provenance["source"] == "UniProt REST"
     assert provenance["tool_version"] == "bioagents.structure/0.1"
-    assert provenance["parameters"] == {"uniprot_id": "P10636"}
+    # Contract 14.1 requires the sequence version and release in provenance, so a stored result records which
+    # sequence the numbering was judged against.
+    assert provenance["parameters"] == {
+        "uniprot_id": "P10636", "sequence_version": 5, "release": h.UNIPROT_RELEASE,
+    }
     assert provenance["timestamp"] == FIXED_NOW.isoformat()
 
 
