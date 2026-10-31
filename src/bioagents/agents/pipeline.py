@@ -245,6 +245,25 @@ def _finish_on_own_connection(
         _log.warning("could not open a connection to finish the run row: %s", type(exc).__name__)
 
 
+def _logger_for_run(
+    run_id: str, logger: StepLogger | None, conn_factory: ConnFactory
+) -> tuple[StepLogger, PostgresSink | None]:
+    """The logger every stage of this run writes to, plus the sink `ask` owns and has to close.
+
+    Rule 6 asks for every step to be logged. `run_steps.run_id` references `runs(id)`, and a sink that raises is
+    swallowed by `StepLogger` by design, so a logger still pointing at another run id would lose every step of this
+    run to a foreign-key error without anyone noticing. A caller's logger therefore keeps its own sinks, which is
+    what the caller passed it for, but is re-pointed at the run row this run actually created.
+    """
+    if logger is None:
+        sink = PostgresSink(conn_factory)
+        return StepLogger(run_id, [sink]), sink
+    if logger.run_id != run_id:
+        _log.info("the given step logger pointed at run %s; re-pointing it at this run %s", logger.run_id, run_id)
+        logger.run_id = run_id
+    return logger, None
+
+
 def ask(
     llm: LLMClient,
     conn_factory: ConnFactory,
@@ -269,19 +288,16 @@ def ask(
         config = {"gene": gene, "hgnc_id": hgnc_id, "ingest_if_thin": bool(ingest_if_thin)}
         # Committed here, before anything else: agent 3's citations reference this row (12.7).
         run_id = create_run(conn, AGENT_NAME, settings.agent_model, config, {"question": question, "gene": gene})
-        thin = _index_is_thin(conn, hgnc_id) if ingest_if_thin else False
 
-    sink: PostgresSink | None = None
-    if logger is None:
-        sink = PostgresSink(conn_factory)
-        step_logger = StepLogger(run_id, [sink])
-    else:
-        step_logger = logger
-        if step_logger.run_id != run_id:
-            _log.warning("the given step logger writes run %s, while this run is %s", step_logger.run_id, run_id)
+    step_logger, sink = _logger_for_run(run_id, logger, conn_factory)
 
     coverage: CoverageReport | None = None
     try:
+        # Inside the try, because the run row now exists: a failure here has to finish that row, not escape.
+        thin = False
+        if ingest_if_thin:
+            with _open(conn_factory) as conn:
+                thin = _index_is_thin(conn, hgnc_id)
         step_logger.log(
             "guard",
             "index_check",
