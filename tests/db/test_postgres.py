@@ -70,7 +70,7 @@ def test_second_apply_is_a_noop(raw_conn: psycopg.Connection) -> None:
     stamp = raw_conn.execute("SELECT applied_at FROM schema_migrations WHERE version = '0001_init'").fetchone()
     assert apply_migrations(raw_conn) == []
     assert applied_versions(raw_conn) == ["0001_init", "0002_genes_dossier"]
-    assert count(raw_conn, "schema_migrations") == 1
+    assert count(raw_conn, "schema_migrations") == 2
     again = raw_conn.execute("SELECT applied_at FROM schema_migrations WHERE version = '0001_init'").fetchone()
     assert again == stamp
 
