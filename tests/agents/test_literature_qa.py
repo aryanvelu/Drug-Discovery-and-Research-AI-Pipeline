@@ -812,8 +812,12 @@ class TestAdvertisedSchema:
     def specs(self) -> dict[str, Any]:
         return {spec.name: spec for spec in Run([done()]).requests[0].tools}
 
-    def test_exactly_the_four_contract_tools_are_advertised(self) -> None:
-        assert set(self.specs()) == {"vector_search", "get_chunk", "get_document_metadata", "submit_answer"}
+    def test_exactly_the_contract_tools_are_advertised(self) -> None:
+        """Four retrieval and answering tools from 12.3, plus the read-only dossier lookup CLAUDE.md requires of
+        every agent (12.9). A dossier finding is prior work, not a citable source."""
+        assert set(self.specs()) == {
+            "vector_search", "get_chunk", "get_document_metadata", "submit_answer", "dossier_lookup",
+        }
 
     def test_every_tool_is_strict(self) -> None:
         assert all(spec.strict is True for spec in self.specs().values())
