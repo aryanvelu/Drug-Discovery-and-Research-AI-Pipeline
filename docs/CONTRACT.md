@@ -537,3 +537,73 @@ def findings_from_answer(answer: CitedAnswer, *, provenance: Provenance) -> list
 - 12.2: `retag_chunks` skips `source='agent'` documents.
 - 12.2a: `IngestBudget` is `max_papers` and `max_calls` (5) with remaining counts; `ingest_pubmed` caps `max_results` at the papers remaining, so a run cannot overshoot.
 - DB tests that write findings use a throw-away database (`temp_db_dsn`), because findings cannot be deleted.
+
+## 13. Wave 4: agent 5 (genomic analysis). Source: `research/02-genomics-mrna-singlecell.md`
+
+Owner approved SciPy and NumPy on 2026-10-31. **pandas, statsmodels and PyDESeq2 are NOT yet approved**, so the piece is split: 13.1 needs no new dependency and is built now; 13.2 waits for approval. GPL-licensed libraries (inmoose, pylimma, harmonypy) are not used.
+
+**Evidence tier for our own statistics (coordinator's decision, owner may change).** A result we compute is `computational_prediction`, not `database`, with `payload.derived_from = "database"` and the source dataset ids. It is our output, so it is never presented as established fact. A curated value read straight from a source (a GTEx median, a GDC clinical field) stays `database`.
+
+### 13.1 Piece 4.1: `bioagents.genomics` identity, datasets and group proposals (may import: config, db, llm.retry, llm.errors, tools, steplog, dossier)
+
+Files: `ids.py`, `geo.py`, `gtex.py`, `gdc.py`, `groups.py`, `cache.py`, `tools.py`, `__init__.py`. HTTP via `httpx` with the retry rules of 9.3. Every response is cached on disk under a caller-supplied directory, keyed by URL hash; the cache never holds secrets.
+
+```python
+# ids.py
+class GeneIdentity(BaseModel): hgnc_id: str; symbol: str; ensembl_id: str; prev_symbols: list[str] = []; aliases: list[str] = []; source_symbols: dict[str, str] = {}
+def resolve_gene_identity(http, term: str, *, dossier_conn=None) -> GeneIdentity | None
+def source_symbol(identity: GeneIdentity, source: Literal["gtex","gdc","geo"]) -> str
+def gtex_gencode_id(http, ensembl_id: str, dataset_id: str) -> str | None
+# geo.py
+class SeriesSummary(BaseModel): accession: str; title: str; summary: str; taxon: str; gdstype: str; n_samples: int; pmids: list[str]; supp_types: list[str]; platform_ids: list[str] = []
+class SampleRecord(BaseModel): gsm: str; title: str; characteristics: list[str]; platform_id: str | None; raw: dict[str, str]
+class SeriesDetail(BaseModel): summary: SeriesSummary; samples: list[SampleRecord]; value_combinations: list[dict[str, str]]; has_ncbi_counts: bool; warnings: list[str]
+def search_geo_series(http, query: str, *, max_results: int = 20, min_samples: int = 6) -> list[SeriesSummary]
+def inspect_geo_series(http, accession: str, cache_dir: Path) -> SeriesDetail
+def ncbi_counts_url(accession: str) -> str
+# groups.py
+class GroupRule(BaseModel): label: str; field: str; equals: list[str]
+class GroupProposal(BaseModel): proposal_id: str; accession: str; case: GroupRule; control: GroupRule; covariates: list[str] = []; status: Literal["proposed","confirmed","rejected"] = "proposed"; proposal_hash: str; data_hash: str; sample_counts: dict[str, int]; blocks: list[str]; warnings: list[str]; evidence: list[str]
+def propose_groups(detail: SeriesDetail, case: GroupRule, control: GroupRule, covariates: Sequence[str] = ()) -> GroupProposal
+def confirm_proposal(proposal: GroupProposal, *, confirmed_by: str) -> GroupProposal
+```
+`resolve_gene_identity` resolves HGNC first (`fetch/symbol`, then `search/prev_symbol`, then alias), and records each source's own symbol, because GTEx and the GDC still say `GBA` for `GBA1`. MyGene.info is a cross-check only, never primary. An empty lookup means "not found in this source", never "not expressed".
+
+`propose_groups` is pure code. It **blocks** (fills `blocks`, status stays `proposed`) when: a requested value is not present verbatim in the metadata; a group has fewer than 3 samples; the same subject appears in both groups; a donor contributes several regions or samples without being restricted to one; platforms are mixed; or case/control is collinear with a batch field (Cramer's V >= 0.8; >= 0.5 is a warning). It **warns** on: fewer than 6 per group ("exploratory, underpowered"); missing RIN, PMI, age or sex; unexplained code fields; and cell line or iPSC series. `evidence` holds verbatim metadata strings of at most 40 words each. `proposal_hash` covers the rules and the sample ids; `data_hash` covers the metadata file bytes. **No model-callable tool may confirm a proposal**: `confirm_proposal` is called only by a human-facing caller, and 13.2's statistics tools refuse a proposal whose status is not `confirmed` or whose hashes do not match.
+
+Tools (tier `database`, arguments validated per rule 4, provenance on every result): `resolve_gene`, `search_geo_series`, `inspect_geo_series`, `propose_groups`, `gtex_expression` (always labelled healthy post-mortem donors, never disease evidence), `gdc_cohort_summary`. The model never supplies a URL, path, formula or code.
+
+### 13.2 Piece 4.2: statistics (BLOCKED on owner approval of pandas, statsmodels, PyDESeq2)
+
+Planned tools: `run_qc`, `de_rnaseq_counts` (PyDESeq2 Wald, integer counts only), `de_rank_test` (Mann-Whitney, n >= 8), `correlate`, `combine_results`, `show_ledger`, `tcga_tumor_vs_normal`, `tcga_survival` (lifelines, also unapproved). Guards: a hard floor of 3 per group; the rank test alongside DESeq2 at n >= 20 per group; lambda > 1.2 flagged; fixed contrast order; marker ratios (RBFOX3, GFAP, MBP, AIF1) reported with every brain result, with the wording "may reflect cell composition"; sex labels checked against XIST and Y genes; outliers flagged, never dropped silently; batch correction for display only. `show_ledger` states how many datasets were tried, so a single hit cannot be presented without its denominator.
+
+## 14. Wave 4: agent 6 (structure and claim validation). Source: `research/01-structure-and-variants.md`
+
+Verdicts are decided in code, never by the LLM, and are worded only `consistent_with`, `inconsistent_with` or `inconclusive`. Results are `computational_prediction`; the identity and resolution of an experimental structure are `database`.
+
+### 14.1 Piece 4.3: `bioagents.structure` sources and the numbering guard (may import: config, llm.retry, llm.errors, tools, steplog)
+
+Files: `sources.py`, `numbering.py`, `cache.py`, `tools.py`, `__init__.py`. No new dependency: this piece reads API metadata only and does not parse coordinates.
+
+```python
+class Protein(BaseModel): uniprot_id: str; sequence: str; sequence_version: int; release: str; isoforms: list[str]; signal_peptide_end: int | None
+class StructureHit(BaseModel): kind: Literal["experimental","predicted"]; identifier: str; method: str | None; resolution_a: float | None; chains: list[str]; title: str; url: str; file_format: str; version: str | None; mutated_residues: list[str] = []
+class ResidueMapping(BaseModel): pdb_id: str; chain: str; author_residue_number: int; pdb_sequence_index: int; uniprot_position: int; residue_one_letter: str; observed: bool
+class NumberingCheck(BaseModel): ok: bool; reason: Literal["ok","mismatch","unknown_isoform","out_of_range"]; expected: str | None; found: str | None; candidate_frames: list[str]; isoform_used: str
+def fetch_protein(http, uniprot_id: str) -> Protein
+def check_residue_numbering(protein: Protein, wild_type: str, position: int, *, isoform: str | None = None) -> NumberingCheck
+def find_structures(http, uniprot_id: str, *, include_predicted: bool = True, max_results: int = 10) -> list[StructureHit]
+def map_residue(http, pdb_id: str, uniprot_id: str, uniprot_position: int) -> list[ResidueMapping]
+def fetch_structure_file(http, hit: StructureHit, dest_dir: Path) -> Path
+```
+Rules taken from the research and binding here: UniProt is the sequence of record, and `sequence_version` plus release go in provenance. `check_residue_numbering` must pass before any measurement; on a mismatch it returns candidate frames (canonical, named isoforms, mature-protein offset) and the run **stops** until the paper's own numbering statement is cited. The SIFTS mapping comes from PDBe REST v2 (`/mappings/uniprot/{pdb_id}`, `/mappings/all_isoforms/{accession}`), never from a guess, and the structure residue must match UniProt at the mapped position. AlphaFold DB file URLs are taken only from the API response, never constructed, and every AFDB request sends a descriptive User-Agent with the project name and `NCBI_EMAIL` as contact, because the file host returns 403 to a default agent. Record `latestVersion` and treat 404 as "version moved". Source priority is experimental PDB, then AlphaFold DB. Known numbering fixtures for tests: tau P10636 canonical is 758 aa with residue 301 = F while isoform P10636-8 (441 aa) has 301 = P, so "P301L" is 2N4R numbering; GBA1 P04062 legacy "N370S" is N409S; APOE P02649 legacy "C112R" is C130R.
+
+Tools: `resolve_protein`, `check_residue_numbering`, `find_structures`, `map_residue`, `fetch_structure` (all `database` tier). `predict_mutation_effect` is **not implemented in v1**: across 1,154 mutations the correlation between predicted-structure change and stability change was near zero, so a wild-type versus mutant prediction is never evidence.
+
+### 14.2 Piece 4.4: geometry and the verdict (BLOCKED on owner approval of `gemmi`, or `biopython`)
+
+Planned: `measure_geometry`, `interface_contacts`, `get_confidence`, `evaluate_claim` (pure code, decides the verdict). Thresholds, configurable in `Settings` and proposed by the research: a measurement counts only if both residues have pLDDT >= 70, and across chains or domains PAE <= 10 A and ipTM >= 0.6 (>= 0.8 for high confidence); otherwise `inconclusive`. An unobserved residue or pLDDT < 50 forces `inconclusive`. Every copy and model is measured and the range reported. A precomputed AFDB complex is not evidence on its own: the research found an APP/KLK11 "complex" at ipTM 0.78, so independent literature support is required.
+
+### 14.3 Not built, and why
+
+Running new structure predictions needs a rented GPU, which the owner has not approved, and the AlphaFold 3 weights terms restrict who may use them. `submit_prediction` is therefore absent, not stubbed. AlphaFold Server has no documented API and is not usable by an agent. Agent 6 v1 answers from experimental PDB structures and AlphaFold DB's precomputed models only, and says `inconclusive` when no structure exists.
