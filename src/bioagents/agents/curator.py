@@ -23,7 +23,11 @@ logger = logging.getLogger(__name__)
 
 _MAX_BIGINT = 2**63 - 1
 _HGNC_RE = re.compile(r"^HGNC:[0-9]+$")
-_FORBIDDEN_CLAIM_RE = re.compile(r"\b(?:proves|validated|confirms|established)\b", re.IGNORECASE)
+# Contract 12.7: word stems, so "confirmed", "proven" and "validation" cannot present a prediction as fact.
+_FORBIDDEN_CLAIM_RE = re.compile(
+    r"\b(?:prov(?:e|es|ed|en|ing)|proof|validat\w*|confirm\w*|establish\w*)\b", re.IGNORECASE
+)
+_UNPROVEN_TIERS = frozenset({"computational_prediction", "database"})  # neither tier is established fact (12.7)
 _PUBMED_URL_RE = re.compile(r"^https?://pubmed\.ncbi\.nlm\.nih\.gov/([0-9]+)/?$")
 _KEY_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
@@ -110,12 +114,26 @@ def _run_problem(conn: Connection[Any], run_id: str) -> str | None:
         return None if cur.fetchone() is not None else f"unknown run: {run_id}"
 
 
+def _literature_evidence_problem(rows: Sequence[Any], hgnc_id: str) -> str | None:
+    """A literature finding's citations must point at literature and at a chunk tagged with its gene (12.7).
+
+    Without the gene check a real quote about one gene could be filed as evidence about another.
+    """
+    for row in rows:
+        # A prediction must not become "literature" by being cited; 12.1: the system must not cite itself.
+        if row["source"] == "agent" or row["evidence_tier"] not in (None, "literature"):
+            return f"citation {row['id']} does not point at literature"
+    if not any(hgnc_id in (row["gene_ids"] or []) for row in rows):
+        return f"gene {hgnc_id} is not tagged on any cited chunk"
+    return None
+
+
 def _citation_problem(conn: Connection[Any], finding: Finding) -> str | None:
     """Every citation id must exist; a literature finding's must come from literature, never from our own write-back."""
     ids = sorted(set(finding.citation_ids))
     usable = [cid for cid in ids if 1 <= cid <= _MAX_BIGINT]
     sql = (
-        "SELECT c.id, ch.evidence_tier, d.source FROM citations c "
+        "SELECT c.id, ch.evidence_tier, ch.gene_ids, d.source FROM citations c "
         "JOIN documents d ON d.id = c.document_id LEFT JOIN chunks ch ON ch.id = c.chunk_id "
         "WHERE c.id = ANY(%(ids)s::bigint[])"
     )
@@ -126,10 +144,7 @@ def _citation_problem(conn: Connection[Any], finding: Finding) -> str | None:
     if missing:
         return f"citation id does not exist: {missing}"
     if finding.evidence_tier == "literature":
-        for row in rows:
-            # A prediction must not become "literature" by being cited; 12.1: the system must not cite itself.
-            if row["source"] == "agent" or row["evidence_tier"] not in (None, "literature"):
-                return f"citation {row['id']} does not point at literature"
+        return _literature_evidence_problem(rows, finding.hgnc_id)
     return None
 
 
@@ -153,10 +168,10 @@ def _content_problem(finding: Finding) -> str | None:
         return "literature_claim from a non-literature tier"
     if finding.evidence_tier == "literature" and not finding.citation_ids:
         return "literature finding without citation ids"
-    if finding.evidence_tier == "computational_prediction":
+    if finding.evidence_tier in _UNPROVEN_TIERS:
         word = _forbidden_word(finding.statement)
         if word is not None:
-            return f"computational finding uses forbidden wording: {word!r}"
+            return f"{finding.evidence_tier} finding uses forbidden wording: {word!r}"
     if finding.kind == "structure":
         metrics = _PREDICTION_METRICS
         if finding.evidence_tier != "computational_prediction":
