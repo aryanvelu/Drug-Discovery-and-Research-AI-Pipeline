@@ -1,0 +1,130 @@
+"""Ensembl VEP consequence and predictor scores (contract 15.1).
+
+`GET https://rest.ensembl.org/vep/human/hgvs/{encoded GRCh38 g. HGVS}` with `mane=1`, `canonical=1`,
+`AlphaMissense=1`, `CADD=1`, `SpliceAI=2` (contract options) and `hgvs=1` (needed for the `hgvsp` field).
+The MANE Select consequence is reported; other transcripts are counted. The query uses the agreed genomic
+HGVS, never the user's text.
+
+Verified live 2026-11-03 for `NC_000021.9:g.25891784C>T` (APP V717I): `most_severe_consequence`
+"missense_variant"; the MANE transcript consequence has `mane_select` "NM_000484.4", `mane`
+["MANE_Select"], `hgvsc` "ENST00000346798.8:c.2149G>A", `hgvsp` "ENSP00000284981.4:p.Val717Ile",
+`consequence_terms` ["missense_variant"], `alphamissense` {am_pathogenicity 0.1028, am_class
+"likely_benign"}, `cadd_phred` 26.8, `spliceai` {DS_AG 0, DS_AL 0, DS_DG 0, DS_DL 0, DP_AG -24, ...,
+SYMBOL "APP"}; 41 transcript consequences in all. Ensembl intermittently answered with an HTML page
+instead of JSON during the check; that is surfaced as an error, never parsed.
+
+AlphaMissense is trained on missense substitutions only, so its score is dropped for any other
+consequence. Licences per predictor live in `models.LICENCES`.
+"""
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from bioagents.genomics.cache import GenomicsHTTPClient
+from bioagents.variants.models import NormalisedVariant, NotQueryable, VepAnnotation, require_agreement
+from bioagents.variants.normalise import ENSEMBL_BASE, encode_hgvs
+
+logger = logging.getLogger(__name__)
+
+VEP_OPTIONS: dict[str, int] = {"mane": 1, "canonical": 1, "AlphaMissense": 1, "CADD": 1, "SpliceAI": 2, "hgvs": 1}
+MISSENSE = "missense_variant"
+
+
+def _number(value: Any) -> float | None:
+    """A finite numeric field as float, else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _pick_transcript(consequences: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, str]:
+    """The MANE Select consequence, else Ensembl canonical; with which kind it was."""
+    for item in consequences:
+        if item.get("mane_select") or "MANE_Select" in (item.get("mane") or []):
+            return item, "mane_select"
+    for item in consequences:
+        if item.get("canonical") == 1:
+            return item, "canonical"
+    return None, "none"
+
+
+def _versioned_transcript(item: dict[str, Any]) -> str:
+    """The transcript id with its version, taken from `hgvsc` when VEP gives one."""
+    hgvsc = item.get("hgvsc")
+    if isinstance(hgvsc, str) and ":" in hgvsc:
+        return hgvsc.split(":", 1)[0]
+    return str(item.get("transcript_id") or "")
+
+
+def _spliceai(item: dict[str, Any]) -> dict[str, float] | None:
+    """SpliceAI delta scores and positions as numbers (the gene symbol it echoes is dropped)."""
+    raw = item.get("spliceai")
+    if not isinstance(raw, dict):
+        return None
+    scores = {str(k): v for k, v in ((k, _number(v)) for k, v in raw.items()) if v is not None}
+    return scores or None
+
+
+def vep_lookup(http: GenomicsHTTPClient, variant: NormalisedVariant) -> tuple[VepAnnotation | None, dict[str, Any]]:
+    """(annotation, details: transcript kind, MANE RefSeq id, transcript count, colocated ids)."""
+    require_agreement(variant)
+    if not variant.hgvs_g:
+        raise NotQueryable("No GRCh38 genomic HGVS, so VEP was not asked.")
+    payload = http.get_json(f"{ENSEMBL_BASE}/vep/human/hgvs/{encode_hgvs(variant.hgvs_g)}", VEP_OPTIONS)
+    if not isinstance(payload, list) or not payload or not isinstance(payload[0], dict):
+        return None, {}
+    result = payload[0]
+    consequences = [c for c in result.get("transcript_consequences") or [] if isinstance(c, dict)]
+    chosen, kind = _pick_transcript(consequences)
+    details: dict[str, Any] = {
+        "transcript_kind": kind,
+        "transcript_consequence_count": len(consequences),
+        "assembly": result.get("assembly_name"),
+        "colocated_ids": [
+            str(c.get("id")) for c in result.get("colocated_variants") or [] if isinstance(c, dict) and c.get("id")
+        ][:20],
+    }
+    most_severe = str(result.get("most_severe_consequence") or "")
+    if chosen is None:
+        intergenic = [c for c in result.get("intergenic_consequences") or [] if isinstance(c, dict)]
+        terms = [str(t) for c in intergenic for t in c.get("consequence_terms") or []]
+        return VepAnnotation(
+            most_severe_consequence=most_severe, transcript="", consequence_terms=terms, hgvs_p=None,
+            alphamissense=None, alphamissense_class=None, cadd_phred=None, spliceai=None,
+        ), details
+    terms = [str(t) for t in chosen.get("consequence_terms") or []]
+    details["mane_select_refseq"] = chosen.get("mane_select") if isinstance(chosen.get("mane_select"), str) else None
+    details["impact"] = chosen.get("impact")
+    am = chosen.get("alphamissense") if isinstance(chosen.get("alphamissense"), dict) else {}
+    missense = MISSENSE in terms
+    if am and not missense:
+        logger.info("AlphaMissense score dropped: consequence is %s, not missense", terms)
+    return VepAnnotation(
+        most_severe_consequence=most_severe,
+        transcript=_versioned_transcript(chosen),
+        consequence_terms=terms,
+        hgvs_p=chosen.get("hgvsp") if isinstance(chosen.get("hgvsp"), str) else None,
+        alphamissense=_number(am.get("am_pathogenicity")) if missense else None,
+        alphamissense_class=str(am["am_class"]) if missense and isinstance(am.get("am_class"), str) else None,
+        cadd_phred=_number(chosen.get("cadd_phred")),
+        spliceai=_spliceai(chosen),
+    ), details
+
+
+def vep_annotation(http: GenomicsHTTPClient, variant: NormalisedVariant) -> VepAnnotation | None:
+    """VEP's MANE Select consequence and predictor scores for a normalised variant (refuses `disagree`)."""
+    return vep_lookup(http, variant)[0]
+
+
+def ensembl_release(http: GenomicsHTTPClient) -> str:
+    """The Ensembl data release the REST server is answering from, e.g. "Ensembl 116"."""
+    try:
+        payload = http.get_json(f"{ENSEMBL_BASE}/info/data", use_cache=False)
+    except Exception as exc:  # the release is provenance, not a reason to fail the lookup
+        logger.info("Ensembl release unavailable (%s)", type(exc).__name__)
+        return "Ensembl (release not available)"
+    releases = payload.get("releases") if isinstance(payload, dict) else None
+    if isinstance(releases, list) and releases:
+        return "Ensembl " + ", ".join(str(r) for r in releases)
+    return "Ensembl (release not stated)"
