@@ -77,9 +77,10 @@ from bioagents.docking.prepare import (
     prepare_ligand_from_mol,
     prepare_receptor_detailed,
 )
+from bioagents.llm.errors import LLMError
 from bioagents.steplog import StepLogger
 from bioagents.structure.geometry import StructureFileStore
-from bioagents.structure.sources import StructureHttp
+from bioagents.structure.sources import StructureHit, StructureHttp, pdb_entry_hit
 
 logger = logging.getLogger(__name__)
 
@@ -403,7 +404,14 @@ def dock(
         poses = _read_poses(out_file, stdout)
         if not poses:
             reasons.append("the engine produced no pose in this box")
-    (work_dir / "vina.stdout.txt").write_text(stdout[-200_000:], encoding="utf-8", errors="replace")
+    try:
+        (work_dir / "vina.stdout.txt").write_text(stdout[-200_000:], encoding="utf-8", errors="replace")
+    except OSError as exc:  # a full or read-only scratch directory must not discard a completed dock
+        logger.warning("the engine's stdout could not be saved (%s)", type(exc).__name__)
+        warnings.append(
+            f"The engine's stdout could not be written to the working directory ({type(exc).__name__}), so "
+            "it is not available for this run. The score itself was read before the write."
+        )
 
     best = poses[0].score_kcal_mol if poses else None
     status: Literal["ok", "refused", "failed"] = "ok" if poses else "failed"
@@ -553,6 +561,7 @@ def redock_control(
     *,
     dest_dir: str | Path,
     receptor: str | Path | None = None,
+    box: DockingBox | None = None,
     exhaustiveness: int = SETTINGS_DEFAULTS.vina_exhaustiveness,
     seed: int = SETTINGS_DEFAULTS.vina_seed,
     timeout_s: float = SETTINGS_DEFAULTS.vina_timeout_s,
@@ -561,11 +570,15 @@ def redock_control(
     runner: Runner = subprocess.run,
     step_logger: StepLogger | None = None,
 ) -> float:
-    """Re-dock the co-crystallised ligand into its own box and return the RMSD to its crystal pose.
+    """Re-dock the co-crystallised ligand into a box and return the RMSD to its crystal pose.
 
     A small RMSD says the box, the receptor preparation and the search can reproduce a pose that is known
     to be right. A large one says they cannot, and then no ranking of unknown compounds in this box means
     anything, which is why the caller refuses above `Settings.redock_rmsd_max_a`.
+
+    `box` is **the box that will be screened**, and the caller should always pass it: a control run in a
+    different box (a tighter one around the ligand, say) measures a different setup from the one every
+    library compound is scored in. Only when no box is supplied is one built around the ligand here.
     """
     directory = Path(dest_dir)
     directory.mkdir(parents=True, exist_ok=True)
@@ -580,9 +593,11 @@ def redock_control(
         if receptor is not None
         else prepare_receptor_detailed(structure_path, directory / "receptor.pdbqt").path
     )
-    box = box_from_ligand(structure_path, candidate.resname, padding_a=padding_a)
+    control_box = box if box is not None else box_from_ligand(
+        structure_path, candidate.resname, padding_a=padding_a
+    )
     result = dock(
-        binary, receptor_file, prep.path, box, exhaustiveness=exhaustiveness, seed=seed,
+        binary, receptor_file, prep.path, control_box, exhaustiveness=exhaustiveness, seed=seed,
         timeout_s=timeout_s, inchikey=prep.inchikey, receptor_label=Path(structure_path).stem,
         runner=runner, step_logger=step_logger,
     )
@@ -691,6 +706,8 @@ class DockingWorkspace:
         """Prepare a receptor and a box, run the redocking control, and refuse if the control fails."""
         self.binary_path()  # no engine, no setup: refuse early with the installation instructions
         hit, path = self._store.resolve(kind, identifier, uniprot_id=uniprot_id)
+        accession = (uniprot_id or "").strip().upper() or None
+        chains = self._uniprot_chains(kind, hit, accession)
         directory = self._receptor_dir(kind, hit.identifier)
         warnings: list[str] = [NO_TOXICITY_NOTE]
         candidates = candidate_ligands(path)
@@ -730,7 +747,7 @@ class DockingWorkspace:
             try:
                 rmsd = redock_control(
                     self._binary, path, control_ligand, dest_dir=directory / "control",
-                    receptor=receptor.path, exhaustiveness=self.exhaustiveness, seed=self.seed,
+                    receptor=receptor.path, box=box, exhaustiveness=self.exhaustiveness, seed=self.seed,
                     timeout_s=self.timeout_s, padding_a=request.padding_a,
                     template_smiles=template_smiles, runner=self._runner,
                     step_logger=self._step_logger,
@@ -760,6 +777,8 @@ class DockingWorkspace:
             receptor=hit.identifier,
             receptor_kind=kind,
             receptor_pdbqt=receptor.path,
+            uniprot_id=accession,
+            uniprot_chains=chains,
             box=box,
             redock_rmsd_a=rmsd,
             redock_ligand=control_ligand,
@@ -777,6 +796,25 @@ class DockingWorkspace:
         )
         self._setups[(kind, hit.identifier.strip().upper())] = setup
         return setup
+
+    def _uniprot_chains(
+        self, kind: str, hit: StructureHit, accession: str | None
+    ) -> list[str]:
+        """The chains SIFTS maps this accession to in an experimental entry; empty when it maps to none.
+
+        This is what ties a receptor to a protein, so it is asked for *this* accession rather than read
+        off the `StructureHit`: the file store caches a hit by kind and identifier alone, so the chains on
+        a cached hit may have been resolved for a different accession, or for none at all.
+        """
+        if accession is None or kind != "experimental":
+            return list(hit.chains)
+        try:
+            return list(pdb_entry_hit(self._http, hit.identifier, accession).chains)
+        except (ValueError, LLMError, OSError) as exc:  # a failure to read the mapping is not a mapping
+            logger.warning(
+                "no SIFTS chain mapping for %s and %s (%s)", hit.identifier, accession, type(exc).__name__
+            )
+            return []
 
     def _build_box(
         self,

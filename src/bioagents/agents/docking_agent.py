@@ -17,9 +17,15 @@ reported is code:
 * The wording rule of 16.0 is applied to the model's statements with `docking.models.is_overclaim`: no
   binds / active / hit / potent / selective / efficacy / safe / drug, ever.
 * The numbers in the report come from the run's ledger, not from the model's prose, and the dossier
-  findings are written from fixed templates: tier `computational_prediction`, kind `other`, and only ever
-  "scored X kcal/mol under <engine> against receptor Y, box from Z". Findings are returned; `curate` is
-  not called here.
+  findings are written from fixed templates: tier `computational_prediction`, kind `compound` (16.11), and
+  only ever "scored X kcal/mol under <engine> against receptor Y, box from Z". Findings are returned;
+  `curate` is not called here.
+* **A score is filed under a gene only when the receptor was tied to that gene's protein in this run.**
+  The model chooses the receptor, so the caller's `hgnc_id` alone proves nothing: a run for APP whose
+  model picks 1TUP would otherwise file a p53 score under APP. The caller passes `uniprot_id` with
+  `hgnc_id`, and a setup counts only when SIFTS maps that accession to chains in the experimental entry,
+  or when the predicted model's own identifier is that accession. Everything else lands in
+  `unfiled_scores`, reported with its reason rather than dropped or filed on trust.
 * One `StepLogger` per run (15.10), passed to `run_agent`, to the docking workspace and to the compound
   tools through `logger_factory=lambda run_id: logger`, so every step lands in one numbered sequence.
 """
@@ -30,7 +36,7 @@ import re
 import subprocess
 import threading
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -50,12 +56,14 @@ from bioagents.docking.models import (
     SCORE_NOTE,
     TOOL_VERSION,
     VINA_SOURCE,
+    DockingSetup,
     assert_no_overclaim,
     is_overclaim,
     ordinal,
 )
 from bioagents.docking.screen import (
     CONTROL_NOTE,
+    SCREEN_TOOL_TIMEOUT_S,
     ScreenResult,
     ScreenSupport,
     make_screen_tools,
@@ -83,6 +91,10 @@ _log = logging.getLogger(__name__)
 
 SOURCE_AGENT = "docking_agent"
 _MAX_STEPS = 16
+# The loop's wall clock has to be able to hold one whole screen plus the setup that precedes it, or a
+# screen the registry allowed to run for an hour is discarded at the 15-minute default (contract 16.8's
+# budget, `screen.SCREEN_TOOL_TIMEOUT_S` and this number are the three limits that have to agree).
+_MAX_WALL_S = SCREEN_TOOL_TIMEOUT_S * 2
 _MAX_QUOTE_WORDS = 40
 _MAX_CLAIMS = 15
 _MAX_SCORE_CLAIMS = 15
@@ -92,7 +104,6 @@ _MAX_FAILURE_CHARS = 300
 _MAX_FINDINGS_PER_SCREEN = 5
 _MAX_FINDINGS = 10
 _MAX_RANKED_IN_REPORT = 50
-_NUMBER_TOLERANCE = 0.051   # a statement may round a score to one decimal, and no further
 
 # The docking tools whose refusal justifies a `refused` report.
 _DOCKING_TOOLS = frozenset({"list_docking_sites", "prepare_docking_setup", "dock_compound", "screen_library"})
@@ -105,6 +116,15 @@ _RANKING_RE = re.compile(
     re.IGNORECASE,
 )
 _NUMBER_RE = re.compile(r"-?\d+(?:[.,]\d+)*")
+# UniProt's own accession regex, used to read the accession out of a receptor identifier such as
+# "P05067", "P05067-8" or an AlphaFold entry id "AF-P05067-F1".
+_UNIPROT_RE = re.compile(r"([OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){1,2})")
+
+
+def _base_accession(text: str) -> str | None:
+    """The UniProt accession inside a string, without any isoform suffix, or None if there is none."""
+    match = _UNIPROT_RE.search((text or "").strip().upper())
+    return match.group(1) if match is not None else None
 
 SYSTEM_PROMPT = f"""\
 You run docking and virtual screening for human drug-discovery research. You answer only from the tools \
@@ -181,6 +201,7 @@ class ScoreRecord(BaseModel):
     box_origin: str = ""
     box_reference: str = ""
     redock_rmsd_a: float | None = None
+    redock_rmsd_max_a: float | None = None
     rankings_meaningful: bool = False
     screen_index: int | None = None
     numbers: list[float] = []
@@ -262,6 +283,8 @@ def _dock_record(output: dict[str, Any]) -> ScoreRecord | None:
     if not isinstance(score, (int, float)) or isinstance(score, bool) or not inchikey:
         return None
     box = output.get("box") if isinstance(output.get("box"), dict) else {}
+    rmsd = output.get("redock_rmsd_a")
+    rmsd_max = output.get("redock_rmsd_max_a")
     return ScoreRecord(
         tool="dock_compound",
         inchikey=inchikey,
@@ -272,6 +295,12 @@ def _dock_record(output: dict[str, Any]) -> ScoreRecord | None:
         vina_version=str(output.get("vina_version") or ""),
         box_origin=str(box.get("origin") or ""),
         box_reference=str(box.get("reference") or ""),
+        # The setup's control, so "this box was never checked" and "nobody recorded the RMSD" are
+        # different things in the record and in any finding built from it.
+        redock_rmsd_a=float(rmsd) if isinstance(rmsd, (int, float)) and not isinstance(rmsd, bool) else None,
+        redock_rmsd_max_a=(
+            float(rmsd_max) if isinstance(rmsd_max, (int, float)) and not isinstance(rmsd_max, bool) else None
+        ),
         rankings_meaningful=False,
         numbers=sorted(
             set(
@@ -283,6 +312,8 @@ def _dock_record(output: dict[str, Any]) -> ScoreRecord | None:
                         "exhaustiveness": output.get("exhaustiveness"),
                         "box": box,
                         "engine": output.get("vina_version"),
+                        "redock_rmsd_a": rmsd,
+                        "redock_rmsd_max_a": rmsd_max,
                     }
                 )
             )
@@ -295,9 +326,24 @@ class _RunState:
 
     def __init__(self, screens: list[ScreenResult]) -> None:
         self.screens = screens          # the sink `screen_library` appends to
+        self._frozen: list[ScreenResult] | None = None
         self._dock: list[ScoreRecord] = []
         self._outcomes: list[tuple[str, str]] = []
         self._lock = threading.Lock()
+
+    def freeze(self, screens: Sequence[ScreenResult]) -> None:
+        """Take the run's screens once, at report time, so nothing can be added to a checked report.
+
+        `ScreenSupport.close` has already shut its own ledger; this copy is what the report and the
+        findings are built from, so a screen that overran the tool timeout cannot arrive afterwards.
+        """
+        with self._lock:
+            self._frozen = list(screens)
+
+    def screen_results(self) -> list[ScreenResult]:
+        """The run's screens: the frozen copy once the run is over, the live ledger while it runs."""
+        with self._lock:
+            return list(self._frozen if self._frozen is not None else self.screens)
 
     def record_outcome(self, tool: str, status: str) -> None:
         """Note the status a tool returned, so a reported refusal can be checked against a real one."""
@@ -319,19 +365,16 @@ class _RunState:
         """Every score this run produced: the single docks, then every screen's ordering."""
         with self._lock:
             dock = list(self._dock)
-            screens = list(self.screens)
         out = dock
-        for index, screen_result in enumerate(screens):
+        for index, screen_result in enumerate(self.screen_results()):
             out = out + _screen_records(screen_result, index)
         return out
 
     def screen_ran(self) -> bool:
-        with self._lock:
-            return any(result.status != "refused" for result in self.screens)
+        return any(result.status != "refused" for result in self.screen_results())
 
     def meaningful_screen(self) -> bool:
-        with self._lock:
-            return any(result.rankings_meaningful for result in self.screens)
+        return any(result.rankings_meaningful for result in self.screen_results())
 
 
 # ----------------------------------------------------------------------------- the report and its guard
@@ -393,6 +436,9 @@ class DockingReport(BaseModel):
     screens: list[dict[str, Any]] = []
     scores: list[dict[str, Any]] = []
     findings: list[Finding] = []
+    # Scores this run produced that are not filed under the caller's gene, each with the reason. A score
+    # against a receptor nothing tied to the gene is reported here rather than compounded (16.6).
+    unfiled_scores: list[dict[str, Any]] = []
     run_id: str = ""
 
 
@@ -434,19 +480,91 @@ def _matching_records(claim: ScoreClaim, records: Sequence[ScoreRecord]) -> list
     ]
 
 
+def _supported(value: float, decimals: int, candidates: Iterable[float]) -> bool:
+    """True when a number the model wrote is one the run reported, at the precision it was written to.
+
+    Rounding is allowed, invention is not: "-9.1" stands for -9.137, but "0.93" is not supported by a 0.9
+    the run happened to report somewhere. A fixed +/- window would accept the second (this is the shape
+    `agents.medchem._supported` already uses).
+    """
+    tolerance = 10 ** -(decimals + 4)
+    return any(
+        abs(candidate - value) < 1e-9 or abs(round(candidate, decimals) - value) < tolerance
+        for candidate in candidates
+    )
+
+
 def _unsupported_numbers(statement: str, records: Sequence[ScoreRecord]) -> list[str]:
-    """Numbers in the statement that no matching result reported (rounding to one decimal allowed)."""
+    """Numbers in the statement that no matching result reported, at the precision they were written to."""
     allowed = {value for record in records for value in record.numbers}
     unsupported: list[str] = []
     for match in _NUMBER_RE.finditer(statement):
         text = match.group(0)
+        cleaned = text.replace(",", "")
         try:
-            value = float(text.replace(",", ""))
+            value = float(cleaned)
         except ValueError:
             continue
-        if not any(abs(value - candidate) < _NUMBER_TOLERANCE for candidate in allowed):
+        decimals = len(cleaned.split(".")[1]) if "." in cleaned else 0
+        if not _supported(value, decimals, allowed):
             unsupported.append(text)
     return unsupported
+
+
+# Positions a statement can claim. Only an explicit position is accepted: "ranks it 4th of 10" can be
+# checked against the screen, "it came top" cannot, which is why a ranking word with no position at all is
+# a failure rather than a pass (contract 16.0's allowed wording is "ranked Nth of M").
+_ORDINAL_WORDS: dict[str, int] = {
+    "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
+    "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9, "tenth": 10,
+}
+_ORDINAL_DIGIT_RE = re.compile(r"\b(\d{1,5})(?:st|nd|rd|th)\b", re.IGNORECASE)
+_RANK_NUMBER_RE = re.compile(r"\brank(?:ed|s)?\s+(?:number\s+|position\s+)?(\d{1,5})\b", re.IGNORECASE)
+_ORDINAL_WORD_RE = re.compile(r"\b(" + "|".join(_ORDINAL_WORDS) + r")\b", re.IGNORECASE)
+_OF_TOTAL_RE = re.compile(r"\bof\s+(?:the\s+)?(\d[\d,]{0,6})\b", re.IGNORECASE)
+
+
+def claimed_positions(statement: str) -> tuple[set[int], set[int]]:
+    """The positions and the totals a statement claims: ({4}, {10}) for "ranks it 4th of 10"."""
+    positions = {_ORDINAL_WORDS[match.group(1).lower()] for match in _ORDINAL_WORD_RE.finditer(statement)}
+    positions |= {int(match.group(1)) for match in _ORDINAL_DIGIT_RE.finditer(statement)}
+    positions |= {int(match.group(1)) for match in _RANK_NUMBER_RE.finditer(statement)}
+    totals = {int(match.group(1).replace(",", "")) for match in _OF_TOTAL_RE.finditer(statement)}
+    return positions, totals
+
+
+def _position_failures(prefix: str, statement: str, ranked: Sequence[ScoreRecord]) -> list[str]:
+    """Why a position in this statement is not the position a screen of this run gave this compound."""
+    positions, totals = claimed_positions(statement)
+    if not positions:
+        return [
+            f"{prefix}: this statement states a position without saying which one, so nothing can check "
+            "it. Write the position the screen gave: 'ranks it 4th of 10 by Vina score in this screen'."
+        ]
+    real = {record.rank for record in ranked if record.rank is not None}
+    wrong = sorted(positions - real)
+    if wrong:
+        return [
+            f"{prefix}: this statement states a position of {wrong} and no screen in this run put this "
+            f"compound there; its position is {sorted(real)} of {sorted({r.n_ranked for r in ranked})}. "
+            "Quote the position the screen gave or drop the ranking word."
+        ]
+    # The denominator has to be one the screen reported for this compound's screen, so "first of 10" and
+    # "first of 10,000" cannot both pass.
+    allowed_totals = {
+        value
+        for record in ranked
+        if record.rank in positions
+        for value in (record.n_ranked, record.n_docked, record.n_requested)
+        if value is not None
+    }
+    odd = sorted(totals - allowed_totals)
+    if odd and allowed_totals:
+        return [
+            f"{prefix}: this statement states a position out of {odd}, which is not a count the screen "
+            f"behind it reported ({sorted(allowed_totals)}). Use the screen's own counts."
+        ]
+    return []
 
 
 def _score_claim_failures(index: int, claim: ScoreClaim, records: Sequence[ScoreRecord]) -> list[str]:
@@ -476,6 +594,10 @@ def _score_claim_failures(index: int, claim: ScoreClaim, records: Sequence[Score
                 "compound at one with a control that separated its reference compounds from its "
                 "background. Report the number and the uninformative control instead."
             )
+        else:
+            # Having *a* position is not having *this* position: 16.6 allows the word only when a screen
+            # in this run put the compound where the statement says it did.
+            failures.extend(_position_failures(prefix, claim.statement, ranked))
     unsupported = _unsupported_numbers(claim.statement, matches)
     if unsupported:
         failures.append(
@@ -489,31 +611,36 @@ def _status_failures(args: SubmitReportInput, state: _RunState, searched: Callab
     """Why the requested status is not justified by what the tools returned in this run."""
     records = state.records()
     outcomes = state.outcomes()
+    failures: list[str] = []
+    # RAG before and after belongs to every report, not only to "not found" (CLAUDE.md rule 5, contract
+    # 16.6): an `ok` report with no retrieval at all is a docking number with nothing read around it.
+    if not searched():
+        failures.append(
+            "every report needs at least one completed vector_search: retrieve before the docking (which "
+            "pocket matters, which structures exist) and again after it"
+        )
     if args.status == "ok":
         if not records:
-            return ["ok needs at least one score from dock_compound or screen_library in this run"]
-        if not args.claims and not args.score_claims:
-            return ["ok needs at least one claim or score_claim"]
-        if state.screen_ran() and not state.meaningful_screen():
-            return [
+            failures.append("ok needs at least one score from dock_compound or screen_library in this run")
+        elif not args.claims and not args.score_claims:
+            failures.append("ok needs at least one claim or score_claim")
+        elif state.screen_ran() and not state.meaningful_screen():
+            failures.append(
                 "a screen ran in this run and its control did not separate its reference compounds from "
                 "its background, so the status is 'uninformative', not 'ok'"
-            ]
-        return []
+            )
+        return failures
     if args.status == "uninformative":
         if not state.screen_ran():
-            return ["uninformative needs a screen_library result in this run"]
-        if state.meaningful_screen():
-            return ["every screen in this run has a control that passed; report status 'ok'"]
-        return []
+            failures.append("uninformative needs a screen_library result in this run")
+        elif state.meaningful_screen():
+            failures.append("every screen in this run has a control that passed; report status 'ok'")
+        return failures
     if args.status == "refused":
         refusals = {status for tool, status in outcomes if tool in _DOCKING_TOOLS}
         if not refusals & {"refused", "failed"}:
-            return ["refused needs a docking tool in this run to have returned a refusal"]
-        return []
-    failures: list[str] = []
-    if not searched():
-        failures.append("not_found needs a completed vector_search first; none has been run")
+            failures.append("refused needs a docking tool in this run to have returned a refusal")
+        return failures
     if args.claims or args.score_claims:
         failures.append("not_found must not carry claims")
     return failures
@@ -600,6 +727,9 @@ def _score_view(record: ScoreRecord) -> dict[str, Any]:
         "vina_version": record.vina_version,
         "box_origin": record.box_origin,
         "box_reference": record.box_reference,
+        "redock_rmsd_a": record.redock_rmsd_a,
+        "redock_rmsd_max_a": record.redock_rmsd_max_a,
+        "redock_control_ran": record.redock_rmsd_a is not None,
         "evidence_tier": PREDICTION_TIER,
         "note": SCORE_NOTE,
     }
@@ -644,6 +774,63 @@ def _control_text(result: ScreenResult | None) -> str:
         f"than the {control.n_background} background compounds in {share} of pairs (threshold "
         f"{control.threshold:.0%}, background from the {control.background_source}). {CONTROL_NOTE}"
     )
+
+
+def receptor_is_the_genes_protein(setup: DockingSetup, uniprot_id: str) -> bool:
+    """Whether this setup's receptor really holds the protein of the accession the caller named.
+
+    The model picks the receptor, so this is what stops a score against one protein being filed under
+    another gene. An experimental entry counts only when SIFTS maps the accession to at least one chain in
+    it; a predicted model counts only when the model's own identifier is that accession (an AlphaFold
+    entry id carries it, as in AF-P05067-F1). Anything else is "not tied", which is not an accusation,
+    only a refusal to file.
+    """
+    wanted = _base_accession(uniprot_id)
+    if not wanted:
+        return False
+    if setup.receptor_kind == "predicted":
+        return _base_accession(setup.receptor) == wanted
+    return _base_accession(setup.uniprot_id or "") == wanted and bool(setup.uniprot_chains)
+
+
+def _setup_for(workspace: Any, receptor: str) -> DockingSetup | None:
+    """The setup this run prepared for a receptor identifier, whichever kind it was prepared as."""
+    for kind in ("experimental", "predicted"):
+        setup = workspace.get_setup(kind, receptor)
+        if setup is not None:
+            return setup
+    return None
+
+
+def tied_receptors(workspace: Any, receptors: Iterable[str], uniprot_id: str | None) -> set[str]:
+    """Which of these receptors this run tied to one accession, upper-cased as the records carry them."""
+    if not uniprot_id:
+        return set()
+    found: set[str] = set()
+    for receptor in {text for text in receptors if text}:
+        setup = _setup_for(workspace, receptor)
+        if setup is not None and receptor_is_the_genes_protein(setup, uniprot_id):
+            found.add(receptor)
+    return found
+
+
+def _unfiled_view(record: ScoreRecord, uniprot_id: str | None) -> dict[str, Any]:
+    """One score that produced no finding, with the reason, so nothing is dropped silently."""
+    view = _score_view(record)
+    view["reason"] = (
+        (
+            "no uniprot_id was given with the gene, so nothing in this run ties receptor "
+            f"{record.receptor or 'unnamed'} to it; pass the gene's own accession to have its scores filed"
+        )
+        if not uniprot_id
+        else (
+            f"receptor {record.receptor or 'unnamed'} was not tied to UniProt {uniprot_id} in this run: "
+            "for an experimental entry SIFTS must map that accession to a chain in it, and for a "
+            "predicted model the model's own identifier must be that accession. The score stands; it is "
+            "not filed under this gene."
+        )
+    )
+    return view
 
 
 def findings_from_run(
@@ -700,6 +887,8 @@ def findings_from_run(
                     "box_origin": record.box_origin,
                     "box_reference": record.box_reference,
                     "redock_rmsd_a": record.redock_rmsd_a,
+                    "redock_rmsd_max_a": record.redock_rmsd_max_a,
+                    "redock_control_ran": record.redock_rmsd_a is not None,
                     "seed": record.seed,
                     "exhaustiveness": record.exhaustiveness,
                     "vina_version": record.vina_version,
@@ -771,13 +960,29 @@ def _marking_search_tool(tool: Tool, searched: threading.Event) -> Tool:
 
 
 def _final_report(
-    result: AgentResult, sink: list[SubmitReportInput], state: _RunState, run_id: str, hgnc_id: str | None
+    result: AgentResult,
+    sink: list[SubmitReportInput],
+    state: _RunState,
+    run_id: str,
+    hgnc_id: str | None,
+    uniprot_id: str | None = None,
+    tied: set[str] | None = None,
 ) -> DockingReport:
-    """Turn the loop's outcome into the report; free text from the model never becomes one."""
+    """Turn the loop's outcome into the report; free text from the model never becomes one.
+
+    `tied` holds the receptors this run tied to the caller's gene. A score against anything else is
+    reported in `unfiled_scores` and produces no finding.
+    """
     records = state.records()
-    screens = list(state.screens)
+    screens = state.screen_results()
     views = [_screen_view(item) for item in screens]
     scores = [_score_view(record) for record in records if record.tool == "dock_compound"]
+    filed = [record for record in records if record.receptor in (tied or set())]
+    unfiled = [
+        _unfiled_view(record, uniprot_id)
+        for record in records
+        if record.receptor not in (tied or set())
+    ]
     if result.status == "refused":
         return DockingReport(
             status="refused", message=f"the model refused: {result.error or 'no detail'}",
@@ -788,14 +993,14 @@ def _final_report(
             _log.warning("loop ended with %s after a stored submission: %s", result.status, result.error)
         final = sink[-1]
         findings = (
-            findings_from_run(records, screens, hgnc_id=hgnc_id, run_id=run_id)
+            findings_from_run(filed, screens, hgnc_id=hgnc_id, run_id=run_id)
             if final.status in ("ok", "uninformative")
             else []
         )
         return DockingReport(
             status=final.status, message=final.message, claims=list(final.claims),
             score_claims=list(final.score_claims), screens=views, scores=scores,
-            findings=findings, run_id=run_id,
+            findings=findings, unfiled_scores=unfiled if hgnc_id else [], run_id=run_id,
         )
     if result.status == "max_steps":
         return DockingReport(
@@ -828,6 +1033,7 @@ def run_docking_screen(
     library: Sequence[str] = (),
     background: Sequence[str] = (),
     hgnc_id: str | None = None,
+    uniprot_id: str | None = None,
     logger: StepLogger | None = None,
     workspace: DockingWorkspace | None = None,
     runner: Runner = subprocess.run,
@@ -838,13 +1044,25 @@ def run_docking_screen(
     `library` is the compound library for this run, fixed here by the caller: the model chooses the
     receptor, the box and the control, never the compounds. `chembl_http` reaches ChEMBL for the control
     compounds; without it the screen has no control and its ordering is reported as not meaningful.
-    `hgnc_id` is the gene the receptor belongs to; without it no dossier finding is emitted, because a
-    finding with no stable gene id has nowhere to compound.
+
+    `hgnc_id` is the gene a finding would be filed under and `uniprot_id` is that gene's protein. Pass
+    both: a score is filed only when the receptor the model chose was tied to that accession in this run
+    (SIFTS chains for an experimental entry, the model's own identifier for a predicted one), and anything
+    else is reported in `unfiled_scores` with the reason. `hgnc_id` on its own produces no finding, since
+    nothing in the run can then connect the receptor to the gene, and neither id produces none at all,
+    because a finding with no stable gene id has nowhere to compound. The pair itself is the caller's and
+    is not verified here.
     """
     if not isinstance(query, str) or not query.strip():
         return _error("the request is empty")
     if len(query) > _MAX_QUERY_CHARS:
         return _error(f"the request is longer than {_MAX_QUERY_CHARS} characters")
+    if uniprot_id is not None and hgnc_id is None:
+        return _error("uniprot_id is only used to place a finding, so it needs hgnc_id with it")
+    if hgnc_id is not None and not re.fullmatch(r"HGNC:[0-9]+", hgnc_id):
+        return _error(f"hgnc_id {hgnc_id!r} is not an HGNC id such as HGNC:620")
+    if uniprot_id is not None and _base_accession(uniprot_id) is None:
+        return _error(f"uniprot_id {uniprot_id!r} is not a UniProt accession such as P05067")
     # Exactly one StepLogger for this run (15.10): the loop, the workspace and every tool log to this one.
     run_logger = logger if logger is not None else StepLogger(str(uuid.uuid4()), [MemorySink()])
     run_id = run_logger.run_id
@@ -896,7 +1114,7 @@ def run_docking_screen(
 
     config = LoopConfig(
         model=settings.agent_model, system=SYSTEM_PROMPT, max_steps=_MAX_STEPS,
-        llm_timeout_s=settings.llm_timeout_s,
+        llm_timeout_s=settings.llm_timeout_s, max_wall_s=_MAX_WALL_S,
     )
     ctx = ToolContext(run_id=run_id, settings=settings)
     task = (
@@ -905,5 +1123,16 @@ def run_docking_screen(
         f"{len(support.background)} background compound(s), fixed by the caller: screen_library uses them, "
         "and you cannot add to them."
     )
+    if uniprot_id is not None:
+        task += (
+            f"\n\nThe protein under study is UniProt {uniprot_id} (gene {hgnc_id}). A score is recorded "
+            "against that gene only if the receptor you prepare holds that protein, so pass that "
+            "accession as uniprot_id when you prepare the setup."
+        )
     result = run_agent(llm, registry, task, config, ctx, logger=run_logger)
-    return _final_report(result, sink, state, run_id, hgnc_id)
+    # The ledger closes before the report is built, so a screen that overran its timeout in an abandoned
+    # thread cannot appear in a report that has already been checked (and cannot produce a finding).
+    state.freeze(support.close())
+    records = state.records()
+    tied = tied_receptors(workspace, (record.receptor for record in records), uniprot_id)
+    return _final_report(result, sink, state, run_id, hgnc_id, uniprot_id, tied)

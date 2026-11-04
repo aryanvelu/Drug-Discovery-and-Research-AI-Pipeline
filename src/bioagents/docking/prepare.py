@@ -264,9 +264,6 @@ def prepare_receptor_detailed(structure_path: str | Path, dest: str | Path) -> R
     )
 
 
-_NUCLEIC = frozenset({"DA", "DC", "DG", "DT", "DU", "A", "C", "G", "U", "I"})
-
-
 def prepare_receptor(structure_path: str | Path, dest: str | Path) -> Path:
     """The contract's signature: write the receptor PDBQT and return its path.
 
@@ -585,6 +582,27 @@ def _largest_fragment(mol: Chem.Mol) -> tuple[Chem.Mol, list[str]]:
         f"{len(dropped)} smaller fragment(s) were dropped ({', '.join(dropped[:3])})."
     )
     return biggest, [note]
+
+
+def ligand_inchikey(smiles: str) -> str:
+    """The InChIKey a ligand will be docked under: the largest fragment's, exactly as `prepare` computes it.
+
+    A screen needs this to recognise its own reference compounds. ChEMBL's recorded InChIKey is the key of
+    the whole structure, counter-ions included, while the docked key is recomputed after they are dropped,
+    so for any salt the two differ. Raises `PreparationError` for a SMILES that cannot be read at all.
+    """
+    text = (smiles or "").strip()
+    mol = Chem.MolFromSmiles(text) if text else None
+    if mol is None:
+        raise PreparationError("RDKit cannot parse that SMILES; it is refused rather than repaired")
+    biggest, _notes = _largest_fragment(mol)
+    try:
+        key = Chem.MolToInchiKey(biggest)
+    except Exception:  # the InChI toolkit refuses some structures
+        key = ""
+    if not key:
+        raise PreparationError("no InChIKey could be computed for that SMILES, so the compound has no identity")
+    return key
 
 
 def prepare_ligand_detailed(smiles: str, dest: str | Path, *, seed: int) -> LigandPrep:

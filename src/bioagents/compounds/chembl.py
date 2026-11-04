@@ -125,10 +125,13 @@ def compounds_http_client(
 
 
 def max_rows_cap(settings: Settings | None) -> int:
-    """`Settings.chembl_max_rows` when that field exists (contract 16.8), else the contract's 2,000."""
-    value = getattr(settings, "chembl_max_rows", None) if settings is not None else None
+    """`Settings.chembl_max_rows` (contract 16.8), or the contract's 2,000 when no settings are given."""
+    if settings is None:
+        return DEFAULT_MAX_ROWS
+    value = settings.chembl_max_rows
     if isinstance(value, int) and 0 < value <= MAX_ROWS_HARD_CAP:
         return value
+    logger.warning("chembl_max_rows %r is outside 1..%d; the default stands", value, MAX_ROWS_HARD_CAP)
     return DEFAULT_MAX_ROWS
 
 

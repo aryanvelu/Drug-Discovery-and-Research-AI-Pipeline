@@ -54,6 +54,7 @@ from bioagents.docking.models import (
 )
 from bioagents.docking.prepare import (
     ligand_from_structure,
+    ligand_inchikey,
     prepare_ligand,
     prepare_ligand_detailed,
     prepare_ligand_from_mol,
@@ -117,6 +118,7 @@ __all__ = [
     "heavy_atom_rmsd",
     "is_overclaim",
     "ligand_from_structure",
+    "ligand_inchikey",
     "make_dock_compound_tool",
     "make_docking_tools",
     "make_list_docking_sites_tool",

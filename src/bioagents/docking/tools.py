@@ -61,7 +61,10 @@ _RESIDUE_TOKEN = Annotated[
 ]
 # SMILES characters only: no whitespace, no quotes, no path or shell characters. A SMILES string never
 # reaches a command line in any case (we write the ligand file ourselves), but the allow-list is cheap.
-_SMILES_PATTERN = r"^[A-Za-z0-9@+\-\[\]\(\)=#$:/\\%.*]+$"
+# `*` is deliberately absent: it is the SMILES wildcard for an unspecified atom, which `compounds.
+# properties` refuses as well, so a query molecule is rejected in validation rather than part-way through
+# preparation.
+_SMILES_PATTERN = r"^[A-Za-z0-9@+\-\[\]\(\)=#$:/\\%.]+$"
 
 
 def _utcnow() -> datetime:
@@ -278,6 +281,10 @@ def _setup_view(setup: DockingSetup) -> tuple[dict[str, Any], dict[str, list[Any
         "receptor": setup.receptor,
         "receptor_kind": setup.receptor_kind,
         "is_prediction": setup.receptor_kind == "predicted",
+        "uniprot_id": setup.uniprot_id,
+        # The chains SIFTS maps that accession to in this entry. Empty means this entry was never shown
+        # to hold that protein, and then no score from it may be filed under that protein's gene.
+        "uniprot_chains": list(setup.uniprot_chains),
         "redock_rmsd_a": setup.redock_rmsd_a,
         "redock_rmsd_max_a": setup.redock_rmsd_max_a,
         "redock_ligand": setup.redock_ligand,
@@ -294,8 +301,14 @@ def _setup_view(setup: DockingSetup) -> tuple[dict[str, Any], dict[str, list[Any
     return head, lists
 
 
-def _result_view(result: DockingResult) -> tuple[dict[str, Any], dict[str, list[Any]]]:
-    """What the model sees of one docking result: the score, the engine, the seed, the caveats."""
+def _result_view(
+    result: DockingResult, setup: DockingSetup | None = None
+) -> tuple[dict[str, Any], dict[str, list[Any]]]:
+    """What the model sees of one docking result: the score, the engine, the seed, the caveats.
+
+    The setup's redocking control travels with the score: "no RMSD" and "an RMSD nobody reported" must not
+    look the same downstream, because one means the box was never checked and the other is a bug.
+    """
     head: dict[str, Any] = {
         "status": result.status,
         "wording": result.wording,
@@ -308,6 +321,9 @@ def _result_view(result: DockingResult) -> tuple[dict[str, Any], dict[str, list[
         "seed": result.seed,
         "vina_version": result.vina_version,
         "box": result.box.model_dump(),
+        "redock_rmsd_a": setup.redock_rmsd_a if setup is not None else None,
+        "redock_rmsd_max_a": setup.redock_rmsd_max_a if setup is not None else None,
+        "redock_control_ran": bool(setup is not None and setup.redock_rmsd_a is not None),
     }
     lists: dict[str, list[Any]] = {
         "poses": [pose.model_dump() for pose in result.poses],
@@ -484,12 +500,17 @@ def make_dock_compound_tool(
             except LLMBadRequestError as exc:
                 handle.set_output({"status": "refused"})
                 return _refusal([str(exc)], parameters=parameters, now=now)
-            head, lists = _result_view(result)
+            head, lists = _result_view(result, workspace.get_setup(args.kind, args.identifier))
             lists["notes"] = [
                 SCORE_NOTE,
                 "One score is not a ranking. Score the other compounds of the screen in this same box, "
                 "with this same seed and exhaustiveness, before saying anything about order.",
             ]
+            if not head["redock_control_ran"]:
+                lists["notes"].append(
+                    "No redocking control was run on this setup, so its box has never been shown to "
+                    "reproduce a pose known to be right. Say so beside the number."
+                )
             handle.set_output({"status": result.status, "best_score": result.best_score})
             return _output(
                 head,
