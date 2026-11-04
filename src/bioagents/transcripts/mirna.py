@@ -14,13 +14,18 @@ Two separate outputs, never merged:
    approved symbol is tried first, then HGNC's previous symbols, and only rows whose `geneID` equals the HGNC
    Ensembl gene id are kept (others are counted, never silently dropped). `programNum=1` (as specified by the
    coordinator) means ENCORI also requires one prediction program to support the site.
-2. **Seed matches with an enrichment test** (tier `computational_prediction`). Every miRBase 23.1 human
-   mature miRNA is scanned in the 3' UTR for 8mer, 7mer-m8 and 7mer-A1 sites (Bartel 2009 definitions, each
-   site counted once at its best type), counted in code, against `n_shuffles` (the tools pass
-   Settings.fold_shuffles, 200) Altschul-Erickson dinucleotide shuffles of the same 3' UTR, seeded. Per miRNA:
-   observed, expected (shuffle mean), fold, empirical p = (k + 1) / (N + 1) with k = shuffles with at least
-   as many sites, and Benjamini-Hochberg q across all miRNAs tested (statsmodels). Only q < mirna_fdr is
-   called enriched; the wording is "predicted seed matches, enriched over shuffled sequence".
+2. **Seed matches with an enrichment test** (tier `computational_prediction`, method of contract 15.11).
+   miRBase 23.1 human mature miRNAs are collapsed into seed families (identical nt 2-8, so identical site
+   counts); each family is scanned in the 3' UTR for 8mer, 7mer-m8 and 7mer-A1 sites (Bartel 2009
+   definitions, each site counted once at its best type) and in `n_shuffles` (the tool passes
+   Settings.mirna_shuffles, 1,000) Altschul-Erickson dinucleotide shuffles of the same 3' UTR, seeded. All
+   families are counted per shuffle in one pass from a numpy 7-mer/8-mer table. Null per family: mean m and
+   sample variance v of the shuffle counts; Poisson(m) if v <= m, else the negative binomial with that mean
+   and variance (scipy.stats). p_model = P(X >= observed), reported as "model-based", with the empirical
+   p = (k + 1) / (N + 1) beside it. When m = 0 the mean is floored at 1/(N + 1) (Poisson), so an observed
+   site never gets p = 0. Families with no observed site are not tested; BH q (statsmodels fdr_bh) across
+   the tested families; enriched = q < mirna_fdr. Wording: "predicted seed matches, enriched over
+   composition-matched shuffled sequence".
 
 miRBase, verified live 2026-11-03: `https://mirbase.org/download/CURRENT/` says "THIS IS RELEASE 23.1" and lists
 `mature.fa`. That file is served as HTML-wrapped FASTA (`<p>&gt;cel-let-7-5p MIMAT0000001 ...<br>UGAG...<br>`,
@@ -43,12 +48,12 @@ import random
 import re
 import time
 import zipfile
-from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
+import numpy as np
 from pydantic import BaseModel
 
 from bioagents.genomics.cache import GenomicsHTTPClient
@@ -94,7 +99,7 @@ TARGETSCAN_COMMERCIAL_USE_OK = False
 TARGETSCAN_REQUIRED = ("Transcript ID", "Gene Tax ID", "miRNA", "Site Type", "context++ score")
 HUMAN_TAX_ID = "9606"
 
-SEED_STATEMENT = "predicted seed matches, enriched over shuffled sequence"
+SEED_STATEMENT = "predicted seed matches, enriched over composition-matched shuffled sequence"
 SITE_TYPES = ("8mer", "7mer-m8", "7mer-A1")
 _COMPLEMENT = str.maketrans("ACGU", "UGCA")
 
@@ -420,56 +425,167 @@ def site_kmers(mature: str) -> tuple[str, str, str]:
     return m8 + "A", m8, a1
 
 
-def _kmer_counts(seq: str) -> tuple[Counter[str], Counter[str]]:
-    """Overlapping 7-mer and 8-mer counts of a DNA sequence."""
-    return (Counter(seq[i : i + 7] for i in range(len(seq) - 6)), Counter(seq[i : i + 8] for i in range(len(seq) - 7)))
+class SeedFamily(BaseModel):
+    """Human mature miRNAs sharing nt 2-8 (the seed): they have identical site counts, so they are tested once."""
+
+    seed: str  # positions 2-8 of the mature miRNAs (RNA)
+    members: list[str]  # miRBase names, sorted
+    accessions: list[str]  # MIMAT accessions, in the order of `members`
+    sites: tuple[str, str, str]  # (8mer, 7mer-m8, 7mer-A1) in DNA letters
 
 
-def site_counts(sites: tuple[str, str, str], counts: tuple[Counter[str], Counter[str]]) -> tuple[int, int, int]:
-    """(8mer, 7mer-m8, 7mer-A1) counts, each site counted once at its best type."""
-    eight, m8, a1 = sites
-    c7, c8 = counts
-    n8 = c8[eight]
-    return n8, c7[m8] - n8, c7[a1] - n8
+def seed_families(mirnas: Sequence[MatureMirna]) -> list[SeedFamily]:
+    """Collapse mature miRNAs into seed families (nt 2-8), ordered by seed; members sorted by name."""
+    groups: dict[str, list[MatureMirna]] = {}
+    for mirna in mirnas:
+        rna = mirna.sequence.upper().replace("T", "U")
+        if len(rna) < 8:
+            raise ValueError(f"{mirna.name} is shorter than 8 nt; no seed site can be defined")
+        groups.setdefault(rna[1:8], []).append(mirna)
+    families = []
+    for seed in sorted(groups):
+        members = sorted(groups[seed], key=lambda m: m.name)
+        families.append(SeedFamily(seed=seed, members=[m.name for m in members],
+                                   accessions=[m.accession for m in members], sites=site_kmers(members[0].sequence)))
+    return families
 
 
-class SeedEnrichment(BaseModel):
-    """Seed matches of one miRNA in a 3' UTR against dinucleotide shuffles (tier computational_prediction)."""
+def _kmer_code(kmer: str) -> int:
+    """The base-4 integer of a DNA k-mer (A=0, C=1, G=2, T=3)."""
+    code = 0
+    for letter in kmer:
+        code = code * 4 + "ACGT".index(letter)
+    return code
 
-    mirna: str
-    accession: str
-    seed: str  # positions 2-8 of the mature miRNA (RNA)
+
+_BASE_CODE = np.full(256, -1, dtype=np.int64)
+for _index, _letter in enumerate("ACGT"):
+    _BASE_CODE[ord(_letter)] = _index
+
+
+def _kmer_table(codes: np.ndarray, k: int) -> np.ndarray:
+    """Counts of every overlapping k-mer (index = base-4 code); windows holding a non-ACGT letter are skipped."""
+    n = len(codes) - k + 1
+    if n <= 0:
+        return np.zeros(4**k, dtype=np.int64)
+    value = np.zeros(n, dtype=np.int64)
+    valid = np.ones(n, dtype=bool)
+    for offset in range(k):
+        window = codes[offset : offset + n]
+        valid &= window >= 0
+        value = value * 4 + np.where(window >= 0, window, 0)
+    return np.bincount(value[valid], minlength=4**k)
+
+
+class _SiteIndex:
+    """Base-4 codes of every family's three site k-mers, so all families are counted from one k-mer table."""
+
+    def __init__(self, families: Sequence[SeedFamily]) -> None:
+        self.eight = np.array([_kmer_code(f.sites[0]) for f in families], dtype=np.int64)
+        self.m8 = np.array([_kmer_code(f.sites[1]) for f in families], dtype=np.int64)
+        self.a1 = np.array([_kmer_code(f.sites[2]) for f in families], dtype=np.int64)
+        # If the 7mer-m8 and 7mer-A1 sequences coincide (seed UUUUUUU), one window would be counted twice.
+        self.a1_weight = np.array([0 if f.sites[1] == f.sites[2] else 1 for f in families], dtype=np.int64)
+
+    def by_type(self, seq: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """(8mer, 7mer-m8, 7mer-A1) counts per family; an 8mer contains both 7mers, so it is subtracted from each."""
+        codes = _BASE_CODE[np.frombuffer(seq.encode("ascii", errors="replace"), dtype=np.uint8)]
+        c7, c8 = _kmer_table(codes, 7), _kmer_table(codes, 8)
+        n8 = c8[self.eight]
+        return n8, c7[self.m8] - n8, (c7[self.a1] - n8) * self.a1_weight
+
+    def totals(self, seq: str) -> np.ndarray:
+        """Sites per family (each site once at its best type)."""
+        n8, m8, a1 = self.by_type(seq)
+        return n8 + m8 + a1
+
+
+NullModel = Literal["poisson", "negative_binomial"]
+P_METHOD = (
+    "model-based: P(X >= observed) under a Poisson (shuffle variance <= mean) or negative binomial (variance > "
+    "mean) distribution with the mean and sample variance of the family's site count over the shuffles"
+)
+MEAN_FLOOR_RULE = (
+    "a family with no site in any shuffle has its expected count floored at 1/(N + 1), N = shuffles, and is "
+    "modelled as Poisson, so an observed site never gets p = 0"
+)
+
+
+class SeedFamilyEnrichment(BaseModel):
+    """Seed matches of one seed family in a 3' UTR against dinucleotide shuffles (tier computational_prediction)."""
+
+    seed: str  # positions 2-8 of the mature miRNAs (RNA)
+    members: list[str]
+    n_members: int
     observed_8mer: int
     observed_7mer_m8: int
     observed_7mer_a1: int
     observed_total: int
-    expected_total: float
+    expected_total: float  # mean over the shuffles (before any floor)
+    shuffle_variance: float  # sample variance over the shuffles
+    null_model: NullModel
+    mean_floor_applied: bool
     fold: float | None
-    empirical_p: float
-    q_bh: float
+    p_model: float  # model-based
+    p_empirical: float  # (k + 1) / (N + 1)
+    q_bh: float  # BH across the tested families, from p_model
     enriched: bool
-    targetscan: dict[str, Any] | None = None
+    targetscan: dict[str, dict[str, Any]] | None = None  # member name -> TargetScan entry, when the file is present
 
 
 class SeedEnrichmentResult(BaseModel):
-    """The seed-match test over every human mature miRNA in one 3' UTR."""
+    """The seed-family test over every human mature miRNA in one 3' UTR."""
 
     utr3_len: int
-    n_mirnas_tested: int
+    n_mirnas: int
+    n_families: int
+    n_families_tested: int  # families with at least one observed site; the rest are not tested
     n_shuffles: int
     seed: int
     fdr: float
-    min_attainable_p: float
-    results: list[SeedEnrichment]  # every miRNA tested, ordered by p then name
+    p_method: str
+    mean_floor: float
+    mean_floor_rule: str
+    results: list[SeedFamilyEnrichment]  # tested families only, ordered by p_model, then observed, then seed
     statement: str
     evidence_tier: str = PREDICTION_TIER
     mirbase_release: str
 
 
+def _shuffle_matrix(text: str, index: _SiteIndex, n_families: int, n_shuffles: int, seed: int) -> np.ndarray:
+    """Site totals of every family in each of `n_shuffles` seeded dinucleotide shuffles (rows = shuffles)."""
+    rng = random.Random(seed)
+    matrix = np.empty((n_shuffles, n_families), dtype=np.int64)
+    for row in range(n_shuffles):
+        matrix[row] = index.totals(dinucleotide_shuffle(text, rng))
+    return matrix
+
+
+def null_p_values(
+    observed: np.ndarray, matrix: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, list[NullModel], np.ndarray]:
+    """(p_model, variance, model per family, floor-applied mask) for observed counts against the shuffle matrix."""
+    from scipy import stats  # imported on use; heavy
+
+    n_shuffles = matrix.shape[0]
+    mean = matrix.mean(axis=0)
+    variance = matrix.var(axis=0, ddof=1) if n_shuffles > 1 else np.zeros(matrix.shape[1])
+    floored = mean <= 0
+    mean_eff = np.where(floored, 1.0 / (n_shuffles + 1), mean)
+    use_nb = (variance > mean_eff) & ~floored
+    p = np.asarray(stats.poisson.sf(observed - 1, mean_eff), dtype=float)
+    if use_nb.any():
+        m, v = mean_eff[use_nb], variance[use_nb]
+        # scipy's nbinom(n, p) has mean n(1-p)/p and variance n(1-p)/p^2; this n and p reproduce m and v.
+        p[use_nb] = stats.nbinom.sf(observed[use_nb] - 1, m * m / (v - m), m / v)
+    models: list[NullModel] = ["negative_binomial" if nb else "poisson" for nb in use_nb]
+    return np.clip(p, 0.0, 1.0), variance, models, floored
+
+
 def seed_enrichment(
     utr3: str, mirnas: Sequence[MatureMirna], *, n_shuffles: int, seed: int, fdr: float, mirbase_release: str
 ) -> SeedEnrichmentResult:
-    """Count seed sites of every miRNA in the 3' UTR and test them against seeded dinucleotide shuffles."""
+    """Count seed-family sites in the 3' UTR and test each family against a null fitted to seeded shuffles."""
     from statsmodels.stats.multitest import multipletests  # imported on use; heavy
 
     text = (utr3 or "").upper().replace("U", "T")
@@ -477,46 +593,37 @@ def seed_enrichment(
         raise TranscriptError(f"the 3' UTR is {len(text)} nt; at least 8 nt are needed for a seed match")
     if n_shuffles < 1 or not mirnas:
         raise ValueError("n_shuffles must be >= 1 and at least one miRNA is needed")
-    sites = {m.name: site_kmers(m.sequence) for m in mirnas}
-    unique = sorted(set(sites.values()))
-    real_counts = _kmer_counts(text)
-    observed = {key: site_counts(key, real_counts) for key in unique}
-    rng = random.Random(seed)
-    shuffled_totals: dict[tuple[str, str, str], list[int]] = {key: [] for key in unique}
-    for _ in range(n_shuffles):
-        counts = _kmer_counts(dinucleotide_shuffle(text, rng))
-        for key in unique:
-            shuffled_totals[key].append(sum(site_counts(key, counts)))
-    rows = [_seed_row(m, sites[m.name], observed[sites[m.name]], shuffled_totals[sites[m.name]]) for m in mirnas]
-    q_values = multipletests([row["empirical_p"] for row in rows], method="fdr_bh")[1]
-    results = [SeedEnrichment(**row, q_bh=float(q), enriched=bool(q < fdr)) for row, q in zip(rows, q_values)]
-    results.sort(key=lambda r: (r.empirical_p, -r.observed_total, r.mirna))
+    families = seed_families(mirnas)
+    index = _SiteIndex(families)
+    n8, m8, a1 = index.by_type(text)
+    observed = n8 + m8 + a1
+    started = time.perf_counter()
+    matrix = _shuffle_matrix(text, index, len(families), n_shuffles, seed)
+    logger.debug("seed enrichment: %d shuffles x %d families in %.2f s", n_shuffles, len(families),
+                 time.perf_counter() - started)
+    p_model, variance, models, floored = null_p_values(observed, matrix)
+    mean = matrix.mean(axis=0)
+    k = (matrix >= observed).sum(axis=0)
+    tested = [i for i in range(len(families)) if observed[i] > 0]
+    q_values = multipletests([float(p_model[i]) for i in tested], method="fdr_bh")[1] if tested else []
+    results = [
+        SeedFamilyEnrichment(
+            seed=families[i].seed, members=families[i].members, n_members=len(families[i].members),
+            observed_8mer=int(n8[i]), observed_7mer_m8=int(m8[i]), observed_7mer_a1=int(a1[i]),
+            observed_total=int(observed[i]), expected_total=round(float(mean[i]), 4),
+            shuffle_variance=round(float(variance[i]), 4), null_model=models[i], mean_floor_applied=bool(floored[i]),
+            fold=round(float(observed[i] / mean[i]), 3) if mean[i] > 0 else None,
+            p_model=float(p_model[i]), p_empirical=(int(k[i]) + 1) / (n_shuffles + 1),
+            q_bh=float(q), enriched=bool(q < fdr),
+        )
+        for i, q in zip(tested, q_values)
+    ]
+    results.sort(key=lambda r: (r.p_model, -r.observed_total, r.seed))
     return SeedEnrichmentResult(
-        utr3_len=len(text), n_mirnas_tested=len(results), n_shuffles=n_shuffles, seed=seed, fdr=fdr,
-        min_attainable_p=1.0 / (n_shuffles + 1), results=results, statement=SEED_STATEMENT,
-        mirbase_release=mirbase_release,
+        utr3_len=len(text), n_mirnas=len(mirnas), n_families=len(families), n_families_tested=len(results),
+        n_shuffles=n_shuffles, seed=seed, fdr=fdr, p_method=P_METHOD, mean_floor=1.0 / (n_shuffles + 1),
+        mean_floor_rule=MEAN_FLOOR_RULE, results=results, statement=SEED_STATEMENT, mirbase_release=mirbase_release,
     )
-
-
-def _seed_row(
-    mirna: MatureMirna, sites: tuple[str, str, str], observed: tuple[int, int, int], shuffled: list[int]
-) -> dict[str, Any]:
-    """Observed, expected, fold and empirical p for one miRNA."""
-    total = sum(observed)
-    expected = sum(shuffled) / len(shuffled)
-    k = sum(1 for value in shuffled if value >= total)
-    return {
-        "mirna": mirna.name,
-        "accession": mirna.accession,
-        "seed": mirna.sequence[1:8],
-        "observed_8mer": observed[0],
-        "observed_7mer_m8": observed[1],
-        "observed_7mer_a1": observed[2],
-        "observed_total": total,
-        "expected_total": round(expected, 3),
-        "fold": round(total / expected, 3) if expected > 0 else None,
-        "empirical_p": (k + 1) / (len(shuffled) + 1),
-    }
 
 
 # ---------------------------------------------------------------- TargetScan (only if the owner placed the file)
@@ -592,8 +699,9 @@ def _float_or_none(text: str) -> float | None:
 
 
 def attach_targetscan(result: SeedEnrichmentResult, column: TargetScanColumn) -> None:
-    """Add the TargetScan column to each miRNA it names (never changes the test itself)."""
+    """Add the TargetScan entries of each family's members (never changes the test itself)."""
     if not column.available:
         return
     for row in result.results:
-        row.targetscan = column.by_mirna.get(row.mirna)
+        hits = {name: column.by_mirna[name] for name in row.members if name in column.by_mirna}
+        row.targetscan = hits or None
