@@ -90,7 +90,10 @@ def transcript_from_record(record: dict[str, Any], mane: dict[str, ManeRecord]) 
 
 
 def list_transcripts(http: GenomicsHTTPClient, identity: GeneIdentity) -> list[Transcript]:
-    """Every Ensembl transcript of the gene, MANE Select first; [] means "not found in this source"."""
+    """Every Ensembl transcript of the gene, MANE Select first; [] means "not found in this source".
+
+    Call `gene_model_version(http)` (or `ensembl_release`) first, so a release-keyed cache serves this release.
+    """
     if not identity.ensembl_id:
         raise TranscriptError(f"HGNC lists no Ensembl gene id for {identity.hgnc_id}; transcripts cannot be looked up")
     gene = lookup_gene(http, identity.ensembl_id)
@@ -165,6 +168,9 @@ def _cds_checks(cds: str) -> list[str]:
 def transcript_regions(http: GenomicsHTTPClient, transcript_id: str) -> TranscriptRegions:
     """Fetch one transcript's cDNA, CDS and protein, split it into regions, and run the translation guard."""
     stable, requested_version = split_transcript_id(transcript_id)
+    # Read the live release first: it points a release-keyed cache at that release, so the cached lookups
+    # below and the reported gene_model_version always belong to the same Ensembl release.
+    model_version = gene_model_version(http)
     record = lookup_transcript(http, stable)
     if record is None:
         raise TranscriptNotFoundError(f"Ensembl does not list {stable}.")
@@ -199,6 +205,6 @@ def transcript_regions(http: GenomicsHTTPClient, transcript_id: str) -> Transcri
         cds=cds,
         utr3=utr3,
         protein=protein,
-        gene_model_version=gene_model_version(http),
+        gene_model_version=model_version,
         checks=checks,
     )

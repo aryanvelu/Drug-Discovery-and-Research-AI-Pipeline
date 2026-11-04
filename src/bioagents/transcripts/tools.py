@@ -209,6 +209,23 @@ def _status_output(status: str, message: str, **extra: Any) -> dict[str, Any]:
     return {"status": status, "message": message, **extra}
 
 
+MAX_ERROR_DETAIL = 300
+
+
+def _error_output(exc: Exception, **extra: Any) -> dict[str, Any]:
+    """A failed lookup (HTTP failure or malformed upstream answer) as status "error", never as "not_found"."""
+    logger.warning("transcript lookup failed (%s)", type(exc).__name__)
+    detail = " ".join(str(exc).split())[:MAX_ERROR_DETAIL]
+    if BANNED_WORDS.search(detail):  # the error path itself must never raise on wording
+        detail = "details withheld"
+    return _status_output(
+        "error",
+        f"The lookup failed ({type(exc).__name__}: {detail}). Nothing can be concluded from this about the "
+        "gene or transcript.",
+        **extra,
+    )
+
+
 class _Context:
     """What every transcript tool shares: clients, the background, settings, logging and the clock."""
 
@@ -231,22 +248,31 @@ class _Context:
         self._background: Background | None = None
         self._background_lock = threading.Lock()  # tools run in worker threads; build the background once
         self._loggers: dict[str, StepLogger] = {}
+        self._loggers_lock = threading.Lock()  # concurrent first calls of one run must not ask the factory twice
 
     def settings_for(self, ctx: ToolContext) -> Settings:
         """Run settings first, then the factory's, then the defaults."""
         return ctx.settings or self.settings or Settings()
 
     def step_logger(self, ctx: ToolContext) -> StepLogger | None:
-        """One StepLogger per run id, so every internal step is logged against its own run (rule 6)."""
+        """The run's StepLogger from `logger_factory`, asked once per run id and remembered (rule 6).
+
+        The factory must return the run's EXISTING logger (the one the agent loop writes to): a second
+        StepLogger for the same run restarts step_index at 0 and collides on (run_id, step_index) in
+        PostgresSink, so those steps are lost.
+        """
         if self.logger_factory is None:
             return None
-        if ctx.run_id not in self._loggers:
-            try:
-                self._loggers[ctx.run_id] = self.logger_factory(ctx.run_id)
-            except Exception as exc:  # logging must never break a tool
-                logger.warning("could not build a step logger (%s)", type(exc).__name__)
-                return None
-        return self._loggers[ctx.run_id]
+        with self._loggers_lock:
+            existing = self._loggers.get(ctx.run_id)
+            if existing is None:
+                try:
+                    existing = self.logger_factory(ctx.run_id)
+                except Exception as exc:  # logging must never break a tool
+                    logger.warning("could not build a step logger (%s)", type(exc).__name__)
+                    return None
+                self._loggers[ctx.run_id] = existing
+            return existing
 
     @contextmanager
     def timed(
@@ -314,9 +340,14 @@ def _target_transcript(context: _Context, args: TranscriptTarget) -> tuple[str |
         identity = context.resolve_gene(args.hgnc_id)
     except TranscriptError as exc:  # HGNC answered for a different gene
         return None, _status_output("refused", str(exc))
+    except (LLMError, ValueError) as exc:  # HGNC unreachable or answered with something unreadable
+        return None, _error_output(exc)
     if identity is None:
         return None, _status_output("not_found", f"HGNC does not list {args.hgnc_id}. {NOT_FOUND_NOTE}")
-    rows = context.mane_rows()
+    try:
+        rows = context.mane_rows()
+    except (LLMError, ValueError) as exc:  # MANE summary unreachable or not the verified layout
+        return None, _error_output(exc)
     try:
         row = mane_select_for_gene(rows, identity.hgnc_id)
     except ValueError as exc:  # more than one MANE Select row for the gene
@@ -344,6 +375,8 @@ def _regions_or_refusal(
         fetch_versions(context.http)  # raises ValueError when the MANE README is not the pinned release
     except ValueError as exc:
         return None, _status_output("refused", str(exc), transcript_id=transcript_id)
+    except LLMError as exc:
+        return None, _error_output(exc, transcript_id=transcript_id)
     try:
         with context.timed(ctx, "tool", "transcript_regions", {"transcript_id": transcript_id}):
             regions = transcript_regions(context.http, transcript_id)
@@ -356,6 +389,8 @@ def _regions_or_refusal(
         return None, _status_output("refused", str(exc), transcript_id=transcript_id, refusal="translation_mismatch")
     except TranscriptError as exc:
         return None, _status_output("refused", str(exc), transcript_id=transcript_id)
+    except (LLMError, ValueError) as exc:  # Ensembl unreachable or answered with something unreadable
+        return None, _error_output(exc, transcript_id=transcript_id)
     return regions, None
 
 
@@ -382,6 +417,8 @@ def make_list_transcripts_tool(context: _Context) -> Tool:
             identity = context.resolve_gene(args.hgnc_id)
         except TranscriptError as exc:  # HGNC answered for a different gene
             identity, refusal = None, _status_output("refused", str(exc))
+        except (LLMError, ValueError) as exc:  # HGNC unreachable or answered with something unreadable
+            identity, refusal = None, _error_output(exc)
         else:
             refusal = _status_output("not_found", f"HGNC does not list {args.hgnc_id}. {NOT_FOUND_NOTE}")
         if identity is None:
@@ -390,12 +427,16 @@ def make_list_transcripts_tool(context: _Context) -> Tool:
             provenance = context.provenance("HGNC", {"hgnc_id": args.hgnc_id}, version)
             return _common_tail(refusal, DATABASE_TIER, provenance)
         try:
+            # The live release first, so the cached gene lookup and the reported version share one release.
+            version = _gene_model_version(context)
             with context.timed(ctx, "tool", "ensembl_lookup_gene", {"ensembl_id": identity.ensembl_id}):
                 transcripts = list_transcripts(context.http, identity)
-            version = _gene_model_version(context)
-        except (TranscriptError, ValueError) as exc:  # no Ensembl gene id, or a MANE README that is not v1.5
+        except (TranscriptError, ValueError, LLMError) as exc:  # no Ensembl gene id, MANE README not v1.5, HTTP
             version = _best_effort_version(context)
-            output = _status_output("refused", str(exc), gene_model_version=version)
+            if isinstance(exc, LLMError):
+                output = _error_output(exc, gene_model_version=version)
+            else:
+                output = _status_output("refused", str(exc), gene_model_version=version)
             provenance = context.provenance(
                 f"{ENSEMBL_SOURCE}; {MANE_SOURCE}",
                 {"hgnc_id": args.hgnc_id, "ensembl_gene_id": identity.ensembl_id},
@@ -470,7 +511,7 @@ def _target_parameters(args: TranscriptTarget) -> dict[str, Any]:
 def _refusal_with_tail(
     context: _Context, output: dict[str, Any], args: TranscriptTarget, tier: str
 ) -> dict[str, Any]:
-    """A not_found/refused output with the gene model version, tier, licence and provenance attached."""
+    """A not_found/refused/error output with the gene model version, tier, licence and provenance attached."""
     version = _best_effort_version(context)
     output["gene_model_version"] = version
     provenance = context.provenance(f"{ENSEMBL_SOURCE}; {MANE_SOURCE}", _target_parameters(args), version)
@@ -489,12 +530,18 @@ def make_get_transcript_regions_tool(context: _Context) -> Tool:
         if regions is None:
             return _refusal_with_tail(context, refusal or {}, args, DATABASE_TIER)
         check_wording(*regions.checks)
+        try:
+            mane_view = _mane_view(context.mane_rows(), regions.transcript_id)
+        except (LLMError, ValueError) as exc:  # MANE summary unreachable or not the verified layout
+            return _refusal_with_tail(
+                context, _error_output(exc, transcript_id=regions.transcript_id), args, DATABASE_TIER
+            )
         cds_start = len(regions.utr5) + 1
         output = _status_output(
             "ok",
             f"Regions of {regions.transcript_id}; the translation check passed.",
             transcript_id=regions.transcript_id,
-            **_mane_view(context.mane_rows(), regions.transcript_id),
+            **mane_view,
             lengths={
                 "cdna_nt": len(regions.utr5) + len(regions.cds) + len(regions.utr3),
                 "utr5_nt": len(regions.utr5),
@@ -559,7 +606,12 @@ def make_transcript_sequence_stats_tool(context: _Context) -> Tool:
         regions, refusal = _regions_or_refusal(context, ctx, transcript_id)
         if regions is None:
             return _refusal_with_tail(context, refusal or {}, args, PREDICTION_TIER)
-        background = context.background(ctx)
+        try:
+            background = context.background(ctx)
+        except (LLMError, ValueError) as exc:  # MANE files unreachable or the background could not be built
+            return _refusal_with_tail(
+                context, _error_output(exc, transcript_id=regions.transcript_id), args, PREDICTION_TIER
+            )
         settings = context.settings_for(ctx)
         with context.timed(ctx, "tool", "sequence_stats", {"transcript_id": regions.transcript_id}):
             stats = sequence_stats(regions, background)
@@ -629,7 +681,12 @@ def make_find_orfs_tool(context: _Context) -> Tool:
         regions, refusal = _regions_or_refusal(context, ctx, transcript_id)
         if regions is None:
             return _refusal_with_tail(context, refusal or {}, args, PREDICTION_TIER)
-        background = context.background(ctx)
+        try:
+            background = context.background(ctx)
+        except (LLMError, ValueError) as exc:  # MANE files unreachable or the background could not be built
+            return _refusal_with_tail(
+                context, _error_output(exc, transcript_id=regions.transcript_id), args, PREDICTION_TIER
+            )
         cdna = regions.utr5 + regions.cds + regions.utr3
         bounds = (len(regions.utr5), len(regions.utr5) + len(regions.cds))
         with context.timed(ctx, "tool", "find_orfs", {"transcript_id": regions.transcript_id, "min_aa": args.min_aa}):
@@ -697,6 +754,10 @@ def make_transcript_tools(
     `http` must be a client limited to this piece's hosts (`ensembl.make_transcripts_client`);
     `identity_http` is a client that can reach HGNC (for example the genomics client), used only to resolve
     an HGNC id through `genomics.ids.resolve_gene_identity`.
+
+    `logger_factory(run_id)` MUST return that run's existing StepLogger (the one the agent loop logs to),
+    never a new one: a second logger for the same run restarts step_index at 0, collides on
+    (run_id, step_index) in PostgresSink and its steps are dropped. It is called at most once per run id.
     """
     context = _Context(
         http, identity_http, background_dir, settings=settings, logger_factory=logger_factory, now=now
