@@ -94,8 +94,9 @@ UNSUPPORTED: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 _PREDICTION_WORD = re.compile(r"\b(predicted|computed)\b", re.I)
 # A number is a token of digits that is not glued to a letter (so 8mer, miR-15a and ENST ids are names, not
-# numbers); "5'", "3′" and "5 prime" are UTR ends, not numbers, and are removed before the check.
-_NUMBER = re.compile(r"(?<![\w.])[-−]?\d+(?:[.,]\d+)*(?:[eE][-+]?\d+)?(?![\w'′’])")
+# numbers), except an ordinal suffix (95th, 1st), which is still a number; "5'", "3′" and "5 prime" are UTR
+# ends, not numbers, and are removed before the check.
+_NUMBER = re.compile(r"(?<![\w.])[-−]?\d+(?:[.,]\d+)*(?:[eE][-+]?\d+)?(?=(?:st|nd|rd|th)\b|(?![\w'′’]))")
 _UTR_END = re.compile(r"\b[35]\s*(?:'|′|’|-?\s*prime\b)", re.I)
 
 SYSTEM_PROMPT = """\
@@ -257,9 +258,9 @@ def _numbers(text: str) -> list[str]:
 
 
 def _number_in(number: str, haystack: str) -> bool:
-    """True when the number occurs in the output text, not as part of a longer number."""
+    """True when the number occurs in the output text as a whole token (not inside a longer number, word or hash)."""
     bare = number.lstrip("-")
-    pattern = r"(?<![\d.])" + re.escape(bare) + r"(?!\d)"
+    pattern = r"(?<![\w.])" + re.escape(bare) + r"(?!\w|\.\d)"
     return re.search(pattern, haystack) is not None
 
 
@@ -277,7 +278,10 @@ def _result_failures(results: list[ToolStatement], outputs: ToolOutputs) -> list
             failures.append(f"results[{i}]: a computational_prediction statement must say 'predicted' or 'computed'")
         if (match := BANNED_WORDS.search(item.statement)) is not None:
             failures.append(f"results[{i}]: banned word {match.group(0)!r}")
-        text = " ".join(json.dumps(output, default=str) for _, output in seen)
+        # provenance (timestamp, file SHA-256s, parameters) is not a result the statement may quote
+        text = " ".join(
+            json.dumps({k: v for k, v in output.items() if k != "provenance"}, default=str) for _, output in seen
+        )
         missing = [n for n in _numbers(item.statement) if not _number_in(n, text)]
         if missing:
             failures.append(f"results[{i}]: number(s) {missing[:5]} do not appear in any {item.tool} output")

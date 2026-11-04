@@ -31,7 +31,7 @@ from collections import Counter
 from pathlib import Path
 
 from bioagents.genomics.cache import GenomicsHTTPClient, sha256_hex
-from bioagents.llm.errors import LLMBadRequestError
+from bioagents.llm.errors import LLMAuthError, LLMBadRequestError
 from bioagents.transcripts.mane import (
     GTF_FILE,
     MANE_SELECT,
@@ -222,7 +222,7 @@ def _fetch_proteins(http: GenomicsHTTPClient, hashes: dict[str, str], notes: lis
     """The MANE Ensembl protein FASTA text, or None (with a note) when the server answers 4xx."""
     try:
         raw = http.get_bytes(url_for(PROTEIN_FASTA_FILE), use_cache=False)
-    except LLMBadRequestError as exc:
+    except (LLMBadRequestError, LLMAuthError) as exc:  # the client maps 401/403 to LLMAuthError, other 4xx here
         logger.warning("MANE protein FASTA unavailable (%s); selenoproteins stay excluded", type(exc).__name__)
         notes.append(NO_PROTEIN_NOTE)
         return None
