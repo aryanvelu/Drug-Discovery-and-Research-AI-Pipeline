@@ -92,6 +92,7 @@ from bioagents.transcripts.mirna import (
     EncoriResult,
     MirbaseRelease,
     SeedEnrichmentResult,
+    SeedFamilyEnrichment,
     TargetScanColumn,
     attach_targetscan,
     encori_interactions,
@@ -849,7 +850,7 @@ class FoldInput(TranscriptTarget):
 class SeedEnrichmentInput(TranscriptTarget):
     """Arguments the model may pass to mirna_seed_enrichment."""
 
-    max_rows: int = Field(default=25, ge=1, le=100, description="How many of the lowest-p miRNAs to list.")
+    max_rows: int = Field(default=25, ge=1, le=100, description="How many of the lowest-p seed families to list.")
 
 
 class ClipInteractionsInput(BaseModel):
@@ -880,10 +881,12 @@ FOLD_NOTE = (
     "structure. Compare with probing or structural data in the literature before relying on it."
 )
 SEED_NOTE = (
-    "Predicted seed matches counted in code (8mer, 7mer-m8, 7mer-A1; each site once at its best type), tested "
-    "against dinucleotide-preserving shuffles of the same 3' UTR. A site is a sequence match, not evidence of "
-    "binding or of any effect on the transcript."
+    "Predicted seed matches counted in code (8mer, 7mer-m8, 7mer-A1; each site once at its best type) per seed "
+    "family (miRNAs sharing nt 2-8), tested against dinucleotide-preserving shuffles of the same 3' UTR. A site "
+    "is a sequence match, not evidence of binding or of any effect on the transcript."
 )
+SEED_MEMBERS_SHOWN = 5  # family members named per row; the rest are counted
+
 ISOFORM_NOTE = (
     "Descriptive only: GTEx publishes medians, so no p-value is computed. Fractions are ratios of tissue medians, "
     "not medians of per-donor ratios."
@@ -1026,7 +1029,7 @@ def make_seed_enrichment_tool(context: _Context) -> Tool:
         try:
             with context.timed(ctx, "tool", "seed_enrichment", {"transcript_id": regions.transcript_id,
                                                                 "utr3_nt": len(regions.utr3)}):
-                result = seed_enrichment(regions.utr3, mirbase.human, n_shuffles=settings.fold_shuffles,
+                result = seed_enrichment(regions.utr3, mirbase.human, n_shuffles=settings.mirna_shuffles,
                                          seed=settings.random_seed, fdr=settings.mirna_fdr,
                                          mirbase_release=mirbase.release)
         except TranscriptError as exc:  # no usable 3' UTR
@@ -1039,10 +1042,11 @@ def make_seed_enrichment_tool(context: _Context) -> Tool:
     return Tool(
         name="mirna_seed_enrichment",
         description=(
-            "Count predicted seed matches (8mer, 7mer-m8, 7mer-A1) of every miRBase 23.1 human mature miRNA in a "
-            "transcript's 3' UTR (HGNC id -> MANE Select, or an Ensembl transcript id) and test each against "
-            "dinucleotide-preserving shuffles: observed, expected, fold, empirical p and Benjamini-Hochberg q. "
-            "Only q below the FDR is called enriched. Predictions, not evidence of binding."
+            "Count predicted seed matches (8mer, 7mer-m8, 7mer-A1) of every miRBase 23.1 human mature miRNA, "
+            "grouped into seed families (shared nt 2-8), in a transcript's 3' UTR (HGNC id -> MANE Select, or an "
+            "Ensembl transcript id) and test each family against dinucleotide-preserving shuffles: observed, "
+            "expected, fold, model-based p (Poisson or negative binomial fitted to the shuffles), empirical p and "
+            "Benjamini-Hochberg q. Only q below the FDR is called enriched. Predictions, not evidence of binding."
         ),
         input_model=SeedEnrichmentInput,
         fn=run,
@@ -1054,11 +1058,12 @@ def _seed_output(
     context: _Context, args: SeedEnrichmentInput, regions: TranscriptRegions, mirbase: MirbaseRelease,
     result: SeedEnrichmentResult, column: TargetScanColumn,
 ) -> dict[str, Any]:
-    """The seed-enrichment result: counts and the power note first, then the enriched and lowest-p rows."""
+    """The seed-enrichment result: counts and the p-value note first, then the enriched and lowest-p families."""
     enriched = [row for row in result.results if row.enriched]
     message = (
-        f"{result.n_mirnas_tested} miRNAs tested on the {result.utr3_len} nt 3' UTR of {regions.transcript_id}; "
-        f"{len(enriched)} with BH q < {result.fdr:g} ({SEED_STATEMENT})."
+        f"{result.n_families_tested} of {result.n_families} seed families ({result.n_mirnas} miRNAs) had at least "
+        f"one site and were tested on the {result.utr3_len} nt 3' UTR of {regions.transcript_id}; {len(enriched)} "
+        f"with BH q < {result.fdr:g} ({SEED_STATEMENT})."
     )
     if not enriched:
         message += " None passed; that is not evidence that no miRNA binds this transcript."
@@ -1067,15 +1072,19 @@ def _seed_output(
         "ok", message,
         transcript_id=regions.transcript_id,
         utr3_len=result.utr3_len,
-        n_mirnas_tested=result.n_mirnas_tested,
+        n_mirnas=result.n_mirnas,
+        n_families=result.n_families,
+        n_families_tested=result.n_families_tested,
         n_enriched=len(enriched),
         fdr=result.fdr,
         n_shuffles=result.n_shuffles,
         seed=result.seed,
-        min_attainable_p=round(result.min_attainable_p, 6),
-        power_note=(
-            f"With {result.n_shuffles} shuffles the smallest empirical p is 1/{result.n_shuffles + 1}; after BH "
-            f"across {result.n_mirnas_tested} miRNAs, q < {result.fdr:g} needs many miRNAs at that floor at once."
+        p_note=(
+            f"p_model is {result.p_method}, from {result.n_shuffles} shuffles; q_bh is Benjamini-Hochberg over "
+            f"p_model across the {result.n_families_tested} tested families. p_model extrapolates the fitted "
+            f"distribution beyond the shuffles, so it is only as good as that fit; p_empirical = (k + 1)/"
+            f"({result.n_shuffles} + 1) beside it cannot go below {result.mean_floor:.2g}. Rule for no site in any "
+            f"shuffle: {result.mean_floor_rule}."
         ),
         targetscan={k: v for k, v in column.model_dump().items() if k != "by_mirna"},
         note=SEED_NOTE,
@@ -1084,14 +1093,25 @@ def _seed_output(
     provenance = context.provenance(
         f"{ENSEMBL_SOURCE}; miRBase {mirbase.release} mature.fa",
         {**_target_parameters(args), "n_shuffles": result.n_shuffles, "seed": result.seed, "fdr": result.fdr,
+         "method": "seed families; Poisson or negative binomial fitted to shuffle counts; BH across families",
          "mirbase_sha256": mirbase.sha256},
         regions.gene_model_version,
     )
     _common_tail(output, PREDICTION_TIER, provenance, licence=licence,
                  commercial_use_ok=MIRBASE_COMMERCIAL_USE_OK and not column.available)
-    rows = [row.model_dump(exclude_none=True) for row in result.results]
+    rows = [_family_row(row) for row in result.results]
     _fit(output, "enriched", [row for row in rows if row["enriched"]])
     return _fit(output, "lowest_p", rows[: args.max_rows])
+
+
+def _family_row(row: SeedFamilyEnrichment) -> dict[str, Any]:
+    """One family as output: the first few member names and a count of the rest, never the whole list."""
+    out = row.model_dump(exclude_none=True)
+    out["members"] = row.members[:SEED_MEMBERS_SHOWN]
+    out["members_not_shown"] = max(0, row.n_members - SEED_MEMBERS_SHOWN)
+    if row.targetscan is not None:
+        out["targetscan"] = dict(list(row.targetscan.items())[:SEED_MEMBERS_SHOWN])
+    return out
 
 
 # ---------------------------------------------------------------- mirna_clip_interactions
