@@ -1,7 +1,7 @@
-"""Agent 5, first half: gene identity, public dataset discovery and case/control group proposals (piece 4.1).
+"""Agent 5: gene identity, public dataset discovery, group proposals (4.1) and statistics (4.2).
 
-No statistics live here (piece 13.2 of the contract is blocked). Group proposals are pure code and can only
-be confirmed by a human, never by a model-callable tool.
+Group proposals are pure code and can only be confirmed by a human, never by a model-callable tool, and
+every statistics entry point refuses a split that is not confirmed or whose hashes have moved.
 """
 from __future__ import annotations
 
@@ -39,35 +39,75 @@ from bioagents.genomics.ids import (
     search_terms,
     source_symbol,
 )
-from bioagents.genomics.tools import make_genomics_tools
+from bioagents.genomics.ledger import AnalysisLedger, GeneEffect, LedgerEntry, LedgerSummary
+from bioagents.genomics.stats import (
+    CombinedResult,
+    CorrelationResult,
+    DEResult,
+    ExpressionMatrix,
+    GroupAssignment,
+    QCReport,
+    StatisticsRefused,
+    assignment_from_proposal,
+    combine_results,
+    correlate,
+    de_rank_test,
+    de_rnaseq_counts,
+    load_ncbi_counts,
+    matrix_from_frame,
+    propose_tcga_groups,
+    run_qc,
+)
+from bioagents.genomics.tools import make_genomics_tools, make_statistics_tools
 
 __all__ = [
+    "AnalysisLedger",
     "CohortFacet",
+    "CombinedResult",
+    "CorrelationResult",
+    "DEResult",
+    "ExpressionMatrix",
     "GdcCohortSummary",
+    "GeneEffect",
     "GeneIdentity",
     "GenomicsHTTPClient",
+    "GroupAssignment",
     "GroupProposal",
     "GroupRule",
     "GtexExpression",
     "HttpCache",
+    "LedgerEntry",
+    "LedgerSummary",
+    "QCReport",
     "SampleRecord",
     "SeriesDetail",
     "SeriesSummary",
+    "StatisticsRefused",
     "TissueMedian",
     "TissueSite",
+    "assignment_from_proposal",
     "brain_tissue_ids",
     "cohort_summary",
+    "combine_results",
     "confirm_proposal",
+    "correlate",
     "cramers_v",
+    "de_rank_test",
+    "de_rnaseq_counts",
     "gdc_status",
     "gtex_gencode_id",
     "inspect_geo_series",
+    "load_ncbi_counts",
     "make_genomics_tools",
+    "make_statistics_tools",
+    "matrix_from_frame",
     "median_gene_expression",
     "ncbi_counts_url",
     "propose_groups",
+    "propose_tcga_groups",
     "reasons_not_usable",
     "resolve_gene_identity",
+    "run_qc",
     "sample_fields",
     "search_geo_series",
     "search_terms",
