@@ -826,7 +826,12 @@ def protein_site(http: GenomicsHTTPClient, structure_http: StructureHttp, varian
         raise NotQueryable(f"{variant.gene_hgnc_id} has no Ensembl gene in HGNC; the MANE protein cannot be read.")
     protein = fetch_protein(structure_http, _uniprot_accession(http, identity))
     _transcript, ensp, refseq = _mane_translation(http, identity.ensembl_id)
-    if variant.transcript and refseq and refseq != variant.transcript:
+    if not refseq or not variant.transcript:
+        raise NotQueryable(
+            f"Ensembl's MANE Select refseq_match ({refseq or 'none given'}) cannot be compared with the transcript "
+            f"the normalisers used ({variant.transcript or 'none given'}); the protein position is not handed over."
+        )
+    if refseq != variant.transcript:
         raise InvalidVariant(
             f"Ensembl's MANE Select ({refseq}) is not the transcript the normalisers used ({variant.transcript}); "
             "the protein position is not handed over."
