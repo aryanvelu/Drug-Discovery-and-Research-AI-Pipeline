@@ -95,7 +95,8 @@ def parse_versions(text: str) -> dict[str, str]:
 
 def fetch_versions(http: GenomicsHTTPClient) -> dict[str, str]:
     """The release README of the pinned MANE release; raises if it does not say this release's version."""
-    versions = parse_versions(http.get_text(url_for(README_FILE)))
+    # Never cached: get_text caches before any check, so a wrong or garbled README would stick (contract 15.10).
+    versions = parse_versions(http.get_text(url_for(README_FILE), use_cache=False))
     if versions.get("MANE Version") != MANE_VERSION:
         raise ValueError(f"MANE README reports version {versions.get('MANE Version')!r}, expected {MANE_VERSION}")
     return versions

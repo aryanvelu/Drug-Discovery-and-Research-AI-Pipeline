@@ -240,9 +240,20 @@ def _preview(seq: str | None, n: int) -> dict[str, Any]:
     return {"length": len(text), "start": text[:n], "end": text[-n:]}
 
 
-def _status_output(status: str, message: str, **extra: Any) -> dict[str, Any]:
-    """An output dict whose first keys are the status and its reason."""
+WITHHELD = "details withheld"
+
+
+def _status_output(status: str, message: str = "", *, detail: str | None = None, **extra: Any) -> dict[str, Any]:
+    """An output dict whose first keys are the status and its reason.
+
+    `message` is our own text and must pass the wording check. `detail` is external text (an exception message
+    that may quote an upstream body, e.g. the MANE README) placed before it; a detail containing a banned word
+    becomes "details withheld" instead of raising, so a refusal stays a result (contract 15.10).
+    """
     check_wording(message)
+    if detail is not None:
+        shown = WITHHELD if BANNED_WORDS.search(detail) else detail
+        message = f"{shown} {message}".strip()
     return {"status": status, "message": message, **extra}
 
 
@@ -390,7 +401,7 @@ def _target_transcript(context: _Context, args: TranscriptTarget) -> tuple[str |
     try:
         identity = context.resolve_gene(args.hgnc_id)
     except TranscriptError as exc:  # HGNC answered for a different gene
-        return None, _status_output("refused", str(exc))
+        return None, _status_output("refused", detail=str(exc))
     except (LLMError, ValueError) as exc:  # HGNC unreachable or answered with something unreadable
         return None, _error_output(exc)
     if identity is None:
@@ -402,7 +413,7 @@ def _target_transcript(context: _Context, args: TranscriptTarget) -> tuple[str |
     try:
         row = mane_select_for_gene(rows, identity.hgnc_id)
     except ValueError as exc:  # more than one MANE Select row for the gene
-        return None, _status_output("refused", str(exc))
+        return None, _status_output("refused", detail=str(exc))
     if row is None:
         return None, _status_output(
             "not_found",
@@ -425,21 +436,21 @@ def _regions_or_refusal(
     try:
         fetch_versions(context.http)  # raises ValueError when the MANE README is not the pinned release
     except ValueError as exc:
-        return None, _status_output("refused", str(exc), transcript_id=transcript_id)
+        return None, _status_output("refused", detail=str(exc), transcript_id=transcript_id)
     except LLMError as exc:
         return None, _error_output(exc, transcript_id=transcript_id)
     try:
         with context.timed(ctx, "tool", "transcript_regions", {"transcript_id": transcript_id}):
             regions = transcript_regions(context.http, transcript_id)
     except TranscriptNotFoundError as exc:
-        return None, _status_output("not_found", f"{exc} {NOT_FOUND_NOTE}", transcript_id=transcript_id)
+        return None, _status_output("not_found", NOT_FOUND_NOTE, detail=str(exc), transcript_id=transcript_id)
     except TranslationMismatchError as exc:
         step_logger = context.step_logger(ctx)
         if step_logger is not None:
             step_logger.log("guard", "translation_guard", {"transcript_id": transcript_id}, error=str(exc))
-        return None, _status_output("refused", str(exc), transcript_id=transcript_id, refusal="translation_mismatch")
+        return None, _status_output("refused", detail=str(exc), transcript_id=transcript_id, refusal="translation_mismatch")
     except TranscriptError as exc:
-        return None, _status_output("refused", str(exc), transcript_id=transcript_id)
+        return None, _status_output("refused", detail=str(exc), transcript_id=transcript_id)
     except (LLMError, ValueError) as exc:  # Ensembl unreachable or answered with something unreadable
         return None, _error_output(exc, transcript_id=transcript_id)
     return regions, None
@@ -474,7 +485,7 @@ def make_list_transcripts_tool(context: _Context) -> Tool:
         try:
             identity = context.resolve_gene(args.hgnc_id)
         except TranscriptError as exc:  # HGNC answered for a different gene
-            identity, refusal = None, _status_output("refused", str(exc))
+            identity, refusal = None, _status_output("refused", detail=str(exc))
         except (LLMError, ValueError) as exc:  # HGNC unreachable or answered with something unreadable
             identity, refusal = None, _error_output(exc)
         else:
@@ -494,7 +505,7 @@ def make_list_transcripts_tool(context: _Context) -> Tool:
             if isinstance(exc, LLMError):
                 output = _error_output(exc, gene_model_version=version)
             else:
-                output = _status_output("refused", str(exc), gene_model_version=version)
+                output = _status_output("refused", detail=str(exc), gene_model_version=version)
             provenance = context.provenance(
                 f"{ENSEMBL_SOURCE}; {MANE_SOURCE}",
                 {"hgnc_id": args.hgnc_id, "ensembl_gene_id": identity.ensembl_id},
@@ -904,7 +915,7 @@ def _gene_or_output(context: _Context, hgnc_id: str) -> tuple[GeneIdentity | Non
     try:
         identity = context.resolve_gene(hgnc_id)
     except TranscriptError as exc:  # HGNC answered for a different gene
-        return None, _status_output("refused", str(exc))
+        return None, _status_output("refused", detail=str(exc))
     except (LLMError, ValueError) as exc:  # HGNC unreachable or answered with something unreadable
         return None, _error_output(exc)
     if identity is None:
@@ -951,11 +962,11 @@ def make_fold_tool(context: _Context) -> Tool:
                 result = fold_region(window, args.region, window_max=settings.fold_window_max_nt,
                                      n_shuffles=settings.fold_shuffles, seed=settings.random_seed)
         except FoldWindowTooLongError as exc:
-            output = _status_output("refused", str(exc), transcript_id=regions.transcript_id, refusal="window_too_long",
+            output = _status_output("refused", detail=str(exc), transcript_id=regions.transcript_id, refusal="window_too_long",
                                     window_max_nt=settings.fold_window_max_nt)
             return _refusal_with_tail(context, output, args, PREDICTION_TIER, **tail)
         except TranscriptError as exc:
-            output = _status_output("refused", str(exc), transcript_id=regions.transcript_id)
+            output = _status_output("refused", detail=str(exc), transcript_id=regions.transcript_id)
             return _refusal_with_tail(context, output, args, PREDICTION_TIER, **tail)
         output = _status_output(
             "ok",
@@ -1035,7 +1046,7 @@ def make_seed_enrichment_tool(context: _Context) -> Tool:
                                          seed=settings.random_seed, fdr=settings.mirna_fdr,
                                          mirbase_release=mirbase.release)
         except TranscriptError as exc:  # no usable 3' UTR
-            output = _status_output("refused", str(exc), transcript_id=regions.transcript_id)
+            output = _status_output("refused", detail=str(exc), transcript_id=regions.transcript_id)
             return _refusal_with_tail(context, output, args, PREDICTION_TIER, licence=SEED_LICENCE)
         column = _targetscan(context, regions.transcript_id)
         attach_targetscan(result, column)
@@ -1144,6 +1155,10 @@ def make_clip_interactions_tool(context: _Context) -> Tool:
         identity, refusal = _gene_or_output(context, args.hgnc_id)
         if identity is None:
             return _common_tail(refusal or {}, DATABASE_TIER, context.provenance("HGNC; ENCORI", params, None),
+                                licence=CLIP_LICENCE, commercial_use_ok=ENCORI_COMMERCIAL_USE_OK)
+        if not identity.ensembl_id:  # without it ENCORI rows of other genes could not be filtered out
+            output = _status_output("refused", f"HGNC lists no Ensembl gene id for {identity.hgnc_id}")
+            return _common_tail(output, DATABASE_TIER, context.provenance("HGNC; ENCORI", params, None),
                                 licence=CLIP_LICENCE, commercial_use_ok=ENCORI_COMMERCIAL_USE_OK)
         try:
             mirbase = context.mirbase(ctx)
