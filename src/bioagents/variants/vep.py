@@ -38,15 +38,56 @@ def _number(value: Any) -> float | None:
     return float(value)
 
 
-def _pick_transcript(consequences: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, str]:
-    """The MANE Select consequence, else Ensembl canonical; with which kind it was."""
-    for item in consequences:
-        if item.get("mane_select") or "MANE_Select" in (item.get("mane") or []):
-            return item, "mane_select"
+def _transcript_ids(item: dict[str, Any]) -> set[str]:
+    """Every id VEP gives for a consequence's transcript (Ensembl with and without version, MANE RefSeq)."""
+    ids = {_versioned_transcript(item), str(item.get("transcript_id") or "")}
+    if isinstance(item.get("mane_select"), str):
+        ids.add(item["mane_select"])
+    return {i for i in ids if i}
+
+
+def _hgnc_id(item: dict[str, Any]) -> str | None:
+    """The consequence's gene as "HGNC:n" (VEP may give the number alone)."""
+    raw = item.get("hgnc_id")
+    if raw is None or isinstance(raw, bool):
+        return None
+    text = str(raw)
+    return text if text.startswith("HGNC:") else f"HGNC:{text}"
+
+
+def _pick_transcript(
+    consequences: list[dict[str, Any]], variant: NormalisedVariant
+) -> tuple[dict[str, Any] | None, str, str | None]:
+    """(consequence, kind, warning): the MANE Select consequence on the variant's own transcript, else on its
+    gene, else Ensembl canonical.
+
+    MANE Select is per gene, so an allele in overlapping genes has several MANE consequences; taking the first
+    could report another gene's. A MANE consequence matching neither the transcript nor the gene is labelled
+    `mane_select_unmatched` and warned about.
+    """
+    mane = [c for c in consequences if c.get("mane_select") or "MANE_Select" in (c.get("mane") or [])]
+    if mane:
+        if variant.transcript:
+            for item in mane:
+                if variant.transcript in _transcript_ids(item):
+                    return item, "mane_select", None
+        if variant.gene_hgnc_id:
+            for item in mane:
+                if _hgnc_id(item) == variant.gene_hgnc_id:
+                    return item, "mane_select", None
+        item = mane[0]
+        gene = item.get("gene_symbol") or _hgnc_id(item) or "an unnamed gene"
+        warning = (
+            f"VEP's MANE Select consequence on {_versioned_transcript(item) or 'an unnamed transcript'} ({gene}) "
+            f"could not be matched to the normalised transcript ({variant.transcript or 'none'}) or gene "
+            f"({variant.gene_hgnc_id or 'none'}); it may belong to an overlapping gene"
+            f"{f' (one of {len(mane)} MANE Select consequences)' if len(mane) > 1 else ''}."
+        )
+        return item, "mane_select_unmatched", warning
     for item in consequences:
         if item.get("canonical") == 1:
-            return item, "canonical"
-    return None, "none"
+            return item, "canonical", None
+    return None, "none", None
 
 
 def _versioned_transcript(item: dict[str, Any]) -> str:
@@ -76,9 +117,10 @@ def vep_lookup(http: GenomicsHTTPClient, variant: NormalisedVariant) -> tuple[Ve
         return None, {}
     result = payload[0]
     consequences = [c for c in result.get("transcript_consequences") or [] if isinstance(c, dict)]
-    chosen, kind = _pick_transcript(consequences)
+    chosen, kind, warning = _pick_transcript(consequences, variant)
     details: dict[str, Any] = {
         "transcript_kind": kind,
+        "warnings": [warning] if warning else [],
         "transcript_consequence_count": len(consequences),
         "assembly": result.get("assembly_name"),
         "colocated_ids": [

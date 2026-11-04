@@ -135,6 +135,7 @@ _STRUCTURAL_RE = re.compile(
     r"\b(?:deletion|duplication)\s+of\s+exons?\b|::|[0-9]inv\b|[0-9]con\b)"
 )
 _RANGE_RE = re.compile(r"\.(?P<start>-?[0-9]+)_(?P<end>-?[0-9]+)(?P<op>del|dup|ins|delins|inv)(?P<seq>[ACGTN]*)")
+_INSERTED_SEQ_RE = re.compile(r"ins(?P<seq>[ACGTN]+)")
 
 
 def _clip(text: str, limit: int = 300) -> str:
@@ -145,8 +146,24 @@ def _clip(text: str, limit: int = 300) -> str:
 
 def unsupported_reason(query: VariantQuery) -> str | None:
     """Why this agent will not handle the variant in v1, or None when it may try."""
-    text = query.text.strip()
-    gene = (query.gene or "").strip().upper()
+    return _unsupported_text_reason(query.text, query.gene)
+
+
+def _refuse_unsupported_hgvs(hgvs: str) -> None:
+    """Raise UnsupportedVariant if a derived HGVS (from a position, an rsID or ClinGen) is out of scope.
+
+    The user's text is checked first, but a GRCh38 position or an rsID can still resolve to a >= 50 bp
+    allele, so every HGVS is checked again before any normaliser sees it.
+    """
+    reason = _unsupported_text_reason(hgvs, None)
+    if reason is not None:
+        raise UnsupportedVariant(reason)
+
+
+def _unsupported_text_reason(raw_text: str, raw_gene: str | None) -> str | None:
+    """The unsupported-class check on any variant text (user input or a derived HGVS)."""
+    text = raw_text.strip()
+    gene = (raw_gene or "").strip().upper()
     if _MITO_RE.search(text) or gene.startswith("MT-"):
         return "Mitochondrial variants are not supported by this agent in v1 (GRCh38 nuclear chromosomes only)."
     if _REPEAT_RE.search(text) or (gene in {"C9ORF72", "HTT"} and re.search(r"(?i)CAG|GGGGCC|G4C2", text)):
@@ -164,6 +181,12 @@ def unsupported_reason(query: VariantQuery) -> str | None:
     for match in _RANGE_RE.finditer(text):
         span = abs(int(match.group("end")) - int(match.group("start"))) + 1
         if span >= STRUCTURAL_VARIANT_MIN_BP or len(match.group("seq")) >= STRUCTURAL_VARIANT_MIN_BP:
+            return (
+                f"Variants of {STRUCTURAL_VARIANT_MIN_BP} bp or more count as structural variants and are not "
+                "supported by this agent in v1."
+            )
+    for match in _INSERTED_SEQ_RE.finditer(text):  # a single-position delins can still insert >= 50 bp
+        if len(match.group("seq")) >= STRUCTURAL_VARIANT_MIN_BP:
             return (
                 f"Variants of {STRUCTURAL_VARIANT_MIN_BP} bp or more count as structural variants and are not "
                 "supported by this agent in v1."
@@ -508,12 +531,16 @@ def _disagree(clingen: _Reading, vv: _Reading, note: str, warnings: list[str], s
 def _tie_break(
     http: GenomicsHTTPClient, hgvs: str, clingen: _Reading, vv: _Reading, warnings: list[str]
 ) -> NormalisedVariant:
-    """Mutalyzer decides between two different readings; no clear winner means `disagree`."""
+    """Mutalyzer decides between two different readings; no clear winner means `disagree`.
+
+    A side counts only if Mutalyzer lists that side's GRCh38 genomic allele. Transcript descriptions are not
+    compared: both services echo the input transcript HGVS, which says nothing about the genomic allele.
+    """
     services = [SERVICE_CLINGEN, SERVICE_VV, SERVICE_MUTALYZER]
     mutalyzer = _mutalyzer_descriptions(http, hgvs)
     if mutalyzer is None:
         return _disagree(clingen, vv, "Mutalyzer could not break the tie", warnings, services)
-    sides = [r for r in (clingen, vv) if r.hgvs_g and (mutalyzer & (r.descriptions | {r.hgvs_g}))]
+    sides = [r for r in (clingen, vv) if r.hgvs_g and r.hgvs_g in mutalyzer]
     if len(sides) != 1:
         return _disagree(clingen, vv, "Mutalyzer did not side with exactly one of them", warnings, services)
     winner = sides[0]
@@ -522,12 +549,14 @@ def _tie_break(
         f"tie-break: {SERVICE_MUTALYZER} agrees with {winner.service} ({winner.hgvs_g}); {loser.service} "
         f"{_describe(loser)}"
     )
-    # Only the winner's reading is used: the loser's IDs belong to a different allele.
-    return _build(winner, None, "agree", services, warnings)
+    # Only the winner's reading is used: the loser's IDs belong to a different allele. Only the two services
+    # that agreed are named.
+    return _build(winner, None, "agree", [winner.service, SERVICE_MUTALYZER], warnings)
 
 
 def _normalise_hgvs(http: GenomicsHTTPClient, hgvs: str, warnings: list[str]) -> NormalisedVariant:
     """Two-service normalisation of a checked HGVS string (contract 15.1)."""
+    _refuse_unsupported_hgvs(hgvs)
     clingen = _clingen_reading(http, hgvs)
     vv = _vv_reading(http, hgvs)
     if clingen.down and vv.down:
@@ -668,6 +697,7 @@ def _normalise_legacy(
         return None
     # VariantValidator's RefSeq mode rejects an Ensembl transcript (checked 2026-11-03), so both services are
     # given the RefSeq MANE description ClinGen lists for the registered allele, when it lists one.
+    _refuse_unsupported_hgvs(registered)
     refseq = _clingen_reading(http, registered).hgvs_c
     described = refseq or registered
     warnings.append(
