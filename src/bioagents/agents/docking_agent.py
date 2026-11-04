@@ -683,7 +683,7 @@ def findings_from_run(
         findings.append(
             Finding(
                 hgnc_id=hgnc_id,
-                kind="other",
+                kind="compound",
                 evidence_tier="computational_prediction",
                 statement=_finding_statement(record, control_text=_control_text(result)),
                 payload={
