@@ -1923,8 +1923,12 @@ def combine_results(
             combined_z = float(sum(w * z for w, z in zip(weights, z_values, strict=True)) / total)
             combined_p = float(2 * sp_stats.norm.sf(abs(combined_z)))
 
+    # The denominator can never be smaller than the number of datasets actually shown. Compute it once,
+    # here, so the sentence a model quotes and the structured field can never disagree.
+    tried = max(datasets_tried, len({str(effect.get("dataset_id") or "") for effect in usable}))
+
     caveats = [
-        f"{datasets_tried} dataset(s) were tried, {len(usable)} measured the gene and {significant} called it "
+        f"{tried} dataset(s) were tried, {len(usable)} measured the gene and {significant} called it "
         f"significant at FDR <= {alpha}. Read any claim against that denominator.",
         "These datasets are not independent replications: they differ in tissue, platform, pipeline and "
         "cohort, and a shared confound (age, post-mortem interval, cell composition) repeats across them.",
@@ -1938,7 +1942,7 @@ def combine_results(
         caveats.append("Fewer than two datasets measured this gene, so nothing was combined.")
     return CombinedResult(
         gene=gene,
-        datasets_tried=max(datasets_tried, len({str(effect.get("dataset_id") or "") for effect in usable})),
+        datasets_tried=tried,
         datasets_with_result=len(usable),
         datasets_significant=significant,
         direction_agreement=agreement,
