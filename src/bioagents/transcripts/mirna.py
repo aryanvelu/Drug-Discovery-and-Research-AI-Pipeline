@@ -372,6 +372,8 @@ def encori_interactions(
     http: GenomicsHTTPClient, identity: GeneIdentity, mirbase: MirbaseRelease, *, clip_exp_num: int = 1
 ) -> EncoriResult:
     """ENCORI CLIP-supported interactions for one gene; `found=False` means "not found in this source"."""
+    if not identity.ensembl_id:  # the Ensembl gene id is what keeps other genes' rows out
+        raise ValueError(f"HGNC lists no Ensembl gene id for {identity.hgnc_id}; ENCORI rows cannot be filtered")
     stable_gene = identity.ensembl_id.split(".", 1)[0].upper()
     tried: list[str] = []
     for symbol in dict.fromkeys([identity.symbol, *identity.prev_symbols]):

@@ -2,11 +2,15 @@
 
 The model plans and words the report; code decides everything that must hold:
 
-* Literature claims pass the real citation guard (retrieved chunk ids, verbatim quotes of at most 40 words,
-  document ids for metadata), as in agent 2. The last passing `submit_report` wins; none -> status "error".
-* Each tool-result statement names a transcript tool that returned `status: "ok"` in this run, carries that
-  tool's tier, uses "predicted" or "computed" when the tier is `computational_prediction`, avoids the banned
-  words, and every number in it appears in that tool's output.
+* Literature claims pass agent 3's code checks (contract 15.12): `verify_claim` (retrieved ids, verbatim quotes
+  of at most 40 words, metadata values equal to the document record, numbers in the evidence, and 12.8's
+  metadata-only rule) on a connection from `conn_factory`; no connection fails the submission. The last passing
+  `submit_report` wins; none -> status "error".
+* Each tool-result statement names a transcript tool and a target (gene, transcript or seed family), and is
+  checked against one "ok" result of that tool in this run that names the target, with other entities' rows
+  removed: every number must appear there as a whole token, every ENST/HGNC id written must be in it, a
+  statement quoting a statistic block must be tier `computational_prediction`, that tier must say "predicted"
+  or "computed", and the banned words are refused.
 * An "ok" report needs at least one completed literature search (RAG at the decision points, CLAUDE.md).
 * Requests outside v1 (disease differential transcript usage, long-read isoform discovery, poly(A) site
   calling, translation efficiency) are refused in code before the loop runs.
@@ -30,7 +34,8 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from bioagents.agent import AgentResult, LoopConfig, run_agent
-from bioagents.agents.claims import Citation, Claim, Finding, Provenance
+from bioagents.agents.citation import verify_claim
+from bioagents.agents.claims import Claim, Finding, Provenance
 from bioagents.config import Settings
 from bioagents.dossier.tools import make_dossier_lookup_tool
 from bioagents.genomics.cache import GenomicsHTTPClient
@@ -39,12 +44,9 @@ from bioagents.llm.errors import LLMError
 from bioagents.retrieval import (
     Embedder,
     RetrievalSession,
-    check_cited_documents,
-    check_cited_ids,
     make_document_metadata_tool,
     make_get_chunk_tool,
     make_vector_search_tool,
-    verify_quote,
 )
 from bioagents.steplog import MemorySink, StepLogger
 from bioagents.tools import Tool, ToolContext, ToolRegistry
@@ -54,15 +56,16 @@ _log = logging.getLogger(__name__)
 
 SOURCE_AGENT = "agent8_transcript_analyst"
 MAX_STEPS = 14
-_MAX_QUOTE_WORDS = 40
 _MAX_CLAIMS = 20
 _MAX_RESULTS = 30
 _MAX_MESSAGE_CHARS = 2000
 _DATABASE = "database"
 _PREDICTION = "computational_prediction"
 
-# Tier of each transcript tool's statements. isoform_usage_gtex mixes GTEx medians (database) with our tau and
-# entropy (computational_prediction), so either is accepted for it.
+# Tiers a transcript tool's output blocks can carry. Which one a statement needs is decided per block in
+# `_view_failures` (via `_is_statistic` and `_STATISTIC_WORDS`): transcript_sequence_stats has a database
+# `sequence_facts` block and isoform_usage_gtex has GTEx medians (database) beside our tau and entropy; a
+# statement quoting a statistic must be the prediction tier.
 TOOL_TIERS: dict[str, frozenset[str]] = {
     "list_transcripts": frozenset({_DATABASE}),
     "get_transcript_regions": frozenset({_DATABASE}),
@@ -81,7 +84,9 @@ ToolName = Literal[
 # Contract 15.4: out of v1 and refused if asked. Matched on the question in code, case-insensitive.
 UNSUPPORTED: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bdifferential\s+(transcript|isoform)\s+usage\b|\bDTU\b|\bisoform\s+switch\w*\s+in\s+"
-                r"(disease|patients?|alzheimer|parkinson|als|huntington)", re.I),
+                r"(disease|patients?|alzheimer|parkinson|als|huntington)|"
+                r"\b(isoform|transcript)\s+usage\b(?:\W+\w+){0,4}?\W+(in|between|among)\s+(?:(?!(?:and|or)\b)\w+\W+){0,3}?"
+                r"(diseases?|patients?|cases|alzheimer|parkinson|als|huntington)", re.I),
      "differential transcript usage in disease (needs transcript-level counts that public GEO series rarely provide)"),
     (re.compile(r"\blong[- ]read\b|\biso-?seq\b|\bnanopore\b|\bpacbio\b|\b(novel|new)\s+isoforms?\b|"
                 r"\bisoform\s+discovery\b|\bdiscover\w*\s+(new\s+)?isoforms?\b", re.I),
@@ -98,6 +103,14 @@ _PREDICTION_WORD = re.compile(r"\b(predicted|computed)\b", re.I)
 # ends, not numbers, and are removed before the check.
 _NUMBER = re.compile(r"(?<![\w.])[-−]?\d+(?:[.,]\d+)*(?:[eE][-+]?\d+)?(?=(?:st|nd|rd|th)\b|(?![\w'′’]))")
 _UTR_END = re.compile(r"\b[35]\s*(?:'|′|’|-?\s*prime\b)", re.I)
+# Words that only a statistic block can back (contract 15.12): a statement using one must be the prediction tier.
+_STATISTIC_WORDS = re.compile(
+    r"\b(CAI|ENC|GC3|percentiles?|z[- ]?scores?|robust[- ]?z|z\s*[=<>≤≥]|kozak|u?ORFs?|tau|entropy|MFE|"
+    r"fold\w*|enrich\w*|shuffle\w*|[pq][- ]?values?|[pq]\s*[=<>≤≥]|p_model|p_empirical|q_bh|kcal)\b",
+    re.I,
+)
+_ENTITY_ID = re.compile(r"\b(ENST\d{11}(?:\.\d+)?|HGNC:\d+)\b", re.I)
+_TARGET_PATTERN = r"^(HGNC:\d{1,7}|ENST\d{11}(\.\d+)?|[ACGU]{7}|hsa-[A-Za-z0-9][A-Za-z0-9.\-]{0,40})$"
 
 SYSTEM_PROMPT = """\
 You are a transcript analyst for human genes (agent 8). You answer questions about a gene's transcripts: MANE \
@@ -115,7 +128,10 @@ has been experimentally reported. If no retrieved chunk reports it, say "predict
 Rules for submit_report:
 - status "ok" with results and/or claims; "not_found" when the sources hold nothing relevant; "unsupported" for \
 anything out of scope (below). Never fill a gap from memory.
-- results: one item per statement about a tool result in this run. Name the tool, copy every number exactly as \
+- results: one item per statement about a tool result in this run. Name the tool and the target the statement \
+is about: the HGNC id or ENST id the tool ran on (gene-level figures), the ENST id of one listed transcript or \
+GTEx isoform (that isoform's figures), or a seed family by its 7-nt seed or a member miRNA name (that family's or \
+miRNA's figures). Numbers are checked only in that target's part of one tool result. Copy every number exactly as \
 the tool returned it, and give the evidence_tier: "database" for facts read from Ensembl, MANE, GTEx or ENCORI; \
 "computational_prediction" for anything we computed (folding, shuffle tests, seed matches, ORFs, CAI, ENC, \
 percentiles, tau, entropy). A computational_prediction statement must say "predicted" or "computed" and is \
@@ -142,6 +158,14 @@ class ToolStatement(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     tool: ToolName = Field(description="The transcript tool whose result this statement reports.")
+    target: str = Field(
+        pattern=_TARGET_PATTERN, max_length=60,
+        description=(
+            "The entity the statement is about: an HGNC id or ENST id the tool ran on, the ENST id of one listed "
+            "transcript or GTEx isoform, or a seed family (7-nt seed such as AGCAGCA, or a member miRNA name "
+            "such as hsa-miR-15a-5p). Numbers are checked only in that entity's part of one tool result."
+        ),
+    )
     statement: str = Field(min_length=1, max_length=600, description="The statement; numbers copied exactly.")
     evidence_tier: Literal["database", "computational_prediction"] = Field(description="Tier of the statement.")
 
@@ -227,28 +251,44 @@ def _marking_search(tool: Tool, searched: threading.Event) -> Tool:
 # ---------------------------------------------------------------- submit_report checks
 
 
-def _citation_failure(citation: Citation, session: RetrievalSession) -> str | None:
-    """Why one citation fails the guard (contract 12.3), or None."""
-    if citation.kind == "metadata":
-        if check_cited_documents([citation.document_id], session.retrieved_document_ids).ok:
-            return None
-        return f"document_id {citation.document_id} was not returned by any tool in this run"
-    chunk = session.get(citation.chunk_id) if check_cited_ids([citation.chunk_id], session.retrieved_ids).ok else None
-    if chunk is None:
-        return f"chunk_id {citation.chunk_id} was not retrieved in this run"
-    check = verify_quote(citation.quote or "", chunk.text, max_words=_MAX_QUOTE_WORDS)
-    return None if check.ok else f"quote for chunk_id {citation.chunk_id} failed: {check.reason} ({check.word_count} words)"
+def _open_connection(conn_factory: Callable[[], Any]) -> Any | None:
+    """A connection for the claim checks, or None when none could be made (the type only is logged: DSN)."""
+    try:
+        return conn_factory()
+    except Exception as exc:  # noqa: BLE001 - any driver failure means the claims cannot be checked: fail closed
+        _log.warning("database connection for the claim checks failed: %s", type(exc).__name__)
+        return None
 
 
-def _claim_failures(claims: list[Claim], session: RetrievalSession) -> list[str]:
-    """Guard failures across the literature claims, each naming its position."""
+def _close_quietly(conn: Any) -> None:
+    """Close a connection; a failure to close is logged, never raised."""
+    try:
+        conn.close()
+    except Exception as exc:  # noqa: BLE001 - closing must not turn a verified submission into an error
+        _log.warning("closing the claim-check connection failed: %s", type(exc).__name__)
+
+
+def _claim_failures(claims: list[Claim], session: RetrievalSession, conn_factory: Callable[[], Any]) -> list[str]:
+    """Agent 3's code checks on each literature claim (contract 15.12), each failure naming its position.
+
+    `verify_claim` runs 12.4 steps 1-4 and 12.8's `metadata_only_reason`; it never raises. A missing connection
+    is a failure for every claim, never a pass.
+    """
     failures: list[str] = []
     for i, claim in enumerate(claims):
         if (match := BANNED_WORDS.search(claim.statement)) is not None:
             failures.append(f"claims[{i}]: banned word {match.group(0)!r}")
-        for j, citation in enumerate(claim.citations):
-            if (failure := _citation_failure(citation, session)) is not None:
-                failures.append(f"claims[{i}].citations[{j}]: {failure}")
+    if not claims:
+        return failures
+    conn = _open_connection(conn_factory)
+    if conn is None:
+        return failures + ["claims: the database could not be reached, so no literature claim can be verified"]
+    try:
+        for i, claim in enumerate(claims):
+            if (reason := verify_claim(claim, session, conn)) is not None:
+                failures.append(f"claims[{i}]: {reason}")
+    finally:
+        _close_quietly(conn)
     return failures
 
 
@@ -264,8 +304,116 @@ def _number_in(number: str, haystack: str) -> bool:
     return re.search(pattern, haystack) is not None
 
 
+# Per-entity lists in tool outputs and the ids naming each row. A statement is checked against one tool result with
+# these lists cut down to its target's rows, so one transcript's, isoform's or seed family's figure cannot be
+# attached to another (contract 15.12). Lists with no row id (find_orfs' `orfs`) are kept whole.
+_ROW_IDS: dict[str, Callable[[dict[str, Any]], list[Any]]] = {
+    "transcripts": lambda row: [f"{row.get('transcript_id')}.{row.get('version')}"],
+    "isoforms": lambda row: [row.get("transcript_id")],
+    "dominant_by_tissue": lambda row: [row.get("dominant"), *(row.get("tied") or [])],
+    "enriched": lambda row: [row.get("seed"), *(row.get("members") or [])],
+    "lowest_p": lambda row: [row.get("seed"), *(row.get("members") or [])],
+    "mirnas": lambda row: [row.get("encori_name"), row.get("mirbase_name")],
+}
+# Output keys that are labels, not results: never a statistic, whatever the tool.
+_NEUTRAL_KEYS = frozenset({
+    "status", "transcript_id", "hgnc_id", "symbol", "gene_model_version", "evidence_tier", "derived_from",
+    "licence", "commercial_use_ok",
+})
+# Blocks of each tool that are our own statistics (computational_prediction). For these three tools every block
+# except the neutral labels is one; transcript_sequence_stats has a database `sequence_facts` block; isoform_usage_gtex
+# is GTEx medians except the tau and entropy fields; the remaining tools are database only.
+_ALL_STATISTIC = frozenset({"find_orfs", "fold_rna_region", "mirna_seed_enrichment"})
+_ISOFORM_STATISTIC_FIELDS = frozenset({"tau", "entropy_bits", "entropy_normalised", "statistics_note"})
+
+
+def _is_statistic(tool: str, path: tuple[str, ...]) -> bool:
+    """True when the output value at `path` belongs to one of the tool's statistic blocks."""
+    if not path or path[0] in _NEUTRAL_KEYS:
+        return False
+    if tool in _ALL_STATISTIC:
+        return True
+    if tool == "transcript_sequence_stats":
+        return path[0] != "sequence_facts"
+    if tool == "isoform_usage_gtex":
+        return any(key in _ISOFORM_STATISTIC_FIELDS for key in path)
+    return False
+
+
+def _same_id(target: str, value: Any) -> bool:
+    """True when an output id names the target. ENST ids compare by stable id, and by version when the target has one."""
+    if not isinstance(value, str) or not value:
+        return False
+    if target.upper().startswith("ENST"):
+        t_stable, _, t_version = target.upper().partition(".")
+        v_stable, _, v_version = value.upper().partition(".")
+        return t_stable == v_stable and (not t_version or t_version == v_version)
+    return target == value
+
+
+def _target_view(target: str, args: dict[str, Any], output: dict[str, Any]) -> dict[str, Any] | None:
+    """The part of one tool result that is about `target`, or None when the result does not name it.
+
+    Provenance (timestamp, file SHA-256s, parameters) is dropped: it is not a result a statement may quote.
+    """
+    named = any(_same_id(target, source.get(key)) for source in (args, output) for key in ("hgnc_id", "transcript_id"))
+    view = {k: v for k, v in output.items() if k != "provenance"}
+    for key, ids in _ROW_IDS.items():
+        rows = view.get(key)
+        if not isinstance(rows, list):
+            continue
+        kept = [row for row in rows if isinstance(row, dict) and any(_same_id(target, i) for i in ids(row))]
+        named = named or bool(kept)
+        view[key] = kept
+    return view if named else None
+
+
+def _leaves(value: Any, path: tuple[str, ...] = ()) -> list[tuple[tuple[str, ...], str]]:
+    """Every scalar of an output with its key path, as JSON text."""
+    if isinstance(value, dict):
+        return [leaf for k, v in value.items() for leaf in _leaves(v, (*path, str(k)))]
+    if isinstance(value, list):
+        return [leaf for v in value for leaf in _leaves(v, path)]
+    return [(path, json.dumps(value, default=str))]
+
+
+def _view_failures(item: ToolStatement, args: dict[str, Any], view: dict[str, Any]) -> list[str]:
+    """Why a statement is not backed by one target view: numbers or ids missing, or a statistic quoted as database.
+
+    Numbers must be in the view (a result); an ENST or HGNC id may also be the one the call was made with.
+    """
+    leaves = _leaves(view)
+    text = " ".join(t for _, t in leaves) + " " + json.dumps(args, default=str)
+    failures: list[str] = []
+    missing: list[str] = []
+    statistic_numbers: list[str] = []
+    for number in _numbers(item.statement):
+        paths = [path for path, t in leaves if _number_in(number, t)]
+        if not paths:
+            missing.append(number)
+        elif all(_is_statistic(item.tool, path) for path in paths):
+            statistic_numbers.append(number)
+    if missing:
+        failures.append(f"number(s) {missing[:5]} do not appear in the {item.tool} result for {item.target}")
+    ids = [m for m in _ENTITY_ID.findall(item.statement)
+           if not any(_same_id(m, found) for found in _ENTITY_ID.findall(text))]
+    if ids:
+        failures.append(f"id(s) {ids[:5]} are not in the {item.tool} result for {item.target}")
+    if item.evidence_tier == _DATABASE and _PREDICTION in TOOL_TIERS[item.tool]:
+        word = _STATISTIC_WORDS.search(item.statement)
+        if word is not None or statistic_numbers:
+            quoted = repr(word.group(0)) if word is not None else f"number(s) {statistic_numbers[:5]}"
+            failures.append(f"it quotes a statistic ({quoted}): use evidence_tier computational_prediction and "
+                            "say 'predicted' or 'computed'")
+    return failures
+
+
 def _result_failures(results: list[ToolStatement], outputs: ToolOutputs) -> list[str]:
-    """Why tool-result statements cannot be accepted: tool not run, wrong tier, wording or unsupported numbers."""
+    """Why tool-result statements cannot be accepted: tool not run on the target, tier, wording, numbers or ids.
+
+    Each statement must be backed by ONE recorded result of its tool that names its target (contract 15.12);
+    results are never pooled across the run.
+    """
     failures: list[str] = []
     for i, item in enumerate(results):
         seen = outputs.ok(item.tool)
@@ -278,18 +426,19 @@ def _result_failures(results: list[ToolStatement], outputs: ToolOutputs) -> list
             failures.append(f"results[{i}]: a computational_prediction statement must say 'predicted' or 'computed'")
         if (match := BANNED_WORDS.search(item.statement)) is not None:
             failures.append(f"results[{i}]: banned word {match.group(0)!r}")
-        # provenance (timestamp, file SHA-256s, parameters) is not a result the statement may quote
-        text = " ".join(
-            json.dumps({k: v for k, v in output.items() if k != "provenance"}, default=str) for _, output in seen
-        )
-        missing = [n for n in _numbers(item.statement) if not _number_in(n, text)]
-        if missing:
-            failures.append(f"results[{i}]: number(s) {missing[:5]} do not appear in any {item.tool} output")
+        views = [(args, v) for args, output in seen if (v := _target_view(item.target, args, output)) is not None]
+        if not views:
+            failures.append(f"results[{i}]: no ok {item.tool} result in this run names {item.target}")
+            continue
+        per_view = [_view_failures(item, args, view) for args, view in views]
+        if all(per_view):  # no single result backs the whole statement; report the latest result's reasons
+            failures.extend(f"results[{i}]: {reason}" for reason in per_view[-1])
     return failures
 
 
 def _submission_failures(
-    args: SubmitReportInput, session: RetrievalSession, outputs: ToolOutputs, searched: threading.Event
+    args: SubmitReportInput, session: RetrievalSession, outputs: ToolOutputs, searched: threading.Event,
+    conn_factory: Callable[[], Any],
 ) -> list[str]:
     """All the reasons a submission cannot be stored; empty means it passes."""
     failures: list[str] = []
@@ -307,17 +456,18 @@ def _submission_failures(
         failures.append("ok needs at least one result or claim")
     if not searched.is_set():
         failures.append("ok needs at least one completed vector_search (literature before and after the analysis)")
-    return failures + _result_failures(args.results, outputs) + _claim_failures(args.claims, session)
+    return failures + _result_failures(args.results, outputs) + _claim_failures(args.claims, session, conn_factory)
 
 
 def make_submit_report_tool(
-    session: RetrievalSession, outputs: ToolOutputs, searched: threading.Event, sink: list[SubmitReportInput]
+    session: RetrievalSession, outputs: ToolOutputs, searched: threading.Event, sink: list[SubmitReportInput],
+    conn_factory: Callable[[], Any],
 ) -> Tool:
     """Build `submit_report`: run the checks, store a passing submission (last one wins), return the failures."""
 
     def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
         assert isinstance(args, SubmitReportInput)
-        failures = _submission_failures(args, session, outputs, searched)
+        failures = _submission_failures(args, session, outputs, searched, conn_factory)
         if failures:
             return {"accepted": False, "failures": failures[:40], "n_failures": len(failures),
                     "note": "Nothing was stored. Fix these and submit again."}
@@ -327,9 +477,10 @@ def make_submit_report_tool(
     return Tool(
         name="submit_report",
         description=(
-            "Submit the final report. Tool-result statements are checked against this run's tool outputs (tool "
-            "ran, tier, wording, numbers) and literature claims against what was retrieved (chunk ids, verbatim "
-            "quotes). Returns accepted true, or accepted false with the failures to fix."
+            "Submit the final report. Each tool-result statement is checked against one result of its tool in "
+            "this run that names its target (tier, wording, numbers, ids), and literature claims against what was "
+            "retrieved (chunk ids, verbatim quotes, metadata values, numbers). Returns accepted true, or accepted "
+            "false with the failures to fix."
         ),
         input_model=SubmitReportInput,
         fn=run,
@@ -463,7 +614,7 @@ def _registry(
     registry.register(make_get_chunk_tool(conn_factory, session))
     registry.register(make_document_metadata_tool(conn_factory, session))
     registry.register(make_dossier_lookup_tool(conn_factory))  # read-only prior work (contract 12.9)
-    registry.register(make_submit_report_tool(session, outputs, searched, sink))
+    registry.register(make_submit_report_tool(session, outputs, searched, sink, conn_factory))
     return registry
 
 
