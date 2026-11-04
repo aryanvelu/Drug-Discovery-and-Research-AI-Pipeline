@@ -1088,3 +1088,10 @@ Two lessons worth keeping: verify a change by **calling** the path it touches, n
 - **The genetics guard in agent 12 is keyword-based** — a floor, not a proof. A claim phrased without any trigger word is not caught.
 - **Agent 11 has no `get_document_metadata` tool**, so metadata citations are unreachable for it; the fail-closed branch is kept. Possibly an omission in 16.5.
 - **`targets/__init__.py` and `structure/__init__.py` docstrings are stale**, both still saying the thing they now contain is "not built here".
+
+### 15.12 After the round-2 review (coordinator, 2026-11-03)
+
+- **Literature claims in agents 7, 8 and 9 go through agent 3's checks.** Their `submit_report` tools accepted a metadata citation on its document id alone, never comparing the cited value with the record and never applying 12.8's metadata-only rule, and agents 7-9 do not pass through `cite`. Each now calls `bioagents.agents.citation.verify_claim(claim, session, conn)` (12.4 steps 1-4: cited ids, verbatim quote, metadata value equals the DB column, every number in the statement appears in the claim's evidence) plus `metadata_only_reason`, with a connection from the agent's `conn_factory`. Agents 7-9 may therefore import `agents.citation` (verify_claim, metadata_only_reason only; not `check_support`, which is an LLM call).
+- **Tool-backed statements are checked against the specific tool result they name**, never against all output pooled across a run: numbers as whole tokens, the entity (gene, transcript, seed family) named, the tier correct for the block quoted (statistics are `computational_prediction` with "predicted"/"computed" wording), and for agent 9's DE results the composition caveat present when the guard requires it.
+- **Agent 7's quote exemption** applies only to a quoted label actually returned by a tool in this run.
+- Banned-word stems (regulated, causing, pathogenicity, deleterious, disease-causing) are a known hardening item, deferred: a stem rule needs care around legitimate words such as "regulatory" and AlphaMissense's own field names.
