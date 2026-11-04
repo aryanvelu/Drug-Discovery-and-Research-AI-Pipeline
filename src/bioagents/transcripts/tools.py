@@ -1,5 +1,10 @@
-"""Model-callable transcript tools (contract 15.3): `list_transcripts`, `get_transcript_regions`,
-`transcript_sequence_stats`, `find_orfs`.
+"""Model-callable transcript tools. Contract 15.3: `list_transcripts`, `get_transcript_regions`,
+`transcript_sequence_stats`, `find_orfs`. Contract 15.4 (piece 5.4): `fold_rna_region`, `mirna_seed_enrichment`,
+`mirna_clip_interactions`, `isoform_usage_gtex`.
+
+Licences (owner's decision 2026-11-03, every output carries `licence` and `commercial_use_ok`): ViennaRNA
+"custom licence, research use; no redistribution for a fee" -> False; ENCORI and TargetScan terms not verified
+-> False; miRBase public domain -> True; GTEx open access with attribution -> True; Ensembl/MANE -> True.
 
 The model passes an HGNC id (`HGNC:4177`) or an Ensembl transcript id (`ENST00000368373` or `.8`) and
 enumerated options, never a URL, a path or code. An HGNC id is resolved through `genomics.ids` (HGNC first)
@@ -19,6 +24,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import zipfile
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -31,7 +37,7 @@ from pydantic_core import to_json
 
 from bioagents.config import Settings
 from bioagents.genomics.cache import GenomicsHTTPClient
-from bioagents.genomics.ids import GeneIdentity, resolve_gene_identity
+from bioagents.genomics.ids import GeneIdentity, gtex_gencode_id, resolve_gene_identity
 from bioagents.llm.errors import LLMError
 from bioagents.steplog.logger import StepLogger
 from bioagents.steplog.record import utcnow
@@ -41,6 +47,7 @@ from bioagents.transcripts.background import build_background
 from bioagents.transcripts.mane import (
     GTF_FILE,
     MANE_VERSION,
+    PROTEIN_FASTA_FILE,
     RNA_FASTA_FILE,
     SUMMARY_FILE,
     ManeRecord,
@@ -63,6 +70,35 @@ from bioagents.transcripts.models import (
     TranscriptRegions,
     TranslationMismatchError,
     split_transcript_id,
+)
+from bioagents.transcripts.fold import (
+    VIENNA_COMMERCIAL_USE_OK,
+    VIENNA_LICENCE,
+    FoldWindowTooLongError,
+    fold_region,
+)
+from bioagents.transcripts.isoforms import GTEX_COMMERCIAL_USE_OK, GTEX_LICENCE, IsoformUsage, isoform_usage
+from bioagents.transcripts.mirna import (
+    CLIP_NOTE,
+    ENCORI_CITATION,
+    ENCORI_COMMERCIAL_USE_OK,
+    ENCORI_HOST,
+    ENCORI_LICENCE,
+    MIRBASE_COMMERCIAL_USE_OK,
+    MIRBASE_LICENCE,
+    MIRBASE_RELEASE,
+    SEED_STATEMENT,
+    TARGETSCAN_LICENCE,
+    EncoriResult,
+    MirbaseRelease,
+    SeedEnrichmentResult,
+    TargetScanColumn,
+    attach_targetscan,
+    encori_interactions,
+    load_mirbase,
+    make_mirna_client,
+    seed_enrichment,
+    targetscan_column,
 )
 from bioagents.transcripts.regions import gene_model_version, list_transcripts, transcript_regions
 from bioagents.transcripts.seqstats import MAD_CONSISTENCY, find_orfs, flag_features, sequence_stats
@@ -238,15 +274,19 @@ class _Context:
         settings: Settings | None,
         logger_factory: LoggerFactory | None,
         now: Clock,
+        mirna_http: GenomicsHTTPClient | None = None,
     ) -> None:
         self.http = http
         self.identity_http = identity_http
+        self.mirna_http = mirna_http
         self.background_dir = Path(background_dir)
         self.settings = settings
         self.logger_factory = logger_factory
         self.now = now
         self._background: Background | None = None
         self._background_lock = threading.Lock()  # tools run in worker threads; build the background once
+        self._mirbase: MirbaseRelease | None = None
+        self._mirbase_lock = threading.Lock()
         self._loggers: dict[str, StepLogger] = {}
         self._loggers_lock = threading.Lock()  # concurrent first calls of one run must not ask the factory twice
 
@@ -293,6 +333,16 @@ class _Context:
                 with self.timed(ctx, "tool", "build_background", {"mane_version": MANE_VERSION}):
                     self._background = build_background(self.http, self.background_dir)
             return self._background
+
+    def mirbase(self, ctx: ToolContext) -> MirbaseRelease:
+        """miRBase 23.1 human mature miRNAs, loaded (or downloaded once) and then reused."""
+        if self.mirna_http is None:
+            raise ValueError("no miRNA HTTP client is configured for this run")
+        with self._mirbase_lock:
+            if self._mirbase is None:
+                with self.timed(ctx, "tool", "load_mirbase", {"release": MIRBASE_RELEASE}):
+                    self._mirbase = load_mirbase(self.mirna_http, self.background_dir)
+            return self._mirbase
 
     def provenance(self, source: str, parameters: dict[str, Any], gene_model_version: str | None) -> dict[str, Any]:
         """Source, tool version, parameters, timestamp and data release of one result."""
@@ -394,13 +444,20 @@ def _regions_or_refusal(
     return regions, None
 
 
-def _common_tail(output: dict[str, Any], tier: str, provenance: dict[str, Any]) -> dict[str, Any]:
+def _common_tail(
+    output: dict[str, Any],
+    tier: str,
+    provenance: dict[str, Any],
+    *,
+    licence: str = COMBINED_LICENCE,
+    commercial_use_ok: bool = COMMERCIAL_USE_OK,
+) -> dict[str, Any]:
     """Tier, licence and provenance, appended after the status and the body's summary fields."""
     output["evidence_tier"] = tier
     if tier == PREDICTION_TIER:
         output["derived_from"] = DERIVED_FROM
-    output["licence"] = COMBINED_LICENCE
-    output["commercial_use_ok"] = COMMERCIAL_USE_OK
+    output["licence"] = licence
+    output["commercial_use_ok"] = commercial_use_ok
     output["provenance"] = provenance
     return output
 
@@ -509,13 +566,19 @@ def _target_parameters(args: TranscriptTarget) -> dict[str, Any]:
 
 
 def _refusal_with_tail(
-    context: _Context, output: dict[str, Any], args: TranscriptTarget, tier: str
+    context: _Context,
+    output: dict[str, Any],
+    args: TranscriptTarget,
+    tier: str,
+    *,
+    licence: str = COMBINED_LICENCE,
+    commercial_use_ok: bool = COMMERCIAL_USE_OK,
 ) -> dict[str, Any]:
     """A not_found/refused/error output with the gene model version, tier, licence and provenance attached."""
     version = _best_effort_version(context)
     output["gene_model_version"] = version
     provenance = context.provenance(f"{ENSEMBL_SOURCE}; {MANE_SOURCE}", _target_parameters(args), version)
-    return _common_tail(output, tier, provenance)
+    return _common_tail(output, tier, provenance, licence=licence, commercial_use_ok=commercial_use_ok)
 
 
 def make_get_transcript_regions_tool(context: _Context) -> Tool:
@@ -555,6 +618,7 @@ def make_get_transcript_regions_tool(context: _Context) -> Tool:
                 "coordinates": "1-based, inclusive, on the cDNA",
             },
             checks=regions.checks,
+            **_recoding_view(regions),
             gene_model_version=regions.gene_model_version,
             previews={
                 "utr5": _preview(regions.utr5, NT_PREVIEW),
@@ -587,12 +651,37 @@ def make_get_transcript_regions_tool(context: _Context) -> Tool:
 
 def _background_provenance(background: Background) -> dict[str, Any]:
     """Which MANE files the background came from, by name and SHA-256."""
+    names = (SUMMARY_FILE, RNA_FASTA_FILE, GTF_FILE, PROTEIN_FASTA_FILE)
     return {
         "mane_version": background.mane_version,
-        "files": {name: background.source_files.get(name) for name in (SUMMARY_FILE, RNA_FASTA_FILE, GTF_FILE)},
+        "files": {name: background.source_files.get(name) for name in names},
         "n_transcripts": background.n_transcripts,
+        "n_selenoproteins": background.n_selenoproteins,
         "excluded": background.exclusions,
+        "notes": background.notes,
     }
+
+
+SEC_NOTE = (
+    "Selenoprotein: TGA codons where Ensembl's protein has U are read as selenocysteine and left out of the "
+    "CAI, ENC and GC3 statistics (contract 15.9)."
+)
+NON_ATG_NOTE = (
+    "Non-ATG start: the first codon is a near-cognate start (one base from ATG) and Ensembl's protein starts "
+    "with M, so it is accepted as the initiator (contract 15.9). Kozak and uORF statistics assume ATG contexts."
+)
+
+
+def _recoding_view(regions: TranscriptRegions) -> dict[str, Any]:
+    """The selenocysteine and non-ATG start flags of a transcript, with notes only when they apply."""
+    view: dict[str, Any] = {"selenoprotein": regions.selenoprotein, "non_atg_start": regions.non_atg_start}
+    if regions.selenoprotein:
+        view["sec_residues"] = [index + 1 for index in regions.sec_codons]
+        view["sec_note"] = SEC_NOTE
+    if regions.non_atg_start:
+        view["start_codon"] = regions.cds[:3]
+        view["non_atg_note"] = NON_ATG_NOTE
+    return view
 
 
 def make_transcript_sequence_stats_tool(context: _Context) -> Tool:
@@ -640,6 +729,7 @@ def make_transcript_sequence_stats_tool(context: _Context) -> Tool:
                 "uorf_count": stats.uorf_count,
                 "uatg_count": stats.uatg_count,
             },
+            **_recoding_view(regions),
             percentiles=stats.percentiles,
             robust_z=stats.robust_z,
             background=stats.background,
@@ -737,6 +827,442 @@ def make_find_orfs_tool(context: _Context) -> Tool:
     )
 
 
+# ---------------------------------------------------------------- round 2 (piece 5.4): inputs
+
+
+class FoldInput(TranscriptTarget):
+    """Arguments the model may pass to fold_rna_region."""
+
+    region: Literal["utr5", "cds", "utr3", "cdna"] = Field(default="utr5", description="Region of the transcript to fold.")
+    start: int | None = Field(default=None, ge=1, le=200_000, description="Window start, 1-based within the region.")
+    end: int | None = Field(default=None, ge=1, le=200_000, description="Window end, 1-based inclusive within the region.")
+
+    @model_validator(mode="after")
+    def _window(self) -> FoldInput:
+        if (self.start is None) != (self.end is None):
+            raise ValueError("give both start and end, or neither")
+        if self.start is not None and self.end is not None and self.end < self.start:
+            raise ValueError("end must be >= start")
+        return self
+
+
+class SeedEnrichmentInput(TranscriptTarget):
+    """Arguments the model may pass to mirna_seed_enrichment."""
+
+    max_rows: int = Field(default=25, ge=1, le=100, description="How many of the lowest-p miRNAs to list.")
+
+
+class ClipInteractionsInput(BaseModel):
+    """Arguments the model may pass to mirna_clip_interactions."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    hgnc_id: str = Field(pattern=HGNC_ID_PATTERN, description="HGNC gene id, e.g. HGNC:620.")
+    clip_min_experiments: int = Field(default=1, ge=1, le=50, description="Minimum CLIP experiments per site.")
+    max_rows: int = Field(default=50, ge=1, le=200, description="How many miRNAs to list.")
+
+
+class IsoformUsageInput(BaseModel):
+    """Arguments the model may pass to isoform_usage_gtex."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    hgnc_id: str = Field(pattern=HGNC_ID_PATTERN, description="HGNC gene id, e.g. HGNC:620.")
+    dataset_id: Literal["gtex_v8", "gtex_v10", "gtex_v11"] = Field(default="gtex_v10", description="GTEx release.")
+    max_isoforms: int = Field(default=30, ge=1, le=100, description="How many isoforms to list.")
+
+
+FOLD_LICENCE = f"{VIENNA_LICENCE}; {COMBINED_LICENCE}"
+SEED_LICENCE = f"{MIRBASE_LICENCE}; {COMBINED_LICENCE}"
+CLIP_LICENCE = f"{ENCORI_LICENCE}; {MIRBASE_LICENCE}"
+FOLD_NOTE = (
+    "Predicted structure only (ViennaRNA, our computation, tier computational_prediction): not an observed "
+    "structure. Compare with probing or structural data in the literature before relying on it."
+)
+SEED_NOTE = (
+    "Predicted seed matches counted in code (8mer, 7mer-m8, 7mer-A1; each site once at its best type), tested "
+    "against dinucleotide-preserving shuffles of the same 3' UTR. A site is a sequence match, not evidence of "
+    "binding or of any effect on the transcript."
+)
+ISOFORM_NOTE = (
+    "Descriptive only: GTEx publishes medians, so no p-value is computed. Fractions are ratios of tissue medians, "
+    "not medians of per-donor ratios."
+)
+ISOFORM_STATS_NOTE = (
+    "tau (Yanai 2005, on log2(TPM+1)) and Shannon entropy (bits, on TPM) per isoform across tissues are our "
+    "computation (tier computational_prediction, derived from database)."
+)
+
+
+def _gene_or_output(context: _Context, hgnc_id: str) -> tuple[GeneIdentity | None, dict[str, Any] | None]:
+    """The gene behind an HGNC id, or (None, a refused/error/not_found output with the status first)."""
+    try:
+        identity = context.resolve_gene(hgnc_id)
+    except TranscriptError as exc:  # HGNC answered for a different gene
+        return None, _status_output("refused", str(exc))
+    except (LLMError, ValueError) as exc:  # HGNC unreachable or answered with something unreadable
+        return None, _error_output(exc)
+    if identity is None:
+        return None, _status_output("not_found", f"HGNC does not list {hgnc_id}. {NOT_FOUND_NOTE}")
+    return identity, None
+
+
+def _region_window(regions: TranscriptRegions, args: FoldInput) -> tuple[str | None, dict[str, Any] | None]:
+    """The sequence window to fold, or (None, a refusal) when it runs off the region."""
+    seq = {"utr5": regions.utr5, "cds": regions.cds, "utr3": regions.utr3,
+           "cdna": regions.utr5 + regions.cds + regions.utr3}[args.region]
+    if args.start is None or args.end is None:
+        return seq, None
+    if args.end > len(seq):
+        return None, _status_output(
+            "refused", f"the window ends at {args.end} but the {args.region} of {regions.transcript_id} is {len(seq)} nt",
+            transcript_id=regions.transcript_id,
+        )
+    return seq[args.start - 1 : args.end], None
+
+
+# ---------------------------------------------------------------- fold_rna_region
+
+
+def make_fold_tool(context: _Context) -> Tool:
+    """Build `fold_rna_region`: ViennaRNA MFE and ensemble energy plus a seeded dinucleotide-shuffle test."""
+
+    def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
+        assert isinstance(args, FoldInput)
+        tail = {"licence": FOLD_LICENCE, "commercial_use_ok": VIENNA_COMMERCIAL_USE_OK}
+        transcript_id, refusal = _target_transcript(context, args)
+        if refusal is not None or transcript_id is None:
+            return _refusal_with_tail(context, refusal or {}, args, PREDICTION_TIER, **tail)
+        regions, refusal = _regions_or_refusal(context, ctx, transcript_id)
+        if regions is None:
+            return _refusal_with_tail(context, refusal or {}, args, PREDICTION_TIER, **tail)
+        window, refusal = _region_window(regions, args)
+        if window is None:
+            return _refusal_with_tail(context, refusal or {}, args, PREDICTION_TIER, **tail)
+        settings = context.settings_for(ctx)
+        try:
+            with context.timed(ctx, "tool", "fold_region", {"transcript_id": regions.transcript_id,
+                                                            "region": args.region, "length_nt": len(window)}):
+                result = fold_region(window, args.region, window_max=settings.fold_window_max_nt,
+                                     n_shuffles=settings.fold_shuffles, seed=settings.random_seed)
+        except FoldWindowTooLongError as exc:
+            output = _status_output("refused", str(exc), transcript_id=regions.transcript_id, refusal="window_too_long",
+                                    window_max_nt=settings.fold_window_max_nt)
+            return _refusal_with_tail(context, output, args, PREDICTION_TIER, **tail)
+        except TranscriptError as exc:
+            output = _status_output("refused", str(exc), transcript_id=regions.transcript_id)
+            return _refusal_with_tail(context, output, args, PREDICTION_TIER, **tail)
+        output = _status_output(
+            "ok",
+            result.statement,
+            transcript_id=regions.transcript_id,
+            region=args.region,
+            window={"start": args.start or 1, "end": args.end or len(window), "length_nt": result.length_nt,
+                    "coordinates": "1-based, inclusive, within the region"},
+            prediction={"mfe_kcal_mol": result.mfe_kcal_mol,
+                        "ensemble_free_energy_kcal_mol": result.ensemble_free_energy_kcal_mol,
+                        "dot_bracket": result.dot_bracket},
+            shuffle_test={
+                "method": result.shuffle_method, "n_shuffles": result.n_shuffles, "seed": result.seed,
+                "shuffled_mean_mfe": result.shuffled_mean_mfe, "shuffled_sd_mfe": result.shuffled_sd_mfe,
+                "z_score": result.z_score, "k_as_or_more_stable": result.k_as_or_more_stable,
+                "empirical_p": result.empirical_p, "pct_shuffles_less_stable": result.pct_shuffles_less_stable,
+                "p_definition": "(k + 1) / (N + 1); z = (MFE - shuffled mean) / shuffled sd",
+            },
+            gene_model_version=regions.gene_model_version,
+            note=FOLD_NOTE,
+        )
+        provenance = context.provenance(
+            f"{ENSEMBL_SOURCE}; ViennaRNA {result.vienna_version}",
+            {**_target_parameters(args), "region": args.region, "start": args.start, "end": args.end,
+             "n_shuffles": result.n_shuffles, "seed": result.seed, "temperature_c": result.temperature_c,
+             "window_max_nt": settings.fold_window_max_nt},
+            regions.gene_model_version,
+        )
+        return _common_tail(output, PREDICTION_TIER, provenance, **tail)
+
+    return Tool(
+        name="fold_rna_region",
+        description=(
+            "Predict the secondary structure of a transcript region or window (HGNC id -> MANE Select, or an "
+            "Ensembl transcript id): ViennaRNA MFE, ensemble free energy and dot-bracket, plus a seeded test "
+            "against dinucleotide-preserving shuffles (z-score, empirical p). Windows longer than the cap "
+            "(800 nt by default) are refused, never truncated: pass start and end to choose a window."
+        ),
+        input_model=FoldInput,
+        fn=run,
+        timeout_s=600.0,  # 200 shuffles of an 800 nt window take about 2 minutes
+    )
+
+
+# ---------------------------------------------------------------- mirna_seed_enrichment
+
+
+def _targetscan(context: _Context, transcript_id: str) -> TargetScanColumn:
+    """The TargetScan column when the owner's file is in the cache; unavailable (with the reason) otherwise."""
+    try:
+        return targetscan_column(context.background_dir, transcript_id)
+    except (OSError, ValueError, zipfile.BadZipFile) as exc:
+        return TargetScanColumn(available=False, reason=f"TargetScan file unreadable ({type(exc).__name__})")
+
+
+def make_seed_enrichment_tool(context: _Context) -> Tool:
+    """Build `mirna_seed_enrichment`: seed matches of every miRBase 23.1 human miRNA vs shuffled 3' UTRs."""
+
+    def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
+        assert isinstance(args, SeedEnrichmentInput)
+        transcript_id, refusal = _target_transcript(context, args)
+        if refusal is not None or transcript_id is None:
+            return _refusal_with_tail(context, refusal or {}, args, PREDICTION_TIER, licence=SEED_LICENCE)
+        regions, refusal = _regions_or_refusal(context, ctx, transcript_id)
+        if regions is None:
+            return _refusal_with_tail(context, refusal or {}, args, PREDICTION_TIER, licence=SEED_LICENCE)
+        try:
+            mirbase = context.mirbase(ctx)
+        except (LLMError, ValueError, OSError) as exc:  # miRBase unreachable, not release 23.1, or cache unwritable
+            output = _error_output(exc, transcript_id=regions.transcript_id)
+            return _refusal_with_tail(context, output, args, PREDICTION_TIER, licence=SEED_LICENCE)
+        settings = context.settings_for(ctx)
+        try:
+            with context.timed(ctx, "tool", "seed_enrichment", {"transcript_id": regions.transcript_id,
+                                                                "utr3_nt": len(regions.utr3)}):
+                result = seed_enrichment(regions.utr3, mirbase.human, n_shuffles=settings.fold_shuffles,
+                                         seed=settings.random_seed, fdr=settings.mirna_fdr,
+                                         mirbase_release=mirbase.release)
+        except TranscriptError as exc:  # no usable 3' UTR
+            output = _status_output("refused", str(exc), transcript_id=regions.transcript_id)
+            return _refusal_with_tail(context, output, args, PREDICTION_TIER, licence=SEED_LICENCE)
+        column = _targetscan(context, regions.transcript_id)
+        attach_targetscan(result, column)
+        return _seed_output(context, args, regions, mirbase, result, column)
+
+    return Tool(
+        name="mirna_seed_enrichment",
+        description=(
+            "Count predicted seed matches (8mer, 7mer-m8, 7mer-A1) of every miRBase 23.1 human mature miRNA in a "
+            "transcript's 3' UTR (HGNC id -> MANE Select, or an Ensembl transcript id) and test each against "
+            "dinucleotide-preserving shuffles: observed, expected, fold, empirical p and Benjamini-Hochberg q. "
+            "Only q below the FDR is called enriched. Predictions, not evidence of binding."
+        ),
+        input_model=SeedEnrichmentInput,
+        fn=run,
+        timeout_s=600.0,
+    )
+
+
+def _seed_output(
+    context: _Context, args: SeedEnrichmentInput, regions: TranscriptRegions, mirbase: MirbaseRelease,
+    result: SeedEnrichmentResult, column: TargetScanColumn,
+) -> dict[str, Any]:
+    """The seed-enrichment result: counts and the power note first, then the enriched and lowest-p rows."""
+    enriched = [row for row in result.results if row.enriched]
+    message = (
+        f"{result.n_mirnas_tested} miRNAs tested on the {result.utr3_len} nt 3' UTR of {regions.transcript_id}; "
+        f"{len(enriched)} with BH q < {result.fdr:g} ({SEED_STATEMENT})."
+    )
+    if not enriched:
+        message += " None passed; that is not evidence that no miRNA binds this transcript."
+    licence = SEED_LICENCE + (f"; {TARGETSCAN_LICENCE}" if column.available else "")
+    output = _status_output(
+        "ok", message,
+        transcript_id=regions.transcript_id,
+        utr3_len=result.utr3_len,
+        n_mirnas_tested=result.n_mirnas_tested,
+        n_enriched=len(enriched),
+        fdr=result.fdr,
+        n_shuffles=result.n_shuffles,
+        seed=result.seed,
+        min_attainable_p=round(result.min_attainable_p, 6),
+        power_note=(
+            f"With {result.n_shuffles} shuffles the smallest empirical p is 1/{result.n_shuffles + 1}; after BH "
+            f"across {result.n_mirnas_tested} miRNAs, q < {result.fdr:g} needs many miRNAs at that floor at once."
+        ),
+        targetscan={k: v for k, v in column.model_dump().items() if k != "by_mirna"},
+        note=SEED_NOTE,
+        gene_model_version=regions.gene_model_version,
+    )
+    provenance = context.provenance(
+        f"{ENSEMBL_SOURCE}; miRBase {mirbase.release} mature.fa",
+        {**_target_parameters(args), "n_shuffles": result.n_shuffles, "seed": result.seed, "fdr": result.fdr,
+         "mirbase_sha256": mirbase.sha256},
+        regions.gene_model_version,
+    )
+    _common_tail(output, PREDICTION_TIER, provenance, licence=licence,
+                 commercial_use_ok=MIRBASE_COMMERCIAL_USE_OK and not column.available)
+    rows = [row.model_dump(exclude_none=True) for row in result.results]
+    _fit(output, "enriched", [row for row in rows if row["enriched"]])
+    return _fit(output, "lowest_p", rows[: args.max_rows])
+
+
+# ---------------------------------------------------------------- mirna_clip_interactions
+
+
+def _clip_by_mirna(result: EncoriResult) -> list[dict[str, Any]]:
+    """ENCORI sites grouped per miRNA, most-supported first, with up to three site coordinates each."""
+    groups: dict[str, dict[str, Any]] = {}
+    for site in result.interactions:
+        entry = groups.setdefault(site.encori_mirna_name, {
+            "encori_name": site.encori_mirna_name, "mirbase_name": site.mirbase_name, "mapped": site.mapped,
+            "n_sites": 0, "max_clip_experiments": 0, "sites_with_degradome": 0, "sites": [],
+        })
+        entry["n_sites"] += 1
+        entry["max_clip_experiments"] = max(entry["max_clip_experiments"], site.clip_exp_num or 0)
+        entry["sites_with_degradome"] += int(bool(site.degra_exp_num))
+        if len(entry["sites"]) < 3:
+            entry["sites"].append(f"{site.chromosome}:{site.narrow_start}-{site.narrow_end}({site.strand})")
+    return sorted(groups.values(), key=lambda g: (-g["max_clip_experiments"], -g["n_sites"], g["encori_name"]))
+
+
+def make_clip_interactions_tool(context: _Context) -> Tool:
+    """Build `mirna_clip_interactions`: ENCORI CLIP-supported miRNA sites of a gene (tier database)."""
+
+    def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
+        assert isinstance(args, ClipInteractionsInput)
+        params = {"hgnc_id": args.hgnc_id, "clip_min_experiments": args.clip_min_experiments}
+        identity, refusal = _gene_or_output(context, args.hgnc_id)
+        if identity is None:
+            return _common_tail(refusal or {}, DATABASE_TIER, context.provenance("HGNC; ENCORI", params, None),
+                                licence=CLIP_LICENCE, commercial_use_ok=ENCORI_COMMERCIAL_USE_OK)
+        try:
+            mirbase = context.mirbase(ctx)
+            with context.timed(ctx, "tool", "encori_interactions", {**params, "symbol": identity.symbol}):
+                result = encori_interactions(context.mirna_http, identity, mirbase,  # type: ignore[arg-type]
+                                             clip_exp_num=args.clip_min_experiments)
+        except (LLMError, ValueError, OSError) as exc:  # ENCORI or miRBase unreachable or not the verified format
+            return _common_tail(_error_output(exc), DATABASE_TIER, context.provenance("ENCORI", params, None),
+                                licence=CLIP_LICENCE, commercial_use_ok=ENCORI_COMMERCIAL_USE_OK)
+        provenance = context.provenance(
+            f"ENCORI miRNATarget API ({ENCORI_HOST}); miRBase {mirbase.release} names",
+            {**params, "symbol_queried": result.symbol_queried, "symbols_tried": result.symbols_tried,
+             "mirbase_sha256": mirbase.sha256}, f"ENCORI (accessed {context.now().date().isoformat()})",
+        )
+        tail = {"licence": CLIP_LICENCE, "commercial_use_ok": ENCORI_COMMERCIAL_USE_OK}
+        if not result.found:
+            message = (
+                f"ENCORI lists no CLIP-supported site for {identity.symbol} with at least {args.clip_min_experiments} "
+                f"CLIP experiment(s) (symbols tried: {', '.join(result.symbols_tried) or 'none'}). {NOT_FOUND_NOTE}"
+            )
+            output = _status_output("not_found", message, other_gene_rows=result.other_gene_rows)
+            return _common_tail(output, DATABASE_TIER, provenance, **tail)
+        groups = _clip_by_mirna(result)
+        output = _status_output(
+            "ok",
+            f"ENCORI lists {len(result.interactions)} CLIP-supported site(s) for {len(groups)} miRNA(s) on "
+            f"{identity.symbol} (queried as {result.symbol_queried}). {CLIP_NOTE}",
+            hgnc_id=identity.hgnc_id, symbol=identity.symbol, symbol_queried=result.symbol_queried,
+            n_sites=len(result.interactions), n_mirnas=len(groups), other_gene_rows=result.other_gene_rows,
+            n_unmapped=len(result.unmapped_names), unmapped_names=result.unmapped_names[:200],
+            unmapped_beyond_200=max(0, len(result.unmapped_names) - 200),
+            renamed_to_mirbase=result.renamed, mirbase_release=mirbase.release, note=CLIP_NOTE,
+            citation=ENCORI_CITATION,
+        )
+        _common_tail(output, DATABASE_TIER, provenance, **tail)
+        return _fit(output, "mirnas", groups[: args.max_rows])
+
+    return Tool(
+        name="mirna_clip_interactions",
+        description=(
+            "List ENCORI CLIP-supported miRNA binding sites of a gene (by HGNC id), grouped per miRNA with miRBase "
+            "23.1 names; unmapped names are listed. A CLIP-supported interaction is not shown to regulate the gene."
+        ),
+        input_model=ClipInteractionsInput,
+        fn=run,
+        timeout_s=300.0,
+    )
+
+
+# ---------------------------------------------------------------- isoform_usage_gtex
+
+
+def _mane_in_gtex(context: _Context, identity: GeneIdentity, usage: IsoformUsage) -> dict[str, Any]:
+    """The gene's MANE Select transcript and the GTEx transcript with the same stable id (versions may differ)."""
+    try:
+        row = mane_select_for_gene(context.mane_rows(), identity.hgnc_id)
+    except (LLMError, ValueError) as exc:
+        return {"mane_select": None, "note": f"MANE lookup failed ({type(exc).__name__})"}
+    if row is None:
+        return {"mane_select": None, "note": f"MANE v{MANE_VERSION} has no MANE Select transcript for this gene"}
+    match = next((t for t in usage.transcripts if t.split(".", 1)[0] == row.stable_transcript_id), None)
+    view: dict[str, Any] = {"mane_select": row.ensembl_nuc, "gtex_transcript": match}
+    if match is not None and match != row.ensembl_nuc:
+        view["note"] = "GTEx annotates a different version of the MANE transcript (older GENCODE release)."
+    return view
+
+
+def _isoform_message(identity: GeneIdentity, usage: IsoformUsage) -> str:
+    """The summary sentence of an isoform-usage result, including the brain switch."""
+    message = (
+        f"GTEx {usage.dataset_id} lists {len(usage.transcripts)} isoform(s) of {identity.symbol} in "
+        f"{len(usage.tissues)} tissues (medians from healthy post-mortem donors; descriptive, no p-values)."
+    )
+    switch = usage.brain_switch
+    if switch is not None and switch.switch is not None:
+        message += (
+            f" The dominant isoform {'differs' if switch.switch else 'is the same'} between brain "
+            f"({switch.brain_dominant}, {switch.brain_tissues_with_it}/{switch.brain_tissues_with_dominant} tissues) "
+            f"and other tissues ({switch.other_dominant}, {switch.other_tissues_with_it}/"
+            f"{switch.other_tissues_with_dominant})."
+        )
+    return message
+
+
+def make_isoform_usage_tool(context: _Context) -> Tool:
+    """Build `isoform_usage_gtex`: isoform fractions, dominant isoform per tissue, tau, entropy, brain switch."""
+
+    def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
+        assert isinstance(args, IsoformUsageInput)
+        params = {"hgnc_id": args.hgnc_id, "dataset_id": args.dataset_id}
+        tail = {"licence": GTEX_LICENCE, "commercial_use_ok": GTEX_COMMERCIAL_USE_OK}
+        identity, refusal = _gene_or_output(context, args.hgnc_id)
+        if identity is None:
+            return _common_tail(refusal or {}, DATABASE_TIER, context.provenance("HGNC", params, None), **tail)
+        provenance = context.provenance(f"GTEx Portal API v2 ({args.dataset_id})", params, args.dataset_id)
+        if not identity.ensembl_id:
+            output = _status_output("refused", f"HGNC lists no Ensembl gene id for {identity.hgnc_id}")
+            return _common_tail(output, DATABASE_TIER, provenance, **tail)
+        try:
+            with context.timed(ctx, "tool", "gtex_isoform_usage", params):
+                gencode_id = gtex_gencode_id(context.http, identity.ensembl_id, args.dataset_id)
+                usage = isoform_usage(context.http, gencode_id, args.dataset_id) if gencode_id else None
+        except (LLMError, ValueError) as exc:  # GTEx unreachable or answered with something unreadable
+            return _common_tail(_error_output(exc), DATABASE_TIER, provenance, **tail)
+        if usage is None or not usage.found:
+            output = _status_output(
+                "not_found", f"GTEx {args.dataset_id} lists no transcript medians for {identity.symbol}. {NOT_FOUND_NOTE}"
+            )
+            return _common_tail(output, DATABASE_TIER, provenance, **tail)
+        provenance["parameters"]["gencode_id"] = usage.gencode_id
+        output = _status_output(
+            "ok", _isoform_message(identity, usage),
+            hgnc_id=identity.hgnc_id, symbol=identity.symbol, gtex_symbol=usage.gtex_symbol,
+            dataset_id=usage.dataset_id, gencode_version=usage.gencode_version, gencode_id=usage.gencode_id,
+            n_isoforms=len(usage.transcripts), n_tissues=len(usage.tissues), missing_cells=usage.missing_cells,
+            mane=_mane_in_gtex(context, identity, usage),
+            brain_switch=usage.brain_switch.model_dump() if usage.brain_switch else None,
+            donors=usage.donors, note=ISOFORM_NOTE, statistics_note=ISOFORM_STATS_NOTE,
+            attribution=usage.attribution,
+        )
+        _common_tail(output, DATABASE_TIER, provenance, **tail)
+        dominant = [{"tissue": v.tissue, "brain": v.brain, "dominant": v.dominant,
+                     "dominant_fraction": v.dominant_fraction, "total_median_tpm": v.total_median_tpm,
+                     **({"tied": v.tied} if v.tied else {})} for v in usage.per_tissue]
+        _fit(output, "dominant_by_tissue", dominant)
+        isoforms = [{**item.model_dump(), "statistics_tier": PREDICTION_TIER} for item in usage.per_isoform]
+        return _fit(output, "isoforms", isoforms[: args.max_isoforms])
+
+    return Tool(
+        name="isoform_usage_gtex",
+        description=(
+            "Isoform usage of a gene (by HGNC id) across GTEx tissues from median transcript TPM: the dominant "
+            "isoform per tissue with its fraction, tau and Shannon entropy per isoform, and whether the dominant "
+            "isoform differs between brain and other tissues. Healthy post-mortem donors; descriptive, no p-values."
+        ),
+        input_model=IsoformUsageInput,
+        fn=run,
+        timeout_s=300.0,
+    )
+
+
 # ---------------------------------------------------------------- assembly
 
 
@@ -748,23 +1274,31 @@ def make_transcript_tools(
     settings: Settings | None = None,
     logger_factory: LoggerFactory | None = None,
     now: Clock = utcnow,
+    mirna_http: GenomicsHTTPClient | None = None,
 ) -> list[Tool]:
-    """All four transcript tools, sharing one context and one lazily built background.
+    """All transcript tools (round 1 and round 2), sharing one context and one lazily built background.
 
     `http` must be a client limited to this piece's hosts (`ensembl.make_transcripts_client`);
     `identity_http` is a client that can reach HGNC (for example the genomics client), used only to resolve
-    an HGNC id through `genomics.ids.resolve_gene_identity`.
+    an HGNC id through `genomics.ids.resolve_gene_identity`. `mirna_http` reaches ENCORI and miRBase
+    (`mirna.make_mirna_client`, built here when not given; no request is made until a miRNA tool runs).
+    miRBase and an owner-placed TargetScan file are cached under `background_dir`.
 
     `logger_factory(run_id)` MUST return that run's existing StepLogger (the one the agent loop logs to),
     never a new one: a second logger for the same run restarts step_index at 0, collides on
     (run_id, step_index) in PostgresSink and its steps are dropped. It is called at most once per run id.
     """
     context = _Context(
-        http, identity_http, background_dir, settings=settings, logger_factory=logger_factory, now=now
+        http, identity_http, background_dir, settings=settings, logger_factory=logger_factory, now=now,
+        mirna_http=mirna_http if mirna_http is not None else make_mirna_client(),
     )
     return [
         make_list_transcripts_tool(context),
         make_get_transcript_regions_tool(context),
         make_transcript_sequence_stats_tool(context),
         make_find_orfs_tool(context),
+        make_fold_tool(context),
+        make_seed_enrichment_tool(context),
+        make_clip_interactions_tool(context),
+        make_isoform_usage_tool(context),
     ]

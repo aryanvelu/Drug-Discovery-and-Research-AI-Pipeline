@@ -27,6 +27,10 @@ No Biopython (not a dependency). Every definition used is written out here so it
 * **uORFs**: ATG-initiated ORFs that start in the 5' UTR and end anywhere, except those ending at the
   annotated stop codon (in-frame N-terminal extensions of the CDS). Minimum length 1 codon.
 * **uATGs**: ATG trinucleotides lying wholly inside the 5' UTR, any frame.
+* **Selenocysteine** (contract 15.9): a TGA codon accepted as Sec by the translation guard (Ensembl's
+  protein has U there) is passed in as a 0-based codon index in `sec_codons` and left out of GC3, CAI and
+  ENC, because it is neither a stop nor a synonymous choice. A uORF that ends at such a codon is an in-frame
+  extension of the CDS, not a uORF.
 * **Background comparison**: empirical percentile = 100 * (n_below + n_equal / 2) / n (mid-rank), robust
   z = (x - median) / (1.4826 * MAD); 1.4826 makes the MAD consistent with the standard deviation for normal
   data. When the MAD is 0 (for example uORF counts, mostly 0) the robust z is undefined and omitted.
@@ -37,7 +41,7 @@ import bisect
 import math
 import re
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 
 import numpy as np
 
@@ -101,11 +105,14 @@ def translate(cds: str) -> str:
     return "".join(GENETIC_CODE.get(codon, "X") for codon in codons(clean_sequence(cds)))
 
 
-def _sense_codons(cds: str) -> list[str]:
-    """Codons of the CDS without the terminal stop codon (if it ends in one)."""
+def _sense_codons(cds: str, sec_codons: Collection[int] = ()) -> list[str]:
+    """Codons of the CDS without the terminal stop codon and without selenocysteine codons."""
     split = codons(cds)
     if split and split[-1] in STOP_CODONS:
         split = split[:-1]
+    if sec_codons:
+        excluded = set(sec_codons)
+        split = [codon for index, codon in enumerate(split) if index not in excluded]
     return split
 
 
@@ -117,15 +124,15 @@ def gc_fraction(seq: str) -> float:
     return (seq.count("G") + seq.count("C")) / acgt
 
 
-def gc3(cds: str) -> float:
-    """GC fraction at third codon positions, terminal stop excluded; NaN when there is no sense codon."""
-    thirds = "".join(codon[2] for codon in _sense_codons(cds))
+def gc3(cds: str, sec_codons: Collection[int] = ()) -> float:
+    """GC fraction at third codon positions, terminal stop and Sec codons excluded; NaN with no sense codon."""
+    thirds = "".join(codon[2] for codon in _sense_codons(cds, sec_codons))
     return gc_fraction(thirds)
 
 
-def codon_counts(cds: str) -> Counter[str]:
-    """Counts of the sense codons (A/C/G/T only) of a CDS; internal stop codons are not counted."""
-    return Counter(c for c in _sense_codons(cds) if c in GENETIC_CODE and c not in STOP_CODONS)
+def codon_counts(cds: str, sec_codons: Collection[int] = ()) -> Counter[str]:
+    """Counts of the sense codons (A/C/G/T only) of a CDS; stop and Sec codons are not counted."""
+    return Counter(c for c in _sense_codons(cds, sec_codons) if c in GENETIC_CODE and c not in STOP_CODONS)
 
 
 def cai_weights(counts: Mapping[str, int]) -> dict[str, float]:
@@ -141,9 +148,9 @@ def cai_weights(counts: Mapping[str, int]) -> dict[str, float]:
     return weights
 
 
-def cai(cds: str, weights: Mapping[str, float]) -> float | None:
+def cai(cds: str, weights: Mapping[str, float], sec_codons: Collection[int] = ()) -> float | None:
     """Codon adaptation index of a CDS against `weights`; None when no codon of the CDS has a weight."""
-    logs = [math.log(weights[c]) for c in _sense_codons(cds) if c in weights and weights[c] > 0]
+    logs = [math.log(weights[c]) for c in _sense_codons(cds, sec_codons) if c in weights and weights[c] > 0]
     if not logs:
         return None
     return math.exp(sum(logs) / len(logs))
@@ -158,9 +165,9 @@ def _homozygosity(counts: Mapping[str, int], family: Sequence[str]) -> float | N
     return (n * squares - 1.0) / (n - 1.0)
 
 
-def enc(cds: str) -> float | None:
+def enc(cds: str, sec_codons: Collection[int] = ()) -> float | None:
     """Wright's effective number of codons (20..61); None when a degeneracy class cannot be estimated."""
-    counts = codon_counts(cds)
+    counts = codon_counts(cds, sec_codons)
     averages: dict[int, float] = {}
     for degeneracy, amino_acids in _ENC_CLASSES.items():
         values = [f for aa in amino_acids if (f := _homozygosity(counts, SYNONYMS[aa])) is not None]
@@ -318,12 +325,18 @@ def find_orfs(
     return orfs
 
 
-def upstream_orfs(cdna: str, cds_start: int, cds_end: int) -> list[tuple[int, int]]:
-    """uORF spans (0-based, end-exclusive): ATG starts in the 5' UTR, not ending at the annotated stop."""
+def upstream_orfs(
+    cdna: str, cds_start: int, cds_end: int, sec_codons: Collection[int] = ()
+) -> list[tuple[int, int]]:
+    """uORF spans (0-based, end-exclusive): ATG starts in the 5' UTR, not ending at the annotated stop.
+
+    An ORF ending at a selenocysteine codon of the CDS is an in-frame extension of the CDS, so it is left out too.
+    """
+    in_frame_ends = {cds_end} | {cds_start + 3 * index + 3 for index in sec_codons}
     return [
         (start, end)
         for start, end in _orf_spans(cdna, ("ATG",))
-        if start < cds_start and end != cds_end
+        if start < cds_start and end not in in_frame_ends
     ]
 
 
@@ -342,8 +355,13 @@ def transcript_features(
     *,
     weights: Mapping[str, float] | None,
     pwm: Sequence[Mapping[str, float]] | None,
+    sec_codons: Collection[int] = (),
 ) -> dict[str, float | None]:
-    """Every background-compared feature of one transcript (None where a feature is undefined)."""
+    """Every background-compared feature of one transcript (None where a feature is undefined).
+
+    `sec_codons` are 0-based codon indices of TGA codons read as selenocysteine; they are left out of the
+    synonymous-codon statistics (GC3, CAI, ENC) and of the uORF end rule.
+    """
     cdna = utr5 + cds + utr3
     cds_start, cds_end = len(utr5), len(utr5) + len(cds)
     return {
@@ -352,10 +370,10 @@ def transcript_features(
         "utr3_len": float(len(utr3)),
         "utr3_gc": _none_if_nan(gc_fraction(utr3)),
         "cds_gc": _none_if_nan(gc_fraction(cds)),
-        "gc3": _none_if_nan(gc3(cds)),
-        "cai": cai(cds, weights) if weights is not None else None,
-        "enc": enc(cds),
-        "uorf_count": float(len(upstream_orfs(cdna, cds_start, cds_end))),
+        "gc3": _none_if_nan(gc3(cds, sec_codons)),
+        "cai": cai(cds, weights, sec_codons) if weights is not None else None,
+        "enc": enc(cds, sec_codons),
+        "uorf_count": float(len(upstream_orfs(cdna, cds_start, cds_end, sec_codons))),
         "kozak_score": annotated_kozak_score(utr5, cds, pwm) if pwm is not None else None,
     }
 
@@ -409,7 +427,7 @@ def sequence_stats(regions: TranscriptRegions, background: Background) -> Sequen
     if not cds:
         raise TranscriptError(f"{regions.transcript_id} has no CDS; coding statistics are not defined")
     features = transcript_features(
-        utr5, cds, utr3, weights=background.codon_weights, pwm=background.kozak_pwm
+        utr5, cds, utr3, weights=background.codon_weights, pwm=background.kozak_pwm, sec_codons=regions.sec_codons
     )
     percentiles, zscores = compare_to_background(features, background)
     return SequenceStats(
@@ -419,7 +437,7 @@ def sequence_stats(regions: TranscriptRegions, background: Background) -> Sequen
         utr5_gc=gc_fraction(utr5),
         utr3_gc=gc_fraction(utr3),
         cds_gc=gc_fraction(cds),
-        gc3=gc3(cds),
+        gc3=gc3(cds, regions.sec_codons),
         cai=features["cai"],
         enc=features["enc"],
         uorf_count=int(features["uorf_count"] or 0),
@@ -428,6 +446,8 @@ def sequence_stats(regions: TranscriptRegions, background: Background) -> Sequen
         percentiles=percentiles,
         robust_z=zscores,
         background=background.describe(),
+        selenoprotein=regions.selenoprotein,
+        non_atg_start=regions.non_atg_start,
     )
 
 

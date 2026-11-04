@@ -77,6 +77,19 @@ class TranscriptRegions(BaseModel):
     protein: str | None
     gene_model_version: str
     checks: list[str]
+    # Contract 15.9: TGA read as selenocysteine only where Ensembl's protein has U (0-based codon indices),
+    # and a near-cognate first codon accepted as the initiator only where Ensembl's protein starts with M.
+    selenoprotein: bool = False
+    sec_codons: list[int] = []
+    non_atg_start: bool = False
+
+
+class TranslationCheck(BaseModel):
+    """Outcome of the translation guard: the check line plus what was accepted beyond the standard code."""
+
+    line: str
+    sec_codons: list[int] = []  # 0-based codon indices of TGA codons accepted as selenocysteine
+    non_atg_start: bool = False
 
 
 class SequenceStats(BaseModel):
@@ -102,6 +115,8 @@ class SequenceStats(BaseModel):
     percentiles: dict[str, float]
     robust_z: dict[str, float]
     background: str
+    selenoprotein: bool = False  # Sec codons were excluded from CAI, ENC and GC3 (contract 15.9)
+    non_atg_start: bool = False
 
 
 class Orf(BaseModel):
@@ -141,6 +156,8 @@ class Background(BaseModel):
     base_frequency: dict[str, float]
     kozak_pwm: list[dict[str, float]] = Field(min_length=11, max_length=11)
     kozak_n_contexts: int
+    n_selenoproteins: int = 0  # transcripts admitted with their selenocysteine codons excluded (contract 15.9)
+    notes: list[str] = []
     checksum: str = ""
 
     def describe(self) -> str:
