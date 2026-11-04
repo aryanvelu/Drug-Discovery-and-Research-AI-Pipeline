@@ -1,8 +1,10 @@
-"""Model-callable variant tools for agent 7 (contract 15.1).
+"""Model-callable variant tools for agent 7 (contracts 15.1 and 15.2).
 
 `normalise_variant` (database), `get_clinvar_record` (database), `get_population_frequency` (database),
 `get_vep_annotation` (database for the consequence, computational_prediction for the scores) and
-`get_dbsnp_history` (database).
+`get_dbsnp_history` (database). Piece 5.2 adds `summarise_evidence` (the code-written evidence summary of
+`evidence.py`) and `link_variant_to_structure` (hands the UniProt position and wild-type residue to agent 6's
+numbering guard and structure search; measures nothing). Expected errors are results, never bare exceptions.
 
 The model passes variant text, an optional gene, an enumerated numbering and rsIDs only: never a URL, a
 path or code. Every variant tool normalises first and **refuses** a variant the normalisers disagree on,
@@ -30,17 +32,20 @@ from pydantic_core import to_json
 from bioagents.config import Settings
 from bioagents.genomics.cache import GenomicsHTTPClient
 from bioagents.llm.errors import LLMError
-from bioagents.structure.sources import StructureHttp
+from bioagents.steplog import StepLogger
+from bioagents.structure.sources import StructureHit, StructureHttp, find_structures
 from bioagents.tools import Tool, ToolContext
 from bioagents.tools.registry import MAX_CONTENT_CHARS
 from bioagents.variants.clinvar import LIMITED_REVIEW_LABEL, clinvar_lookup, is_limited_review
 from bioagents.variants.dbsnp import dbsnp_history
+from bioagents.variants.evidence import VariantEvidence, summarise_evidence
 from bioagents.variants.gnomad import GNOMAD_RELEASE, GnomadHTTPClient, population_frequency
 from bioagents.variants.models import (
     DISCLAIMER,
     ClinVarRecord,
     Licence,
     NormalisedVariant,
+    NotQueryable,
     PopulationFrequency,
     VariantQuery,
     VariantRefusal,
@@ -53,7 +58,9 @@ from bioagents.variants.normalise import (
     SERVICE_CLINGEN,
     SERVICE_MUTALYZER,
     SERVICE_VV,
+    ProteinSite,
     normalise_variant,
+    protein_site,
 )
 from bioagents.variants.vep import ensembl_release, vep_lookup
 
@@ -805,7 +812,307 @@ def make_get_dbsnp_history_tool(support: _Support) -> Tool:
     )
 
 
-# ----------------------------------------------------------------------------- factory
+# ----------------------------------------------------------------------------- summarise_evidence (piece 5.2)
+
+LoggerFactory = Callable[[str], StepLogger]
+_PREDICTOR_LICENCE_KEYS = {"AlphaMissense": "alphamissense", "CADD": "cadd", "SpliceAI": "spliceai"}
+_EVIDENCE_SOURCE = "ClinVar + gnomAD r4 + Ensembl VEP, summarised in code (bioagents.variants.evidence)"
+
+
+def _lookup_error(exc: Exception) -> str:
+    """A failed lookup in a few words, for a gap statement."""
+    return f"{type(exc).__name__}: {_clip(getattr(exc, 'message', exc), 200)}"
+
+
+def _evidence_licence(evidence: VariantEvidence) -> Licence:
+    """Licences of every source the summary drew on: normalisers, ClinVar, gnomAD, Ensembl and predictors."""
+    keys = [SOURCE_LICENCE_KEYS[s] for s in evidence.variant.services if s in SOURCE_LICENCE_KEYS]
+    keys += ["clinvar", "gnomad", "ensembl"]
+    keys += [_PREDICTOR_LICENCE_KEYS[i.source] for i in evidence.items if i.source in _PREDICTOR_LICENCE_KEYS]
+    return combined_licence(*dict.fromkeys(keys))
+
+
+def _gather_evidence(support: _Support, variant: NormalisedVariant) -> tuple[VariantEvidence, str]:
+    """Look the variant up in ClinVar, gnomAD and VEP, then summarise; a failed lookup becomes a gap."""
+    errors: dict[str, str] = {}
+    records: list[ClinVarRecord] = []
+    clinvar_rel: str | None = None
+    try:
+        records, clinvar_rel, _skipped = clinvar_lookup(support.http, variant)
+    except (VariantRefusal, LLMError, ValueError) as exc:
+        errors["clinvar"] = _lookup_error(exc)
+    frequency: PopulationFrequency | None = None
+    try:
+        frequency = population_frequency(support.gnomad_http, variant)
+    except (VariantRefusal, LLMError, ValueError) as exc:  # NotQueryable here is "not asked", never "not observed"
+        errors["gnomad"] = _lookup_error(exc)
+    vep: VepAnnotation | None = None
+    try:
+        vep, _details = vep_lookup(support.http, variant)
+    except (VariantRefusal, LLMError, ValueError) as exc:
+        errors["vep"] = _lookup_error(exc)
+    release: str | None = None
+    if vep is not None:
+        try:
+            release = ensembl_release(support.http)
+        except (LLMError, ValueError) as exc:
+            logger.info("Ensembl release not read (%s)", type(exc).__name__)
+    evidence = summarise_evidence(
+        variant, records, frequency, vep, settings=support.settings, lookup_errors=errors, vep_release=release
+    )
+    releases = f"ClinVar: {clinvar_rel or 'not read'}; gnomAD: {GNOMAD_RELEASE}; Ensembl: {release or 'not read'}"
+    return evidence, releases
+
+
+def make_summarise_evidence_tool(support: _Support, sink: list[VariantEvidence] | None = None) -> Tool:
+    """Build `summarise_evidence`: ClinVar, gnomAD and VEP in fixed templates, ACMG codes only suggested.
+
+    Each successful summary is appended to `sink` (when given) so the agentic layer can build dossier findings
+    from code-written statements rather than from anything the model wrote.
+    """
+    lock = threading.Lock()
+
+    def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
+        assert isinstance(args, VariantInput)
+        licence = combined_licence("clinvar", "gnomad", "ensembl")
+        provenance = support.provenance(_EVIDENCE_SOURCE, _parameters(args), None)
+        variant, refused = support.normalised(args, tier=DATABASE, licence=licence, provenance=provenance)
+        if variant is None:
+            return refused or {}
+        evidence, releases = _gather_evidence(support, variant)
+        if sink is not None:
+            with lock:
+                sink.append(evidence)
+        provenance["release"] = releases
+        provenance["parameters"]["hgvs_g"] = variant.hgvs_g
+        has_prediction = any(i.tier == PREDICTION for i in evidence.items)
+        body = {
+            "acmg_code_suggestions": evidence.acmg_code_suggestions,
+            "conflicts": evidence.conflicts,
+            "gaps": evidence.gaps,
+            "variant": _variant_view(variant),
+            "items": [item.model_dump() for item in evidence.items],
+        }
+        return support.result(
+            "ok",
+            "Evidence summary written by code from fixed templates. ACMG codes are suggestions only (marked ?), "
+            "never a classification; ClinVar's classification is quoted, not ours.",
+            tier=PREDICTION if has_prediction else DATABASE, licence=_evidence_licence(evidence),
+            provenance=provenance, statements=[item.statement for item in evidence.items], body=body,
+        )
+
+    return Tool(
+        name="summarise_evidence",
+        description=(
+            "Summarise the database evidence for one variant in fixed, code-written statements: the normalised "
+            "allele, ClinVar classification quoted with stars and release, gnomAD r4 frequency, the VEP "
+            "consequence, and predictor scores marked as computational predictions. Lists ACMG code suggestions "
+            "(each ending in '?', with its reason; never a classification), conflicts and gaps. Call this before "
+            "submit_report. Refuses a variant the normalisers disagree on."
+        ),
+        input_model=VariantInput,
+        fn=_guarded(
+            support, run, tier=DATABASE, licence_of=lambda _args: combined_licence("clinvar", "gnomad", "ensembl"),
+            source=_EVIDENCE_SOURCE,
+        ),
+        timeout_s=420.0,  # three lookups, one of them behind gnomAD's 6.5 s spacing
+    )
+
+
+# ----------------------------------------------------------------------------- link_variant_to_structure (5.2)
+
+
+class LinkStructureInput(VariantInput):
+    """Arguments for link_variant_to_structure: the variant plus how many structures to list."""
+
+    include_predicted: bool = Field(default=True, description="Also list AlphaFold DB predicted models.")
+    max_structures: int = Field(default=5, ge=1, le=10, description="Most structures to list.")
+
+
+_LINK_SOURCE = (
+    "HGNC + UniProt REST + Ensembl MANE (numbering); RCSB PDB Search/Data API + AlphaFold DB API (structures)"
+)
+
+
+def _structure_view(hit: StructureHit) -> dict[str, Any]:
+    """What the model sees of one structure (no file is fetched and nothing is measured here)."""
+    return {
+        "kind": hit.kind,
+        "identifier": hit.identifier,
+        "method": _clip(hit.method, 100) if hit.method else None,
+        "resolution_a": hit.resolution_a,
+        "chains": hit.chains[:20],
+        "title": _clip(hit.title, 160),
+        "version": hit.version,
+        "is_prediction": hit.kind == "predicted",
+        "evidence_tier": PREDICTION if hit.kind == "predicted" else DATABASE,
+    }
+
+
+def _site_view(site: ProteinSite) -> dict[str, Any]:
+    """What the model sees of the checked UniProt site."""
+    return {
+        "uniprot_id": site.uniprot_id,
+        "position": site.position,
+        "wild_type": site.wild_type,
+        "hgvs_p": site.hgvs_p,
+        "mane_protein": site.mane_protein,
+        "sequence_version": site.sequence_version,
+        "release": site.release,
+        "numbering_check": {
+            "ok": site.check.ok, "reason": site.check.reason, "expected": site.check.expected,
+            "found": site.check.found, "isoform_used": site.check.isoform_used,
+        },
+    }
+
+
+def _log_guard(logger_factory: LoggerFactory | None, ctx: ToolContext, inputs: dict[str, Any], output: Any) -> None:
+    """Record the numbering guard as a `guard` step on the run's own logger (contract 15.10)."""
+    if logger_factory is None:
+        return
+    logger_factory(ctx.run_id).log(kind="guard", name="check_residue_numbering", inputs=inputs, output=output)
+
+
+def _structure_statements(site: ProteinSite, hits: list[StructureHit] | None, error: str | None) -> list[str]:
+    """Template statements for a checked site and the structures found for it."""
+    statements = [
+        f"UniProt {site.uniprot_id} (sequence version {site.sequence_version}, release {site.release}) has "
+        f"{site.wild_type} at position {site.position}, matching {site.hgvs_p}; the MANE Select protein "
+        f"{site.mane_protein} is identical to UniProt canonical, so the position is in UniProt numbering. "
+        "Numbering check: ok."
+    ]
+    if hits is None:
+        statements.append(f"The structure search failed ({error}); nothing is concluded about available structures.")
+        return statements
+    experimental = sum(1 for h in hits if h.kind == "experimental")
+    predicted = len(hits) - experimental
+    statements.append(
+        f"{experimental} experimental PDB entr{'y' if experimental == 1 else 'ies'} and {predicted} AlphaFold DB "
+        f"model{'' if predicted == 1 else 's'} listed for agent 6 to measure. Nothing was measured here."
+    )
+    if not hits:
+        statements.append("No structure was found; that is not the same as none existing.")
+    if predicted:
+        statements.append(
+            "AlphaFold DB models are computational predictions; a predicted wild-type versus mutant difference "
+            "is never evidence."
+        )
+    return statements
+
+
+def make_link_variant_to_structure_tool(support: _Support, *, logger_factory: LoggerFactory | None = None) -> Tool:
+    """Build `link_variant_to_structure`: hand the UniProt position and wild-type residue to agent 6's numbering
+    guard and structure search. It measures nothing."""
+
+    def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
+        assert isinstance(args, LinkStructureInput)
+        licence = combined_licence("uniprot", "ensembl", "pdb", "alphafold_db")
+        parameters = {**_parameters(args), "include_predicted": args.include_predicted,
+                      "max_structures": args.max_structures}
+        provenance = support.provenance(_LINK_SOURCE, parameters, None)
+        variant, refused = support.normalised(args, tier=DATABASE, licence=licence, provenance=provenance)
+        if variant is None:
+            return refused or {}
+        if support.structure_http is None:
+            return support.result(
+                "error", "No UniProt or structure access is configured for this run; nothing was linked.",
+                tier=DATABASE, licence=licence, provenance=provenance,
+            )
+        guard_inputs = {"hgvs_g": variant.hgvs_g, "hgvs_p": variant.hgvs_p, "gene_hgnc_id": variant.gene_hgnc_id}
+        try:
+            site = protein_site(support.http, support.structure_http, variant)
+        except NotQueryable as exc:
+            _log_guard(logger_factory, ctx, guard_inputs, {"ok": False, "reason": "not_queryable"})
+            return support.result(
+                "not_found", exc.message, tier=DATABASE, licence=licence, provenance=provenance,
+                body={"may_continue": False, "measured": False},
+            )
+        except VariantRefusal as exc:
+            _log_guard(logger_factory, ctx, guard_inputs, {"ok": False, "reason": exc.status})
+            return support.refusal(exc, tier=DATABASE, licence=licence, provenance=provenance)
+        except (LLMError, ValueError) as exc:
+            return support.error(exc, tier=DATABASE, licence=licence, provenance=provenance)
+        _log_guard(logger_factory, ctx, guard_inputs, _site_view(site)["numbering_check"])
+        provenance["release"] = f"UniProt {site.release}"
+        provenance["parameters"].update(uniprot_id=site.uniprot_id, sequence_version=site.sequence_version)
+        hits: list[StructureHit] | None
+        error: str | None = None
+        try:
+            hits = find_structures(
+                support.structure_http, site.uniprot_id,
+                include_predicted=args.include_predicted, max_results=args.max_structures,
+            )
+        except (LLMError, ValueError) as exc:
+            hits, error = None, _lookup_error(exc)
+        predicted = hits is None or any(h.kind == "predicted" for h in hits)
+        keys = ["uniprot", "ensembl", "pdb"] + (["alphafold_db"] if predicted else [])
+        body = {
+            "may_continue": True,
+            "measured": False,
+            "site": _site_view(site),
+            "handoff": {
+                "check_residue_numbering": {
+                    "uniprot_id": site.uniprot_id, "wild_type": site.wild_type, "position": site.position,
+                },
+                "find_structures": {
+                    "uniprot_id": site.uniprot_id, "include_predicted": args.include_predicted,
+                    "max_results": args.max_structures,
+                },
+            },
+            "structures_error": error,
+            "structures": [_structure_view(h) for h in hits or []],
+        }
+        return support.result(
+            "ok", "Numbering checked; structures listed for agent 6. This tool measures nothing.",
+            tier=DATABASE, licence=combined_licence(*keys), provenance=provenance,
+            statements=_structure_statements(site, hits, error), body=body,
+        )
+
+    return Tool(
+        name="link_variant_to_structure",
+        description=(
+            "Hand a variant's protein position to agent 6: carries the MANE Select protein change over to UniProt "
+            "canonical numbering (only when the MANE protein is identical to UniProt canonical), runs the residue "
+            "numbering check, and lists experimental PDB entries then AlphaFold DB models. It measures nothing. "
+            "On a numbering mismatch it stops with candidate frames. Refuses a variant the normalisers disagree on."
+        ),
+        input_model=LinkStructureInput,
+        fn=_guarded(
+            support, run, tier=DATABASE,
+            licence_of=lambda _args: combined_licence("uniprot", "ensembl", "pdb", "alphafold_db"),
+            source=_LINK_SOURCE,
+        ),
+        timeout_s=240.0,
+    )
+
+
+# ----------------------------------------------------------------------------- factories
+
+
+def _make_support(
+    http: GenomicsHTTPClient, gnomad_http: GnomadHTTPClient, settings: Settings,
+    structure_http: StructureHttp | None, now: Now,
+) -> _Support:
+    """Check the gnomAD client's spacing and build the shared support object."""
+    if not isinstance(gnomad_http, GnomadHTTPClient):
+        raise TypeError("gnomad_http must be a GnomadHTTPClient (see gnomad.gnomad_http_client)")
+    if gnomad_http.min_interval_s < settings.gnomad_min_interval_s:
+        raise ValueError(
+            f"gnomAD client spacing {gnomad_http.min_interval_s}s is below Settings.gnomad_min_interval_s "
+            f"({settings.gnomad_min_interval_s}s)"
+        )
+    return _Support(http, gnomad_http, settings, structure_http, now)
+
+
+def _round_one_tools(support: _Support) -> list[Tool]:
+    """15.1's five tools on one shared support object."""
+    return [
+        make_normalise_variant_tool(support),
+        make_get_clinvar_record_tool(support),
+        make_get_population_frequency_tool(support),
+        make_get_vep_annotation_tool(support),
+        make_get_dbsnp_history_tool(support),
+    ]
 
 
 def make_variant_tools(
@@ -817,18 +1124,25 @@ def make_variant_tools(
     now: Now = _utcnow,
 ) -> list[Tool]:
     """The five variant tools of piece 5.1, sharing one normalisation memo."""
-    if not isinstance(gnomad_http, GnomadHTTPClient):
-        raise TypeError("gnomad_http must be a GnomadHTTPClient (see gnomad.gnomad_http_client)")
-    if gnomad_http.min_interval_s < settings.gnomad_min_interval_s:
-        raise ValueError(
-            f"gnomAD client spacing {gnomad_http.min_interval_s}s is below Settings.gnomad_min_interval_s "
-            f"({settings.gnomad_min_interval_s}s)"
-        )
-    support = _Support(http, gnomad_http, settings, structure_http, now)
+    return _round_one_tools(_make_support(http, gnomad_http, settings, structure_http, now))
+
+
+def make_variant_interpreter_tools(
+    http: GenomicsHTTPClient,
+    gnomad_http: GnomadHTTPClient,
+    *,
+    settings: Settings,
+    structure_http: StructureHttp | None = None,
+    evidence_sink: list[VariantEvidence] | None = None,
+    logger_factory: LoggerFactory | None = None,
+    now: Now = _utcnow,
+) -> list[Tool]:
+    """Agent 7's seven variant tools (15.1's five plus summarise_evidence and link_variant_to_structure),
+    sharing one normalisation memo. `logger_factory(run_id)` must return the run's own StepLogger (15.10)."""
+    support = _make_support(http, gnomad_http, settings, structure_http, now)
     return [
-        make_normalise_variant_tool(support),
-        make_get_clinvar_record_tool(support),
-        make_get_population_frequency_tool(support),
-        make_get_vep_annotation_tool(support),
-        make_get_dbsnp_history_tool(support),
+        *_round_one_tools(support),
+        make_summarise_evidence_tool(support, evidence_sink),
+        make_link_variant_to_structure_tool(support, logger_factory=logger_factory),
     ]
+
