@@ -58,6 +58,19 @@ class Settings(BaseModel):
     sc_min_cells_per_pseudobulk: int = 10
     sc_min_donors_per_group: int = 3
 
+    # Wave 6 (contract 16.8). AutoDock Vina is a binary, not a Python package: the `vina` PyPI wheel needs
+    # Boost headers and fails to build here. `vina_binary` is the full path to the official release build
+    # (on this machine, `vina_1.2.7_mac_aarch64`), installed by hand and never committed or downloaded
+    # automatically. While it is None every docking tool refuses.
+    vina_binary: Path | None = None
+    vina_exhaustiveness: int = 8
+    vina_seed: int = 0                 # fixed and recorded on every result: a score without it is not reproducible
+    vina_timeout_s: float = 300.0      # per ligand
+    vina_box_padding_a: float = 4.0
+    # A redocking control above this RMSD refuses the setup: a box that cannot reproduce a known pose
+    # cannot rank unknown compounds. UNCALIBRATED in the sense that 2.0 A is the field's convention.
+    redock_rmsd_max_a: float = 2.0
+
     def dsn(self) -> str:
         """Connection string including the password (never log this)."""
         url = self.database_url
@@ -88,6 +101,7 @@ def load_settings(env_file: str | os.PathLike[str] | None = ".env", environ: dic
         ("database_url", "DATABASE_URL"),
         ("agent_model", "AGENT_MODEL"),
         ("reasoning_model", "REASONING_MODEL"),
+        ("vina_binary", "VINA_BINARY"),   # path to the hand-installed AutoDock Vina binary (never in git)
     ]:
         if (v := get(env)) is not None:
             overrides[field] = v
