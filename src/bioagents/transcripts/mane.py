@@ -31,6 +31,10 @@ MANE_BASE = f"https://ftp.ncbi.nlm.nih.gov/refseq/MANE/MANE_human/release_{MANE_
 SUMMARY_FILE = f"MANE.GRCh38.v{MANE_VERSION}.summary.txt.gz"
 RNA_FASTA_FILE = f"MANE.GRCh38.v{MANE_VERSION}.ensembl_rna.fna.gz"
 GTF_FILE = f"MANE.GRCh38.v{MANE_VERSION}.ensembl_genomic.gtf.gz"
+# Verified live 2026-11-03 (piece 5.4): 7,966,056 bytes, 19,367 records, header
+# `>ENSP00000263100.2 pep ... transcript:ENST00000263100.8 ...`; selenoproteins carry U (29 sequences). The
+# GTF has no Selenocysteine feature, so this is how the background learns which TGA codons are Sec.
+PROTEIN_FASTA_FILE = f"MANE.GRCh38.v{MANE_VERSION}.ensembl_protein.faa.gz"
 README_FILE = "README_versions.txt"
 
 MANE_SELECT = "MANE Select"
@@ -68,7 +72,7 @@ class ManeRecord(BaseModel):
 
 def url_for(file_name: str) -> str:
     """Download URL of one file of the pinned MANE release."""
-    if file_name not in (SUMMARY_FILE, RNA_FASTA_FILE, GTF_FILE, README_FILE):
+    if file_name not in (SUMMARY_FILE, RNA_FASTA_FILE, GTF_FILE, PROTEIN_FASTA_FILE, README_FILE):
         raise ValueError(f"not a MANE file this module reads: {file_name!r}")
     return f"{MANE_BASE}/{file_name}"
 
@@ -166,6 +170,24 @@ def parse_fasta(text: str) -> dict[str, str]:
     if current is not None:
         sequences[current] = "".join(chunks).upper()
     return sequences
+
+
+def parse_protein_fasta(text: str) -> dict[str, str]:
+    """Ensembl protein FASTA records keyed by the versioned ENST id named in each header (`transcript:ENST...`)."""
+    proteins: dict[str, str] = {}
+    current: str | None = None
+    chunks: list[str] = []
+    for line in text.splitlines():
+        if line.startswith(">"):
+            if current is not None:
+                proteins[current] = "".join(chunks).upper()
+            current = next((w.removeprefix("transcript:") for w in line[1:].split() if w.startswith("transcript:")), None)
+            chunks = []
+        elif current is not None:
+            chunks.append(line.strip())
+    if current is not None:
+        proteins[current] = "".join(chunks).upper()
+    return proteins
 
 
 @dataclass

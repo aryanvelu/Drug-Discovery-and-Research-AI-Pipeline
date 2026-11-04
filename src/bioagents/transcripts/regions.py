@@ -5,9 +5,10 @@ only when the Ensembl transcript version equals the one MANE names: a different 
 sequence, so it is reported in `checks` and not called MANE Select.
 
 The translation guard is not negotiable: the CDS is translated here with the standard genetic code and must
-equal Ensembl's protein, allowing only a terminal stop `*` that Ensembl leaves off. Anything else raises
-`TranslationMismatchError`, because a mismatch means our region boundaries or the sequences disagree and
-every statistic built on them would be wrong.
+equal Ensembl's protein, allowing only a terminal stop `*` that Ensembl leaves off and the two exceptions of
+contract 15.9 (TGA where Ensembl's protein has U, read as selenocysteine; a near-cognate first codon where
+Ensembl's protein starts with M). Anything else raises `TranslationMismatchError`, because a mismatch means
+our region boundaries or the sequences disagree and every statistic built on them would be wrong.
 """
 from __future__ import annotations
 
@@ -36,10 +37,11 @@ from bioagents.transcripts.models import (
     TranscriptError,
     TranscriptNotFoundError,
     TranscriptRegions,
+    TranslationCheck,
     TranslationMismatchError,
     split_transcript_id,
 )
-from bioagents.transcripts.seqstats import STOP_CODONS, clean_sequence, translate
+from bioagents.transcripts.seqstats import STOP_CODONS, clean_sequence, codons, translate
 
 logger = logging.getLogger(__name__)
 
@@ -129,17 +131,57 @@ def _split_regions(cdna: str, cds: str, transcript_id: str) -> tuple[str, str, s
     return cdna[:at], cds, cdna[at + len(cds) :]
 
 
-def check_translation(cds: str, protein: str, transcript_id: str) -> str:
-    """Translate the CDS and require it to equal Ensembl's protein (terminal stop only); returns a check line."""
+def is_near_cognate_start(codon: str) -> bool:
+    """True for a codon one substitution away from ATG (CTG, GTG, TTG, ACG, ...), never ATG itself."""
+    return len(codon) == 3 and codon != "ATG" and sum(a != b for a, b in zip(codon, "ATG")) == 1
+
+
+def translation_check(cds: str, protein: str, transcript_id: str) -> TranslationCheck:
+    """The translation guard with the two exceptions of contract 15.9; raises TranslationMismatchError otherwise.
+
+    Accepted beyond the standard code, and only these: a TGA codon (translated `*`) where Ensembl's protein
+    has `U` (selenocysteine), and a near-cognate first codon where Ensembl's protein starts with `M` (a non-AUG
+    initiator, verified live for MYC CTG and EIF4G2 GTG on 2026-11-03). Every other difference is a mismatch.
+    """
     ours = translate(cds)
     theirs = protein.strip().upper()
     if ours.endswith("*"):
         ours = ours[:-1]
     if theirs.endswith("*"):
         theirs = theirs[:-1]
-    if ours != theirs:
+    if len(ours) != len(theirs):
         raise TranslationMismatchError(_mismatch_message(ours, theirs, transcript_id))
-    return f"translation check passed: our standard-code translation equals Ensembl's protein ({len(theirs)} aa)"
+    split = codons(clean_sequence(cds))
+    sec: list[int] = []
+    non_atg = False
+    for index, (a, b) in enumerate(zip(ours, theirs)):
+        if a == b:
+            continue
+        if a == "*" and b == "U" and split[index] == "TGA":
+            sec.append(index)
+        elif index == 0 and b == "M" and is_near_cognate_start(split[0]):
+            non_atg = True
+        else:
+            raise TranslationMismatchError(_mismatch_message(ours, theirs, transcript_id))
+    return TranslationCheck(line=_check_line(len(theirs), sec, split[0] if non_atg else None), sec_codons=sec,
+                            non_atg_start=non_atg)
+
+
+def _check_line(length_aa: int, sec: list[int], start_codon: str | None) -> str:
+    """The plain-language line of a passed translation check, naming any accepted exception."""
+    line = f"translation check passed: our standard-code translation equals Ensembl's protein ({length_aa} aa)"
+    extras: list[str] = []
+    if sec:
+        shown = ", ".join(str(i + 1) for i in sec[:10]) + (f" and {len(sec) - 10} more" if len(sec) > 10 else "")
+        extras.append(f"{len(sec)} TGA codon(s) read as selenocysteine where Ensembl's protein has U (residue {shown})")
+    if start_codon is not None:
+        extras.append(f"near-cognate start codon {start_codon} accepted as the initiator (Ensembl's protein starts with M)")
+    return line + ("; except " + "; ".join(extras) if extras else "")
+
+
+def check_translation(cds: str, protein: str, transcript_id: str) -> str:
+    """Translate the CDS and require it to equal Ensembl's protein (contract 15.3 and 15.9); returns a check line."""
+    return translation_check(cds, protein, transcript_id).line
 
 
 def _mismatch_message(ours: str, theirs: str, transcript_id: str) -> str:
@@ -150,8 +192,9 @@ def _mismatch_message(ours: str, theirs: str, transcript_id: str) -> str:
     return (
         f"translation mismatch for {transcript_id}: our standard-code translation ({len(ours)} aa) differs from "
         f"Ensembl's protein ({len(theirs)} aa) first at residue {first + 1} ({ours_at} vs {theirs_at}). "
-        "Possible reasons include selenocysteine recoding (TGA read as U), a non-AUG or incomplete start, or a "
-        "sequence update; regions and statistics are refused for this transcript."
+        "Selenocysteine (TGA where Ensembl's protein has U) and a near-cognate start codon where Ensembl's protein "
+        "starts with M are accepted; this difference is neither, so possible reasons include an incomplete start "
+        "or a sequence update. Regions and statistics are refused for this transcript."
     )
 
 
@@ -197,7 +240,8 @@ def transcript_regions(http: GenomicsHTTPClient, transcript_id: str) -> Transcri
     expected_cds = cds_length_from_record(record)
     if expected_cds is not None and expected_cds != len(cds):
         raise TranscriptError(f"CDS length {len(cds)} differs from the {expected_cds} nt spanned by the translation")
-    checks.append(check_translation(cds, protein, stable))
+    guard = translation_check(cds, protein, stable)
+    checks.append(guard.line)
     checks.extend(_cds_checks(cds))
     return TranscriptRegions(
         transcript_id=f"{stable}.{version}",
@@ -207,4 +251,7 @@ def transcript_regions(http: GenomicsHTTPClient, transcript_id: str) -> Transcri
         protein=protein,
         gene_model_version=model_version,
         checks=checks,
+        selenoprotein=bool(guard.sec_codons),
+        sec_codons=guard.sec_codons,
+        non_atg_start=guard.non_atg_start,
     )
