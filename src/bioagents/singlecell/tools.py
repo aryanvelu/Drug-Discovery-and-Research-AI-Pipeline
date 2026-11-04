@@ -1279,6 +1279,7 @@ def make_sc_composition_tool(support: SingleCellSupport) -> Tool:
             )
             out = _stats_base("refused", [reason], handle, provenance)
             out["primary_data"] = all(p for _, p in datasets)
+            out["primary_note"] = primary_note(out["primary_data"])
             return out
         try:
             path = _file_for(support, ctx, handle)
