@@ -600,6 +600,33 @@ Rules taken from the research and binding here: UniProt is the sequence of recor
 
 Tools: `resolve_protein`, `check_residue_numbering`, `find_structures`, `map_residue`, `fetch_structure` (all `database` tier). `predict_mutation_effect` is **not implemented in v1**: across 1,154 mutations the correlation between predicted-structure change and stability change was near zero, so a wild-type versus mutant prediction is never evidence.
 
+### 14.6 Confidence documents are available, and all thresholds live in `Settings` (owner's decision 2026-11-03)
+
+Piece 14.2 shipped with PAE and ipTM treated as unobtainable, so every inter-domain and cross-chain measurement on a predicted model came out `inconclusive`. **That was wrong about the data**, and it is corrected here. Verified live on 2026-11-03 against `AF-P02649-F1` (v6), with the descriptive User-Agent of 14.1 — the default agent gets 403:
+
+- `paeDocUrl` -> `predicted_aligned_error` as a full residue-by-residue matrix (317 x 317 for APOE, 276 KB, integer angstroms) plus `max_predicted_aligned_error`. This is the real PAE and it is free.
+- `plddtDocUrl` -> `residueNumber`, `confidenceScore`, `confidenceCategory`, one entry per residue. Authoritative pLDDT, so it no longer has to be read out of the B-factor column.
+- Both URLs are already in the `/api/prediction/{accession}` response that 14.1 fetches. **Take them from the response, never construct them**, and record `latestVersion`.
+
+Required changes: `StructureHit` carries `pae_doc_url`, `plddt_doc_url` and `is_complex` (all from the API response); `fetch_structure` fetches the confidence documents alongside the coordinates; the PAE lookup for a residue pair is `pae[i][j]` on the 0-based canonical sequence index, taking `max(pae[i][j], pae[j][i])` because the matrix is asymmetric. The per-residue pLDDT comes from the confidence document, with the B-factor column as a fallback only.
+
+**ipTM remains genuinely absent, and that is correct, not a gap.** ipTM is a complex score; AFDB entries for our starter proteins are monomers (`isComplex: false`, one chain), so a cross-chain pair cannot arise from them. Cross-chain measurement therefore applies only to experimental PDB structures, which are judged on method and resolution and need no pLDDT or ipTM at all. The ipTM gate stays in the code for a predicted complex that does not occur in v1; it must not block a same-chain inter-domain measurement, which PAE alone now settles.
+
+**All thresholds live in `Settings` (`config.py`), in one place.** The separate `ConfidenceThresholds` object is removed, not kept alongside: two homes for the same numbers is exactly the confusion this avoids. Settings gains `plddt_min` (70), `plddt_floor` (50), `plddt_high` (90), `pae_max_a` (10.0), `iptm_min` (0.6), `iptm_high` (0.8), `contact_cutoff_a` (5.0), `inter_domain_separation` (50), `high_resolution_a` (2.5), `distance_tolerance_a` (0.5). The ordering validation moves with them.
+
+### 14.7 Other public structure sources, checked 2026-11-03 (not yet built; owner's call)
+
+All reachable and free; none is in v1 and none is used until the owner approves it as a data source.
+
+| Source | Status | What it would add |
+|---|---|---|
+| PDBe-KB graph API | 200 | Aggregated per-UniProt annotations: ligand sites, interfaces, domains |
+| SWISS-MODEL Repository | 200 | Homology models where neither PDB nor AFDB has coverage; tier `computational_prediction` |
+| PDB-REDO | 200 | Re-refined versions of deposited structures, often better geometry than the original |
+| ESM Atlas | 403 | Unreachable from here; not pursued |
+
+**AlphaMissense is the purpose-built mutation-effect tool that 14.1 said we lacked.** `amAnnotationsUrl` in the same AFDB response returns every possible single substitution with `am_pathogenicity` and `am_class` (6,023 rows for APOE; the APOE4 variant C130R scores 0.0365, `LBen` — correctly not Mendelian-pathogenic, a good sanity signal). This is a published per-variant score, not a wild-type-versus-mutant structural difference, so it does not fall under 14.1's prohibition. It needs the owner's approval as a new data source before use, would be tier `computational_prediction`, and would never on its own be called evidence of causation.
+
 ### 14.2 Piece 4.4: geometry and the verdict (approved 2026-11-03; may import 14.1 plus numpy and gemmi)
 
 Files: `geometry.py`, `verdict.py`, and additions to `tools.py`. gemmi reads mmCIF and PDB coordinates and the per-residue pLDDT that AFDB stores in the B-factor column; coordinates are read only from a file written by `fetch_structure`, never from a path the model supplies. Tools: `measure_geometry`, `interface_contacts`, `get_confidence`, `evaluate_claim` (pure code, decides the verdict). Thresholds, configurable in `Settings` and proposed by the research: a measurement counts only if both residues have pLDDT >= 70, and across chains or domains PAE <= 10 A and ipTM >= 0.6 (>= 0.8 for high confidence); otherwise `inconclusive`. An unobserved residue or pLDDT < 50 forces `inconclusive`. Every copy and model is measured and the range reported. A precomputed AFDB complex is not evidence on its own: the research found an APP/KLK11 "complex" at ipTM 0.78, so independent literature support is required.
