@@ -215,7 +215,8 @@ class StructureHttp:
             transport=transport,
             timeout=timeout_s,
             follow_redirects=True,
-            headers={"User-Agent": self.user_agent, "Accept-Encoding": "gzip"},
+            # Let httpx send its own Accept-Encoding: UniProt double-gzips a bare "gzip" (seen 2026-11-03).
+            headers={"User-Agent": self.user_agent},
         )
         self._http.headers["User-Agent"] = self.user_agent  # also set on an injected client
 
