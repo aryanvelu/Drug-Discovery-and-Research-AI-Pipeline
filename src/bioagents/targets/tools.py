@@ -43,7 +43,6 @@ from bioagents.steplog.record import utcnow
 from bioagents.targets.models import (
     CHEMBL_SHARE_ALIKE_NOTE,
     DATABASE_TIER,
-    rollup_note,
     DISCLAIMER,
     NOT_FOUND_NOTE,
     OPEN_TARGETS_DRUGS_LICENCE,
@@ -59,11 +58,12 @@ from bioagents.targets.models import (
     association_statement,
     checked_statement,
     quoted,
+    rollup_note,
+    rollup_phrase,
     safety_statement,
     tractability_statement,
 )
 from bioagents.targets.opentargets import (
-    DEFAULT_ENABLE_INDIRECT,
     DEFAULT_MAX_ASSOCIATIONS,
     DEFAULT_MAX_DRUG_ROWS,
     DEFAULT_MAX_TARGETS,
@@ -378,17 +378,11 @@ class _Support:
 
     def enable_indirect(self, ctx: ToolContext) -> bool:
         """Whether to roll up evidence from descendant diseases. Configured, never model-supplied."""
-        return bool(getattr(self.settings_for(ctx), "ot_enable_indirect", DEFAULT_ENABLE_INDIRECT))
+        return bool(self.settings_for(ctx).ot_enable_indirect)
 
     def max_associations(self, ctx: ToolContext, requested: int) -> int:
-        """The association page size: the model's request, capped by the configured maximum."""
-        # Contract 16.8 proposes `Settings.ot_max_associations`; until that field exists the module
-        # default stands in, so no threshold is a bare literal in this logic.
-        configured = getattr(self.settings_for(ctx), "ot_max_associations", DEFAULT_MAX_ASSOCIATIONS)
-        try:
-            cap = int(configured)
-        except (TypeError, ValueError):
-            cap = DEFAULT_MAX_ASSOCIATIONS
+        """The association page size: the model's request, capped by the configured maximum (16.8)."""
+        cap = int(self.settings_for(ctx).ot_max_associations)
         return max(1, min(int(requested), max(1, cap), MAX_PAGE_SIZE))
 
     def step_logger(self, ctx: ToolContext) -> StepLogger | None:
@@ -568,9 +562,9 @@ def make_get_target_profile_tool(support: _Support) -> Tool:
         views = [_association_view(a, release, subject=profile.symbol) for a in profile.associations]
         statements = [
             checked_statement(
-                f"Open Targets {release} lists {profile.associations_total} directly associated disease(s) "
-                f"for {quoted(profile.symbol)} ({profile.ensembl_id}); the top {len(views)} by its own "
-                "overall score were retrieved. Check associations_shown and associations_omitted: rows that "
+                f"Open Targets {release} lists {profile.associations_total} {rollup_phrase(indirect)} "
+                f"disease(s) for {quoted(profile.symbol)} ({profile.ensembl_id}); the top {len(views)} by "
+                "its own overall score were retrieved. Check associations_shown and associations_omitted: rows that "
                 "did not fit the output limit were dropped, not excluded on their merits."
             ),
             tractability_statement(profile, release),
@@ -615,14 +609,17 @@ def make_get_target_profile_tool(support: _Support) -> Tool:
     return Tool(
         name="get_target_profile",
         description=(
-            "Open Targets Platform profile of one human target: its highest-scoring DIRECTLY associated "
+            "Open Targets Platform profile of one human target: its highest-scoring associated "
             "diseases, each with the datatypeScores breakdown that produced the overall score, the "
             "tractability buckets Open Targets itself assesses, the safety liabilities it records, and how "
             "many drugs or clinical candidates it lists. An association score is an aggregation of evidence "
             "of differing strength, NOT causality; 'literature' and 'genetic_literature' are text-mined "
             "co-mentions, not demonstrated relationships. Tractability and liabilities are Open Targets' "
             "assessment, quoted. No liability on record does not mean the target is without risk, and a gene "
-            "Open Targets does not list is not thereby 'not a target'."
+            "Open Targets does not list is not thereby 'not a target'. Whether evidence attached to "
+            "descendant diseases in the ontology is rolled up is configuration, not something you choose, "
+            "and every result names the mode it used: when it is rolled up, the score belongs to the "
+            "parent term plus its subtypes and is not the direct score, so do not call it 'direct'."
         ),
         input_model=TargetProfileInput,
         fn=run,
@@ -669,7 +666,7 @@ def make_get_disease_targets_tool(support: _Support) -> Tool:
         if not page.associations:
             return support.result(
                 "not_found",
-                f"Open Targets {release} lists no directly associated target for {disease_id}"
+                f"Open Targets {release} lists no {rollup_phrase(indirect)} target for {disease_id}"
                 f"{' (' + quoted(_clip(name, 120)) + ')' if name else ''}.",
                 licence=licence,
                 provenance=provenance,
@@ -686,7 +683,7 @@ def make_get_disease_targets_tool(support: _Support) -> Tool:
             notes.insert(0, TEXT_MINED_NOTE)
         statements = [
             checked_statement(
-                f"Open Targets {release} associates {total} target(s) directly with "
+                f"Open Targets {release} lists {total} {rollup_phrase(indirect)} target(s) for "
                 f"{quoted(name or disease_id)} ({disease_id}); the top {len(views)} by its own overall "
                 "score were retrieved. Check targets_shown and targets_omitted: rows that did not fit the "
                 "output limit were dropped, not excluded on their merits."
@@ -713,12 +710,14 @@ def make_get_disease_targets_tool(support: _Support) -> Tool:
     return Tool(
         name="get_disease_targets",
         description=(
-            "Targets Open Targets associates DIRECTLY with one disease id (e.g. MONDO_0004975 for Alzheimer "
+            "Targets Open Targets associates with one disease id (e.g. MONDO_0004975 for Alzheimer "
             "disease), highest overall score first, each with its datatypeScores breakdown and the total "
             "number of associated targets. The score aggregates evidence of differing strength and is NOT "
-            "causality: 'literature' and 'genetic_literature' mean co-mention in papers. Evidence attached "
-            "to descendant diseases in the ontology is not aggregated in. An empty list means Open Targets "
-            "lists nothing for that id, not that no target exists."
+            "causality: 'literature' and 'genetic_literature' mean co-mention in papers. Whether evidence "
+            "attached to descendant diseases in the ontology is rolled up is configuration, not something "
+            "you choose, and every result names the mode it used; a rolled-up score is not the direct "
+            "score, so do not call it 'direct'. An empty list means Open Targets lists nothing for that "
+            "id, not that no target exists."
         ),
         input_model=DiseaseTargetsInput,
         fn=run,

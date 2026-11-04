@@ -20,10 +20,9 @@ licence and provenance are in place before any list is fitted to the budget.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from datetime import datetime
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_core import to_json
@@ -56,6 +55,7 @@ from bioagents.compounds.rules import (
     MPO_TPSA_HUMP,
     PKA_RANGE,
     VEBER_LIMITS,
+    CNSProfile,
     RuleResult,
     assert_no_overclaim,
     cns_mpo,
@@ -183,6 +183,28 @@ def _echo(smiles: str) -> str:
     return smiles if len(smiles) <= _MAX_SMILES_ECHO else smiles[:_MAX_SMILES_ECHO] + "..."
 
 
+_T = TypeVar("_T")
+
+
+def _step_output(value: Any) -> Any:
+    """A short, loggable description of what one internal step produced (never the whole payload)."""
+    if isinstance(value, Standardised):
+        return {"inchikey": value.inchikey, "fragments_removed": value.fragments_removed}
+    if isinstance(value, Descriptors):
+        return {"inchikey": value.inchikey, "mw": value.mw, "logp": value.logp, "tpsa": value.tpsa}
+    if isinstance(value, CNSProfile):
+        return {"inchikey": value.inchikey, "mpo_score": value.mpo_score, "flags": len(value.flags)}
+    if isinstance(value, list):
+        return {"items": [_step_output(item) for item in value[:4]], "n": len(value)}
+    if isinstance(value, RuleResult):
+        return {"rule": value.rule, "passes": value.passes, "total": value.total}
+    if isinstance(value, tuple):
+        return {"parts": [_step_output(part) for part in value]}
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return {"type": type(value).__name__}
+
+
 class _Context:
     """What the property tools share: step logging and the clock. No clients: nothing here is fetched."""
 
@@ -203,17 +225,26 @@ class _Context:
                 return None
         return self._loggers[ctx.run_id]
 
-    @contextmanager
-    def timed(
-        self, ctx: ToolContext, kind: Literal["tool", "guard"], name: str, inputs: dict[str, Any]
-    ) -> Iterator[None]:
-        """Time and log one step: which tool, what inputs, how long it took (rule 6)."""
+    def step(
+        self,
+        ctx: ToolContext,
+        kind: Literal["tool", "guard"],
+        name: str,
+        inputs: dict[str, Any],
+        runner: Callable[[], _T],
+    ) -> _T:
+        """Run one step, timing and logging its inputs *and* what it produced (rule 6).
+
+        The output matters: a step logged with a null output says a calculation happened and nothing about
+        it, which is the pattern `compounds/tools.py` already avoids.
+        """
         step_logger = self.step_logger(ctx)
         if step_logger is None:
-            yield
-            return
-        with step_logger.timed(kind, name, inputs):
-            yield
+            return runner()
+        with step_logger.timed(kind, name, inputs) as handle:
+            value = runner()
+            handle.set_output(_step_output(value))
+            return value
 
     def log_refusal(self, ctx: ToolContext, name: str, inputs: dict[str, Any], reason: str) -> None:
         """Record a refusal as its own step, so a run shows what it would not compute and why."""
@@ -263,8 +294,10 @@ def _standardised_or_refusal(
 ) -> tuple[Standardised | None, dict[str, Any] | None]:
     """The standardised molecule, or (None, a refusal output): never an empty molecule (contract 16.2)."""
     try:
-        with context.timed(ctx, "tool", "standardise", {"smiles": _echo(smiles)}):
-            return standardise(smiles), None
+        standardised = context.step(
+            ctx, "tool", "standardise", {"smiles": _echo(smiles)}, lambda: standardise(smiles)
+        )
+        return standardised, None
     except InvalidSmilesError as exc:
         return None, _refusal(context, ctx, tool, smiles, exc)
 
@@ -340,10 +373,17 @@ def make_compute_properties_tool(context: _Context) -> Tool:
         result, refusal = _standardised_or_refusal(context, ctx, "compute_properties", args.smiles)
         if result is None:
             return refusal or {}
-        with context.timed(ctx, "tool", "descriptors", {"inchikey": result.inchikey}):
-            computed: Descriptors = descriptors_of(result)
-        with context.timed(ctx, "tool", "rule_sets", {"inchikey": result.inchikey}):
-            rules = [_rule_view(lipinski(computed)), _rule_view(veber(computed))]
+        computed: Descriptors = context.step(
+            ctx, "tool", "descriptors", {"inchikey": result.inchikey}, lambda: descriptors_of(result)
+        )
+        rule_results = context.step(
+            ctx,
+            "tool",
+            "rule_sets",
+            {"inchikey": result.inchikey},
+            lambda: [lipinski(computed), veber(computed)],
+        )
+        rules = [_rule_view(item) for item in rule_results]
         output = _status_output(
             "ok",
             f"Descriptors for {result.inchikey}: "
@@ -394,12 +434,16 @@ def make_cns_mpo_tool(context: _Context) -> Tool:
         result, refusal = _standardised_or_refusal(context, ctx, "cns_mpo_approx", args.smiles)
         if result is None:
             return refusal or {}
-        with context.timed(ctx, "tool", "descriptors", {"inchikey": result.inchikey}):
-            computed = descriptors_of(result)
-        with context.timed(
-            ctx, "tool", "cns_mpo", {"inchikey": result.inchikey, "pka_basic": args.pka_basic}
-        ):
-            profile = cns_mpo(computed, pka_basic=args.pka_basic)
+        computed = context.step(
+            ctx, "tool", "descriptors", {"inchikey": result.inchikey}, lambda: descriptors_of(result)
+        )
+        profile = context.step(
+            ctx,
+            "tool",
+            "cns_mpo",
+            {"inchikey": result.inchikey, "pka_basic": args.pka_basic},
+            lambda: cns_mpo(computed, pka_basic=args.pka_basic),
+        )
         flags = list(profile.flags)
         if args.pka_source is not None:
             flags.append(f"pKa {args.pka_basic:g} was supplied by the caller, from {args.pka_source}")

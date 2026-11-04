@@ -21,6 +21,7 @@ Everything else here follows from real properties of the data:
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -150,12 +151,40 @@ BANNED_WORDS_RE = re.compile(
 )
 # Data labels we quote verbatim (a ChEMBL standard_type such as "Potency", a validity comment) sit inside
 # double quotes and are exempt: they are the database's words, reported as such, not our claim.
+#
+# That exemption is unconditional **only for statements this code writes**, where the quoted span is a
+# value we copied out of a tool result ourselves. Text the MODEL wrote goes through
+# `banned_words_in_model_text`, which exempts a quoted span only when that exact span really occurs in
+# evidence from this run: otherwise `the rows show it is "a potent, selective inhibitor with IC50 0.4 nM"`
+# would pass the check by quoting itself.
 _QUOTED_RE = re.compile(r"\"[^\"\n]*\"")
 
 
 def banned_words(statement: str) -> list[str]:
-    """Banned words in a statement we generated, ignoring anything inside double quotes (quoted data)."""
+    """Banned words in a statement WE generated, ignoring anything inside double quotes (quoted data)."""
     stripped = _QUOTED_RE.sub(" ", statement)
+    return sorted({match.group(0).lower() for match in BANNED_WORDS_RE.finditer(stripped)})
+
+
+def blank_verified_quotes(statement: str, evidence: Sequence[str]) -> str:
+    """The statement with only its *verified* quoted spans blanked out.
+
+    A quoted span is verified when its contents appear verbatim in one of the `evidence` texts (a tool
+    result recorded in this run, or a quote already checked against its chunk). Every other quoted span is
+    left in place, so whatever it says is checked as the writer's own words.
+    """
+    def replace(match: re.Match[str]) -> str:
+        inner = match.group(0)[1:-1].strip()
+        if inner and any(inner in text for text in evidence):
+            return " "
+        return match.group(0)
+
+    return _QUOTED_RE.sub(replace, statement)
+
+
+def banned_words_in_model_text(statement: str, evidence: Sequence[str] = ()) -> list[str]:
+    """Banned words in text the MODEL wrote; a quoted span is data only if it is verbatim in `evidence`."""
+    stripped = blank_verified_quotes(statement, evidence)
     return sorted({match.group(0).lower() for match in BANNED_WORDS_RE.finditer(stripped)})
 
 

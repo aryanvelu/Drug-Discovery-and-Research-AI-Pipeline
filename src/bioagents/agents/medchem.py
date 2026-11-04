@@ -7,8 +7,10 @@ a measured value matches a published one). Everything that decides what may be r
 
 * `submit_report` runs the real citation guard on literature claims (`check_cited_ids`,
   `check_cited_documents`, `verify_quote` at 40 words, the 12.4 checks) and, on every statement, the round-1
-  wording checks (`compounds.models.banned_words` plus `compounds.rules.assert_no_overclaim`). No new
-  banned-word list is written here. Nothing may claim potency, selectivity, efficacy, safety or activity.
+  wording checks (`compounds.models.banned_words_in_model_text` plus `compounds.rules.assert_no_overclaim`).
+  No new banned-word list is written here. Nothing may claim potency, selectivity, efficacy, safety or
+  activity, and quotation marks are not a way round that: a quoted span counts as the database's own words
+  only when it occurs verbatim in a tool result this run recorded or in one of the claim's verified quotes.
 * A `compound_claim` must match a tool result returned in **this** run: the InChIKey has to come from a
   `resolve_compound`, `standardise_smiles`, `compute_properties` or `cns_mpo_approx` result, a target claim
   from a `target_bioactivity` or `find_chembl_targets` result, and a compound-target pairing only from rows
@@ -29,11 +31,12 @@ as a normal outcome. Retries and backoff come from `llm/retry.py` through the cl
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 import threading
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime
 from typing import Any, Final, Literal
 
@@ -53,6 +56,8 @@ from bioagents.compounds.models import (
     ORGANISM_NOTE,
     SHARE_ALIKE_NOTE,
     banned_words,
+    banned_words_in_model_text,
+    blank_verified_quotes,
     combined_licence,
 )
 from bioagents.compounds.property_tools import make_property_tools
@@ -117,6 +122,13 @@ _REFUSAL_STATUSES: Final[frozenset[str]] = frozenset({"refused", "ambiguous"})
 HEURISTIC_CAVEAT: Final = (
     "Lipinski, Veber and CNS MPO are heuristics with known approved-drug exceptions. Report the count, the "
     "rule's own threshold and the denominator; a rule result is never a conclusion about the compound."
+)
+PAIR_NOT_VERIFIED_NOTE: Final = (
+    "The (HGNC id, UniProt accession) pair that places these findings is the caller's and is NOT verified "
+    "here: the run checks that the ChEMBL target lists that accession as a component, not that the "
+    "accession is that gene's protein. Nothing in agent 11's clients can check it (HGNC is not in their "
+    "host allow-list and GeneIdentity carries no accession), so a mis-paired argument would file the right "
+    "ChEMBL rows under the wrong gene. Pass the pair from a resolved gene identity, never by hand."
 )
 NO_GENE_NOTE: Final = (
     "No gene was given for this run (gene_hgnc_id and gene_uniprot_id), so no dossier finding was written. "
@@ -187,17 +199,40 @@ Clock = Callable[[], datetime]
 _QUOTED_RE: Final = re.compile(r"\"[^\"\n]*\"")
 
 
+def _overclaim_word(text: str) -> str | None:
+    """The 16.2 overclaim word in a text, or None (the 16.2 check raises; here it is a failure to report)."""
+    try:
+        assert_no_overclaim(text)
+    except AssertionError as exc:
+        return str(exc).split("may not say ", 1)[-1].strip("'\"")
+    return None
+
+
 def banned_wording(text: str) -> list[str]:
-    """Banned words in a statement, from the round-1 checks only: 16.1's list and 16.2's overclaim list.
+    """Banned words in a statement WE generated: 16.1's list plus 16.2's overclaim list.
 
     Text inside double quotes is exempt in both, because a quoted ChEMBL label (a `standard_type` of
-    "Potency") is the database's word reported as such, not our claim.
+    "Potency") copied into a template by this code is the database's word, not our claim. Only use this on
+    text built here; for the model's own sentences use `banned_wording_in_model_text`.
     """
     found = list(banned_words(text))
-    try:
-        assert_no_overclaim(_QUOTED_RE.sub(" ", text))
-    except AssertionError as exc:  # the 16.2 check raises; here it is a failure to report, not a crash
-        found.append(str(exc).split("may not say ", 1)[-1].strip("'\""))
+    word = _overclaim_word(_QUOTED_RE.sub(" ", text))
+    if word is not None:
+        found.append(word)
+    return sorted(set(found))
+
+
+def banned_wording_in_model_text(text: str, evidence: Sequence[str] = ()) -> list[str]:
+    """Banned words in a sentence the MODEL wrote, with no free pass for inventing a quotation.
+
+    A quoted span is treated as data only when that exact span occurs in `evidence`: a tool result this
+    run recorded, or one of the claim's already-verified quotes. Anything else inside quotation marks is
+    checked as the model's own words, so `it is "a potent, selective inhibitor"` is a failure, not a quote.
+    """
+    found = list(banned_words_in_model_text(text, evidence))
+    word = _overclaim_word(blank_verified_quotes(text, evidence))
+    if word is not None:
+        found.append(word)
     return sorted(set(found))
 
 
@@ -404,6 +439,21 @@ class SubmitReportInput(BaseModel):
 # --------------------------------------------------------------------------------- the guard
 
 
+def _run_evidence(state: _RunState) -> list[str]:
+    """Every tool result this run recorded, as text, so a quoted span can be checked against it verbatim.
+
+    This is the only material a quotation mark in the model's prose may stand for. Serialised with
+    `json.dumps` because that is close to what the model was shown.
+    """
+    texts: list[str] = []
+    for outcome in state.outcomes():
+        try:
+            texts.append(json.dumps(outcome.result, default=str, ensure_ascii=False))
+        except (TypeError, ValueError) as exc:  # a result we cannot serialise exempts nothing
+            _log.warning("a tool result could not be serialised for the quote check (%s)", type(exc).__name__)
+    return texts
+
+
 def _citation_failure(citation: Citation, session: RetrievalSession) -> str | None:
     """Why one citation fails the 12.4 checks against what this run retrieved, or None if it passes."""
     if citation.kind == "metadata":
@@ -431,15 +481,16 @@ def _citations_failures(prefix: str, citations: list[Citation], session: Retriev
     return out
 
 
-def _wording_failures(prefix: str, statement: str) -> list[str]:
-    """The banned words a statement uses, reported so the model can rewrite it."""
-    found = banned_wording(statement)
+def _wording_failures(prefix: str, statement: str, evidence: Sequence[str] = ()) -> list[str]:
+    """The banned words a statement the model wrote uses, reported so the model can rewrite it."""
+    found = banned_wording_in_model_text(statement, evidence)
     if not found:
         return []
     return [
         f"{prefix}: the wording {found} may not be used (contract 16.0). Report the measured value with its "
-        "relation, units, assay type and organism, attributed to its source, or quote the database's own "
-        'label inside double quotes (for example a standard_type of "Potency").'
+        "relation, units, assay type and organism, attributed to its source. Quotation marks do not make a "
+        "phrase data: a quoted span is only accepted when it appears verbatim in a tool result from this "
+        'run or in one of your verified quotes (for example a standard_type of "Potency").'
     ]
 
 
@@ -449,10 +500,15 @@ _NUMBER_RE: Final = re.compile(r"\d+(?:\.\d+)?")
 _IDENTIFIER_RE: Final = re.compile(r"\b[A-Za-z][A-Za-z_]*[0-9][A-Za-z0-9_.\-]*\b")
 
 
-def _numbers_in(text: str) -> list[tuple[float, int]]:
-    """Every plain number in the text, with how many decimal places it was written to."""
-    cleaned = re.sub(r"(?<=\d),(?=\d\d\d\b)", "", text)  # 1,234 is one number
-    cleaned = _IDENTIFIER_RE.sub(" ", _QUOTED_RE.sub(" ", cleaned))
+def _numbers_in(text: str, evidence: Sequence[str] = ()) -> list[tuple[float, int]]:
+    """Every plain number in the text, with how many decimal places it was written to.
+
+    Only *verified* quoted spans are dropped first: a number the model put inside quotation marks of its
+    own invention is still checked against the evidence, so `"IC50 0.4 nM"` cannot smuggle a value in.
+    """
+    cleaned = blank_verified_quotes(text, evidence)
+    cleaned = re.sub(r"(?<=\d),(?=\d\d\d\b)", "", cleaned)  # 1,234 is one number
+    cleaned = _IDENTIFIER_RE.sub(" ", cleaned)
     found: list[tuple[float, int]] = []
     for match in _NUMBER_RE.finditer(cleaned):
         literal = match.group(0)
@@ -487,13 +543,19 @@ def _supported(number: float, decimals: int, candidates: Iterable[float]) -> boo
     )
 
 
-def _number_failures(prefix: str, statement: str, evidence: list[Any]) -> list[str]:
+def _number_failures(
+    prefix: str, statement: str, evidence: list[Any], verbatim: Sequence[str] = ()
+) -> list[str]:
     """Numbers in a statement that appear in none of its evidence (12.7's `numbers_supported`, for tools)."""
     candidates: list[float] = []
     for item in evidence:
         _candidate_numbers(item, candidates)
     missing = sorted(
-        {literal for literal, decimals in _numbers_in(statement) if not _supported(literal, decimals, candidates)}
+        {
+            literal
+            for literal, decimals in _numbers_in(statement, verbatim)
+            if not _supported(literal, decimals, candidates)
+        }
     )
     if not missing:
         return []
@@ -504,12 +566,24 @@ def _number_failures(prefix: str, statement: str, evidence: list[Any]) -> list[s
 
 
 def _compound_claim_failures(
-    index: int, claim: CompoundClaim, session: RetrievalSession, state: _RunState
+    index: int,
+    claim: CompoundClaim,
+    session: RetrievalSession,
+    state: _RunState,
+    run_evidence: Sequence[str] = (),
 ) -> list[str]:
     """Everything wrong with one compound claim: the tool result, the pairing, the citations, the wording."""
     prefix = f"compound_claims[{index}]"
     failures = _citations_failures(prefix, claim.citations, session)
-    failures.extend(_wording_failures(prefix, claim.statement))
+    verified_quotes = [
+        c.quote or ""
+        for c in claim.citations
+        if c.kind == "quote" and _citation_failure(c, session) is None
+    ]
+    # What a quoted span in this claim may be exempted against: the run's tool results and the claim's
+    # own quotes, both already checked. Nothing else.
+    verbatim = [*run_evidence, *verified_quotes]
+    failures.extend(_wording_failures(prefix, claim.statement, verbatim))
     evidence: list[Any] = []
 
     if claim.source_tool == "find_chembl_targets":
@@ -556,11 +630,10 @@ def _compound_claim_failures(
         else:
             evidence.append(outcome.result)
 
-    quoted = [c for c in claim.citations if c.kind == "quote" and _citation_failure(c, session) is None]
-    evidence.extend(c.quote for c in quoted)
+    evidence.extend(verified_quotes)
     evidence.extend(c.value for c in claim.citations if c.kind == "metadata")
     if evidence:
-        failures.extend(_number_failures(prefix, claim.statement, evidence))
+        failures.extend(_number_failures(prefix, claim.statement, evidence, verbatim))
     return failures
 
 
@@ -574,7 +647,8 @@ def _submission_failures(
             "every report needs at least one completed vector_search: retrieve before the compound tools "
             "(what is published about this chemotype and target) and again afterwards"
         )
-    failures.extend(_wording_failures("message", args.message))
+    run_evidence = _run_evidence(state)
+    failures.extend(_wording_failures("message", args.message, run_evidence))
     if args.status == "refused":
         if not state.refusals():
             failures.append("refused needs a compound tool to have refused in this run")
@@ -586,10 +660,17 @@ def _submission_failures(
     elif not args.claims and not args.compound_claims:
         failures.append("ok needs at least one claim or compound_claim")
     for index, claim in enumerate(args.claims):
-        failures.extend(_wording_failures(f"claims[{index}]", claim.statement))
+        verified_quotes = [
+            c.quote or ""
+            for c in claim.citations
+            if c.kind == "quote" and _citation_failure(c, session) is None
+        ]
+        failures.extend(
+            _wording_failures(f"claims[{index}]", claim.statement, [*run_evidence, *verified_quotes])
+        )
         failures.extend(_citations_failures(f"claims[{index}]", claim.citations, session))
     for index, compound_claim in enumerate(args.compound_claims):
-        failures.extend(_compound_claim_failures(index, compound_claim, session, state))
+        failures.extend(_compound_claim_failures(index, compound_claim, session, state, run_evidence))
     return [failure[:_MAX_FAILURE_CHARS] for failure in failures]
 
 
@@ -688,7 +769,14 @@ def _licence_payload() -> dict[str, Any]:
         "commercial_use_ok": licence.commercial_use_ok,
         "share_alike": SHARE_ALIKE_NOTE,
         "disclaimer": DISCLAIMER,
-        "notes": [CENSORED_NOTE, MEDIAN_NOTE, ORGANISM_NOTE, NOT_FOUND_NOTE, IDENTITY_NOTE],
+        "notes": [
+            CENSORED_NOTE,
+            MEDIAN_NOTE,
+            ORGANISM_NOTE,
+            NOT_FOUND_NOTE,
+            IDENTITY_NOTE,
+            PAIR_NOT_VERIFIED_NOTE,
+        ],
     }
 
 
@@ -962,6 +1050,8 @@ def _report(
     notes = [HEURISTIC_CAVEAT, CENSORED_NOTE, NOT_FOUND_NOTE]
     if not hgnc_id or not uniprot_id:
         notes.append(NO_GENE_NOTE)
+    else:
+        notes.append(PAIR_NOT_VERIFIED_NOTE)
     if result.status == "refused":
         return MedchemReport(
             status="refused",
@@ -1031,6 +1121,11 @@ def analyse_compound(
     `http` reaches ChEMBL and PubChem (build it with `compounds.compounds_http_client`). Pass
     `gene_hgnc_id` with `gene_uniprot_id` to let the run produce dossier findings: a compound fact is filed
     under a gene only through the ChEMBL target that lists that gene's accession as a component.
+
+    **The pair itself is taken on trust** (`PAIR_NOT_VERIFIED_NOTE`, on every finding and in the report):
+    `("HGNC:620", "P37840")` would file SNCA's rows under APP. Resolving it here is not possible with the
+    clients this agent is given - `http` may only reach ChEMBL and PubChem, and `GeneIdentity` carries no
+    UniProt accession - so callers must pass a pair they resolved.
     """
     if not isinstance(request, str) or not request.strip():
         return _error("the request is empty")

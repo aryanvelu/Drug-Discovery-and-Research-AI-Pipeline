@@ -14,6 +14,7 @@ statement about risk.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -71,6 +72,17 @@ def rollup_note(enable_indirect: bool) -> str:
     return INDIRECT_NOTE if enable_indirect else DIRECT_ONLY_NOTE
 
 
+def rollup_phrase(enable_indirect: bool) -> str:
+    """How a sentence names the rollup these associations came from; never the word "directly" when they
+    were rolled up, because the rolled-up score is not the direct one (APP and Alzheimer disease: 0.874
+    rolled up, 0.815 direct)."""
+    return (
+        "associated (evidence from descendant diseases in the ontology rolled up)"
+        if enable_indirect
+        else "directly associated (no descendant-disease evidence rolled up)"
+    )
+
+
 NOT_FOUND_NOTE = (
     "Not found in this source. Open Targets does not list it. That is NOT 'not a target', NOT 'no "
     "evidence' and NOT a negative result."
@@ -99,6 +111,11 @@ BANNED_WORDS_RE = re.compile(
 # about. Those spans are not our wording, so they are exempt from the banned-word check in a statement
 # that attributes itself to Open Targets. Without this, a real disease name such as "benign prostatic
 # hyperplasia" would make every statement about it raise.
+#
+# The exemption is unconditional **only for the statements in this module**, which quote values this code
+# copied out of a response itself. Text the MODEL wrote goes through `banned_words_in_model_text`, where a
+# quoted span counts as data only if it really occurs in evidence from this run; otherwise a model could
+# put any wording it liked inside quotation marks and have it pass.
 _ATTRIBUTION_RE = re.compile(r"\bOpen Targets\b", re.IGNORECASE)
 _QUOTED_SPAN_RE = re.compile(r"\"[^\"\n]*\"")
 
@@ -110,10 +127,32 @@ def quoted(value: Any) -> str:
 
 
 def banned_words(statement: str) -> list[str]:
-    """Banned words in a statement we wrote ourselves, ignoring spans quoted from Open Targets."""
+    """Banned words in a statement WE wrote ourselves, ignoring spans quoted from Open Targets."""
     stripped = statement
     if _ATTRIBUTION_RE.search(stripped):
         stripped = _QUOTED_SPAN_RE.sub(" ", stripped)
+    return sorted({match.group(0).lower() for match in BANNED_WORDS_RE.finditer(stripped)})
+
+
+def blank_verified_quotes(statement: str, evidence: Sequence[str]) -> str:
+    """The statement with only its *verified* quoted spans blanked out.
+
+    A span is verified when its contents appear verbatim in one of the `evidence` texts (a tool result
+    recorded in this run, or a quote already checked against its chunk). Anything else stays in place and
+    is checked as the writer's own words.
+    """
+    def replace(match: re.Match[str]) -> str:
+        inner = match.group(0)[1:-1].strip()
+        if inner and any(inner in text for text in evidence):
+            return " "
+        return match.group(0)
+
+    return _QUOTED_SPAN_RE.sub(replace, statement)
+
+
+def banned_words_in_model_text(statement: str, evidence: Sequence[str] = ()) -> list[str]:
+    """Banned words in text the MODEL wrote; a quoted span is data only if it is verbatim in `evidence`."""
+    stripped = blank_verified_quotes(statement, evidence)
     return sorted({match.group(0).lower() for match in BANNED_WORDS_RE.finditer(stripped)})
 
 

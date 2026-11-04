@@ -10,8 +10,11 @@ reported is code:
   `rankings` come from this run's ledger, never from model text.
 * **`submit_report` runs the real citation guard** (`check_cited_ids`, `check_cited_documents`,
   `verify_quote` at 40 words) on every literature claim, and the banned-word check on every statement and
-  the message. The last passing submission wins; none at loop end is `status="error"`, never free text
-  passed off as a report.
+  the message. Every report needs at least one completed `vector_search`, whatever its status: RAG before
+  and after is part of the loop. A double-quoted span in the model's prose is treated as source material
+  only when that exact span occurs in a tool result this run recorded or in one of the claim's verified
+  quotes, so quotation marks cannot carry a banned word. The last passing submission wins; none at loop
+  end is `status="error"`, never free text passed off as a report.
 * **An assessment must name a target this run actually ranked**, and three code checks keep the
   ranking honest about what is missing: a target Open Targets lists no `genetic_association` evidence for
   may not be written about as if it had genetic support (the statement has to say it is absent), a row whose
@@ -27,6 +30,7 @@ logger` (contract 15.10), so every step lands in one numbered sequence against t
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 import threading
@@ -64,7 +68,7 @@ from bioagents.targets.models import (
     Association,
     DatatypeScore,
     association_statement,
-    banned_words,
+    banned_words_in_model_text,
     checked_statement,
     rollup_note,
 )
@@ -92,9 +96,13 @@ _MAX_MESSAGE_CHARS = 2000
 _MAX_QUERY_CHARS = 2000
 _MAX_FAILURE_CHARS = 300
 
-# A statement about genetics (or its absence) in a target that has none on record.
+# A statement about genetics (or its absence) in a target that has none on record. The boundaries are
+# written out rather than `\b` because `_` is a word character: `\bgenetic\b` does not fire on the token
+# `genetic_association`, which is exactly the word a statement about missing genetic evidence will use.
 GENETIC_WORD_RE = re.compile(
-    r"\b(genetic|genetics|genetically|gwas|heritab\w*|mendelian|familial|germline|locus|loci|variant|variants)\b",
+    r"(?<![A-Za-z0-9])"
+    r"(genetic|genetics|genetically|gwas|heritab[a-z]*|mendelian|familial|germline|locus|loci|variant|variants)"
+    r"(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 # Any of these makes a genetics sentence a statement of absence rather than of support.
@@ -133,6 +141,9 @@ Targets; never restate it as your own assessment, and never present our composit
 number or as calibrated.
 - "literature" and "genetic_literature" are TEXT-MINED: they mean the target and the disease are co-mentioned in \
 papers. If a target's only weighted evidence is text-mined, your assessment must say so, in those words.
+- Whether evidence from descendant diseases is rolled up is configuration, and every result names the mode it \
+used. When it is rolled up, do NOT write "directly associated": the number covers the parent term plus its \
+subtypes and is not the direct score.
 - Report what is missing. A target Open Targets lists no genetic_association evidence for is reported as such; \
 say that the record is absent rather than implying genetic support. An absent record is never a negative result.
 - Never write safe, non-toxic, proves, proof, validates, confirms, establishes, causes, causal, pathogenic, \
@@ -223,6 +234,38 @@ class TargetPrioritisationReport(BaseModel):
 # ---------------------------------------------------------------------------------------------- guard
 
 
+class _RunEvidence:
+    """The text of every tool result this run returned, recorded as the tools return (worker threads).
+
+    It exists for one check: a quoted span in the model's prose counts as source material only when that
+    exact span really occurs in a result this run produced. Without it, quotation marks are a way to write
+    anything at all, banned wording included.
+    """
+
+    def __init__(self) -> None:
+        self._texts: list[str] = []
+        self._lock = threading.Lock()
+
+    def record(self, tool: str, result: Any) -> None:
+        """Record one tool result as text; anything that cannot be serialised exempts nothing."""
+        if not isinstance(result, dict):
+            return
+        try:
+            text = json.dumps(result, default=str, ensure_ascii=False)
+        except (TypeError, ValueError) as exc:
+            _log.warning(
+                "a %s result could not be serialised for the quote check (%s)", tool, type(exc).__name__
+            )
+            return
+        with self._lock:
+            self._texts.append(text)
+
+    def texts(self) -> list[str]:
+        """A snapshot of the recorded result texts."""
+        with self._lock:
+            return list(self._texts)
+
+
 def _citation_failure(citation: Citation, session: RetrievalSession) -> str | None:
     """Why one citation fails the guard against what this run retrieved, or None if it passes (12.4)."""
     if citation.kind == "metadata":
@@ -275,14 +318,18 @@ def _ranking_for_row(rankings: Sequence[TargetRanking], row: RankedTarget) -> Ta
     return None
 
 
-def _evidence_wording_failures(prefix: str, statement: str, row: RankedTarget) -> list[str]:
+def _evidence_wording_failures(
+    prefix: str, statement: str, row: RankedTarget, evidence: Sequence[str] = ()
+) -> list[str]:
     """The checks that stop a ranked row being written about as if nothing were missing from it."""
     out: list[str] = []
-    found = banned_words(statement)
+    found = banned_words_in_model_text(statement, evidence)
     if found:
         out.append(
             f"{prefix}.statement uses banned wording {found}; report what Open Targets records, attributed, "
-            "and remember an absent safety liability is not safety"
+            "and remember an absent safety liability is not safety. Quotation marks do not make a phrase "
+            "data: a quoted span is accepted only when it appears verbatim in a tool result from this run "
+            "or in one of your verified quotes"
         )
     if not row.has_genetic_evidence and GENETIC_WORD_RE.search(statement):
         if not ABSENCE_MARKER_RE.search(statement):
@@ -299,8 +346,21 @@ def _evidence_wording_failures(prefix: str, statement: str, row: RankedTarget) -
     return out
 
 
+def _verified_quotes(citations: Sequence[Citation], session: RetrievalSession) -> list[str]:
+    """The quotes of one claim that already passed the citation guard; nothing else may be quoted as data."""
+    return [
+        citation.quote or ""
+        for citation in citations
+        if citation.kind == "quote" and _citation_failure(citation, session) is None
+    ]
+
+
 def _assessment_failures(
-    index: int, assessment: TargetAssessment, session: RetrievalSession, rankings: Sequence[TargetRanking]
+    index: int,
+    assessment: TargetAssessment,
+    session: RetrievalSession,
+    rankings: Sequence[TargetRanking],
+    run_evidence: Sequence[str] = (),
 ) -> list[str]:
     """Everything wrong with one assessment: the ranked row behind it, its citations and its wording."""
     prefix = f"assessments[{index}]"
@@ -313,7 +373,8 @@ def _assessment_failures(
             "was returned",
             *failures,
         ]
-    return failures + _evidence_wording_failures(prefix, assessment.statement, row)
+    verbatim = [*run_evidence, *_verified_quotes(assessment.citations, session)]
+    return failures + _evidence_wording_failures(prefix, assessment.statement, row, verbatim)
 
 
 def _submission_failures(
@@ -321,15 +382,21 @@ def _submission_failures(
     session: RetrievalSession,
     rankings: Sequence[TargetRanking],
     search_ran: Callable[[], bool],
+    run_evidence: Sequence[str] = (),
 ) -> list[str]:
     """All the reasons a submission cannot be stored; an empty list means it passes."""
     failures: list[str] = []
-    found = banned_words(args.message)
+    # RAG before and after is required of every report, not only of "not found" (CLAUDE.md rule 5,
+    # contract 16.7): a stored `ok` report with no retrieval at all would be an unsourced answer.
+    if not search_ran():
+        failures.append(
+            "every report needs at least one completed vector_search: retrieve before the numbers (the "
+            "disease's mechanism, its genetics, its failed trials) and again after them"
+        )
+    found = banned_words_in_model_text(args.message, run_evidence)
     if found:
         failures.append(f"message uses banned wording {found}")
     if args.status == "not_found":
-        if not search_ran():
-            failures.append("not_found needs a completed vector_search first; none has been run")
         if args.claims or args.assessments:
             failures.append("not_found must not carry claims or assessments")
         return [failure[:_MAX_FAILURE_CHARS] for failure in failures]
@@ -339,11 +406,12 @@ def _submission_failures(
         failures.append("ok needs at least one assessment naming a target that was ranked in this run")
     for index, claim in enumerate(args.claims):
         failures.extend(_citations_failures(f"claims[{index}]", claim.citations, session))
-        banned = banned_words(claim.statement)
+        verbatim = [*run_evidence, *_verified_quotes(claim.citations, session)]
+        banned = banned_words_in_model_text(claim.statement, verbatim)
         if banned:
             failures.append(f"claims[{index}].statement uses banned wording {banned}")
     for index, assessment in enumerate(args.assessments):
-        failures.extend(_assessment_failures(index, assessment, session, rankings))
+        failures.extend(_assessment_failures(index, assessment, session, rankings, run_evidence))
     return [failure[:_MAX_FAILURE_CHARS] for failure in failures]
 
 
@@ -353,6 +421,7 @@ def make_submit_report_tool(
     sink: list[SubmitReportInput],
     *,
     search_ran: Callable[[], bool] | None = None,
+    evidence: _RunEvidence | None = None,
 ) -> Tool:
     """Build `submit_report`: run the guard, store a passing submission (last one wins), return the failures."""
     has_searched = search_ran if search_ran is not None else lambda: bool(session.retrieved_ids)
@@ -360,7 +429,13 @@ def make_submit_report_tool(
     def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
         assert isinstance(args, SubmitReportInput)
         # Failures are returned, not raised: the registry cuts exception text short.
-        failures = _submission_failures(args, session, ledger.for_run(ctx.run_id), has_searched)
+        failures = _submission_failures(
+            args,
+            session,
+            ledger.for_run(ctx.run_id),
+            has_searched,
+            evidence.texts() if evidence is not None else (),
+        )
         if failures:
             return {
                 "accepted": False,
@@ -447,8 +522,8 @@ def findings_from_assessments(
             continue
         findings[(identity.hgnc_id, row.disease_id)] = Finding(
             hgnc_id=identity.hgnc_id,
-            # Contract 16.7 asks for kind `target`, which is not in FindingKind or the dossier's CHECK
-            # constraint; `other` plus `payload.subkind` keeps the finding curatable (see the report).
+            # Contract 16.7's own kind, which migration 0004 added to `FindingKind` and to the dossier's
+            # CHECK constraint (16.11), so no `other` + subkind workaround is needed any more.
             kind="target",
             evidence_tier="database",
             statement=statement,
@@ -508,6 +583,18 @@ def _marking_search_tool(tool: Tool, searched: threading.Event) -> Tool:
     def run(args: BaseModel, ctx: ToolContext) -> Any:
         result = inner(args, ctx)
         searched.set()  # only after it returned
+        return result
+
+    return tool.model_copy(update={"fn": run})
+
+
+def _recording(tool: Tool, evidence: _RunEvidence) -> Tool:
+    """The tool, with its result recorded so a quoted span can be checked against what really came back."""
+    inner = tool.fn
+
+    def run(args: BaseModel, ctx: ToolContext) -> Any:
+        result = inner(args, ctx)
+        evidence.record(tool.name, result)
         return result
 
     return tool.model_copy(update={"fn": run})
@@ -640,6 +727,7 @@ def prioritise_targets(
     run_logger = logger if logger is not None else StepLogger(str(uuid.uuid4()), [MemorySink()])
     run_id = run_logger.run_id
     ledger = RankingLedger()
+    evidence = _RunEvidence()
     sink: list[SubmitReportInput] = []
     searched = threading.Event()
     registry = ToolRegistry()
@@ -659,7 +747,7 @@ def prioritise_targets(
         return _error(f"the target tools could not be built: {exc}")
 
     for tool in (*target_tools, rank_tool, *compound_tools):
-        registry.register(tool)
+        registry.register(_recording(tool, evidence))
     registry.register(
         _marking_search_tool(make_vector_search_tool(conn_factory, embedder, session, settings=settings), searched)
     )
@@ -667,7 +755,9 @@ def prioritise_targets(
     registry.register(make_document_metadata_tool(conn_factory, session))
     # Read-only prior work (contract 12.9): it records nothing in the session, so a finding is never citable.
     registry.register(make_dossier_lookup_tool(conn_factory))
-    registry.register(make_submit_report_tool(session, ledger, sink, search_ran=searched.is_set))
+    registry.register(
+        make_submit_report_tool(session, ledger, sink, search_ran=searched.is_set, evidence=evidence)
+    )
 
     config = LoopConfig(
         model=settings.agent_model, system=SYSTEM_PROMPT, max_steps=_MAX_STEPS, llm_timeout_s=settings.llm_timeout_s

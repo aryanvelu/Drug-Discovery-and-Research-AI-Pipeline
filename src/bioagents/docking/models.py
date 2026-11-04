@@ -251,6 +251,13 @@ class DockingSetup(BaseModel):
     receptor: str
     receptor_kind: Literal["experimental", "predicted"]
     receptor_pdbqt: Path | None = None
+    # How this receptor was tied to a protein. `uniprot_id` is the accession the setup was resolved
+    # against (for a predicted model it is the model's own protein); `uniprot_chains` are the chains SIFTS
+    # maps that accession to in an experimental entry, so an empty list means the entry was never shown to
+    # contain that protein. Agent 10's finding guard reads both: without them a score against whatever
+    # structure the model named could be filed under any gene the caller happened to pass.
+    uniprot_id: str | None = None
+    uniprot_chains: list[str] = []
     box: DockingBox | None = None
     redock_rmsd_a: float | None = None
     redock_ligand: str | None = None

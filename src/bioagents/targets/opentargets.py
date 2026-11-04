@@ -19,12 +19,14 @@ Verified live on 2026-11-03 against the running API, not from memory:
   `associatedDiseases(page: {index: 0, size: 2})` -> `hyperlipoproteinemia type 3` (MONDO_0018473),
   overall score 0.803482924412336, datatypeScores genetic_association 0.936, genetic_literature 0.847,
   animal_model 0.553, literature 0.350.
-* The two directions have **different defaults**, which is why both of our queries pin
-  `enableIndirect: false`: `Target.associatedDiseases` defaults to direct (APOE 2,836 with `false`, 15,610
-  with `true`), while `Disease.associatedTargets` defaults to indirect (Alzheimer disease 13,006 with no
-  argument and with `true`, 12,918 with `false`; APP scores 0.874 indirect and 0.815 direct). Indirect
-  aggregation pulls in evidence attached to descendant diseases, so a direct-only count is the smaller,
-  non-propagated one and every result says so (`DIRECT_ONLY_NOTE`).
+* The two directions have **different defaults**, which is why both of our queries pass `enableIndirect`
+  explicitly, from `Settings.ot_enable_indirect` (True, owner's decision 16.10) rather than from the
+  schema: `Target.associatedDiseases` defaults to direct (APOE 2,836 with `false`, 15,610 with `true`),
+  while `Disease.associatedTargets` defaults to indirect (Alzheimer disease 13,006 with no argument and
+  with `true`, 12,918 with `false`; APP scores 0.874 indirect and 0.815 direct). Indirect aggregation
+  pulls in evidence attached to descendant diseases, so with it on a score belongs to the parent term plus
+  its subtypes and is **not** the direct score. The mode is never the model's to choose, and every result
+  names the one it used (`rollup_note`, `rollup_phrase`).
 * Fields that exist: `Target.tractability { label modality value }`, `Target.safetyLiabilities { event
   eventId datasource literature url effects { direction dosing } biosamples { tissueLabel tissueId
   cellLabel cellFormat } studies { name description type } }`, `Disease.associatedTargets`,
@@ -86,9 +88,10 @@ OPENTARGETS_HOSTS: frozenset[str] = frozenset({OPENTARGETS_HOST})
 
 # Open Targets documents no rate limit; the shared polite spacing of the genomics client is used.
 DEFAULT_MIN_INTERVAL_S = 0.34
-# Contract 16.8 proposes `Settings.ot_max_associations = 25`; until that field exists this is the default.
+# Defaults for callers of this module that pass no `Settings` (the tools in `targets/tools.py` always
+# do, reading `Settings.ot_enable_indirect` and `Settings.ot_max_associations`, which exist: 16.8, 16.10).
 # Owner's decision 2026-11-03: roll up evidence from descendant diseases, matching the Open Targets
-# website's default. Settings.ot_enable_indirect overrides it; the model never supplies it.
+# website's default. The model never supplies either value.
 DEFAULT_ENABLE_INDIRECT = True
 DEFAULT_MAX_ASSOCIATIONS = 25
 DEFAULT_MAX_TARGETS = 25

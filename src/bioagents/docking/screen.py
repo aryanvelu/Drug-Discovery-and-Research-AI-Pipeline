@@ -10,9 +10,12 @@ equivalent of the denominator rule in the genomics agents.
 
 The rest of the module is bookkeeping that cannot be skipped:
 
-* `screen` refuses outright unless `DockingWorkspace` already holds a **verified setup** for the receptor
-  (a box from a co-crystallised ligand or guarded residues, plus a redocking control that passed). The
-  control gates everything, so there is no code path from "no setup" to a score.
+* `screen` refuses outright unless `DockingWorkspace` already holds a setup for the receptor whose status
+  is `ok`: a box from a co-crystallised ligand or from guarded residues, and a redocking control that
+  passed **where one was possible at all**. Contract 16.3 makes the control mandatory only when the
+  receptor has a co-crystallised ligand, so a box no control could check is allowed - but it is never
+  silent: `setup.redock_rmsd_a is None` puts `UNVALIDATED_BOX_NOTE` in the screen's caveats, and the
+  setup's own warnings are copied in whatever the receptor kind.
 * the reference and background compounds are docked **first**, so a screen that runs out of budget still
   has its control rather than a truncated ranking with nothing to judge it by;
 * `score_distribution` is always reported, so one good number is never shown without the spread it came
@@ -30,6 +33,7 @@ from __future__ import annotations
 
 import logging
 import statistics
+import threading
 import time
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
@@ -41,6 +45,7 @@ from pydantic_core import to_json
 from bioagents.compounds.chembl import (
     CHEMBL_SOURCE,
     activities_for_target,
+    activity_count,
     check_chembl_id,
     max_rows_cap,
     resolve_compound,
@@ -65,10 +70,12 @@ from bioagents.docking.models import (
     DockingBox,
     DockingError,
     DockingResult,
+    PreparationError,
     VinaUnavailableError,
     assert_no_overclaim,
     ordinal,
 )
+from bioagents.docking.prepare import ligand_inchikey
 from bioagents.docking.vina import SETTINGS_DEFAULTS, DockingWorkspace
 from bioagents.genomics.cache import GenomicsHTTPClient
 from bioagents.llm.errors import LLMError
@@ -90,6 +97,16 @@ MIN_REFERENCE_PCHEMBL = 6.0   # ChEMBL's own value, never computed by us
 MAX_REFERENCE_COMPOUNDS = 10  # docking the control is not free; ten is enough to see a separation
 
 MAX_RANKED_SHOWN = 25         # rows of the ranking a tool result shows; the full list stays in the model
+MAX_SETUP_WARNINGS = 8        # of the setup's own warnings, copied into every screen's caveats
+
+# One screen has to fit inside three limits, and they have to agree or the screen is thrown away after
+# running: the registry's timeout on this tool, the agent loop's wall clock (agent 10 sets `max_wall_s`
+# from `SCREEN_TOOL_TIMEOUT_S`), and `Settings.screen_total_budget_s`. The configured budget is therefore
+# clamped to what the tool timeout allows, with room left for the ChEMBL read and the bookkeeping, so a
+# screen can never be killed mid-run with its results unvalidated.
+SCREEN_TOOL_TIMEOUT_S = 3_600.0
+SCREEN_BUDGET_MARGIN_S = 120.0
+MAX_SCREEN_BUDGET_S = SCREEN_TOOL_TIMEOUT_S - SCREEN_BUDGET_MARGIN_S
 MAX_OUTPUT_CHARS = MAX_CONTENT_CHARS - 1_000
 _MAX_REASONS = 10
 _MAX_REASON_CHARS = 400
@@ -120,6 +137,11 @@ UNINFORMATIVE_NOTE = (
     "ahead of another by anything other than this scoring function's own noise. Report the numbers with "
     "this caveat attached, or report nothing."
 )
+UNVALIDATED_BOX_NOTE = (
+    "No redocking control was run on this setup, so its box has never been shown to reproduce a pose "
+    "known to be right. The receptor file holds no co-crystallised ligand inside the box, which is "
+    "allowed, but every number below is an ordering produced in a box nothing checked."
+)
 NO_CONTROL_NOTE = (
     "No control was computed for this screen, because too few reference or background compounds were "
     "scored. Nothing therefore shows that this setup can tell compounds with a measured value from the "
@@ -143,16 +165,25 @@ IDENTITY_NOTE = (
     "Compound identity is the InChIKey. Two names can mean one structure and one name can mean several, "
     "so the InChIKey travels with every row."
 )
+# The reference set is chosen from a capped read of the target's rows (`Settings.chembl_max_rows`), so it
+# is a sample and carries its denominator like every other count in this wave. The counts go in after the
+# wording check, as every other piece of data does (16.10).
+REFERENCE_POOL_NOTE = (
+    "The reference compounds were chosen from the <read> ChEMBL row(s) read of <total> for this target. A "
+    "compound whose rows were not read was never considered, which is not a statement about it."
+)
 
 _FIXED_NOTES: tuple[str, ...] = (
     CONTROL_NOTE,
     REFERENCE_NOTE,
     UNINFORMATIVE_NOTE,
+    UNVALIDATED_BOX_NOTE,
     NO_CONTROL_NOTE,
     BACKGROUND_FROM_LIBRARY_NOTE,
     DISTRIBUTION_NOTE,
     PARTIAL_NOTE,
     IDENTITY_NOTE,
+    REFERENCE_POOL_NOTE,
 )
 
 CHEMBL_LICENCE = LICENCES["chembl"]
@@ -174,6 +205,12 @@ class ReferenceCompound(BaseModel):
     standard_type: str = ""
     n_rows: int = 0
     source: str = CHEMBL_SOURCE
+    # The pool this compound was chosen from. The activity read is capped (`Settings.chembl_max_rows`),
+    # so the reference set is drawn from a sample of the target's rows, and a sample needs its
+    # denominator like every other count in this wave: `pool_rows_in_chembl` is None only when the total
+    # could not be read.
+    pool_rows_read: int = 0
+    pool_rows_in_chembl: int | None = None
 
 
 class ScreenControl(BaseModel):
@@ -273,6 +310,11 @@ def fetch_reference_compounds(
     if not isinstance(max_compounds, int) or isinstance(max_compounds, bool) or not 1 <= max_compounds <= 50:
         raise ValueError("max_compounds must be an integer between 1 and 50")
     activities = activities_for_target(http, target, max_rows=max_rows_cap(settings))
+    try:
+        rows_in_chembl: int | None = activity_count(http, target)
+    except (ValueError, LLMError) as exc:  # the denominator is reported as unknown, never as the sample
+        logger.info("the activity total for %s could not be read (%s)", target, type(exc).__name__)
+        rows_in_chembl = None
     best = _reference_rows(activities, min_pchembl=float(min_pchembl))
     ordered = sorted(best.items(), key=lambda item: (-item[1][0], item[0]))
     found: list[ReferenceCompound] = []
@@ -294,9 +336,14 @@ def fetch_reference_compounds(
                 pchembl_value=round(float(value), 3),
                 standard_type=standard_type,
                 n_rows=rows,
+                pool_rows_read=len(activities),
+                pool_rows_in_chembl=rows_in_chembl,
             )
         )
-    logger.info("%d reference compound(s) for %s from %d activity row(s)", len(found), target, len(activities))
+    logger.info(
+        "%d reference compound(s) for %s from %d of %s activity row(s)",
+        len(found), target, len(activities), rows_in_chembl,
+    )
     return found
 
 
@@ -518,6 +565,48 @@ def _scored(results: Sequence[DockingResult]) -> list[DockingResult]:
     return [item for item in results if item.status == "ok" and item.best_score is not None]
 
 
+def docked_key(compound: ReferenceCompound) -> str | None:
+    """The InChIKey this reference compound would be *docked* under, which is not always ChEMBL's own.
+
+    ChEMBL records the key of the structure as deposited; the docked key is recomputed from the SMILES
+    after counter-ions are dropped, so for a salt - most approved drugs - the two differ. Matching a
+    docked row to its ChEMBL row on ChEMBL's key alone reported "not scored" beside compounds that had
+    been scored, and left the control with no reference scores at all.
+    """
+    try:
+        return ligand_inchikey(compound.smiles)
+    except PreparationError as exc:  # it will not prepare either; ChEMBL's own key is the only label left
+        logger.info("no docking InChIKey for reference %s (%s)", compound.chembl_id, type(exc).__name__)
+        return None
+
+
+def _reference_row(
+    key: str,
+    compound: ReferenceCompound | None,
+    scores: dict[str, float],
+    ranks: dict[str, int],
+    n_ranked: int,
+) -> dict[str, Any]:
+    """One reference compound as a control row, keyed by the InChIKey it was actually docked under."""
+    return {
+        "role": "reference",
+        "inchikey": key,
+        # ChEMBL's own key for the recorded structure, beside the docked one, so the difference a dropped
+        # counter-ion makes stays visible instead of looking like a missing compound.
+        "chembl_inchikey": compound.inchikey if compound is not None else None,
+        "chembl_id": compound.chembl_id if compound is not None else None,
+        "pchembl_value": compound.pchembl_value if compound is not None else None,
+        "pchembl_standard_type": compound.standard_type if compound is not None else None,
+        "pchembl_source": compound.source if compound is not None else None,
+        "pool_rows_read": compound.pool_rows_read if compound is not None else None,
+        "pool_rows_in_chembl": compound.pool_rows_in_chembl if compound is not None else None,
+        "score_kcal_mol": scores.get(key),
+        "rank": ranks.get(key),
+        "n_ranked": n_ranked,
+        "scored": key in scores,
+    }
+
+
 def _control_rows(
     reference: Sequence[ReferenceCompound],
     scores: dict[str, float],
@@ -525,24 +614,34 @@ def _control_rows(
     n_ranked: int,
     control: ScreenControl,
     background_scores: Sequence[float],
+    role_of: dict[str, Role] | None = None,
 ) -> list[dict[str, Any]]:
-    """The control as rows: every reference compound with its score and position, then the background set."""
+    """The control as rows: every reference compound with its score and position, then the background set.
+
+    The rows are keyed the same way the control is judged - by the role a scored compound was docked in -
+    so a row can never say "not scored" about a compound whose score is in the ordering.
+    """
+    keys = [(compound.inchikey, docked_key(compound)) for compound in reference]
+    index_of: dict[str, int] = {}
+    for index, pair in enumerate(keys):
+        for key in pair:
+            if key:
+                index_of.setdefault(key, index)
     rows: list[dict[str, Any]] = []
-    for compound in reference:
-        rows.append(
-            {
-                "role": "reference",
-                "inchikey": compound.inchikey,
-                "chembl_id": compound.chembl_id,
-                "pchembl_value": compound.pchembl_value,
-                "pchembl_standard_type": compound.standard_type,
-                "pchembl_source": compound.source,
-                "score_kcal_mol": scores.get(compound.inchikey),
-                "rank": ranks.get(compound.inchikey),
-                "n_ranked": n_ranked,
-                "scored": compound.inchikey in scores,
-            }
-        )
+    used: set[int] = set()
+    for key, role in sorted((role_of or {}).items()):
+        if role != "reference":
+            continue
+        index = index_of.get(key)
+        if index is not None:
+            used.add(index)
+        rows.append(_reference_row(key, reference[index] if index is not None else None, scores, ranks, n_ranked))
+    # A reference compound that was never scored (it would not prepare, or the budget ran out) is listed
+    # too: its absence from the control is part of the control.
+    for index, compound in enumerate(reference):
+        if index not in used:
+            own, docked = keys[index]
+            rows.append(_reference_row(docked or own, compound, scores, ranks, n_ranked))
     rows.append(
         {
             "role": "background_set",
@@ -709,8 +808,10 @@ def screen(
         for key, score in ordered
     ]
 
-    reference_keys = {item.inchikey for item in reference_list}
-    reference_scores = [score for key, score in scores.items() if key in reference_keys]
+    # The control is built from the *role* a scored compound was docked in, never from ChEMBL's recorded
+    # InChIKey: the docked key is recomputed after counter-ions are dropped, so for a salt the two differ
+    # and matching on ChEMBL's key left `reference_scores` empty while every reference had been scored.
+    reference_scores = [score for key, score in scores.items() if role_of[key] == "reference"]
     caller_background = [score for key, score in scores.items() if role_of[key] == "background"]
     library_scores = [score for key, score in scores.items() if role_of[key] == "library"]
     if caller_background:
@@ -743,12 +844,17 @@ def screen(
         caveats.insert(0, NO_CONTROL_NOTE)
     if status == "partial" or stopped is not None:
         caveats.append(PARTIAL_NOTE)
+    if setup.redock_rmsd_a is None:
+        # 16.3 only requires the control when the receptor has a co-crystallised ligand, so this setup is
+        # allowed to exist - but "the box was never validated" must travel with every number from it.
+        caveats.insert(0, UNVALIDATED_BOX_NOTE)
     caveats.extend([CONTROL_NOTE, DISTRIBUTION_NOTE, IDENTITY_NOTE, NO_TOXICITY_NOTE])
     if reference_list:
         caveats.append(REFERENCE_NOTE)
         caveats.append(SHARE_ALIKE_NOTE)
-    if setup.receptor_kind == "predicted":
-        caveats.extend(setup.warnings[:4])
+    # The setup's own warnings travel whatever the receptor kind: the predicted-model note is one of
+    # them, but so is "no redocking control could be run", which an experimental entry can raise too.
+    caveats.extend(setup.warnings[:MAX_SETUP_WARNINGS])
 
     wording = screen_wording(
         {
@@ -778,7 +884,9 @@ def screen(
         stopped_because=stopped,
         ranked=ranked,
         score_distribution=distribution(list(scores.values())),
-        controls=_control_rows(reference_list, scores, ranks, len(ordered), control, background_scores),
+        controls=_control_rows(
+            reference_list, scores, ranks, len(ordered), control, background_scores, role_of
+        ),
         control=control,
         wording=wording,
         caveats=caveats,
@@ -969,14 +1077,47 @@ class ScreenSupport:
         self.step_logger = step_logger
         self.now = now
         self.clock = clock
+        self._lock = threading.Lock()
+        self._open = True
+
+    def record(self, result: ScreenResult) -> bool:
+        """Add a screen to the run's ledger, unless the run is over; False means it arrived too late.
+
+        `ToolRegistry.execute` cannot kill a tool that overran its timeout - it abandons the thread - and
+        that thread would otherwise append its screen after the report had been built and checked. A
+        screen nothing validated must not be able to appear in a report or produce a finding.
+        """
+        with self._lock:
+            if not self._open:
+                logger.warning("a screen finished after its run had ended; it is not part of the report")
+                return False
+            self.results.append(result)
+            return True
+
+    def close(self) -> list[ScreenResult]:
+        """Close the ledger and return what is in it; later arrivals are refused, not raced with."""
+        with self._lock:
+            self._open = False
+            return list(self.results)
 
     def limits(self, ctx: ToolContext, max_compounds: int | None) -> tuple[int, float]:
-        """How many compounds this screen may dock and for how long, from `Settings` (16.8), never hard-coded."""
+        """How many compounds this screen may dock and for how long, from `Settings` (16.8), never hard-coded.
+
+        The configured budget is clamped to `MAX_SCREEN_BUDGET_S`: a budget longer than the tool's own
+        timeout cannot be spent, and a screen killed by the timeout is abandoned rather than reported.
+        """
         settings = ctx.settings or self.settings or Settings()
         cap = int(settings.screen_max_ligands)
         if max_compounds is not None:
             cap = min(cap, int(max_compounds))
-        return max(cap, 1), float(settings.screen_total_budget_s)
+        budget = float(settings.screen_total_budget_s)
+        if budget > MAX_SCREEN_BUDGET_S:
+            logger.info(
+                "screen_total_budget_s %.0fs is longer than this tool can run; clamped to %.0fs",
+                budget, MAX_SCREEN_BUDGET_S,
+            )
+            budget = MAX_SCREEN_BUDGET_S
+        return max(cap, 1), budget
 
     def reference_compounds(self, target_chembl_id: str | None) -> tuple[list[ReferenceCompound], list[str]]:
         """The control compounds for this target, and the notes explaining anything missing."""
@@ -1004,7 +1145,16 @@ class ScreenSupport:
                 f"{MIN_REFERENCE_PCHEMBL:g} for that target, so this screen has no control. Not found in "
                 "this source is not evidence about any compound."
             ]
-        return found, []
+        notes: list[str] = []
+        total = found[0].pool_rows_in_chembl
+        read = found[0].pool_rows_read
+        if read > 0 and (total is None or total > read):
+            notes.append(
+                REFERENCE_POOL_NOTE.replace("<read>", f"{read:,}").replace(
+                    "<total>", "an unknown total" if total is None else f"{total:,}"
+                )
+            )
+        return found, notes
 
 
 def make_screen_library_tool(support: ScreenSupport) -> Tool:
@@ -1052,7 +1202,7 @@ def make_screen_library_tool(support: ScreenSupport) -> Tool:
             )
         if notes:
             result.caveats = [*notes, *result.caveats]
-        support.results.append(result)
+        support.record(result)
         return _screen_output(result, parameters, support.now)
 
     return Tool(
@@ -1071,7 +1221,7 @@ def make_screen_library_tool(support: ScreenSupport) -> Tool:
         ),
         input_model=ScreenLibraryInput,
         fn=run,
-        timeout_s=3_600.0,
+        timeout_s=SCREEN_TOOL_TIMEOUT_S,
     )
 
 
