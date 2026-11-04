@@ -257,6 +257,14 @@ def _status_output(status: str, message: str = "", *, detail: str | None = None,
     return {"status": status, "message": message, **extra}
 
 
+def _ext(value: Any) -> str:
+    """Upstream text (an HGNC symbol, an Ensembl or GTEx id) for one of our messages: "details withheld" when it
+    holds a banned word, so the message's own wording check cannot raise on text we did not write (contract
+    15.10, 16.10). Our template text around it is still checked strictly by `_status_output`."""
+    text = str(value)
+    return WITHHELD if BANNED_WORDS.search(text) else text
+
+
 MAX_ERROR_DETAIL = 300
 
 
@@ -417,13 +425,14 @@ def _target_transcript(context: _Context, args: TranscriptTarget) -> tuple[str |
     if row is None:
         return None, _status_output(
             "not_found",
-            f"MANE v{MANE_VERSION} has no MANE Select transcript for {identity.symbol} ({identity.hgnc_id}). "
+            f"MANE v{MANE_VERSION} has no MANE Select transcript for {_ext(identity.symbol)} ({_ext(identity.hgnc_id)}). "
             f"{NOT_FOUND_NOTE} Call list_transcripts and pass a transcript_id instead.",
         )
     if identity.ensembl_id and row.ensembl_gene.split(".", 1)[0] != identity.ensembl_id.split(".", 1)[0]:
         return None, _status_output(
             "refused",
-            f"HGNC gives Ensembl gene {identity.ensembl_id} but MANE names {row.ensembl_gene} for {identity.hgnc_id}; "
+            f"HGNC gives Ensembl gene {_ext(identity.ensembl_id)} but MANE names {_ext(row.ensembl_gene)} for "
+            f"{_ext(identity.hgnc_id)}; "
             "the two sources disagree, so no default transcript is chosen.",
         )
     return row.ensembl_nuc, None
@@ -518,14 +527,14 @@ def make_list_transcripts_tool(context: _Context) -> Tool:
             version,
         )
         if not transcripts:
-            message = f"Ensembl does not list transcripts for {identity.ensembl_id}. {NOT_FOUND_NOTE}"
+            message = f"Ensembl does not list transcripts for {_ext(identity.ensembl_id)}. {NOT_FOUND_NOTE}"
             return _common_tail(_status_output("not_found", message), DATABASE_TIER, provenance)
         mane = next((t for t in transcripts if t.is_mane_select), None)
         biotypes = Counter(t.biotype for t in transcripts)
         output = _status_output(
             "ok",
-            f"{len(transcripts)} Ensembl transcripts for {identity.symbol}; "
-            + (f"MANE Select is {mane.transcript_id}.{mane.version}." if mane else
+            f"{len(transcripts)} Ensembl transcripts for {_ext(identity.symbol)}; "
+            + (f"MANE Select is {_ext(f'{mane.transcript_id}.{mane.version}')}." if mane else
                f"none matches a MANE v{MANE_VERSION} Select transcript version."),
             hgnc_id=identity.hgnc_id,
             symbol=identity.symbol,
@@ -1157,7 +1166,7 @@ def make_clip_interactions_tool(context: _Context) -> Tool:
             return _common_tail(refusal or {}, DATABASE_TIER, context.provenance("HGNC; ENCORI", params, None),
                                 licence=CLIP_LICENCE, commercial_use_ok=ENCORI_COMMERCIAL_USE_OK)
         if not identity.ensembl_id:  # without it ENCORI rows of other genes could not be filtered out
-            output = _status_output("refused", f"HGNC lists no Ensembl gene id for {identity.hgnc_id}")
+            output = _status_output("refused", f"HGNC lists no Ensembl gene id for {_ext(identity.hgnc_id)}")
             return _common_tail(output, DATABASE_TIER, context.provenance("HGNC; ENCORI", params, None),
                                 licence=CLIP_LICENCE, commercial_use_ok=ENCORI_COMMERCIAL_USE_OK)
         try:
@@ -1176,8 +1185,9 @@ def make_clip_interactions_tool(context: _Context) -> Tool:
         tail = {"licence": CLIP_LICENCE, "commercial_use_ok": ENCORI_COMMERCIAL_USE_OK}
         if not result.found:
             message = (
-                f"ENCORI lists no CLIP-supported site for {identity.symbol} with at least {args.clip_min_experiments} "
-                f"CLIP experiment(s) (symbols tried: {', '.join(result.symbols_tried) or 'none'}). {NOT_FOUND_NOTE}"
+                f"ENCORI lists no CLIP-supported site for {_ext(identity.symbol)} with at least "
+                f"{args.clip_min_experiments} CLIP experiment(s) (symbols tried: "
+                f"{_ext(', '.join(result.symbols_tried)) if result.symbols_tried else 'none'}). {NOT_FOUND_NOTE}"
             )
             output = _status_output("not_found", message, other_gene_rows=result.other_gene_rows)
             return _common_tail(output, DATABASE_TIER, provenance, **tail)
@@ -1185,7 +1195,7 @@ def make_clip_interactions_tool(context: _Context) -> Tool:
         output = _status_output(
             "ok",
             f"ENCORI lists {len(result.interactions)} CLIP-supported site(s) for {len(groups)} miRNA(s) on "
-            f"{identity.symbol} (queried as {result.symbol_queried}). {CLIP_NOTE}",
+            f"{_ext(identity.symbol)} (queried as {_ext(result.symbol_queried)}). {CLIP_NOTE}",
             hgnc_id=identity.hgnc_id, symbol=identity.symbol, symbol_queried=result.symbol_queried,
             n_sites=len(result.interactions), n_mirnas=len(groups), other_gene_rows=result.other_gene_rows,
             n_unmapped=len(result.unmapped_names), unmapped_names=result.unmapped_names[:200],
@@ -1229,15 +1239,15 @@ def _mane_in_gtex(context: _Context, identity: GeneIdentity, usage: IsoformUsage
 def _isoform_message(identity: GeneIdentity, usage: IsoformUsage) -> str:
     """The summary sentence of an isoform-usage result, including the brain switch."""
     message = (
-        f"GTEx {usage.dataset_id} lists {len(usage.transcripts)} isoform(s) of {identity.symbol} in "
+        f"GTEx {_ext(usage.dataset_id)} lists {len(usage.transcripts)} isoform(s) of {_ext(identity.symbol)} in "
         f"{len(usage.tissues)} tissues (medians from healthy post-mortem donors; descriptive, no p-values)."
     )
     switch = usage.brain_switch
     if switch is not None and switch.switch is not None:
         message += (
             f" The dominant isoform {'differs' if switch.switch else 'is the same'} between brain "
-            f"({switch.brain_dominant}, {switch.brain_tissues_with_it}/{switch.brain_tissues_with_dominant} tissues) "
-            f"and other tissues ({switch.other_dominant}, {switch.other_tissues_with_it}/"
+            f"({_ext(switch.brain_dominant)}, {switch.brain_tissues_with_it}/{switch.brain_tissues_with_dominant} "
+            f"tissues) and other tissues ({_ext(switch.other_dominant)}, {switch.other_tissues_with_it}/"
             f"{switch.other_tissues_with_dominant})."
         )
     return message
@@ -1255,7 +1265,7 @@ def make_isoform_usage_tool(context: _Context) -> Tool:
             return _common_tail(refusal or {}, DATABASE_TIER, context.provenance("HGNC", params, None), **tail)
         provenance = context.provenance(f"GTEx Portal API v2 ({args.dataset_id})", params, args.dataset_id)
         if not identity.ensembl_id:
-            output = _status_output("refused", f"HGNC lists no Ensembl gene id for {identity.hgnc_id}")
+            output = _status_output("refused", f"HGNC lists no Ensembl gene id for {_ext(identity.hgnc_id)}")
             return _common_tail(output, DATABASE_TIER, provenance, **tail)
         try:
             with context.timed(ctx, "tool", "gtex_isoform_usage", params):
@@ -1265,7 +1275,8 @@ def make_isoform_usage_tool(context: _Context) -> Tool:
             return _common_tail(_error_output(exc), DATABASE_TIER, provenance, **tail)
         if usage is None or not usage.found:
             output = _status_output(
-                "not_found", f"GTEx {args.dataset_id} lists no transcript medians for {identity.symbol}. {NOT_FOUND_NOTE}"
+                "not_found",
+                f"GTEx {args.dataset_id} lists no transcript medians for {_ext(identity.symbol)}. {NOT_FOUND_NOTE}",
             )
             return _common_tail(output, DATABASE_TIER, provenance, **tail)
         provenance["parameters"]["gencode_id"] = usage.gencode_id

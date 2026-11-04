@@ -304,10 +304,21 @@ def _numbers(text: str) -> list[str]:
 
 
 def _number_in(number: str, haystack: str) -> bool:
-    """True when the number occurs in the tool result as a whole token (not inside a longer number, word or hash)."""
-    bare = number.lstrip("-")
-    pattern = r"(?<![\w.])" + re.escape(bare) + r"(?!\w|\.\d)"
-    return re.search(pattern, haystack) is not None
+    """True when the number occurs in the tool result as a whole token with the same sign.
+
+    "-1.25" matches only a negative -1.25 and "1.25" only a non-negative one, so a log2 fold change cannot be
+    quoted with its direction flipped or its minus dropped. A hyphen glued to a preceding word or digit (the age
+    band "60-69") is a range, not a sign. The Unicode minus (raw or JSON-escaped) counts as a minus.
+    """
+    haystack = haystack.replace("\\u2212", "-").replace("−", "-")
+    negative = number.startswith("-")
+    pattern = r"(?<![\w.])" + re.escape(number.lstrip("-")) + r"(?!\w|\.\d)"
+    for match in re.finditer(pattern, haystack):
+        start = match.start()
+        signed = start > 0 and haystack[start - 1] == "-" and (start < 2 or re.match(r"[\w.]", haystack[start - 2]) is None)
+        if signed == negative:
+            return True
+    return False
 
 
 def _de_gene_row(record: ResultRecord, hgnc_id: str, ensembl_id: str | None) -> dict[str, Any] | None:
