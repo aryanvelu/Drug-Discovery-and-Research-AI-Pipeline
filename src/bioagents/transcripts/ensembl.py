@@ -48,6 +48,42 @@ DEFAULT_TIMEOUT_S = 120.0
 SequenceType = Literal["cdna", "cds", "protein"]
 
 
+class ReleaseKeyedCache(HttpCache):
+    """An HttpCache that keeps bodies under `<root>/ensembl_<release>`, the release last read live from Ensembl.
+
+    Ensembl data is fixed within a release, so it may be cached without a TTL only if the cache is keyed by
+    the release: once Ensembl moves on, a new directory is used, so release-116 bodies are never served under
+    a release-117 label. Until the live release is known, nothing is read from or written to the cache.
+    """
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(Path(root))
+        self.root = Path(root)
+        self.release: int | None = None
+
+    def use_release(self, release: int) -> None:
+        """Switch to the directory of `release` (directory first, so a reader never sees the bare root)."""
+        self.directory = self.root / f"ensembl_{release}"
+        self.release = release
+
+    def read(self, key: str) -> bytes | None:
+        """Cached body for the current release; None while the release is unknown."""
+        return None if self.release is None else super().read(key)
+
+    def write(self, key: str, body: bytes) -> None:
+        """Store a body for the current release; skipped while the release is unknown."""
+        if self.release is not None:
+            super().write(key, body)
+
+
+class TranscriptsHTTPClient(GenomicsHTTPClient):
+    """The genomics client with a release-keyed cache that `ensembl_release` keeps pointed at the live release."""
+
+    def __init__(self, cache: ReleaseKeyedCache | None, **kwargs: Any) -> None:
+        super().__init__(cache, **kwargs)
+        self.release_cache = cache
+
+
 def make_transcripts_client(
     cache_dir: Path | None,
     *,
@@ -58,9 +94,9 @@ def make_transcripts_client(
     clock: Callable[[], float] = time.monotonic,
     rng: Callable[[], float] = random.random,
 ) -> GenomicsHTTPClient:
-    """An HTTP client limited to Ensembl REST, the NCBI FTP site and GTEx, caching under `cache_dir`."""
-    cache = HttpCache(Path(cache_dir)) if cache_dir is not None else None
-    return GenomicsHTTPClient(
+    """An HTTP client limited to Ensembl REST, NCBI FTP and GTEx, caching under `cache_dir/ensembl_<release>`."""
+    cache = ReleaseKeyedCache(Path(cache_dir)) if cache_dir is not None else None
+    return TranscriptsHTTPClient(
         cache,
         transport=transport,
         timeout_s=timeout_s,
@@ -73,11 +109,16 @@ def make_transcripts_client(
 
 
 def ensembl_release(http: GenomicsHTTPClient) -> int:
-    """The Ensembl release the REST service is serving now (never cached: it changes between releases)."""
+    """The Ensembl release the REST service is serving now (never cached: it changes between releases).
+
+    It also points a `TranscriptsHTTPClient`'s cache at this release, so later cached reads match it.
+    """
     payload = http.get_json(f"{ENSEMBL_BASE}/info/software", accept=JSON_ACCEPT, use_cache=False)
     release = payload.get("release") if isinstance(payload, dict) else None
     if isinstance(release, bool) or not isinstance(release, int) or release <= 0:
         raise ValueError("Ensembl /info/software did not report a release number")
+    if isinstance(http, TranscriptsHTTPClient) and http.release_cache is not None:
+        http.release_cache.use_release(release)
     return release
 
 
