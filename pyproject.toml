@@ -15,6 +15,11 @@ dependencies = [
     "uvicorn>=0.54",
     "numpy>=2",      # agent 5 statistics (approved by owner 2026-10-31)
     "scipy>=1.14",   # agent 5 statistics (approved by owner 2026-10-31)
+    # approved by owner 2026-11-03
+    "pandas>=2.2",        # agent 5: count matrices and sample tables (BSD-3-Clause)
+    "statsmodels>=0.14",  # agent 5: linear models, multiple-testing correction (BSD-3-Clause)
+    "pydeseq2>=0.5",      # agent 5: differential expression on counts (MIT)
+    "gemmi>=0.7",         # agent 6: read mmCIF/PDB coordinates, measure distances (MPL-2.0)
 ]
 
 [tool.pytest.ini_options]

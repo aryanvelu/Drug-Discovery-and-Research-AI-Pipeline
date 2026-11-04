@@ -540,7 +540,7 @@ def findings_from_answer(answer: CitedAnswer, *, provenance: Provenance) -> list
 
 ## 13. Wave 4: agent 5 (genomic analysis). Source: `research/02-genomics-mrna-singlecell.md`
 
-Owner approved SciPy and NumPy on 2026-10-31. **pandas, statsmodels and PyDESeq2 are NOT yet approved**, so the piece is split: 13.1 needs no new dependency and is built now; 13.2 waits for approval. GPL-licensed libraries (inmoose, pylimma, harmonypy) are not used.
+Owner approved SciPy and NumPy on 2026-10-31, and **pandas, statsmodels, PyDESeq2 and gemmi on 2026-11-03**, so both halves are now buildable. GPL-licensed libraries (inmoose, pylimma, harmonypy) are not used. `lifelines` is still **not** approved, so `tcga_survival` is out of 13.2.
 
 **Evidence tier for our own statistics (coordinator's decision, owner may change).** A result we compute is `computational_prediction`, not `database`, with `payload.derived_from = "database"` and the source dataset ids. It is our output, so it is never presented as established fact. A curated value read straight from a source (a GTEx median, a GDC clinical field) stays `database`.
 
@@ -573,9 +573,9 @@ def confirm_proposal(proposal: GroupProposal, *, confirmed_by: str) -> GroupProp
 
 Tools (tier `database`, arguments validated per rule 4, provenance on every result): `resolve_gene`, `search_geo_series`, `inspect_geo_series`, `propose_groups`, `gtex_expression` (always labelled healthy post-mortem donors, never disease evidence), `gdc_cohort_summary`. The model never supplies a URL, path, formula or code.
 
-### 13.2 Piece 4.2: statistics (BLOCKED on owner approval of pandas, statsmodels, PyDESeq2)
+### 13.2 Piece 4.2: statistics (approved 2026-11-03; may import 13.1 plus numpy, scipy, pandas, statsmodels, pydeseq2)
 
-Planned tools: `run_qc`, `de_rnaseq_counts` (PyDESeq2 Wald, integer counts only), `de_rank_test` (Mann-Whitney, n >= 8), `correlate`, `combine_results`, `show_ledger`, `tcga_tumor_vs_normal`, `tcga_survival` (lifelines, also unapproved). Guards: a hard floor of 3 per group; the rank test alongside DESeq2 at n >= 20 per group; lambda > 1.2 flagged; fixed contrast order; marker ratios (RBFOX3, GFAP, MBP, AIF1) reported with every brain result, with the wording "may reflect cell composition"; sex labels checked against XIST and Y genes; outliers flagged, never dropped silently; batch correction for display only. `show_ledger` states how many datasets were tried, so a single hit cannot be presented without its denominator.
+Files: `stats.py`, `ledger.py`, and additions to `tools.py`. Tools: `run_qc`, `de_rnaseq_counts` (PyDESeq2 Wald, integer counts only), `de_rank_test` (Mann-Whitney, n >= 8), `correlate`, `combine_results`, `show_ledger`, `tcga_tumor_vs_normal`. `tcga_survival` is **not built**: it needs `lifelines`, which is not approved. Guards: a hard floor of 3 per group; the rank test alongside DESeq2 at n >= 20 per group; lambda > 1.2 flagged; fixed contrast order; marker ratios (RBFOX3, GFAP, MBP, AIF1) reported with every brain result, with the wording "may reflect cell composition"; sex labels checked against XIST and Y genes; outliers flagged, never dropped silently; batch correction for display only. `show_ledger` states how many datasets were tried, so a single hit cannot be presented without its denominator.
 
 ## 14. Wave 4: agent 6 (structure and claim validation). Source: `research/01-structure-and-variants.md`
 
@@ -600,13 +600,15 @@ Rules taken from the research and binding here: UniProt is the sequence of recor
 
 Tools: `resolve_protein`, `check_residue_numbering`, `find_structures`, `map_residue`, `fetch_structure` (all `database` tier). `predict_mutation_effect` is **not implemented in v1**: across 1,154 mutations the correlation between predicted-structure change and stability change was near zero, so a wild-type versus mutant prediction is never evidence.
 
-### 14.2 Piece 4.4: geometry and the verdict (BLOCKED on owner approval of `gemmi`, or `biopython`)
+### 14.2 Piece 4.4: geometry and the verdict (approved 2026-11-03; may import 14.1 plus numpy and gemmi)
 
-Planned: `measure_geometry`, `interface_contacts`, `get_confidence`, `evaluate_claim` (pure code, decides the verdict). Thresholds, configurable in `Settings` and proposed by the research: a measurement counts only if both residues have pLDDT >= 70, and across chains or domains PAE <= 10 A and ipTM >= 0.6 (>= 0.8 for high confidence); otherwise `inconclusive`. An unobserved residue or pLDDT < 50 forces `inconclusive`. Every copy and model is measured and the range reported. A precomputed AFDB complex is not evidence on its own: the research found an APP/KLK11 "complex" at ipTM 0.78, so independent literature support is required.
+Files: `geometry.py`, `verdict.py`, and additions to `tools.py`. gemmi reads mmCIF and PDB coordinates and the per-residue pLDDT that AFDB stores in the B-factor column; coordinates are read only from a file written by `fetch_structure`, never from a path the model supplies. Tools: `measure_geometry`, `interface_contacts`, `get_confidence`, `evaluate_claim` (pure code, decides the verdict). Thresholds, configurable in `Settings` and proposed by the research: a measurement counts only if both residues have pLDDT >= 70, and across chains or domains PAE <= 10 A and ipTM >= 0.6 (>= 0.8 for high confidence); otherwise `inconclusive`. An unobserved residue or pLDDT < 50 forces `inconclusive`. Every copy and model is measured and the range reported. A precomputed AFDB complex is not evidence on its own: the research found an APP/KLK11 "complex" at ipTM 0.78, so independent literature support is required.
 
 ### 14.3 Not built, and why
 
 Running new structure predictions needs a rented GPU, which the owner has not approved, and the AlphaFold 3 weights terms restrict who may use them. `submit_prediction` is therefore absent, not stubbed. AlphaFold Server has no documented API and is not usable by an agent. Agent 6 v1 answers from experimental PDB structures and AlphaFold DB's precomputed models only, and says `inconclusive` when no structure exists.
+
+**Running AlphaFold on the owner's CPU was asked about and ruled out (2026-11-03).** AlphaFold 2 will run without a GPU, but the two costs are prohibitive on a laptop: the MSA step (jackhmmer/HHblits against BFD, UniRef and MGnify) needs several hundred gigabytes of downloaded sequence databases, and the model's attention over a long sequence on CPU takes hours to days per protein, with memory growing with sequence length. One structure for one query is not something an agent loop can wait on. This costs agent 6 nothing in v1: all seven starter proteins already have precomputed AlphaFold DB models, verified live on 2026-11-03 (P02649, Q9NZC2, P10636, P05067, P37840, Q5S007, P04062 all return 200), so the only thing a local run would add is a complex that AFDB does not already hold — and 14.2 forbids treating a predicted complex as evidence on its own anyway. Agent 6 is therefore **not** blocked on compute, and is not scrapped.
 
 ### 12.8 Metadata-only claims are limited in code (added after agent 3's tests, 2026-10-31)
 
