@@ -16,7 +16,8 @@ Verified live 2026-11-03 (not from memory):
   CELLxGENE states them; a filter matches a label or one of its " || " parts, never a reworded term.
 * SEA-AD's per-cell-type datasets all have `is_primary_data = [False]` and `primary_cell_count = 0`: their
   cells are copies of the 50+ GB "Whole Taxonomy" files. `primary_cell_count` is therefore carried on
-  `ScDataset` so a caller can see, before any download, that `load_slice` (primary cells only) will refuse.
+  `ScDataset` so a caller can see, before any download, that such a dataset may only be analysed on its own
+  and never combined with another (contract 15.9).
 """
 from __future__ import annotations
 

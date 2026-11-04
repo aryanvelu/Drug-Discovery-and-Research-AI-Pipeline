@@ -11,8 +11,10 @@ Facts checked on a real SEA-AD file (Endothelial MTG, 2026-11-03, CELLxGENE sche
 
 What this module guarantees:
 
-* Only `is_primary_data == True` cells are used (so a cell is never counted twice across datasets). Note that
-  every per-cell-type SEA-AD file has no primary cells at all; for those this refuses with a clear reason.
+* Primary cells (`is_primary_data == True`) are used whenever the file has any. A file with no primary cells
+  at all (every per-cell-type SEA-AD file) may still be analysed ON ITS OWN (owner's decision, contract 15.9):
+  its cells are then used, the slice is marked `primary_data: False` with `NON_PRIMARY_NOTE`, and any analysis
+  that combines it with another dataset is refused (`combination_refusal`).
 * Down-sampling to `max_cells` is proportional per donor (largest-remainder quotas) and seeded.
 * Counts come from `raw.X` when present, else `X`, and are checked to be non-negative integers before use.
 * Normalisation is computed here, on all genes of each cell (so library size is right), with scanpy's
@@ -35,6 +37,9 @@ import scanpy as sc
 import scipy.sparse as sp
 
 logger = logging.getLogger(__name__)
+
+NON_PRIMARY_NOTE = "cells are a subset of a larger primary dataset; not combinable with other datasets"
+PRIMARY_NOTE = "primary cells only (is_primary_data == True), so no cell is counted twice"
 
 REQUIRED_OBS = ("donor_id", "cell_type", "disease", "is_primary_data")
 OPTIONAL_OBS = ("sex", "tissue", "assay", "development_stage")
@@ -114,6 +119,42 @@ def _check_obs(obs: pd.DataFrame) -> None:
         raise LoadRefused("Refused: is_primary_data is not a boolean field, so primary cells cannot be told apart")
 
 
+def primary_cell_mask(obs: pd.DataFrame) -> tuple[np.ndarray, bool]:
+    """Cells to use and whether they are primary: primary cells when the file has any, else every cell.
+
+    Contract 15.9: a single dataset analysed on its own may use non-primary cells (the result then carries
+    `primary_data: False`); primary cells are still preferred when a file holds both.
+    """
+    primary = obs["is_primary_data"].to_numpy(dtype=bool)
+    if primary.any():
+        return primary, True
+    return np.ones(len(obs), dtype=bool), False
+
+
+def primary_note(primary_data: bool) -> str:
+    """The note every result carries about which cells were used."""
+    return PRIMARY_NOTE if primary_data else NON_PRIMARY_NOTE
+
+
+def combination_refusal(datasets: Sequence[tuple[str, bool]]) -> str | None:
+    """Why an analysis combining these (dataset id, primary_data) pairs is refused; None when it may proceed.
+
+    Contract 15.9: combining two or more datasets is refused unless every cell used is primary, because a
+    non-primary cell is a copy of a cell published elsewhere and could be counted twice.
+    """
+    distinct = {dataset_id for dataset_id, _ in datasets}
+    if len(distinct) < 2:
+        return None
+    non_primary = sorted({dataset_id for dataset_id, primary in datasets if not primary})
+    if non_primary:
+        return (
+            f"Refused: this analysis would combine {len(distinct)} datasets, and {len(non_primary)} of them "
+            f"({_clip_list(non_primary, 4)}) hold no primary cells: their {NON_PRIMARY_NOTE}. A combined "
+            "analysis needs every cell to be primary."
+        )
+    return None
+
+
 def _clip_list(values: Sequence[str], limit: int = 15) -> str:
     """The first `limit` values, then a count of the rest."""
     shown = list(values)[:limit]
@@ -121,14 +162,15 @@ def _clip_list(values: Sequence[str], limit: int = 15) -> str:
     return ", ".join(shown) + (f" ... and {rest} more" if rest > 0 else "")
 
 
-def _select_rows(obs: pd.DataFrame, cell_types: Sequence[str] | None) -> tuple[np.ndarray, dict[str, int]]:
-    """Row positions of primary cells of the requested cell types that have a donor id, plus counts."""
-    primary = obs["is_primary_data"].to_numpy(dtype=bool)
-    if not primary.any():
-        raise LoadRefused(
-            "Refused: this dataset has no cells with is_primary_data == True (its cells are copies of cells "
-            "published in another dataset). Only primary cells are used, so nothing can be loaded."
-        )
+def select_rows(
+    obs: pd.DataFrame, cell_types: Sequence[str] | None
+) -> tuple[np.ndarray, dict[str, int], bool]:
+    """Row positions of usable cells of the requested cell types that have a donor id, counts, and primary_data.
+
+    Usable means primary when the file has primary cells, else every cell (contract 15.9, single dataset).
+    """
+    primary, primary_data = primary_cell_mask(obs)
+    which = "primary cells" if primary_data else "cells"
     labels = _column_as_str(obs, "cell_type")
     mask = primary.copy()
     if cell_types is not None:
@@ -137,7 +179,7 @@ def _select_rows(obs: pd.DataFrame, cell_types: Sequence[str] | None) -> tuple[n
         unknown = [c for c in wanted if c not in present]
         if unknown:
             raise LoadRefused(
-                f"Refused: cell type label(s) not in this dataset's primary cells: {_clip_list(unknown, 5)}. "
+                f"Refused: cell type label(s) not in this dataset's {which}: {_clip_list(unknown, 5)}. "
                 f"Labels present: {_clip_list(sorted(present))}"
             )
         mask &= np.isin(labels, wanted)
@@ -146,13 +188,13 @@ def _select_rows(obs: pd.DataFrame, cell_types: Sequence[str] | None) -> tuple[n
     mask &= donors != ""
     counts = {
         "n_cells_in_file": int(len(obs)),
-        "n_primary_cells": int(primary.sum()),
+        "n_primary_cells": int(obs["is_primary_data"].to_numpy(dtype=bool).sum()),
         "n_cells_without_donor_excluded": int(no_donor.sum()),
         "n_cells_matching": int(mask.sum()),
     }
     if not mask.any():
-        raise LoadRefused("Refused: no primary cells with a donor id match the requested cell types")
-    return np.flatnonzero(mask), counts
+        raise LoadRefused(f"Refused: no {which} with a donor id match the requested cell types")
+    return np.flatnonzero(mask), counts, primary_data
 
 
 def _gene_positions(var_index: pd.Index, genes: list[str]) -> tuple[list[int], list[str], list[str]]:
@@ -189,6 +231,24 @@ def _normalise_block(block: sp.csr_matrix) -> sp.csr_matrix:
         sc.pp.normalize_total(chunk, target_sum=TARGET_SUM)
         sc.pp.log1p(chunk)
     return sp.csr_matrix(chunk.X)
+
+
+def count_source(adata: anndata.AnnData) -> tuple[Any, pd.DataFrame, str, pd.DataFrame]:
+    """(count matrix, its var, its name, a var frame with symbols aligned to it): raw.X when present, else X."""
+    if adata.raw is not None:
+        source, source_var, label = adata.raw.X, adata.raw.var, "raw.X"
+    else:
+        source, source_var, label = adata.X, adata.var, "X"
+    if "feature_name" in source_var.columns or "feature_name" not in adata.var.columns:
+        symbols_var = source_var
+    else:
+        # raw.var has no symbols: take them from var by gene id, never by position, because raw.var can list
+        # the genes in another order or hold genes var does not (those get no symbol, so are not MT-).
+        symbols_var = pd.DataFrame(
+            {"feature_name": adata.var["feature_name"].reindex(source_var.index).astype(str).to_numpy()},
+            index=source_var.index,
+        )
+    return source, source_var, label, symbols_var
 
 
 def _read_rows(
@@ -240,7 +300,7 @@ def _slice_obs(obs: pd.DataFrame, rows: np.ndarray, metrics: dict[str, np.ndarra
 def load_slice(
     path: Path, *, genes: Sequence[str], cell_types: Sequence[str] | None, max_cells: int, seed: int
 ) -> anndata.AnnData:
-    """An in-memory AnnData of primary cells, requested genes and cell types, down-sampled per donor."""
+    """An in-memory AnnData of usable cells (primary when any), requested genes and cell types, down-sampled per donor."""
     gene_ids = normalise_gene_ids(genes)
     if cell_types is not None and (isinstance(cell_types, str) or not all(isinstance(c, str) for c in cell_types)):
         raise LoadRefused("cell_types must be a list of cell type labels or None")
@@ -248,22 +308,10 @@ def load_slice(
     try:
         obs = adata.obs
         _check_obs(obs)
-        candidates, counts = _select_rows(obs, cell_types)
+        candidates, counts, primary_data = select_rows(obs, cell_types)
         picked = downsample_per_donor(_column_as_str(obs, "donor_id")[candidates], max_cells, seed)
         rows = candidates[picked]
-        if adata.raw is not None:
-            source, source_var, counts_source = adata.raw.X, adata.raw.var, "raw.X"
-        else:
-            source, source_var, counts_source = adata.X, adata.var, "X"
-        if "feature_name" in source_var.columns or "feature_name" not in adata.var.columns:
-            symbols_var = source_var
-        else:
-            # raw.var has no symbols: take them from var by gene id, never by position, because raw.var can list
-            # the genes in another order or hold genes var does not (those get no symbol, so are not MT-).
-            symbols_var = pd.DataFrame(
-                {"feature_name": adata.var["feature_name"].reindex(source_var.index).astype(str).to_numpy()},
-                index=source_var.index,
-            )
+        source, source_var, counts_source, symbols_var = count_source(adata)
         gene_pos, found, not_found = _gene_positions(source_var.index, gene_ids)
         mito_pos = _mito_positions(symbols_var)
         counts_matrix, norm_matrix, metrics = _read_rows(source, rows, gene_pos, mito_pos)
@@ -277,6 +325,8 @@ def load_slice(
         sliced.uns["singlecell"] = {
             **counts,
             "n_cells_loaded": int(len(rows)),
+            "primary_data": bool(primary_data),
+            "primary_note": primary_note(primary_data),
             "downsampled": bool(len(rows) < counts["n_cells_matching"]),
             "max_cells": int(max_cells),
             "seed": int(seed),
