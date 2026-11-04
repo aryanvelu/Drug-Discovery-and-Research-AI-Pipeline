@@ -1030,3 +1030,11 @@ def screen(…) -> ScreenResult
 - **`standardise_smiles(smiles) -> str` returns canonical SMILES only**; `standardise(smiles) -> Standardised` returns the InChIKey, the dropped counter-ions and whether neutralisation changed the charge. The 16.2 comment "returns the InChIKey too" describes the latter. Dropped fragments are always reported, because `[NH4+].[Cl-]` legitimately standardises to ammonia.
 - Rule thresholds stay module constants, not `Settings`: they define *which published rule it is*, and a tunable Lipinski is not Lipinski.
 - **Unverified against a source in this repo:** Veber et al. 2002 (J Med Chem 45:2615) and Lipinski 1997 thresholds are cited in the notes but are not recorded in `research/03`. Worth confirming when that file is next revised.
+
+### 15.10 Binding on round 2 (coordinator, after the round-1 review, 2026-11-03)
+
+- **One step logger per run.** Each agentic layer (`agents/variant_interpreter.py`, `agents/transcript_analyst.py`, `agents/singlecell_analyst.py`) creates exactly one `StepLogger` for its run, passes it to `run_agent`, and passes the tools a `logger_factory` that returns **that same logger** (`lambda run_id: logger`). A second `StepLogger` on one run restarts `step_index` at 0 and its rows are silently lost in `PostgresSink`. `ToolContext` is not extended.
+- **Errors are results.** New tools follow round 1's fixed pattern: expected errors (`LLMError`, `ValueError`, `OSError` where files are read) return the tool's own `status: "error"` shape with status and message first, tier, licence, provenance; never a bare exception, never a broad `except Exception`.
+- **Alias matching.** Any tool choosing among loaded or candidate genes matches the approved symbol, HGNC id or Ensembl id first, and accepts an alias only when it names exactly one candidate.
+- **Shared HTTP cache.** `GenomicsHTTPClient.get_json` now caches only bodies that parse; `get_bytes`/`get_text` still cache before any format check, so a new caller of those must validate the body and pass `use_cache=False` plus an explicit write if a bad body could stick.
+- **Known open item, not for round 2:** `GenomicsHTTPClient` follows redirects without re-checking the host allow-list (confirmed by a debugger). The fix needs the live redirect targets of each source checked first; the coordinator will do it after wave 5.
