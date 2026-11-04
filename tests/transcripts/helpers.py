@@ -18,7 +18,7 @@ from typing import Any
 
 import httpx
 
-from bioagents.transcripts.mane import GTF_FILE, README_FILE, RNA_FASTA_FILE, SUMMARY_FILE
+from bioagents.transcripts.mane import GTF_FILE, PROTEIN_FASTA_FILE, README_FILE, RNA_FASTA_FILE, SUMMARY_FILE
 from bioagents.transcripts.seqstats import translate
 from tests.genomics.helpers import Router, hgnc_docs, hgnc_gene, json_response, text_response
 
@@ -246,7 +246,8 @@ def standard_entries() -> list[ManeEntry]:
         ManeEntry("ENST00000000001.3", T1_UTR5, T1_CDS, T1_UTR3),
         ManeEntry("ENST00000000002.1", T2_UTR5, T2_CDS, T2_UTR3),
         ManeEntry("ENST00000000003.1", "AAAAAA", "CTGGCCTAA", "A"),  # non-ATG start
-        # pending: selenocysteine decision (a TGA read as U is an internal stop to the background)
+        # internal TGA: excluded unless the protein FASTA has U there (contract 15.9); the standard protein
+        # FASTA gives T4 no protein, so it stays excluded
         ManeEntry("ENST00000000004.1", "AAAAAA", "ATGTGAGCCTAA", "A"),  # internal stop
         ManeEntry("ENST00000000005.1", "AAAAAA", "ATGGCCTAA", "A", in_fasta=False),  # missing from the FASTA
         ManeEntry("ENST00000000006.1", "AAAAAAAAAACCCC", "", "", coding=False),  # non-coding
@@ -319,20 +320,46 @@ def bytes_response(body: bytes) -> httpx.Response:
     return httpx.Response(200, content=body, headers={"content-type": "application/octet-stream"})
 
 
+def protein_fasta_text(proteins: dict[str, str], width: int = 5) -> str:
+    """MANE-style Ensembl protein FASTA (`>ENSP... pep ... transcript:ENST... ...`), wrapped at `width`."""
+    lines: list[str] = []
+    for transcript, protein in proteins.items():
+        lines.append(f">ENSP{transcript[4:]} pep chromosome:GRCh38:1:1001:2000:1 gene:ENSG_X transcript:{transcript} "
+                     "gene_biotype:protein_coding")
+        lines.extend(protein[i : i + width] for i in range(0, len(protein), width))
+    return "\n".join(lines) + "\n"
+
+
+def standard_proteins() -> dict[str, str]:
+    """Proteins of the clean standard transcripts only (T1, T2, T11). T4 has none, so it stays excluded."""
+    return {"ENST00000000001.3": "MAKEL", "ENST00000000002.1": "MGW", "ENST00000000011.1": "MK"}
+
+
 def mane_routes(
     *,
     summary: str | None = None,
     fasta: str | None = None,
     gtf: str | None = None,
     readme: str = README_TEXT,
+    protein: Any = None,
 ) -> dict[str, Any]:
-    """Routes for the pinned MANE release directory; files default to the standard set, gzipped."""
+    """Routes for the pinned MANE release directory; files default to the standard set, gzipped.
+
+    `protein` is the protein FASTA text (default: `standard_proteins()`), or an httpx.Response to answer with
+    instead (for example a 404).
+    """
     std_summary, std_fasta, std_gtf = standard_texts()
+    if isinstance(protein, httpx.Response):
+        protein_route: Any = protein
+    else:
+        protein_body = protein if protein is not None else protein_fasta_text(standard_proteins())
+        protein_route = lambda request: bytes_response(gz(protein_body))  # noqa: E731
     return {
         MANE_DIR + README_FILE: text_response(readme),
         MANE_DIR + SUMMARY_FILE: lambda request: bytes_response(gz(summary if summary is not None else std_summary)),
         MANE_DIR + RNA_FASTA_FILE: lambda request: bytes_response(gz(fasta if fasta is not None else std_fasta)),
         MANE_DIR + GTF_FILE: lambda request: bytes_response(gz(gtf if gtf is not None else std_gtf)),
+        MANE_DIR + PROTEIN_FASTA_FILE: protein_route,
     }
 
 
