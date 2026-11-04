@@ -282,9 +282,8 @@ def _submission_failures(
         failures.extend(_citations_failures(f"claims[{index}]", claim.citations, session))
     for index, claim in enumerate(args.cell_type_claims):
         failures.extend(_cell_type_claim_failures(index, claim, session, records))
-    banned = BANNED_WORDS_RE.search(args.message)
-    if banned:
-        failures.append(f"message: the word {banned.group(0)!r} may not be used (contract 15.0)")
+    run_labels = tuple(dict.fromkeys(label for record in records for label in record.disease_labels))
+    failures.extend(_wording_failures("message", args.message, run_labels))
     return [f[:_MAX_FAILURE_CHARS] for f in failures]
 
 
