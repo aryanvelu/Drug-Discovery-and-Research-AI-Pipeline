@@ -216,7 +216,9 @@ def _band_text(value: float, low: float, high: float) -> str:
     return f"between the {low:g} and {high:g} cutoffs"
 
 
-def _predictor_items(vep: VepAnnotation, settings: Settings) -> tuple[list[EvidenceItem], dict[str, Signal]]:
+def _predictor_items(
+    variant: NormalisedVariant, vep: VepAnnotation, settings: Settings,
+) -> tuple[list[EvidenceItem], dict[str, Signal]]:
     """Prediction items and each predictor's direction under the Settings cutoffs.
 
     SpliceAI only ever counts as "high": a low splice score says nothing about a missense effect, so it
@@ -228,7 +230,7 @@ def _predictor_items(vep: VepAnnotation, settings: Settings) -> tuple[list[Evide
         label = vep.alphamissense_class or "no class given"
         items.append(_item(
             SOURCE_ALPHAMISSENSE, "computational_prediction",
-            f'AlphaMissense class: "{_quoted(label)}" (score {vep.alphamissense:.4g}). A computational '
+            f'{variant_label(variant)}: AlphaMissense class: "{_quoted(label)}" (score {vep.alphamissense:.4g}). A computational '
             "prediction, never evidence on its own.",
             {"score": vep.alphamissense, "class": vep.alphamissense_class}, "alphamissense",
         ))
@@ -238,7 +240,7 @@ def _predictor_items(vep: VepAnnotation, settings: Settings) -> tuple[list[Evide
         low, high = settings.variant_cadd_phred_cutoffs
         items.append(_item(
             SOURCE_CADD, "computational_prediction",
-            f"CADD PHRED {vep.cadd_phred:.3g}, {_band_text(vep.cadd_phred, low, high)} set in Settings. A "
+            f"{variant_label(variant)}: CADD PHRED {vep.cadd_phred:.3g}, {_band_text(vep.cadd_phred, low, high)} set in Settings. A "
             "computational prediction.",
             {"phred": vep.cadd_phred, "cutoffs": [low, high]}, "cadd",
         ))
@@ -251,7 +253,7 @@ def _predictor_items(vep: VepAnnotation, settings: Settings) -> tuple[list[Evide
         where = f"at or above the {reached[-1]:g} cutoff" if reached else f"below the lowest cutoff {cutoffs[0]:g}"
         items.append(_item(
             SOURCE_SPLICEAI, "computational_prediction",
-            f"SpliceAI highest delta score {top:.2f}, {where} ({'/'.join(f'{c:g}' for c in cutoffs)} set in "
+            f"{variant_label(variant)}: SpliceAI highest delta score {top:.2f}, {where} ({'/'.join(f'{c:g}' for c in cutoffs)} set in "
             "Settings). A computational prediction.",
             {"scores": dict(vep.spliceai or {}), "max_delta": top, "cutoffs": cutoffs}, "spliceai",
         ))
@@ -382,7 +384,7 @@ def _vep_part(
         gaps.append("No CADD score was returned.")
     if not vep.spliceai:
         gaps.append("No SpliceAI score was returned.")
-    predictor_items, signals = _predictor_items(vep, settings)
+    predictor_items, signals = _predictor_items(variant, vep, settings)
     suggestions, conflicts = _predictor_findings(vep, signals)
     return items + predictor_items, suggestions, conflicts, gaps
 
