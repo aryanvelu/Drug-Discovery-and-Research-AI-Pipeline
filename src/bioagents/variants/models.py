@@ -67,9 +67,13 @@ BANNED_WORDS_RE = re.compile(
     re.IGNORECASE,
 )
 # A database's own label quoted verbatim and attributed, e.g. ClinVar: "Pathogenic" or
-# AlphaMissense: "likely_benign". Only these quoted spans are exempt from the banned-word check.
+# AlphaMissense: "likely_benign". Only these quoted spans are exempt from the banned-word check. Between the
+# source name and the colon only a fixed label word may stand (ClinVar review status: "..."), never free
+# text, so 'ClinVar says this is pathogenic: "Pathogenic"' still fails.
 _ATTRIBUTED_QUOTE_RE = re.compile(
-    r"\b(ClinVar|AlphaMissense|VEP|gnomAD|dbSNP|Ensembl|SpliceAI|CADD)\b[^\"\n]{0,40}?:\s*\"[^\"\n]*\""
+    r"\b(ClinVar|AlphaMissense|VEP|gnomAD|dbSNP|Ensembl|SpliceAI|CADD)\b"
+    r"(?: (?:germline classification|classification|review status|class|consequence))?"
+    r":\s*\"[^\"\n]*\""
 )
 
 
@@ -174,6 +178,7 @@ class PopulationFrequency(BaseModel):
     ancestry: list[AncestryAF]
     filters: list[str]
     release: str
+    warnings: list[str] = Field(default_factory=list)  # GraphQL errors returned alongside the data
 
 
 class VepAnnotation(BaseModel):

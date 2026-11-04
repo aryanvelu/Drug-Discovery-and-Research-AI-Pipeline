@@ -17,6 +17,7 @@ database labels such as ClinVar's classification appear only as attributed verba
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
@@ -74,6 +75,9 @@ Now = Callable[[], datetime]
 
 _VARIANT_TEXT_PATTERN = r"^[\w .:()\[\]>*+\-=/?;,ε]+$"
 _GENE_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._@:\-]{0,63}$"
+# A URL scheme prefix. Not a generic "letters then colon" rule: ENST00000346798.8:c.2149G>A and chr21:...
+# have that shape and are legitimate variant text.
+_URL_SCHEME_RE = re.compile(r"(?i)^(?:https?|s?ftp|file|data|javascript|mailto|gopher|ldap|smb|ssh)\s*:")
 
 SOURCE_LICENCE_KEYS = {SERVICE_CLINGEN: "clingen", SERVICE_VV: "variantvalidator", SERVICE_MUTALYZER: "mutalyzer"}
 
@@ -115,6 +119,8 @@ class VariantInput(BaseModel):
         """Reject blank text and legacy names without a gene before anything runs."""
         if not self.variant.strip():
             raise ValueError("variant must not be blank")
+        if "//" in self.variant or _URL_SCHEME_RE.match(self.variant.strip()):
+            raise ValueError("variant must be a variant description, never a URL or a path")
         if self.numbering == "legacy_protein" and not self.gene:
             raise ValueError("numbering='legacy_protein' needs gene")
         if self.numbering == "rsid" and not self.variant.strip().lower().startswith("rs"):
@@ -292,6 +298,29 @@ def _parameters(args: VariantInput) -> dict[str, Any]:
     return {"variant": _clip(args.variant, 200), "gene": args.gene, "numbering": args.numbering}
 
 
+ToolFn = Callable[[BaseModel, ToolContext], dict[str, Any]]
+
+
+def _guarded(
+    support: _Support, run: ToolFn, *, tier: str, licence_of: Callable[[BaseModel], Licence], source: str
+) -> ToolFn:
+    """`run`, but an expected error that escapes it (a refusal, a failed lookup, a statement failing the
+    wording check) becomes this tool's own `status: "error"` / refusal result instead of a bare exception
+    string from the registry. Anything else is a bug and still propagates."""
+
+    def guarded(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
+        try:
+            return run(args, ctx)
+        except (VariantRefusal, LLMError, ValueError) as exc:
+            parameters = _parameters(args) if isinstance(args, VariantInput) else args.model_dump()
+            provenance = support.provenance(source, parameters, None)
+            if isinstance(exc, VariantRefusal):
+                return support.refusal(exc, tier=tier, licence=licence_of(args), provenance=provenance)
+            return support.error(exc, tier=tier, licence=licence_of(args), provenance=provenance)
+
+    return guarded
+
+
 def _variant_view(variant: NormalisedVariant) -> dict[str, Any]:
     """What the model sees of a normalised variant."""
     return {
@@ -355,8 +384,15 @@ def make_normalise_variant_tool(support: _Support) -> Tool:
                 tier=DATABASE, licence=licence, provenance=provenance,
                 body={"refusal_kind": "disagree", "may_continue": False, "variant": _variant_view(variant)},
             )
-        names = " and ".join(variant.services[:2])
-        statements = [f"{names} read this as {variant.hgvs_g} on GRCh38 (agreement: {variant.agreement})."]
+        # Name exactly the services that agreed (after a tie-break: the winner and Mutalyzer).
+        if variant.agreement == "single_source":
+            statements = [
+                f"{' and '.join(variant.services)} read this as {variant.hgvs_g} on GRCh38 (single source: not "
+                "cross-checked by a second service)."
+            ]
+        else:
+            names = " and ".join(variant.services)
+            statements = [f"{names} read this as {variant.hgvs_g} on GRCh38 (agreement: {variant.agreement})."]
         if variant.hgvs_c:
             protein = f", protein {variant.hgvs_p}" if variant.hgvs_p else ""
             statements.append(f"MANE Select: {variant.hgvs_c}{protein}.")
@@ -378,7 +414,10 @@ def make_normalise_variant_tool(support: _Support) -> Tool:
             "expansions, APOE e2/e3/e4 haplotypes, structural and mitochondrial variants are unsupported."
         ),
         input_model=VariantInput,
-        fn=run,
+        fn=_guarded(
+            support, run, tier=DATABASE, licence_of=_normalise_licence,  # type: ignore[arg-type]
+            source=f"{SERVICE_CLINGEN} + {SERVICE_VV} (tie-break {SERVICE_MUTALYZER})",
+        ),
         timeout_s=180.0,
     )
 
@@ -464,7 +503,10 @@ def make_get_clinvar_record_tool(support: _Support) -> Tool:
             "The agent never assigns its own classification. Refuses a variant the normalisers disagree on."
         ),
         input_model=VariantInput,
-        fn=run,
+        fn=_guarded(
+            support, run, tier=DATABASE, licence_of=lambda _args: combined_licence("clinvar"),
+            source="NCBI ClinVar (E-utilities esearch/esummary/einfo)",
+        ),
         timeout_s=180.0,
     )
 
@@ -543,6 +585,7 @@ def make_get_population_frequency_tool(support: _Support) -> Tool:
             "faf95_max": freq.faf95_max,
             "common_af_threshold": common_af,
             "filters": _capped(freq.filters),
+            "warnings": _capped(freq.warnings, 5),
             "ancestry": [a.model_dump() for a in freq.ancestry],
         }
         return support.result(
@@ -559,7 +602,10 @@ def make_get_population_frequency_tool(support: _Support) -> Tool:
             "request per 6.5 s, so calls queue. Refuses a variant the normalisers disagree on."
         ),
         input_model=VariantInput,
-        fn=run,
+        fn=_guarded(
+            support, run, tier=DATABASE, licence_of=lambda _args: combined_licence("gnomad"),
+            source="gnomAD GraphQL API (dataset gnomad_r4)",
+        ),
         timeout_s=300.0,
     )
 
@@ -656,12 +702,15 @@ def make_get_vep_annotation_tool(support: _Support) -> Tool:
                 licence=licence, provenance=provenance,
             )
         kind = details.get("transcript_kind", "none")
-        terms = ", ".join(annotation.consequence_terms) or annotation.most_severe_consequence or "none given"
+        # The chosen transcript's own terms only: the most severe consequence may be on another transcript.
+        terms = ", ".join(annotation.consequence_terms) or "none given"
         statements = [
             f"VEP consequence on {annotation.transcript or 'no transcript'} ({kind}): {terms}"
             f"{'; protein change ' + annotation.hgvs_p if annotation.hgvs_p else ''}."
         ]
-        if kind != "mane_select":
+        if kind == "mane_select_unmatched":
+            statements += [_clip(w, 500) for w in details.get("warnings") or []]
+        elif kind != "mane_select":
             statements.append("No MANE Select transcript consequence was returned; this is not the MANE reading.")
         expected, found = _protein_change(variant.hgvs_p), _protein_change(annotation.hgvs_p)
         round_trip = None if not (expected and found) else expected == found
@@ -672,7 +721,7 @@ def make_get_vep_annotation_tool(support: _Support) -> Tool:
         blocks, score_statements, keys = _score_blocks(annotation, support.settings)
         licence = combined_licence("ensembl", *keys)
         consequence = {
-            "most_severe_consequence": annotation.most_severe_consequence,
+            "most_severe_across_all_transcripts": annotation.most_severe_consequence,
             "transcript": annotation.transcript,
             "transcript_kind": kind,
             "mane_select_refseq": details.get("mane_select_refseq"),
@@ -699,7 +748,11 @@ def make_get_vep_annotation_tool(support: _Support) -> Tool:
             "the normalisers disagree on."
         ),
         input_model=VariantInput,
-        fn=run,
+        fn=_guarded(
+            support, run, tier=PREDICTION,
+            licence_of=lambda _args: combined_licence("ensembl", "alphamissense", "cadd", "spliceai"),
+            source="Ensembl VEP REST",
+        ),
         timeout_s=180.0,
     )
 
@@ -744,7 +797,10 @@ def make_get_dbsnp_history_tool(support: _Support) -> Tool:
             "its GRCh38 alleles (an rsID can name several) and how many PMIDs cite it."
         ),
         input_model=RsidInput,
-        fn=run,
+        fn=_guarded(
+            support, run, tier=DATABASE, licence_of=lambda _args: combined_licence("dbsnp"),
+            source="NCBI Variation Services (dbSNP)",
+        ),
         timeout_s=60.0,
     )
 

@@ -234,6 +234,14 @@ def population_frequency(gnomad_http: GnomadHTTPClient, variant: NormalisedVaria
         if errors and all(m.strip().lower() in _NOT_FOUND_MESSAGES for m in errors):
             return None
         raise ValueError(f"gnomAD query failed: {'; '.join(errors)[:300] or 'no data returned'}")
+    if not isinstance(data, dict):
+        raise ValueError("gnomAD returned an unexpected variant block")
+    returned_id = data.get("variant_id")
+    if returned_id != gnomad_id:
+        raise NotQueryable(
+            f"gnomAD answered for {str(returned_id)[:80]!r}, not the requested {gnomad_id}; nothing from that "
+            "answer is used."
+        )
     exome, genome = data.get("exome"), data.get("genome")
     faf_values = [v for v in (_faf95(exome), _faf95(genome)) if v is not None]
     filters = [
@@ -241,7 +249,7 @@ def population_frequency(gnomad_http: GnomadHTTPClient, variant: NormalisedVaria
         for f in block.get("filters") or [] if isinstance(f, str)
     ]
     return PopulationFrequency(
-        gnomad_id=str(data.get("variant_id") or gnomad_id),
+        gnomad_id=gnomad_id,
         dataset=GNOMAD_DATASET,
         exome=_allele_counts(exome),
         genome=_allele_counts(genome),
@@ -249,4 +257,6 @@ def population_frequency(gnomad_http: GnomadHTTPClient, variant: NormalisedVaria
         ancestry=_ancestry(exome, "exome") + _ancestry(genome, "genome"),
         filters=filters,
         release=GNOMAD_RELEASE,
+        # Errors returned alongside data mean part of the answer may be missing: never dropped silently.
+        warnings=[f"gnomAD GraphQL error: {m[:200]}" for m in errors[:5]],
     )
