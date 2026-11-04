@@ -12,14 +12,16 @@ from __future__ import annotations
 
 import json
 import socket
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from itertools import count
 from typing import Any
 
 import httpx
 import pytest
 
-from bioagents.structure import ResponseCache, StructureHttp
+from bioagents.structure import ResponseCache, StructureHit, StructureHttp
 
+from . import coords as c
 from . import helpers as h
 
 CONTACT = "tester@example.org"
@@ -195,6 +197,161 @@ class Api:
         self.files[RCSB_1OGS_FILE_URL] = CIF_BODY
         self.files[RCSB_2NT0_FILE_URL] = CIF_BODY
         return self
+
+
+# --------------------------------------------------------------------------------------------------
+# Piece 14.2: coordinates. The same GBA1 fixtures, now with atoms behind them.
+# --------------------------------------------------------------------------------------------------
+
+# UniProt 100 = W and 500 = Y are added to the 14.1 GBA1 fixture so a geometry test has an inter-domain
+# pair (409 vs 100, 309 apart) and a low-confidence tail residue without using the filler alanine.
+GBA_SEQUENCE_PLUS = h.sequence(536, {100: "W", 370: "F", 409: "N", 500: "Y"})
+
+AFDB_GBA_PDB_URL = "https://alphafold.ebi.ac.uk/files/AF-P04062-F1-model_v6.pdb"
+
+# The predicted model is in UniProt numbering (AlphaFold numbering *is* UniProt numbering) and its
+# B-factor column holds pLDDT. Residue 500 is a disordered tail at pLDDT 40.
+AFDB_CHAIN_A = [
+    c.aa("N", 409, x=0.0, b=95.0),
+    c.aa("F", 370, x=5.0, b=92.0),
+    c.aa("W", 100, y=30.0, b=88.0),
+    c.aa("Y", 500, z=12.0, b=40.0),
+]
+# 1OGS is numbered from the mature protein: author number = UniProt position - 39. Its B-factor column
+# holds real B-factors, two of which are below 50 on purpose: if anything reads them as pLDDT, the
+# measurement would be thrown away as "very low confidence".
+PDB_CHAIN_A = [
+    c.aa("N", 370, x=0.0, b=25.0),
+    c.aa("F", 331, x=5.0, b=18.0),
+    c.aa("W", 61, y=30.0, b=40.0),
+    c.aa("Y", 461, z=12.0, b=12.0),
+]
+
+
+def predicted_hit(
+    identifier: str = AFDB_GBA_ENTRY, *, file_format: str = "pdb", version: str | None = "6"
+) -> StructureHit:
+    """An AlphaFold DB hit, as `afdb_predictions` would have built it from the API response."""
+    return StructureHit(
+        kind="predicted",
+        identifier=identifier,
+        method="AlphaFold prediction",
+        resolution_a=None,
+        chains=[],
+        title="AlphaFold DB predicted model of glucosylceramidase",
+        url=AFDB_GBA_PDB_URL if file_format == "pdb" else AFDB_GBA_FILE_URL,
+        file_format=file_format,
+        version=version,
+    )
+
+
+def experimental_hit(
+    identifier: str = "1OGS",
+    *,
+    resolution_a: float | None = 2.0,
+    method: str | None = "X-RAY DIFFRACTION",
+    file_format: str = "mmcif",
+    version: str | None = "1.3",
+) -> StructureHit:
+    """A PDB entry hit, as `pdb_entry_hit` would have built it from the RCSB Data API."""
+    return StructureHit(
+        kind="experimental",
+        identifier=identifier,
+        method=method,
+        resolution_a=resolution_a,
+        chains=["A"],
+        title=f"PDB entry {identifier}",
+        url=RCSB_1OGS_FILE_URL,
+        file_format=file_format,
+        version=version,
+    )
+
+
+class FakeStore:
+    """Stand-in for `StructureFileStore`: hands back a file the test wrote, and records every call.
+
+    Geometry never gets to choose a path with this either: the test fixes the file, the code under test
+    still asks for it by `kind` + `identifier`, and `calls` proves what it asked for.
+    """
+
+    def __init__(self, hit: StructureHit, path: Any) -> None:
+        self.hit = hit
+        self.path = path
+        self.calls: list[dict[str, Any]] = []
+
+    def resolve(
+        self, kind: str, identifier: str, *, uniprot_id: str | None = None
+    ) -> tuple[StructureHit, Any]:
+        self.calls.append({"kind": kind, "identifier": identifier, "uniprot_id": uniprot_id})
+        return self.hit, self.path
+
+
+class RefusingStore:
+    """A store that fails the test if anything asks it for coordinates (nothing may be measured)."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def resolve(
+        self, kind: str, identifier: str, *, uniprot_id: str | None = None
+    ) -> tuple[StructureHit, Any]:
+        self.calls.append({"kind": kind, "identifier": identifier, "uniprot_id": uniprot_id})
+        raise AssertionError("a coordinate file was fetched when nothing should have been measured")
+
+
+@pytest.fixture
+def store(tmp_path: Any) -> Callable[..., FakeStore]:
+    """Factory: store(models, kind=..., **hit_kwargs) -> FakeStore holding a written coordinate file."""
+    counter = count()
+
+    def _make(models: Sequence[c.Model], *, kind: str = "predicted", **hit_kwargs: Any) -> FakeStore:
+        hit = predicted_hit(**hit_kwargs) if kind == "predicted" else experimental_hit(**hit_kwargs)
+        suffix = ".pdb" if hit.file_format == "pdb" else ".cif"
+        path = tmp_path / f"coords{next(counter)}{suffix}"
+        path.write_text(c.text_for(models, hit.file_format), encoding="utf-8")
+        return FakeStore(hit, path)
+
+    return _make
+
+
+def seed_geometry(api: Api) -> Api:
+    """Give the seeded GBA1 fixtures real atoms: an AlphaFold PDB file and a two-chain 1OGS mmCIF."""
+    api.uniprot_json[h.GBA_ID] = h.uniprot_entry(
+        GBA_SEQUENCE_PLUS, version=3, signal_peptide=h.GBA_SIGNAL_PEPTIDE
+    )
+    # Both chains are gap-free now, so an experimental claim has two copies to measure.
+    segments = [
+        h.sifts_segment(chain, unp_start=40, unp_end=536, pdb_start=1, author_start=1)
+        for chain in ("A", "B")
+    ]
+    api.pdbe_mappings["1ogs"] = h.pdbe_mappings("1ogs", h.GBA_ID, segments)
+    listing = [(61, "TRP", 1.0), (331, "PHE", 1.0), (370, "ASN", 1.0), (461, "TYR", 1.0)]
+    for chain in ("A", "B"):
+        api.pdbe_residues[("1ogs", chain)] = h.pdbe_residue_listing("1ogs", chain, listing)
+    api.afdb[h.GBA_ID] = [
+        h.afdb_item(
+            AFDB_GBA_ENTRY, pdb_url=AFDB_GBA_PDB_URL, latest_version=6, description="glucosylceramidase"
+        )
+    ]
+    api.afdb[AFDB_GBA_ENTRY] = api.afdb[h.GBA_ID]
+    api.files[AFDB_GBA_PDB_URL] = c.pdb_text([{"A": AFDB_CHAIN_A}]).encode("utf-8")
+    api.files[RCSB_1OGS_FILE_URL] = c.mmcif_text(
+        [{"A": PDB_CHAIN_A, "B": c.shift(PDB_CHAIN_A, dx=40.0)}], block="1OGS"
+    ).encode("utf-8")
+    return api
+
+
+@pytest.fixture
+def geo_api() -> Api:
+    """The `api` fixture plus coordinate files for the AlphaFold model and for 1OGS."""
+    return seed_geometry(Api().seed_proteins().seed_gba_structures())
+
+
+@pytest.fixture
+def geo_http(make_http: Callable[..., tuple[StructureHttp, Api]], geo_api: Api) -> StructureHttp:
+    """A StructureHttp talking to the seeded Api that also serves coordinates."""
+    client, _ = make_http(geo_api)
+    return client
 
 
 @pytest.fixture(autouse=True)
