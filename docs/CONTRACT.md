@@ -577,6 +577,18 @@ Tools (tier `database`, arguments validated per rule 4, provenance on every resu
 
 Files: `stats.py`, `ledger.py`, and additions to `tools.py`. Tools: `run_qc`, `de_rnaseq_counts` (PyDESeq2 Wald, integer counts only), `de_rank_test` (Mann-Whitney, n >= 8), `correlate`, `combine_results`, `show_ledger`, `tcga_tumor_vs_normal`. `tcga_survival` is **not built**: it needs `lifelines`, which is not approved. Guards: a hard floor of 3 per group; the rank test alongside DESeq2 at n >= 20 per group; lambda > 1.2 flagged; fixed contrast order; marker ratios (RBFOX3, GFAP, MBP, AIF1) reported with every brain result, with the wording "may reflect cell composition"; sex labels checked against XIST and Y genes; outliers flagged, never dropped silently; batch correction for display only. `show_ledger` states how many datasets were tried, so a single hit cannot be presented without its denominator.
 
+### 13.5 The GEO counts file, its row ids, and the Entrez gap (verified live 2026-11-03)
+
+Piece 13.2 was built believing GEO's uniform counts download was behind a reCAPTCHA. **It is not.** The URL answers `301` and the redirect must be followed; `httpx` does not follow redirects by default, which is almost certainly what was hit. With `follow_redirects=True` and the descriptive User-Agent, `GSE125583_raw_counts_GRCh38.p13_NCBI.tsv.gz` returns `200`, 12,084,520 bytes, a valid gzip of ~34 MB. Note that 34 MB exceeds `cache.MAX_BODY_BYTES` (32 MB), so the counts loader must stream to disk rather than buffer, and that limit must not silently truncate a matrix.
+
+**The row ids are NCBI GeneIDs, confirmed from the file itself**: the header column is `GeneID` and the first rows are `100287102`, `653635`. This makes the gap that 13.2 flagged a real, load-bearing defect rather than a hypothetical: `GeneIdentity` carries no Entrez id, so on the GEO path no requested gene, no brain marker (RBFOX3, GFAP, MBP, AIF1) and no sex gene (XIST, Y genes) can be mapped. QC would permanently report the composition check as incomplete and every gene as `not_measured`. Agent 5's main public-data route would return nothing useful while refusing correctly — the safe failure, but still a failure.
+
+**Fix, and it is small: `GeneIdentity` gains `entrez_id: str | None`.** HGNC already returns it in the same `fetch/symbol` response 13.1 already requests — verified live: APOE -> `348`, GBA1 -> `2629`. No new data source, no extra request, no new dependency. `find_row` and `resolve_rows` then match a GeneID row directly, and `source_symbol` gains no new source. A gene whose Entrez id is unknown stays `not_measured`, never "not expressed".
+
+### 13.6 Scope limit: the microarray cohorts are out of reach (2026-11-03)
+
+13.2 analyses only RNA-seq series that have NCBI's uniform counts, because DESeq2 needs raw integer counts and the array path (`de_array_limma`) was dropped. The consequence is worth stating plainly rather than discovering later: most of the classic brain cohorts in `research/02-genomics-mrna-singlecell.md` — GSE48350, GSE7621, GSE5281, GSE33000 — are microarrays and **cannot be analysed at all**. The usable set is RNA-seq with counts: GSE125583, GSE159699, GSE68719, GSE64810, GSE124439 and similar. `show_ledger` must report a refused-as-microarray dataset in the denominator so the shrunken search space is visible in the answer, never silent.
+
 ## 14. Wave 4: agent 6 (structure and claim validation). Source: `research/01-structure-and-variants.md`
 
 Verdicts are decided in code, never by the LLM, and are worded only `consistent_with`, `inconsistent_with` or `inconclusive`. Results are `computational_prediction`; the identity and resolution of an experimental structure are `database`.
