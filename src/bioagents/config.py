@@ -47,6 +47,7 @@ class Settings(BaseModel):
     fold_window_max_nt: int = 800
     fold_shuffles: int = 200
     mirna_fdr: float = 0.05
+    mirna_shuffles: int = 1000  # contract 15.11: shuffles for the seed-family null model
     background_flag_percentiles: tuple[float, float] = (5.0, 95.0)
     # agent 9: single cell
     sc_max_cells: int = 100_000

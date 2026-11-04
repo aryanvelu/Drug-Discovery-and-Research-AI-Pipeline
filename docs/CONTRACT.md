@@ -1058,3 +1058,12 @@ def screen(…) -> ScreenResult
 **Receptor partial charges are 0.000** and `--scoring` is never passed, because Vina's default function is atom-type based and ignores them. Switching to `ad4` scoring would require computing real charges first; it must not happen silently.
 
 **Not verified against the real engine.** No Vina binary is installed here, so the PDBQT files we write have never been parsed by Vina. The format is matched structurally and asserted in tests, but the first real run is the proof. `prepare.pdbqt_atom_line` and the ligand writer are where to look if it rejects them.
+
+### 15.11 miRNA seed-enrichment method corrected (coordinator, after the 5.4 build, 2026-11-03)
+
+The 15.4 method could never report enrichment: 200 shuffles make the smallest empirical p = 1/201 ≈ 0.005, and Benjamini-Hochberg across all 2,789 human mature miRNAs then needs ~280 miRNAs at that floor at once. The builder measured it: 6 planted 8mer sites for miR-15a gave fold 18.5, p 0.005, q 0.93. A test that cannot reject is not a test, so the method changes (a statistical correction, within the purpose of 15.4):
+
+- **Test seed families, not individual miRNAs.** miRNAs sharing a seed (nt 2-8) have identical site counts; collapse them (~2,183 families), report member names per family, and correct across families.
+- **Expected count and p-value from a fitted null, not the empirical floor.** From the shuffles take the mean m and variance v of the site count. If v <= m use Poisson(m); else a negative binomial with that mean and variance. p = P(X >= observed). The empirical p = (k+1)/(N+1) is reported beside it, and the fitted p is reported as "model-based". Shuffles for this test: new `Settings.mirna_shuffles` (default 1,000; the coordinator adds the field), seeded.
+- BH across families; enriched = q < `Settings.mirna_fdr`. Families with observed 0 are not tested. Wording stays "predicted seed matches, enriched over composition-matched shuffled sequence".
+- A planted-site fixture (6 x 8mer for one family in a 3 kb background) must come out enriched, and an unplanted shuffle must not; these are required tests.
