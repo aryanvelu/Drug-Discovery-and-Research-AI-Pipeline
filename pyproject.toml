@@ -20,6 +20,10 @@ dependencies = [
     "statsmodels>=0.14",  # agent 5: linear models, multiple-testing correction (BSD-3-Clause)
     "pydeseq2>=0.5",      # agent 5: differential expression on counts (MIT)
     "gemmi>=0.7",         # agent 6: read mmCIF/PDB coordinates, measure distances (MPL-2.0)
+    # approved by owner 2026-11-03 (wave 5)
+    "anndata>=0.13",      # agent 9: read H5AD single-cell files (BSD-3-Clause)
+    "scanpy>=1.12",       # agent 9: QC metrics and normalisation (BSD-3-Clause)
+    "ViennaRNA>=2.7",     # agent 8: RNA folding (custom licence: no redistribution for a fee; research use)
 ]
 
 [tool.pytest.ini_options]

@@ -36,6 +36,28 @@ class Settings(BaseModel):
     max_steps: int = 12
     llm_timeout_s: float = 120.0
 
+    # Wave 5 thresholds (contract 15.7). Proposals from the research, none calibrated.
+    random_seed: int = 0
+    # agent 7: variant interpretation
+    variant_common_af: float = 0.01
+    variant_spliceai_cutoffs: tuple[float, float, float] = (0.2, 0.5, 0.8)
+    variant_cadd_phred_cutoffs: tuple[float, float] = (10.0, 20.0)
+    gnomad_min_interval_s: float = 6.5  # gnomAD allows 10 requests per IP per 60 s
+    # agent 8: transcripts
+    fold_window_max_nt: int = 800
+    fold_shuffles: int = 200
+    mirna_fdr: float = 0.05
+    background_flag_percentiles: tuple[float, float] = (5.0, 95.0)
+    # agent 9: single cell
+    sc_max_cells: int = 100_000
+    sc_max_file_gb: float = 1.5
+    sc_cache_budget_gb: float = 4.0  # owner's disk budget for single-cell files, 2026-11-03
+    sc_qc_nmads: float = 5.0
+    sc_mito_nmads: float = 3.0
+    sc_mito_pct_max: float = 8.0
+    sc_min_cells_per_pseudobulk: int = 10
+    sc_min_donors_per_group: int = 3
+
     def dsn(self) -> str:
         """Connection string including the password (never log this)."""
         url = self.database_url

@@ -718,3 +718,164 @@ The builder of 13.1 took several parameter names on trust because it could make 
 - `SeriesDetail` also carries `data_hash: str = ""`, the hash of the metadata bytes, and `GroupProposal` also carries `confirmed_by: str | None = None`. Both were added by the builder and are now part of 13.1: `data_hash` is load-bearing for the confirmation gate, and `confirmed_by` is the audit trail of who confirmed a split.
 - **Every** donor-hinted metadata field is checked for repeated donors, not just the first one found. A review found a series where a per-sample barcode field matched the donor hint first, so the real donor field was never examined and a split of 16 samples from 8 donors produced no block at all. Counts alone cannot catch this, because they look healthy, so `propose_groups` tests each candidate field and blocks if any of them shows a donor contributing several selected samples. Over-blocking on a field that merely looks like a donor id is accepted: the safe direction.
 - `reasons_not_usable` re-derives the blocks from the metadata rather than trusting the list carried on the proposal, so a proposal that arrives confirmed with its blocks missing is still refused.
+
+## 15. Wave 5: agents 7, 8 and 9. Sources: `research/01-structure-and-variants.md`, `research/02-genomics-mrna-singlecell.md`
+
+Owner's decisions, 2026-11-03:
+- **Research-only use for now**, so non-commercial resources are allowed (SpliceAI, SEA-AD, ViennaRNA, TargetScan, miRDB, CADD), but every tool output carries `licence` and `commercial_use_ok: bool`, so commercial deployment can later switch them off in one place. "Get as many outputs as possible" within that.
+- Agent 7 writes **evidence summaries only**: ClinVar's classification is quoted and attributed, the agent never assigns its own pathogenic/benign or ACMG label.
+- Public variant strings may be sent to external normalisers (VariantValidator, Mutalyzer, ClinGen Allele Registry). No patient data, ever.
+- New dependencies approved: `scanpy`, `anndata` (already present), `ViennaRNA`. `cellxgene-census` was approved but **cannot be used**: its `tiledbsoma` dependency has no Python 3.14 wheel and would downgrade pandas 3.1 to 2.3 (checked 2026-11-03 with `pip install --dry-run`). Agent 9 downloads whole per-cell-type H5AD files from the CELLxGENE Discover API instead (15.3).
+- Agent 9 v1: **no clustering** (Leiden pulls in GPL `leidenalg`/`igraph`). Cell types are the dataset authors' labels (`database` tier).
+- Agent 8 and 9 dossier writes: **only `database`-tier facts** reach the dossier. Our own statistics are returned to the user but not written back.
+- Laptop: 24 GB RAM. Disk budget for single-cell caches: **4 GB**, enforced in code.
+- NCBI: the owner will put an API key in `.env` as `NCBI_API_KEY` (ClinVar has no separate key; it is E-utilities). Code already switches to 10 req/s when present and 3 req/s when absent.
+
+Rounds: **Round 1** = pieces 5.1, 5.3, 5.5 (data and tools, built in parallel). **Round 2** = pieces 5.2, 5.4, 5.6 (statistics and the agentic layers, built in parallel after round 1 merges). Each piece owns one directory as listed; agentic layers live in `agents/`.
+
+### 15.0 Shared rules for all of wave 5 (binding)
+
+- HTTP: reuse `bioagents.genomics.cache.GenomicsHTTPClient` and `HttpCache`, constructing the client with the piece's **own** `allowed_hosts` frozenset (do not edit `genomics/cache.py`). A host with a tighter limit gets its own client instance with a larger `min_interval_s` (gnomAD: one request per 6.5 s, because its limit is 10 per IP per 60 s). Honour `Retry-After`. The client's 32 MB body cap stays; anything bigger uses the streaming downloader of 15.3.
+- **URL-encode every HGVS string** (`>` becomes `%3E`). A raw `>` returned a non-JSON body from Ensembl in the 2026-11-03 check.
+- Every tool: pydantic input validated before the body runs (rule 4), allow-listed enums, no URLs, paths or code from the model, provenance (`source`, `tool_version`, `parameters`, `timestamp`, data release) on every result, output fitted to the registry budget so a refusal is never truncated away (see `.claude/skills/write-a-tool`).
+- Every result carries `evidence_tier`, `licence`, `commercial_use_ok`. Predictions (`computational_prediction`) are never worded as fact. Banned words in our own statements, case-insensitive: the 12.7 regex plus `pathogenic`, `benign`, `causal`, `causes`, `regulates`, `damaging`, except inside a verbatim attributed quote of a database's own label (for example `ClinVar: "Pathogenic"`).
+- "Not found in this source" is never "absent", "benign", "not expressed" or "not regulated".
+- Gene identity always goes through `genomics.ids.resolve_gene_identity` (HGNC id first; `GBA` vs `GBA1` trap). Findings use `hgnc_id`.
+- Our statistics: tier `computational_prediction`, `payload.derived_from = "database"`, dataset ids and versions, fixed seed, multiple-testing correction by Benjamini-Hochberg (`statsmodels`), and the method and n stated beside every p-value.
+- Thresholds live in `Settings` (added by the coordinator in this commit, section 15.7), never as literals in logic.
+
+### 15.1 Piece 5.1, round 1: `bioagents.variants` data and tools (may import: config, llm.retry, llm.errors, tools, steplog, genomics.cache, genomics.ids, structure.numbering, structure.sources)
+
+Files: `models.py`, `normalise.py`, `clinvar.py`, `gnomad.py`, `vep.py`, `dbsnp.py`, `tools.py`, `__init__.py`. Hosts: `reg.genome.network`, `rest.variantvalidator.org`, `mutalyzer.nl`, `eutils.ncbi.nlm.nih.gov`, `gnomad.broadinstitute.org`, `rest.ensembl.org`, `api.ncbi.nlm.nih.gov` (dbSNP). Build is **GRCh38** only; MANE Select is the default transcript.
+
+```python
+class VariantQuery(BaseModel): text: str; gene: str | None = None; numbering: Literal["hgvs","legacy_protein","rsid","genomic"] = "hgvs"
+class NormalisedVariant(BaseModel):
+    clingen_ca_id: str | None; hgvs_g: str; hgvs_c: str | None; hgvs_p: str | None; transcript: str | None   # transcript with version
+    gene_hgnc_id: str | None; rsids: list[str]; gnomad_id: str | None; clinvar_variation_ids: list[str]
+    agreement: Literal["agree","disagree","single_source"]; services: list[str]; warnings: list[str]
+class ClinVarRecord(BaseModel):
+    variation_id: str; accession: str; title: str; classification: str; review_status: str; stars: int    # 0-4 derived from review_status by a fixed table
+    conflicting: bool; conditions: list[str]; last_evaluated: str | None; submitter_count: int | None; release: str
+class PopulationFrequency(BaseModel):
+    gnomad_id: str; dataset: str; exome: AlleleCounts | None; genome: AlleleCounts | None; faf95_max: float | None
+    ancestry: list[AncestryAF]; filters: list[str]; release: str
+class AlleleCounts(BaseModel): ac: int; an: int; af: float; af_ci95: tuple[float, float]; homozygotes: int | None
+class VepAnnotation(BaseModel):
+    most_severe_consequence: str; transcript: str; consequence_terms: list[str]; hgvs_p: str | None
+    alphamissense: float | None; alphamissense_class: str | None; cadd_phred: float | None; spliceai: dict[str, float] | None
+def normalise_variant(http, query: VariantQuery) -> NormalisedVariant | None
+def clinvar_records(http, variant: NormalisedVariant) -> list[ClinVarRecord]
+def population_frequency(gnomad_http, variant: NormalisedVariant) -> PopulationFrequency | None
+def vep_annotation(http, variant: NormalisedVariant) -> VepAnnotation | None
+def dbsnp_history(http, rsid: str) -> dict
+```
+
+Binding rules:
+- **Two-service agreement.** `normalise_variant` asks ClinGen Allele Registry and VariantValidator. Same genomic allele -> `agree`. Different -> Mutalyzer as tie-break; still different -> `disagree`, and every downstream tool **refuses** on a `disagree` variant with the two readings in the message. `single_source` (one service down) is allowed with a warning.
+- **Legacy protein names** (`N370S`, `P301L`) are accepted only with `gene` and `numbering="legacy_protein"`, and go through agent 6's `check_residue_numbering` against UniProt canonical before anything else; a mismatch returns the candidate frames (14.1) and stops. Fixtures: GBA1 `N370S` = `N409S`; MAPT `P301L` is 2N4R (P10636-8) numbering; APOE `C112R` = `C130R`.
+- **Unsupported in v1**, refused with a clear message, never a fabricated record: repeat expansions (`C9orf72`, `HTT` CAG), APOE haplotypes (`e2/e3/e4`, `ε4`), structural variants, mitochondrial variants.
+- ClinVar: `esearch`+`esummary` on `db=clinvar` with `tool`+`email` (and the key when present). `stars` from a fixed table of review-status strings (practice guideline 4, expert panel 3, multiple submitters no conflicts 2, single submitter / conflicting 1, no assertion criteria 0); an unknown string raises, never guesses. Record the ClinVar release. Fixture verified live 2026-11-03: variation 18088 (APP V717I) = "Pathogenic", "criteria provided, multiple submitters, no conflicts".
+- gnomAD: GraphQL `POST https://gnomad.broadinstitute.org/api`, dataset `gnomad_r4`, own client at 6.5 s spacing. `af_ci95` is the Wilson interval computed in code. Fixture verified live 2026-11-03: `21-25891796-C-T` exome AC 63 / AN 1,461,846, genome AC 10 / AN 152,300, rsid `rs63750066`. **gnomAD is not a disease-free control set**; frequency is context, never exclusion.
+- VEP: `GET /vep/human/hgvs/{encoded}` with `mane=1`, `canonical=1`, `AlphaMissense=1`, `CADD=1`, `SpliceAI=2`; report the MANE Select consequence, others available. AlphaMissense applies to missense only. SpliceAI carries licence "CC BY-NC 4.0 / Illumina academic", `commercial_use_ok=False`; CADD carries "terms not verified", `commercial_use_ok=False`.
+
+Tools (input validated, provenance on every result): `normalise_variant` (`database`), `get_clinvar_record` (`database`), `get_population_frequency` (`database`), `get_vep_annotation` (`computational_prediction` for scores, `database` for consequence), `get_dbsnp_history` (`database`). A ClinVar record with 0-1 stars is labelled "limited review" in the tool output.
+
+### 15.2 Piece 5.2, round 2: agent 7 evidence summary and agentic layer: `variants/evidence.py`, `variants/tools.py` additions, `agents/variant_interpreter.py` (may import 15.1 plus agent, llm, retrieval, dossier.tools, agents.claims)
+
+```python
+class EvidenceItem(BaseModel): source: str; tier: EvidenceTier; statement: str; value: Any; licence: str; commercial_use_ok: bool
+class VariantEvidence(BaseModel):
+    variant: NormalisedVariant; clinvar: list[ClinVarRecord]; frequency: PopulationFrequency | None; vep: VepAnnotation | None
+    items: list[EvidenceItem]; acmg_code_suggestions: list[str]; conflicts: list[str]; gaps: list[str]; disclaimer: str
+def summarise_evidence(variant, clinvar, frequency, vep, *, settings) -> VariantEvidence     # pure code, no LLM
+class VariantReport(BaseModel): status: Literal["ok","not_found","refused","unsupported","error","max_steps"]; evidence: VariantEvidence | None; claims: list[Claim]; findings: list[Finding]; message: str
+def interpret_variant(llm, conn_factory, embedder, http, gnomad_http, query: str, *, settings, session, logger=None) -> VariantReport
+```
+- `summarise_evidence` writes every statement from a fixed template; it may *suggest* ACMG codes (for example `PM2_supporting?` for absence from gnomAD, `PP3?` for concordant predictors) with a question mark and the reason, never a final classification. `disclaimer` is fixed: "Research use only. Not for clinical or diagnostic use. ClinVar classifications are quoted from ClinVar, not made by this agent."
+- Conflicts are listed in code: ClinVar conflicting flag; ClinVar "Pathogenic" with gnomAD `faf95_max` above `Settings.variant_common_af`; predictors disagreeing with each other.
+- Agentic layer: registry = 15.1 tools + `summarise_evidence` + `vector_search` + `get_chunk` + dossier lookup + `link_variant_to_structure` (hands the UniProt position and wild-type residue to agent 6's `check_residue_numbering` and `find_structures`; it does not measure) + `submit_report`. RAG before tools (dossier and papers naming the variant, and the paper's numbering) and after (functional studies, penetrance). Literature claims cite chunk ids and pass the 12.4 checks. `max_steps` 14, `settings.agent_model`.
+- Findings: kind `variant`, tier `database`, statements only from template database facts (ClinVar classification quoted with stars and release, gnomAD frequency with release, VEP consequence). Predictor scores are not written to the dossier.
+
+### 15.3 Piece 5.3, round 1: `bioagents.transcripts` data, regions and sequence statistics (may import: config, llm.retry, llm.errors, tools, steplog, genomics.cache, genomics.ids, genomics.gtex)
+
+Files: `models.py`, `ensembl.py`, `mane.py`, `regions.py`, `seqstats.py`, `background.py`, `tools.py`, `__init__.py`. Hosts: `rest.ensembl.org`, `ftp.ncbi.nlm.nih.gov`, `gtexportal.org`. No new dependency: translation, ORFs and codon statistics are plain Python + numpy (standard genetic code table in code).
+
+```python
+class Transcript(BaseModel): transcript_id: str; version: int; biotype: str; is_mane_select: bool; is_canonical: bool; refseq_match: str | None; length_nt: int; cds_length_nt: int | None; protein_id: str | None
+class TranscriptRegions(BaseModel): transcript_id: str; utr5: str; cds: str; utr3: str; protein: str | None; gene_model_version: str; checks: list[str]
+class SequenceStats(BaseModel):
+    transcript_id: str; utr5_len: int; utr3_len: int; utr5_gc: float; utr3_gc: float; cds_gc: float; gc3: float
+    cai: float | None; enc: float | None; uorf_count: int; uatg_count: int; kozak_score: float | None
+    percentiles: dict[str, float]; robust_z: dict[str, float]; background: str
+class Orf(BaseModel): start: int; end: int; frame: int; length_aa: int; region: Literal["utr5","cds","utr3","overlapping"]; start_codon: str; kozak_score: float
+def list_transcripts(http, identity) -> list[Transcript]
+def transcript_regions(http, transcript_id: str) -> TranscriptRegions
+def find_orfs(seq: str, *, min_aa: int, starts: Sequence[str] = ("ATG",)) -> list[Orf]
+def sequence_stats(regions: TranscriptRegions, background: Background) -> SequenceStats
+def build_background(http, cache_dir: Path) -> Background            # once, from MANE v1.5 Ensembl RNA FASTA + GTF, cached with checksum
+```
+
+**Statistics (owner asked for them, 2026-11-03).** Every number is compared against the **human MANE Select background** (about 19,000 protein-coding transcripts, one per gene, from MANE v1.5), so the user sees whether a feature is unusual and not just its raw value:
+- Per feature (5′ UTR length and GC, 3′ UTR length and GC, CDS GC, GC3, CAI, ENC, uORF count, Kozak score): **empirical percentile** in the background and **robust z-score** (median and MAD). Flag below the 5th or above the 95th percentile.
+- **CAI** uses codon weights computed from the whole MANE CDS set, stated as "relative to the human MANE coding background" (not a highly-expressed reference set, which we do not have). **ENC** is Wright's effective number of codons. GC3 is always reported beside CAI because CAI tracks GC3.
+- Kozak score: position weight from the background's annotated start contexts (-6..+5), log-odds against background base frequency.
+- Translation guard: the CDS is translated in code and must equal Ensembl's protein; a mismatch is an error, not a warning. `gene_model_version` (Ensembl release, MANE version) on every output.
+- Sequence facts (lengths, regions, MANE status) are `database`; percentiles, z-scores, CAI, ENC, Kozak and ORFs are `computational_prediction` with `derived_from="database"`. ORFs are "candidate".
+
+Tools: `list_transcripts`, `get_transcript_regions` (`database`), `transcript_sequence_stats`, `find_orfs` (`computational_prediction`). Default transcript is MANE Select; others are listed. The model passes an HGNC id or Ensembl transcript id, validated by pattern (`^ENST\d{11}(\.\d+)?$`).
+
+### 15.4 Piece 5.4, round 2: agent 8 folding, miRNA, isoform statistics and agentic layer: `transcripts/fold.py`, `transcripts/mirna.py`, `transcripts/isoforms.py`, `agents/transcript_analyst.py` (may import 15.3 plus `RNA` (ViennaRNA), statsmodels, agent, llm, retrieval, dossier.tools, agents.claims)
+
+- **Folding with a significance test.** `fold_region(seq, region, *, window_max=Settings.fold_window_max_nt)` returns MFE, ensemble free energy and dot-bracket from ViennaRNA, plus a **shuffle test**: the same window shuffled `Settings.fold_shuffles` times (default 200) with a dinucleotide-preserving shuffle (Altschul-Erickson, written in code, seeded), giving z-score = (MFE − mean_shuffled) / sd_shuffled and empirical p = (k+1)/(N+1). Wording: "predicted structure; more stable than X% of composition-matched shuffles". Windows over `fold_window_max_nt` (800) are refused, not truncated silently.
+- **miRNA sites with an enrichment test.** Two separate outputs, never merged:
+  1. ENCORI CLIP-supported interactions (`database`, flagged "CLIP-supported interaction, not shown to regulate"), names mapped to miRBase 23.1; unmapped names are listed, never dropped.
+  2. Seed matches (7mer-m8, 7mer-A1, 8mer) of every miRBase 23.1 human mature miRNA in the 3′ UTR, counted in code, against an expectation from 200 dinucleotide-preserving shuffles of the same 3′ UTR: per-miRNA observed, expected, fold enrichment, empirical p, **BH q across all miRNAs tested**. Only q < `Settings.mirna_fdr` is reported as enriched; wording "predicted seed matches, enriched over shuffled sequence". TargetScan 8.0 conserved-site context scores are added as a column when the one-time download (checksummed, 18.6 MB) is present.
+- **Isoform usage statistics across tissues** from GTEx median transcript TPM (`gencodeId` of the dataset): isoform fraction per tissue, the dominant isoform per tissue, **tissue-specificity index tau** and Shannon entropy per isoform, and a flag where the dominant isoform switches between brain and other tissues. GTEx gives medians only, so **no p-values are claimed here**; it is labelled descriptive and "healthy post-mortem donors". Per-sample transcript TPMs are several GB and exceed the disk budget, so they are not used in v1.
+- Out of v1 and refused if asked: differential transcript usage in disease (needs transcript-level counts that public GEO series rarely provide), long-read isoform discovery, poly(A) site calling, translation efficiency.
+- Agentic layer: registry = 15.3 and 15.4 tools + `vector_search` + `get_chunk` + dossier lookup + `submit_report`. RAG before (known isoforms, UTR variants, regulators in the literature) and after (is any predicted site or structure experimentally reported? if not, say "predicted, not shown"). `max_steps` 14.
+- Findings: kind `other`, `payload.subkind = "transcript"`, tier `database` only (MANE transcript, UTR and CDS lengths, isoform count, GTEx dominant isoform per tissue). No prediction or statistic is written back.
+
+### 15.5 Piece 5.5, round 1: `bioagents.singlecell` discovery, download, QC and cell-type expression (may import: config, llm.retry, llm.errors, tools, steplog, genomics.cache, genomics.ids, anndata, scanpy, numpy, pandas, scipy)
+
+Files: `catalogue.py`, `download.py`, `licences.py`, `load.py`, `qc.py`, `celltype.py`, `tools.py`, `__init__.py`. Hosts: `api.cellxgene.cziscience.com` and the asset host returned by its `assets[].url` (taken from the API response, never constructed), `gtexportal.org`.
+
+```python
+class ScDataset(BaseModel):
+    dataset_id: str; dataset_version_id: str; collection_id: str; title: str; cell_count: int; donor_count: int
+    tissues: list[str]; diseases: list[str]; assays: list[str]; h5ad_url: str; h5ad_bytes: int; licence: str; commercial_use_ok: bool; citation: str
+def find_datasets(http, *, tissue: str | None, disease: str | None, cell_type: str | None, max_results: int = 20) -> list[ScDataset]
+def download_h5ad(dataset: ScDataset, cache_dir: Path, *, settings) -> Path       # streaming, size-capped, LRU-evicting
+def load_slice(path: Path, *, genes: Sequence[str], cell_types: Sequence[str] | None, max_cells: int, seed: int) -> AnnData
+class QCReport(BaseModel): n_cells_in: int; n_cells_kept: int; per_donor: dict[str, dict[str, float]]; thresholds: dict[str, float]; flags: list[str]
+def qc_report(adata, *, settings) -> QCReport
+class CellTypeExpression(BaseModel): gene: str; cell_type: str; n_cells: int; n_donors: int; frac_expressing: float; mean_log_norm: float; per_donor_frac: dict[str, float]
+def gene_by_celltype(adata, gene_identity, *, label_field: str = "cell_type") -> list[CellTypeExpression]
+```
+
+Binding rules:
+- **Licence gate.** CELLxGENE dataset records carry no licence field (checked 2026-11-03). `licences.py` holds an owner-approved allow-list keyed by `collection_id` with licence text and `commercial_use_ok`. SEA-AD collection `1ca90a2d-2943-483d-b678-b809bf464c30`: "Allen Institute terms, noncommercial", `commercial_use_ok=False`, allowed under research-only. Any collection not in the list returns licence `unknown` and **every tool refuses to load it** until the owner adds it.
+- **Disk budget.** `download_h5ad` refuses a file above `Settings.sc_max_file_gb` (1.5 GB) using the size the API declares, streams to a temp file, checks the final size, renames atomically, and evicts least-recently-used cached files so the cache stays under `Settings.sc_cache_budget_gb` (4 GB). It never deletes anything outside its own cache directory. Verified sizes 2026-11-03: SEA-AD Microglia-PVM MTG 40,000 cells / 89 donors / 0.51 GB; Astrocyte MTG 1.22 GB; "Whole Taxonomy" 50+ GB (always refused).
+- **Memory.** `load_slice` opens the file backed (`anndata.read_h5ad(..., backed="r")`), subsets genes and cell types, and samples down to `max_cells` (default `Settings.sc_max_cells` = 100,000) **per donor proportionally**, seeded. Uses `is_primary_data == True` only.
+- **Counts.** Raw counts are taken from `raw.X` when present, else `X`; integer counts are asserted before anything that needs counts; normalised values are computed in code (`normalize_total` + `log1p`) and labelled.
+- **QC** follows scverse defaults: cells outside 5 MADs on log counts or log genes, or mito fraction above both 3 MADs and 8%, are flagged; per-donor tables; never silently dropped (counts reported).
+- **Labels.** Cell types are the authors' `cell_type` ontology labels (`database`). Disease labels are CELLxGENE's `disease` ontology terms as stated: SEA-AD says "dementia", which is **never** reworded as "Alzheimer disease" without a cited pathology field.
+- **Cells are not replicates.** Every per-cell-type number also reports `n_donors`, and per-donor values.
+
+Tools: `find_sc_datasets`, `load_sc_dataset` (returns a handle id, never a path), `sc_qc_report`, `gene_by_celltype`, `gtex_single_nucleus` (`database`, GTEx healthy donors).
+
+### 15.6 Piece 5.6, round 2: agent 9 donor-level statistics and agentic layer: `singlecell/pseudobulk.py`, `singlecell/composition.py`, `agents/singlecell_analyst.py` (may import 15.5 plus genomics.stats, statsmodels, agent, llm, retrieval, dossier.tools, agents.claims)
+
+- **Pseudobulk DE.** Sum raw counts per (donor, cell type), keep donors with at least `Settings.sc_min_cells_per_pseudobulk` (10) cells, build a `genomics.stats.ExpressionMatrix` (genes x donors, integer counts) and a `GroupAssignment` from the `disease` field, and call `genomics.stats.de_rnaseq_counts` (PyDESeq2). Its floors, rank test alongside at n >= 20 and refusals all apply unchanged. Group labels come from CELLxGENE's curated ontology field, so no human confirmation step is needed (coordinator's decision; agent 5's GEO free-text metadata still requires one). Sex and age are passed as covariates when present.
+- **Composition test.** Per donor, the fraction of cells in each author cell type (from the full donor, before any down-sampling); case versus control by Mann-Whitney on donor fractions (n >= 8 per group, else "exploratory"), BH across cell types. Reported **separately** from expression, with the warning that sampled fractions are not tissue fractions.
+- **Biology guard.** A DE result is always shown with the composition result for that cell type, and "may reflect composition or cell-state shift" when both move.
+- Agentic layer: registry = 15.5 and 15.6 tools + `vector_search` + `get_chunk` + dossier lookup + `submit_report`. RAG before (which cell types matter for the gene and disease, known markers) and after (agreement or conflict with published single-cell findings). A cell-type claim about a gene needs both a tool result and a cited chunk. `max_steps` 16.
+- Findings: kind `expression_result`. Cell-type expression from author labels is `database`. Pseudobulk DE and composition results are our statistics (`computational_prediction`) and, per the owner's decision, are **not** written to the dossier.
+
+### 15.7 `Settings` additions (made by the coordinator with this section)
+
+`variant_common_af` 0.01, `variant_spliceai_cutoffs` (0.2, 0.5, 0.8), `variant_cadd_phred_cutoffs` (10.0, 20.0), `gnomad_min_interval_s` 6.5, `fold_window_max_nt` 800, `fold_shuffles` 200, `mirna_fdr` 0.05, `background_flag_percentiles` (5.0, 95.0), `sc_max_cells` 100,000, `sc_max_file_gb` 1.5, `sc_cache_budget_gb` 4.0, `sc_qc_nmads` 5.0, `sc_mito_nmads` 3.0, `sc_mito_pct_max` 8.0, `sc_min_cells_per_pseudobulk` 10, `sc_min_donors_per_group` 3, `random_seed` 0. All proposals from the research, none calibrated.
+
+### 15.8 Test fixtures and what tests must attack
+
+Live-verified values above are fixtures. Test-writers attack: legacy numbering scored at the wrong residue; `disagree` normalisation slipping through; a 0-star ClinVar record worded as established; gnomAD absence worded as benign; banned words in generated statements; HGVS not URL-encoded; gnomAD spacing under concurrent tool calls; CDS translation mismatch; folding window over the cap; shuffle test not seeded; unmapped miRNA names dropped; BH not applied; an unknown-licence dataset loaded; a 2 GB file downloaded; eviction touching files outside the cache; cells used as replicates; "dementia" reworded; a statistic written to the dossier; a refusal truncated out of a tool result.
