@@ -5,6 +5,7 @@ Short playbooks Claude loads when the matching situation comes up. They hold the
 Each folder holds one `SKILL.md` whose `description` decides when it is used. They can also be invoked by name, for example `/write-a-tool`.
 
 - `propose-design/`: list design options with tradeoffs and wait for approval, before writing code for a new piece.
+- `build-an-agent/`: the whole arc of building one agent — spec, split, brief the builder, adversarial tests, review rounds, live run. Start here for a new agent.
 - `run-a-wave/`: how the coordinator spawns builders, merges, tests, reviews and pushes — and what must stop and ask the owner.
 - `write-a-tool/`: argument validation, provenance, step logging, and keeping tool output inside the budget so a refusal is never truncated away.
 - `evidence-and-citations/`: evidence tiers, the citation guard, quote limits, and what a claim or finding is allowed to assert.

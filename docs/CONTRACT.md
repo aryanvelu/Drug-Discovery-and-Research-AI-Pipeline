@@ -625,7 +625,27 @@ All reachable and free; none is in v1 and none is used until the owner approves 
 | PDB-REDO | 200 | Re-refined versions of deposited structures, often better geometry than the original |
 | ESM Atlas | 403 | Unreachable from here; not pursued |
 
-**AlphaMissense is the purpose-built mutation-effect tool that 14.1 said we lacked.** `amAnnotationsUrl` in the same AFDB response returns every possible single substitution with `am_pathogenicity` and `am_class` (6,023 rows for APOE; the APOE4 variant C130R scores 0.0365, `LBen` — correctly not Mendelian-pathogenic, a good sanity signal). This is a published per-variant score, not a wild-type-versus-mutant structural difference, so it does not fall under 14.1's prohibition. It needs the owner's approval as a new data source before use, would be tier `computational_prediction`, and would never on its own be called evidence of causation.
+### 14.8 AlphaMissense (owner approved 2026-11-03, folded into agent 6)
+
+`amAnnotationsUrl` in the AFDB response returns every possible single amino-acid substitution with `am_pathogenicity` (0-1) and `am_class` (`LBen` / `Amb` / `LPath`), 6,023 rows for APOE, CSV, free, same User-Agent requirement. This is a published per-variant score, **not** a predicted wild-type-versus-mutant structural difference, so it is not what 14.1 prohibits: `predict_mutation_effect` stays absent and the prohibition on inferring stability change from two predicted structures stands unchanged.
+
+New tool `missense_score` (tier `computational_prediction`), arguments validated per rule 4:
+
+```python
+class MissenseScore(BaseModel): uniprot_id: str; variant: str; wild_type: str; position: int; mutant: str; pathogenicity: float; classification: Literal["LBen","Amb","LPath"]; model_version: str
+def fetch_missense_annotations(http, uniprot_id: str, cache_dir: Path) -> Path
+def missense_score(http, uniprot_id: str, wild_type: str, position: int, mutant: str, cache_dir: Path) -> MissenseScore | None
+```
+
+Binding rules:
+
+- **The numbering guard runs first**, exactly as for geometry. The scores are indexed on the UniProt canonical sequence, so a paper's legacy numbering silently scores the wrong residue: `N370S` would look up position 370 and return a real, confident, wrong answer. `check_residue_numbering` must pass, and the file's own wild-type letter at that position must match, or the tool refuses. This is the single most dangerous failure mode of this tool.
+- **A score is never evidence of causation** and never a verdict. Wording is "AlphaMissense classifies this substitution as X (score Y)", always attributed, always alongside its tier. It may not be phrased as the variant being pathogenic, causal, damaging or disease-causing.
+- **It is never the sole support for a finding.** It may corroborate or contradict a literature claim; `evaluate_claim` may cite it as supporting context but its verdict is still decided by geometry and the rules in 14.2.
+- A missing row means "not scored by AlphaMissense", never "benign". The model is trained on missense substitutions only: no indels, no nonsense, no frameshift, no synonymous — those return `None` with a reason, never a default.
+- Sanity fixture for tests: APOE `C130R` scores 0.0365 `LBen`. The APOE4 risk allele is correctly not Mendelian-pathogenic, and a test asserting this guards against both a numbering slip and an over-strong wording change.
+
+The CSV is cached on disk under the caller-supplied cache directory, keyed as every other structure source is.
 
 ### 14.2 Piece 4.4: geometry and the verdict (approved 2026-11-03; may import 14.1 plus numpy and gemmi)
 
