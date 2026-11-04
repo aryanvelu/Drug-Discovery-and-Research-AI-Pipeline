@@ -11,8 +11,10 @@ Cells are not replicates (Squair 2021): the test unit is the donor. For one cell
    per donor over ALL genes. All genes are kept because DESeq2's size factors are estimated from the whole
    matrix: a matrix of only the requested genes would give wrong size factors. Genes x donors is small.
 3. keeps donors with at least `Settings.sc_min_cells_per_pseudobulk` QC-passing cells, takes each donor's
-   CELLxGENE `disease` label verbatim (a donor with more than one label is left out and listed), adds `sex`
-   and `development_stage` (age) as covariates when present, and calls `genomics.stats.de_rnaseq_counts`
+   CELLxGENE `disease` label verbatim, read over all of the donor's usable cells (`primary_cell_mask`), so the
+   same donors are left out here and in the composition test (a donor with more than one label is left out and
+   listed), adds `sex` and an age band parsed from `development_stage` (`AGE_BANDS`; an unparseable stage stays
+   blank, never imputed, and is reported) as covariates when present, and calls `genomics.stats.de_rnaseq_counts`
    unchanged: its floor of 3, rank test alongside at 20 per group, low-count filter and refusals all apply.
    Only the requested genes are reported, plus its top genes.
 
@@ -23,6 +25,7 @@ No human confirmation step: the groups come from CELLxGENE's curated disease ont
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -53,7 +56,27 @@ from bioagents.singlecell.qc import QC_PASS_COLUMN, qc_report
 logger = logging.getLogger(__name__)
 
 ALPHA = 0.05  # genomics.stats.de_rnaseq_counts' default FDR level, stated beside every result
-COVARIATE_FIELDS: dict[str, str] = {"sex": "sex", "development_stage": "age (development_stage)"}
+COVARIATE_FIELDS: dict[str, str] = {"sex": "sex", "development_stage": "age band (development_stage)"}
+# Ordered age bands (lower bound inclusive, upper exclusive; None = open). Raw ages are one level per donor, which
+# genomics.stats cannot model (it skips a field with more than 5 levels), so ages are banded. The top band starts
+# at 80 because HsapDv's "80 year-old and over stage" cannot be split further.
+AGE_BANDS: tuple[tuple[int, int | None, str], ...] = (
+    (0, 60, "age band 1: under 60"),
+    (60, 70, "age band 2: 60-69"),
+    (70, 80, "age band 3: 70-79"),
+    (80, None, "age band 4: 80 and over"),
+)
+AGE_BAND_NOTE = (
+    "Age is modelled as a band parsed from CELLxGENE development_stage: under 60, 60-69, 70-79, 80 and over. A "
+    "stage that cannot be read as an age, or that spans two bands, is left blank (never imputed); a blank donor "
+    "means the age covariate is not used."
+)
+_DECADES = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "sixth": 6, "seventh": 7, "eighth": 8,
+            "ninth": 9, "tenth": 10}
+_STAGE_SINGLE = re.compile(r"^(\d{1,3})[-\s]year[-\s]old(?:\s+human)?\s+stage$")
+_STAGE_RANGE = re.compile(r"^(\d{1,3})\s*-\s*(\d{1,3})[-\s]year[-\s]old(?:\s+human)?\s+stage$")
+_STAGE_OVER = re.compile(r"^(\d{1,3})[-\s]year[-\s]old\s+and\s+over(?:\s+human)?\s+stage$")
+_STAGE_DECADE = re.compile(r"^(" + "|".join(_DECADES) + r")\s+decade(?:\s+human)?\s+stage$")
 GROUP_ORIGIN = (
     "CELLxGENE curated disease ontology field, labels used verbatim; no human confirmation step is needed for a "
     "curated field (contract 15.6)"
@@ -173,6 +196,47 @@ def _donor_value(values: np.ndarray, donors: np.ndarray, donor: str) -> str:
     return next(iter(found)) if len(found) == 1 else ""
 
 
+def _stage_years(stage: str) -> tuple[int, int | None] | None:
+    """The age range in years (inclusive; None = open upper end) a development_stage term states, or None."""
+    text = " ".join(stage.strip().lower().split())
+    if match := _STAGE_SINGLE.match(text):
+        return int(match.group(1)), int(match.group(1))
+    if match := _STAGE_RANGE.match(text):
+        low, high = int(match.group(1)), int(match.group(2))
+        return (low, high) if low <= high else None
+    if match := _STAGE_OVER.match(text):
+        return int(match.group(1)), None
+    if match := _STAGE_DECADE.match(text):
+        decade = _DECADES[match.group(1)]
+        return 10 * (decade - 1), 10 * decade - 1
+    return None
+
+
+def _age_bands(stages: dict[str, str]) -> tuple[dict[str, str], list[str]]:
+    """Each donor's development_stage turned into its age band, with the banding note and any unread stages."""
+    banded = {donor: age_band(stage) if stage else "" for donor, stage in stages.items()}
+    notes = [AGE_BAND_NOTE]
+    unread = sorted({stages[d] for d, band in banded.items() if not band and stages[d]})
+    blank = sum(1 for band in banded.values() if not band)
+    if blank:
+        shown = "; ".join(repr(s[:60]) for s in unread[:5]) or "none (missing or inconsistent across cells)"
+        notes.append(f"development_stage gave no age band for {blank} donor(s), left blank and never imputed; "
+                     f"unread values: {shown}")
+    return banded, notes
+
+
+def age_band(stage: str) -> str:
+    """The AGE_BANDS label holding the whole age range of a development_stage term, or '' (never imputed)."""
+    years = _stage_years(stage) if isinstance(stage, str) else None
+    if years is None:
+        return ""
+    low, high = years
+    for band_low, band_high, label in AGE_BANDS:
+        if low >= band_low and (band_high is None or (high is not None and high < band_high)):
+            return label
+    return ""  # the range spans two bands (or is open below the top band)
+
+
 def pseudobulk_counts(path: Path, *, cell_type: str, dataset_id: str, settings: Settings) -> PseudobulkCounts:
     """Sum raw counts of QC-passing cells per donor for one cell type, over all genes, from the whole file."""
     adata = anndata.read_h5ad(Path(path), backed="r")
@@ -182,9 +246,12 @@ def pseudobulk_counts(path: Path, *, cell_type: str, dataset_id: str, settings: 
         source, source_var, label, symbols_var = count_source(adata)
         passed, report = _qc_pass(source, rows, obs, _mito_positions(symbols_var), settings)
         donors_all = _column_as_str(obs, "donor_id")[rows]
-        cell_mask = np.zeros(len(obs), dtype=bool)
-        cell_mask[rows] = True
-        groups, mixed = donor_labels(obs, cell_mask)
+        # Disease labels over each donor's WHOLE set of usable cells, as the composition test reads them, so a
+        # donor with mixed labels is left out of both (not only when the mix falls inside this cell type).
+        usable, _ = primary_cell_mask(obs)
+        groups, mixed_all = donor_labels(obs, usable)
+        present_donors = set(donors_all)
+        mixed = [d for d in mixed_all if d in present_donors]
         kept_counts = pd.Series(donors_all[passed]).value_counts()
         small = {str(d): int(n) for d, n in kept_counts.items() if n < settings.sc_min_cells_per_pseudobulk}
         lost_to_qc = sorted(set(donors_all) - set(kept_counts.index))
@@ -202,14 +269,18 @@ def pseudobulk_counts(path: Path, *, cell_type: str, dataset_id: str, settings: 
         gene_ids = [str(g).split(".", 1)[0] for g in source_var.index]
         symbols = symbols_var["feature_name"].astype(str).tolist() if "feature_name" in symbols_var.columns else []
         covariates: dict[str, dict[str, str]] = {}
+        notes: list[str] = []
         for field, name in COVARIATE_FIELDS.items():
             if field in obs.columns:
                 values = _column_as_str(obs, field)[rows]
-                covariates[name] = {d: _donor_value(values, donors_all, d) for d in donors}
+                per_donor = {d: _donor_value(values, donors_all, d) for d in donors}
+                if field == "development_stage":
+                    per_donor, age_notes = _age_bands(per_donor)
+                    notes.extend(age_notes)
+                covariates[name] = per_donor
     finally:
         adata.file.close()
     frame = pd.DataFrame(sums.T, index=pd.Index(gene_ids, name="row_id"), columns=donors)
-    notes: list[str] = []
     duplicated = int(frame.index.duplicated().sum())
     if duplicated:
         frame = frame[~frame.index.duplicated(keep="first")]

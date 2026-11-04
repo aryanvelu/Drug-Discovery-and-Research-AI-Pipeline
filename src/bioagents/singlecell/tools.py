@@ -1205,6 +1205,7 @@ def make_sc_pseudobulk_de_tool(support: SingleCellSupport) -> Tool:
                 "counts_source": pb.counts_source, "min_cells_per_donor": support.settings.sc_min_cells_per_pseudobulk,
                 "n_donors_excluded_too_few_cells": len(pb.excluded_too_few_cells),
                 "n_donors_excluded_mixed_labels": len(pb.excluded_mixed_labels),
+                "notes": list(pb.notes),  # includes the age banding and any development_stage left blank
             },
             "warnings": de.warnings,
             "notes": [DONOR_REPLICATE_NOTE, SAMPLED_FRACTION_WARNING, LABEL_NOTE, *de.notes],
