@@ -206,12 +206,20 @@ def ok_setup(
     kind: str = "experimental",
     rmsd: float | None = 0.9,
     warnings: Sequence[str] = (),
+    uniprot_id: str | None = "P05067",
+    uniprot_chains: Sequence[str] = ("A",),
 ) -> DockingSetup:
-    """A verified setup: a box from a co-crystallised ligand and a redocking control that passed."""
+    """A verified setup: a box from a co-crystallised ligand and a redocking control that passed.
+
+    It also carries the accession SIFTS mapped onto the receptor's chains. Without that tie a score
+    cannot be filed under a gene at all, so a fixture that omits it tests the refusal, not the finding.
+    """
     return DockingSetup(
         status="ok",
         receptor=receptor,
         receptor_kind=kind,  # type: ignore[arg-type]
+        uniprot_id=uniprot_id,
+        uniprot_chains=list(uniprot_chains),
         receptor_pdbqt=Path("/nonexistent/receptor.pdbqt"),
         box=BOX,
         redock_rmsd_a=rmsd,

@@ -156,11 +156,27 @@ def bioactivity_result(*, molecule_id: str = "CHEMBL25", target_id: str = TARGET
             "human_target": True,
             "data_validity_comment": None,
         },
+        {
+            # A functional row whose ChEMBL label is literally a banned word. It is here so a test can
+            # prove a QUOTED database label is data rather than our claim -- which, since the review,
+            # only holds when the quoted text really is in a tool result.
+            "molecule_chembl_id": molecule_id,
+            "standard_type": "Potency",
+            "standard_relation": "=",
+            "censored": False,
+            "standard_value": 500.0,
+            "standard_units": "nM",
+            "pchembl_value": 6.3,
+            "assay_type": "F",
+            "target_organism": "Homo sapiens",
+            "human_target": True,
+            "data_validity_comment": None,
+        },
     ]
     return {
         "status": "ok",
-        "message": f"2 activity row(s) read for {target_id} of 120 in ChEMBL.",
-        "statements": [f"{RELEASE}: read 2 activity row(s) for {target_id}."],
+        "message": f"3 activity row(s) read for {target_id} of 120 in ChEMBL.",
+        "statements": [f"{RELEASE}: read 3 activity row(s) for {target_id}."],
         "evidence_tier": "database",
         "licence": "chembl: CC BY-SA 3.0",
         "commercial_use_ok": True,
@@ -168,16 +184,16 @@ def bioactivity_result(*, molecule_id: str = "CHEMBL25", target_id: str = TARGET
         "provenance": dict(PROVENANCE),
         "target_chembl_id": target_id,
         "rows_in_chembl": 120,
-        "rows_read": 2,
+        "rows_read": 3,
         "read_truncated": True,
         "summary": {
             "target_chembl_id": target_id,
-            "n_activities": 2,
+            "n_activities": 3,
             "n_compounds": 1,
-            "by_type": {"B": 2},
+            "by_type": {"B": 2, "F": 1},
             "median_pchembl": 7.5,
             "censored_excluded": 1,
-            "organisms": {"Homo sapiens": 2},
+            "organisms": {"Homo sapiens": 3},
         },
         "medians_human": {
             "B": {
@@ -759,7 +775,7 @@ class TestWording:
             monkeypatch,
             compound_claims=[
                 compound_claim(
-                    f'ChEMBL records 2 row(s) of standard_type "Potency" style data for {TARGET_ID}.'
+                    f'ChEMBL records 1 row(s) of standard_type "Potency" style data for {TARGET_ID}.'
                 )
             ],
         )

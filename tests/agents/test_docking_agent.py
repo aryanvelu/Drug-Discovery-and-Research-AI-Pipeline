@@ -87,6 +87,7 @@ class Run:
         setup: Any = None,
         chembl: bool = True,
         hgnc_id: str | None = GENE,
+        uniprot_id: str | None = "P05067",
         query: str = "Screen this library against the pocket of this protein.",
         logger: StepLogger | None = None,
         rows: Any = None,
@@ -115,6 +116,7 @@ class Run:
             work_dir=tmp_path,
             library=LIB_SMILES if library is None else library,
             hgnc_id=hgnc_id,
+            uniprot_id=uniprot_id if hgnc_id else None,
             logger=logger,
             workspace=self.workspace,
         )
@@ -790,6 +792,7 @@ class TestWording:
             work_dir=tmp_path,
             library=LIB_SMILES,
             hgnc_id=GENE,
+            uniprot_id="P05067",
             workspace=workspace,
         )
         assert report.status == "ok"
