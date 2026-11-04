@@ -100,8 +100,9 @@ def search(query: str = "TST1 isoforms UTR") -> ToolCall:
     return call("vector_search", query=query)
 
 
-def stmt(tool: str, statement: str, tier: str = "database") -> dict[str, Any]:
-    return {"tool": tool, "statement": statement, "evidence_tier": tier}
+def stmt(tool: str, statement: str, tier: str = "database", target: str = "HGNC:1111") -> dict[str, Any]:
+    # Contract 15.12: every tool statement names the entity it is about; HGNC:1111 is the gene every tool ran on.
+    return {"tool": tool, "target": target, "statement": statement, "evidence_tier": tier}
 
 
 def quote(chunk_id: int = 1, text: str = "TST1 has a short 5' UTR") -> dict[str, Any]:
@@ -403,7 +404,7 @@ def test_a_prediction_worded_as_fact_is_rejected_and_the_same_with_predicted_pas
 )
 def test_a_number_the_tool_never_returned_is_rejected(tmp_path, statement):
     failures = expect_rejected(tmp_path, happy_script(results=[stmt("get_transcript_regions", statement)]))
-    assert any("do not appear in any get_transcript_regions output" in f for f in failures), failures
+    assert any("do not appear in the get_transcript_regions result for HGNC:1111" in f for f in failures), failures
 
 
 def test_digits_glued_to_a_key_name_do_not_support_a_number(tmp_path):
@@ -411,14 +412,14 @@ def test_digits_glued_to_a_key_name_do_not_support_a_number(tmp_path):
     # output is not a number the tool returned (the statement side already treats "8mer" or "miR-15a" that way).
     failures = expect_rejected(tmp_path, happy_script(results=[
         stmt("get_transcript_regions", "There are 3 isoforms of TST1.")]))
-    assert any("do not appear in any get_transcript_regions output" in f for f in failures), failures
+    assert any("do not appear in the get_transcript_regions result for HGNC:1111" in f for f in failures), failures
 
 
 def test_a_number_from_another_tool_s_output_does_not_support_a_statement(tmp_path):
     # 16 (the 5' UTR length) appears in get_transcript_regions' output, not in list_transcripts'.
     failures = expect_rejected(tmp_path, happy_script(results=[
         stmt("list_transcripts", "Ensembl lists the transcript with a 16 nt 5' UTR.")]))
-    assert any("list_transcripts output" in f for f in failures)
+    assert any("do not appear in the list_transcripts result for HGNC:1111" in f for f in failures), failures
 
 
 def test_digits_inside_a_hash_do_not_support_an_invented_number(tmp_path):
@@ -515,14 +516,14 @@ def test_the_last_passing_submission_wins_and_a_not_found_writes_no_findings(tmp
 def test_a_citation_to_a_chunk_that_was_not_retrieved_is_rejected(tmp_path):
     claim = {"statement": "A paper reports an upstream ATG in TST1.", "citations": [quote(chunk_id=99)]}
     failures = expect_rejected(tmp_path, happy_script(claims=[claim]))
-    assert any("chunk_id 99 was not retrieved" in f for f in failures)
+    assert any("cited chunk ids were not retrieved: missing=[99]" in f for f in failures), failures
 
 
 def test_a_quote_that_is_not_verbatim_is_rejected(tmp_path):
     claim = {"statement": "A paper reports a short 5' UTR.",
              "citations": [quote(text="TST1 has a very short 5' UTR")]}
     failures = expect_rejected(tmp_path, happy_script(claims=[claim]))
-    assert any("quote for chunk_id 1 failed" in f for f in failures)
+    assert any("quote failed verification against chunk 1: not_found" in f for f in failures), failures
 
 
 def test_a_quote_over_forty_words_is_rejected(tmp_path):
@@ -530,14 +531,14 @@ def test_a_quote_over_forty_words_is_rejected(tmp_path):
     claim = {"statement": "A long passage.", "citations": [quote(chunk_id=3, text=long_quote)]}
     failures = expect_rejected(tmp_path, happy_script(claims=[claim]),
                                rows=(make_row(1, text=CHUNK_1), make_row(3, text=LONG_CHUNK)))
-    assert any("chunk_id 3" in f for f in failures)
+    assert any("quote failed verification against chunk 3: too_long" in f for f in failures), failures
 
 
 def test_a_metadata_citation_to_a_document_not_retrieved_is_rejected(tmp_path):
     claim = {"statement": "Published in 2023.",
              "citations": [{"kind": "metadata", "document_id": 999, "field": "pub_year", "value": "2023"}]}
     failures = expect_rejected(tmp_path, happy_script(claims=[claim]))
-    assert any("document_id 999" in f for f in failures)
+    assert any("cited document ids were not retrieved: missing=[999]" in f for f in failures), failures
 
 
 def test_a_passing_literature_claim_is_reported(tmp_path):
