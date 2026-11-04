@@ -883,7 +883,9 @@ FOLD_NOTE = (
 SEED_NOTE = (
     "Predicted seed matches counted in code (8mer, 7mer-m8, 7mer-A1; each site once at its best type) per seed "
     "family (miRNAs sharing nt 2-8), tested against dinucleotide-preserving shuffles of the same 3' UTR. A site "
-    "is a sequence match, not evidence of binding or of any effect on the transcript."
+    "is a sequence match, not evidence of binding or of any effect on the transcript. One cluster of sites can "
+    "make seed families offset by one base also appear enriched (an 8mer site contains the neighbouring families' "
+    "7mer sites), so overlapping families should be read as one signal, not as independent findings."
 )
 SEED_MEMBERS_SHOWN = 5  # family members named per row; the rest are counted
 

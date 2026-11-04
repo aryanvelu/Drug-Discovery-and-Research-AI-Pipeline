@@ -149,20 +149,20 @@ def translation_check(cds: str, protein: str, transcript_id: str) -> Translation
         ours = ours[:-1]
     if theirs.endswith("*"):
         theirs = theirs[:-1]
-    if len(ours) != len(theirs):
-        raise TranslationMismatchError(_mismatch_message(ours, theirs, transcript_id))
     split = codons(clean_sequence(cds))
+    if len(ours) != len(theirs):
+        raise TranslationMismatchError(_mismatch_message(ours, theirs, split, transcript_id))
     sec: list[int] = []
     non_atg = False
     for index, (a, b) in enumerate(zip(ours, theirs)):
         if a == b:
             continue
-        if a == "*" and b == "U" and split[index] == "TGA":
-            sec.append(index)
-        elif index == 0 and b == "M" and is_near_cognate_start(split[0]):
+        if not _accepted(index, a, b, split):
+            raise TranslationMismatchError(_mismatch_message(ours, theirs, split, transcript_id))
+        if index == 0 and b == "M":
             non_atg = True
         else:
-            raise TranslationMismatchError(_mismatch_message(ours, theirs, transcript_id))
+            sec.append(index)
     return TranslationCheck(line=_check_line(len(theirs), sec, split[0] if non_atg else None), sec_codons=sec,
                             non_atg_start=non_atg)
 
@@ -184,9 +184,19 @@ def check_translation(cds: str, protein: str, transcript_id: str) -> str:
     return translation_check(cds, protein, transcript_id).line
 
 
-def _mismatch_message(ours: str, theirs: str, transcript_id: str) -> str:
-    """Where and how our translation and Ensembl's protein differ, in one sentence."""
-    first = next((i for i, (a, b) in enumerate(zip(ours, theirs)) if a != b), min(len(ours), len(theirs)))
+def _accepted(index: int, ours_aa: str, theirs_aa: str, split: list[str]) -> bool:
+    """True for the two accepted differences: TGA read as Sec (U), or a near-cognate first codon read as M."""
+    if ours_aa == "*" and theirs_aa == "U" and index < len(split) and split[index] == "TGA":
+        return True
+    return index == 0 and theirs_aa == "M" and bool(split) and is_near_cognate_start(split[0])
+
+
+def _mismatch_message(ours: str, theirs: str, split: list[str], transcript_id: str) -> str:
+    """Where and how our translation and Ensembl's protein differ (first unaccepted residue), in one sentence."""
+    first = next(
+        (i for i, (a, b) in enumerate(zip(ours, theirs)) if a != b and not _accepted(i, a, b, split)),
+        min(len(ours), len(theirs)),
+    )
     ours_at = ours[first] if first < len(ours) else "(end)"
     theirs_at = theirs[first] if first < len(theirs) else "(end)"
     return (
