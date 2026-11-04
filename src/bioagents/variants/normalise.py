@@ -1,0 +1,749 @@
+"""Variant normalisation with two-service agreement (contract 15.1).
+
+Every variant is read by two independent services, ClinGen Allele Registry and VariantValidator, and
+compared on its GRCh38 genomic HGVS. Same allele -> `agree`. Different -> Mutalyzer breaks the tie; still
+different -> `disagree`, and every downstream function refuses it (`models.require_agreement`). One service
+down -> `single_source` with a warning.
+
+Response shapes verified live on 2026-11-03 (no secrets involved):
+
+* ClinGen `GET https://reg.genome.network/allele?hgvs=NM_000484.4:c.2149G%3EA` -> `@id` .../CA127791,
+  `genomicAlleles[]` with `referenceGenome` "GRCh38" and `hgvs` ["NC_000021.9:g.25891784C>T", ...],
+  `transcriptAlleles[]` with `hgvs` and a `MANE` block (`maneStatus` "MANE Select", RefSeq/Ensembl
+  nucleotide and protein HGVS), `externalRecords` with `ClinVarVariations[].variationId` (18088),
+  `dbSNP[].rs` (63750264) and `gnomAD_4[].id` ("21-25891784-C-T"). A wrong reference answers HTTP 400 with
+  `errorType` "IncorrectReferenceAllele". A protein HGVS (`ENSP00000357357.3:p.Asn409Ser`) returns
+  `aminoAcidAlleles[].matchingRegisteredTranscripts[].hgvs` ("ENST00000368373.8:c.1226A>G").
+* VariantValidator `GET /VariantValidator/variantvalidator/GRCh38/{hgvs}/mane_select` -> `flag`
+  ("gene_variant", "intergenic" or "warning"), `metadata` (versions) and one record per transcript with
+  `primary_assembly_loci.grch38.hgvs_genomic_description` and `.vcf`, `hgvs_transcript_variant`,
+  `hgvs_predicted_protein_consequence.tlr`, `gene_ids.hgnc_id`, `annotations.mane_select`,
+  `validation_warnings`. A wrong reference gives `flag` "warning" with "ReferenceMismatchError: ...".
+* Mutalyzer `GET https://mutalyzer.nl/api/normalize/{hgvs}` -> `normalized_description`, plus
+  `equivalent_descriptions.c[].description` ("NC_000021.9(NM_000484.4):c.2149G>A") for a genomic input.
+  An error answers 4xx with `custom.errors[]` (e.g. ESEQUENCEMISMATCH).
+* Ensembl `GET /lookup/id/{ENSG}?expand=1&mane=1` lists the MANE Select transcript (ENST00000368373 v8,
+  refseq_match NM_000157.4) and its `Translation` (ENSP00000357357 v3); `/sequence/id/{ENSP}?type=protein`
+  (unversioned id; the versioned one answers 400) gives `seq`.
+* HGNC `fetch/hgnc_id/{id}` -> `uniprot_ids`: MAPT ["P10636"], GBA1 ["P04062"], APOE ["P02649"].
+* The GRCh38 chromosome -> RefSeq accession table below was read from Ensembl
+  `/info/assembly/homo_sapiens?synonyms=1` (GRCh38.p14) on 2026-11-03.
+
+Every HGVS string is URL-encoded before it goes into a URL (`>` -> `%3E`): a raw `>` returned a non-JSON
+body from Ensembl in the 2026-11-03 check (contract 15.0).
+"""
+from __future__ import annotations
+
+import logging
+import random
+import re
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import quote
+
+from bioagents.config import Settings
+from bioagents.genomics.cache import EUTILS_HOST, HGNC_HOST, GenomicsHTTPClient, HttpCache
+from bioagents.genomics.ids import HGNC_BASE, GeneIdentity, resolve_gene_identity
+from bioagents.llm.errors import LLMBadRequestError, LLMError
+from bioagents.llm.retry import RetryPolicy
+from bioagents.structure.numbering import check_residue_numbering
+from bioagents.structure.sources import THREE_TO_ONE, StructureHttp, fetch_protein, split_accession
+from bioagents.variants.dbsnp import DBSNP_HOST, resolve_rsid
+from bioagents.variants.models import (
+    AmbiguousVariant,
+    InvalidVariant,
+    NormalisedVariant,
+    NumberingMismatch,
+    UnsupportedVariant,
+    VariantQuery,
+)
+
+logger = logging.getLogger(__name__)
+
+CLINGEN_HOST = "reg.genome.network"
+VARIANTVALIDATOR_HOST = "rest.variantvalidator.org"
+MUTALYZER_HOST = "mutalyzer.nl"
+GNOMAD_HOST = "gnomad.broadinstitute.org"
+ENSEMBL_HOST = "rest.ensembl.org"
+# Contract 15.1's hosts, plus HGNC: 15.0 requires gene identity to go through
+# genomics.ids.resolve_gene_identity, which calls rest.genenames.org (reported as a deviation).
+VARIANT_HOSTS: frozenset[str] = frozenset(
+    {
+        CLINGEN_HOST, VARIANTVALIDATOR_HOST, MUTALYZER_HOST, EUTILS_HOST, GNOMAD_HOST, ENSEMBL_HOST,
+        DBSNP_HOST, HGNC_HOST,
+    }
+)
+
+CLINGEN_ALLELE_URL = f"https://{CLINGEN_HOST}/allele"
+VARIANTVALIDATOR_BASE = f"https://{VARIANTVALIDATOR_HOST}/VariantValidator/variantvalidator"
+MUTALYZER_NORMALIZE_URL = f"https://{MUTALYZER_HOST}/api/normalize"
+ENSEMBL_BASE = f"https://{ENSEMBL_HOST}"
+BUILD = "GRCh38"
+
+SERVICE_CLINGEN = "ClinGen Allele Registry"
+SERVICE_VV = "VariantValidator"
+SERVICE_MUTALYZER = "Mutalyzer"
+
+# GRCh38 primary assembly chromosome -> RefSeq accession (Ensembl GRCh38.p14 synonyms, read 2026-11-03).
+GRCH38_CHROMOSOMES: dict[str, str] = {
+    "1": "NC_000001.11", "2": "NC_000002.12", "3": "NC_000003.12", "4": "NC_000004.12", "5": "NC_000005.10",
+    "6": "NC_000006.12", "7": "NC_000007.14", "8": "NC_000008.11", "9": "NC_000009.12", "10": "NC_000010.11",
+    "11": "NC_000011.10", "12": "NC_000012.12", "13": "NC_000013.11", "14": "NC_000014.9", "15": "NC_000015.10",
+    "16": "NC_000016.10", "17": "NC_000017.11", "18": "NC_000018.10", "19": "NC_000019.10", "20": "NC_000020.11",
+    "21": "NC_000021.9", "22": "NC_000022.11", "X": "NC_000023.11", "Y": "NC_000024.10",
+}
+GRCH38_ACCESSIONS: dict[str, str] = {acc: chrom for chrom, acc in GRCH38_CHROMOSOMES.items()}
+MITOCHONDRIAL_ACCESSION = "NC_012920"
+
+# The usual size boundary between a small indel and a structural variant. A definition of what this agent
+# handles, not a tunable evidence threshold, so it is not in Settings.
+STRUCTURAL_VARIANT_MIN_BP = 50
+
+_HGVS_RE = re.compile(
+    r"^(?P<ref>(?P<acc>(?:NC|NM|NR|NG)_[0-9]{6,9}|ENST[0-9]{11})(?P<ver>\.[0-9]{1,3})?)"
+    r"(?:\((?P<sel>[A-Za-z0-9_.]+)\))?:(?P<kind>[a-z])\.(?P<desc>[A-Za-z0-9_+\-*>()\[\]?=]+)$"
+)
+_GENOMIC_RE = re.compile(
+    r"^(?:chr)?(?P<chrom>[0-9]{1,2}|X|Y|M|MT)[-:_](?P<pos>[0-9]{1,9})[-:_](?P<ref>[ACGT]{1,200})[-:_/>]"
+    r"(?P<alt>[ACGT]{1,200})$",
+    re.IGNORECASE,
+)
+_AA3 = "Ala|Arg|Asn|Asp|Cys|Gln|Glu|Gly|His|Ile|Leu|Lys|Met|Phe|Pro|Ser|Thr|Trp|Tyr|Val"
+_LEGACY_RE = re.compile(
+    rf"^(?:p\.)?\(?(?P<wt>{_AA3}|[ACDEFGHIKLMNPQRSTVWY])(?P<pos>[1-9][0-9]{{0,4}})"
+    rf"(?P<mut>{_AA3}|Ter|[ACDEFGHIKLMNPQRSTVWY*])\)?$"
+)
+_LOOKS_LEGACY_RE = re.compile(r"^(?:p\.)?\(?[A-Z](?:[a-z]{2})?[0-9]{1,5}(?:[A-Z](?:[a-z]{2})?|\*)\)?$")
+ONE_TO_THREE: dict[str, str] = {one: three.title() for three, one in THREE_TO_ONE.items() if three != "MSE"}
+
+# ----------------------------------------------------------------------------- unsupported variant classes
+_MITO_RE = re.compile(
+    r"(?i)(\bm\.[0-9]|NC_012920|\bchr(?:M|MT)\b|^(?:chr)?MT?[-:_][0-9]|\bmitochondri|\bMT-[A-Z0-9]+\b)"
+)
+_REPEAT_RE = re.compile(
+    r"(?i)(\brepeats?\b|\bexpan(?:sion|ded)\b|\bhexanucleotide\b|\bG4C2\b|GGGGCC|\bCAG\s*(?:n|[0-9]+|\[)|"
+    r"\(CAG\)|\[[0-9]+\]|\bmicrosatellite\b)"
+)
+_APOE_HAPLOTYPE_RE = re.compile(
+    r"(?i)(ε|\bhaplotype\b|\bapo\s*e\s*[-*]?\s*e?\s*[234]\b|(?<![A-Za-z0-9.])e\s*[234](?:\s*/\s*e?\s*[234])?(?![A-Za-z0-9]))"
+)
+_STRUCTURAL_RE = re.compile(
+    r"(?i)(\bstructural\b|\bcopy[- ]?number\b|\bCNVs?\b|\btranslocation\b|\binversion\b|\btriplication\b|"
+    r"\baneuploidy\b|\btrisomy\b|\bwhole[- ]gene\b|\bexons?\s*[0-9]*(?:-[0-9]+)?\s*(?:deletion|duplication)\b|"
+    r"\b(?:deletion|duplication)\s+of\s+exons?\b|::|[0-9]inv\b|[0-9]con\b)"
+)
+_RANGE_RE = re.compile(r"\.(?P<start>-?[0-9]+)_(?P<end>-?[0-9]+)(?P<op>del|dup|ins|delins|inv)(?P<seq>[ACGTN]*)")
+
+
+def _clip(text: str, limit: int = 300) -> str:
+    """Shorten text from an external service before it reaches a message."""
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def unsupported_reason(query: VariantQuery) -> str | None:
+    """Why this agent will not handle the variant in v1, or None when it may try."""
+    text = query.text.strip()
+    gene = (query.gene or "").strip().upper()
+    if _MITO_RE.search(text) or gene.startswith("MT-"):
+        return "Mitochondrial variants are not supported by this agent in v1 (GRCh38 nuclear chromosomes only)."
+    if _REPEAT_RE.search(text) or (gene in {"C9ORF72", "HTT"} and re.search(r"(?i)CAG|GGGGCC|G4C2", text)):
+        return (
+            "Repeat expansions (for example the C9orf72 hexanucleotide repeat or the HTT CAG repeat) are not "
+            "supported by this agent in v1: their size cannot be normalised as a single allele here."
+        )
+    if _APOE_HAPLOTYPE_RE.search(text) and (gene in {"", "APOE"} or "APO" in text.upper()):
+        return (
+            "APOE haplotypes (e2/e3/e4) are combinations of two variants (rs429358 and rs7412), not one allele, "
+            "and are not supported by this agent in v1. Ask about each rsID separately."
+        )
+    if _STRUCTURAL_RE.search(text):
+        return "Structural variants (copy number, inversions, translocations, exon-level events) are not supported in v1."
+    for match in _RANGE_RE.finditer(text):
+        span = abs(int(match.group("end")) - int(match.group("start"))) + 1
+        if span >= STRUCTURAL_VARIANT_MIN_BP or len(match.group("seq")) >= STRUCTURAL_VARIANT_MIN_BP:
+            return (
+                f"Variants of {STRUCTURAL_VARIANT_MIN_BP} bp or more count as structural variants and are not "
+                "supported by this agent in v1."
+            )
+    return None
+
+
+# ----------------------------------------------------------------------------- HTTP client factory
+
+
+def variant_http_client(
+    settings: Settings,
+    cache: HttpCache | None = None,
+    *,
+    transport: Any | None = None,
+    timeout_s: float = 60.0,
+    retry: RetryPolicy = RetryPolicy(),
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    rng: Callable[[], float] = random.random,
+) -> GenomicsHTTPClient:
+    """The shared genomics client restricted to agent 7's hosts (gnomAD has its own, see gnomad.py)."""
+    key = settings.ncbi_api_key.get_secret_value() if settings.ncbi_api_key else None
+    return GenomicsHTTPClient(
+        cache,
+        contact_email=settings.ncbi_email,
+        ncbi_api_key=key,
+        transport=transport,
+        timeout_s=timeout_s,
+        retry=retry,
+        allowed_hosts=VARIANT_HOSTS,
+        sleep=sleep,
+        clock=clock,
+        rng=rng,
+    )
+
+
+def encode_hgvs(hgvs: str) -> str:
+    """An HGVS string made safe for a URL path segment (every reserved character escaped, `>` -> `%3E`)."""
+    return quote(hgvs, safe="")
+
+
+def _hgvs_query(hgvs: str) -> dict[str, str]:
+    """An HGVS query parameter. httpx percent-encodes it (`:` -> `%3A`, `>` -> `%3E`, checked 2026-11-03).
+
+    It must go through `params`, not into the URL by hand: the shared client always passes a params
+    dict, and httpx then replaces any query string already written into the URL.
+    """
+    return {"hgvs": hgvs}
+
+
+# ----------------------------------------------------------------------------- input parsing
+
+
+def hgvs_from_genomic(text: str) -> str:
+    """A VCF-style GRCh38 position ("21-25891784-C-T") as genomic HGVS on the RefSeq chromosome."""
+    match = _GENOMIC_RE.fullmatch(text.strip())
+    if match is None:
+        raise InvalidVariant(
+            "Genomic input must look like 21-25891784-C-T (GRCh38 chromosome, position, reference, alternate)."
+        )
+    chrom = match.group("chrom").upper()
+    if chrom in {"M", "MT"}:
+        raise UnsupportedVariant("Mitochondrial variants are not supported by this agent in v1.")
+    accession = GRCH38_CHROMOSOMES.get(str(int(chrom)) if chrom.isdigit() else chrom)
+    if accession is None:
+        raise InvalidVariant(f"Unknown GRCh38 chromosome {chrom!r}.")
+    pos, ref, alt = int(match.group("pos")), match.group("ref").upper(), match.group("alt").upper()
+    if ref == alt:
+        raise InvalidVariant("Reference and alternate alleles are the same: that is not a variant.")
+    return f"{accession}:g.{_vcf_to_hgvs_g(pos, ref, alt)}"
+
+
+def _vcf_to_hgvs_g(pos: int, ref: str, alt: str) -> str:
+    """The g. description of a VCF-style allele (left anchor base dropped); normalisers shift it 3'."""
+    if len(ref) == 1 and len(alt) == 1:
+        return f"{pos}{ref}>{alt}"
+    if len(alt) == 1 and ref[0] == alt:  # deletion after the anchor base
+        start, end = pos + 1, pos + len(ref) - 1
+        return f"{start}del" if start == end else f"{start}_{end}del"
+    if len(ref) == 1 and alt[0] == ref:  # insertion after the anchor base
+        return f"{pos}_{pos + 1}ins{alt[1:]}"
+    end = pos + len(ref) - 1
+    return f"{pos}delins{alt}" if end == pos else f"{pos}_{end}delins{alt}"
+
+
+def check_hgvs(text: str) -> str:
+    """The HGVS string if it is a versioned GRCh38 c./g./n. description; refuses anything else."""
+    hgvs = text.strip()
+    match = _HGVS_RE.fullmatch(hgvs)
+    if match is None:
+        if re.search(r":p\.", hgvs):
+            raise InvalidVariant(
+                "A protein HGVS cannot be traced to one genomic allele. Give the c. or g. description, or a "
+                "legacy protein name with gene and numbering='legacy_protein'."
+            )
+        if _LOOKS_LEGACY_RE.fullmatch(hgvs):
+            raise InvalidVariant(
+                f"{hgvs!r} looks like a legacy protein name: pass gene and numbering='legacy_protein'."
+            )
+        raise InvalidVariant(
+            "Not a supported HGVS description. Use a versioned RefSeq or Ensembl reference, e.g. "
+            "NM_000484.4:c.2149G>A or NC_000021.9:g.25891784C>T."
+        )
+    if match.group("ver") is None:
+        raise InvalidVariant(f"Give the reference sequence version (e.g. {match.group('acc')}.N): it decides the numbering.")
+    if match.group("kind") not in {"c", "g", "n"}:
+        raise InvalidVariant("Only c., g. and n. descriptions are accepted.")
+    accession = match.group("ref")
+    if accession.startswith("NC_"):
+        if accession.startswith(MITOCHONDRIAL_ACCESSION):
+            raise UnsupportedVariant("Mitochondrial variants are not supported by this agent in v1.")
+        if accession not in GRCH38_ACCESSIONS:
+            raise InvalidVariant(f"{accession} is not a GRCh38 chromosome accession: this agent works on GRCh38 only.")
+    return hgvs
+
+
+# ----------------------------------------------------------------------------- service readings
+
+
+@dataclass
+class _Reading:
+    """What one normaliser said about the variant."""
+
+    service: str
+    hgvs_g: str | None = None  # GRCh38 genomic HGVS on the RefSeq chromosome: the comparison key
+    descriptions: set[str] = field(default_factory=set)  # every equivalent description it listed
+    hgvs_c: str | None = None  # MANE Select
+    hgvs_p: str | None = None
+    gene_hgnc_id: str | None = None
+    gene_symbol: str | None = None
+    ca_id: str | None = None
+    rsids: list[str] = field(default_factory=list)
+    gnomad_id: str | None = None
+    clinvar_ids: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    rejected: str | None = None  # the service answered and said the description is wrong
+    down: str | None = None  # the service could not be reached or answered something unusable
+
+
+def _clingen_reading(http: GenomicsHTTPClient, hgvs: str) -> _Reading:
+    """ClinGen Allele Registry's canonical allele for an HGVS description."""
+    reading = _Reading(SERVICE_CLINGEN)
+    try:
+        doc = http.get_json(CLINGEN_ALLELE_URL, _hgvs_query(hgvs))
+    except LLMBadRequestError as exc:
+        reading.rejected = _clip(str(exc))
+        return reading
+    except (LLMError, ValueError) as exc:
+        reading.down = f"{type(exc).__name__}: {_clip(str(exc))}"
+        return reading
+    if not isinstance(doc, dict) or doc.get("errorType"):
+        reading.rejected = _clip(str(doc.get("message") or doc.get("errorType"))) if isinstance(doc, dict) else "unexpected body"
+        return reading
+    identifier = str(doc.get("@id") or "").rsplit("/", 1)[-1]
+    reading.ca_id = identifier if re.fullmatch(r"CA[0-9]+", identifier) else None
+    for allele in doc.get("genomicAlleles") or []:
+        if not isinstance(allele, dict) or allele.get("referenceGenome") != BUILD:
+            continue
+        for text in allele.get("hgvs") or []:
+            if isinstance(text, str) and text.split(":", 1)[0] in GRCH38_ACCESSIONS:
+                reading.hgvs_g = text
+                reading.descriptions.add(text)
+        coords = allele.get("coordinates") or []
+        if reading.hgvs_g and len(coords) == 1 and isinstance(coords[0], dict):
+            ref, alt = coords[0].get("referenceAllele"), coords[0].get("allele")
+            chrom = GRCH38_ACCESSIONS.get(reading.hgvs_g.split(":", 1)[0])
+            if isinstance(ref, str) and isinstance(alt, str) and len(ref) == 1 and len(alt) == 1 and chrom:
+                reading.gnomad_id = f"{chrom}-{coords[0].get('end')}-{ref}-{alt}"  # SNV only: no anchor base needed
+    for allele in doc.get("transcriptAlleles") or []:
+        if not isinstance(allele, dict):
+            continue
+        reading.descriptions.update(t for t in allele.get("hgvs") or [] if isinstance(t, str))
+        mane = allele.get("MANE")
+        if isinstance(mane, dict) and mane.get("maneStatus") == "MANE Select" and reading.hgvs_c is None:
+            reading.hgvs_c = ((mane.get("nucleotide") or {}).get("RefSeq") or {}).get("hgvs")
+            reading.hgvs_p = ((mane.get("protein") or {}).get("RefSeq") or {}).get("hgvs")
+            reading.gene_symbol = allele.get("geneSymbol") if isinstance(allele.get("geneSymbol"), str) else None
+    external = doc.get("externalRecords") if isinstance(doc.get("externalRecords"), dict) else {}
+    reading.rsids = [f"rs{r['rs']}" for r in external.get("dbSNP") or [] if isinstance(r, dict) and r.get("rs")]
+    reading.clinvar_ids = [
+        str(r["variationId"]) for r in external.get("ClinVarVariations") or [] if isinstance(r, dict) and r.get("variationId")
+    ]
+    gnomad = [r.get("id") for r in external.get("gnomAD_4") or [] if isinstance(r, dict) and isinstance(r.get("id"), str)]
+    if gnomad:
+        reading.gnomad_id = gnomad[0]
+    if reading.hgvs_g is None:
+        reading.rejected = "ClinGen returned no GRCh38 genomic allele"
+    return reading
+
+
+def _vv_record(doc: dict[str, Any]) -> dict[str, Any] | None:
+    """The MANE Select record of a VariantValidator answer, else its first record."""
+    records = [v for k, v in doc.items() if k not in {"flag", "metadata"} and isinstance(v, dict)]
+    for record in records:
+        annotations = record.get("annotations")
+        if isinstance(annotations, dict) and annotations.get("mane_select") is True:
+            return record
+    return records[0] if records else None
+
+
+def _vv_reading(http: GenomicsHTTPClient, hgvs: str) -> _Reading:
+    """VariantValidator's GRCh38 reading of an HGVS description, on the MANE Select transcript."""
+    reading = _Reading(SERVICE_VV)
+    try:
+        doc = http.get_json(f"{VARIANTVALIDATOR_BASE}/{BUILD}/{encode_hgvs(hgvs)}/mane_select")
+    except LLMBadRequestError as exc:
+        reading.rejected = _clip(str(exc))
+        return reading
+    except (LLMError, ValueError) as exc:
+        reading.down = f"{type(exc).__name__}: {_clip(str(exc))}"
+        return reading
+    record = _vv_record(doc) if isinstance(doc, dict) else None
+    if record is None:
+        reading.down = "VariantValidator returned no record"
+        return reading
+    warnings = [_clip(w, 200) for w in record.get("validation_warnings") or [] if isinstance(w, str)]
+    if doc.get("flag") == "warning":
+        reading.rejected = "; ".join(warnings[:3]) or "VariantValidator flagged the description"
+        return reading
+    loci = (record.get("primary_assembly_loci") or {}).get("grch38") or {}
+    reading.hgvs_g = loci.get("hgvs_genomic_description") if isinstance(loci.get("hgvs_genomic_description"), str) else None
+    vcf = loci.get("vcf") if isinstance(loci.get("vcf"), dict) else {}
+    if all(isinstance(vcf.get(k), str) and vcf.get(k) for k in ("chr", "pos", "ref", "alt")):
+        chrom = str(vcf["chr"]).removeprefix("chr")
+        reading.gnomad_id = f"{chrom}-{vcf['pos']}-{vcf['ref']}-{vcf['alt']}"
+        if abs(len(vcf["ref"]) - len(vcf["alt"])) >= STRUCTURAL_VARIANT_MIN_BP or len(vcf["alt"]) >= STRUCTURAL_VARIANT_MIN_BP:
+            raise UnsupportedVariant(
+                f"This allele spans {STRUCTURAL_VARIANT_MIN_BP} bp or more: structural variants are not supported in v1."
+            )
+    annotations = record.get("annotations") if isinstance(record.get("annotations"), dict) else {}
+    transcript_variant = record.get("hgvs_transcript_variant")
+    if isinstance(transcript_variant, str) and transcript_variant:
+        reading.descriptions.add(transcript_variant)
+        if annotations.get("mane_select") is True:
+            reading.hgvs_c = transcript_variant
+            tlr = (record.get("hgvs_predicted_protein_consequence") or {}).get("tlr")
+            reading.hgvs_p = tlr if isinstance(tlr, str) and tlr else None
+    refseqgene = record.get("hgvs_refseqgene_variant")
+    if isinstance(refseqgene, str) and refseqgene:
+        reading.descriptions.add(refseqgene)
+    hgnc = (record.get("gene_ids") or {}).get("hgnc_id")
+    reading.gene_hgnc_id = hgnc if isinstance(hgnc, str) and hgnc.startswith("HGNC:") else None
+    reading.gene_symbol = record.get("gene_symbol") or None
+    reading.warnings = [f"VariantValidator: {w}" for w in warnings[:5]]
+    if reading.hgvs_g:
+        reading.descriptions.add(reading.hgvs_g)
+    else:
+        reading.rejected = "VariantValidator returned no GRCh38 genomic description"
+    return reading
+
+
+def _mutalyzer_descriptions(http: GenomicsHTTPClient, hgvs: str) -> set[str] | None:
+    """Mutalyzer's normalised description and its equivalents; None when Mutalyzer cannot answer."""
+    try:
+        doc = http.get_json(f"{MUTALYZER_NORMALIZE_URL}/{encode_hgvs(hgvs)}")
+    except (LLMError, ValueError) as exc:
+        logger.info("Mutalyzer did not resolve the description (%s)", type(exc).__name__)
+        return None
+    if not isinstance(doc, dict) or not isinstance(doc.get("normalized_description"), str):
+        return None
+    found = {doc["normalized_description"]}
+    equivalents = doc.get("equivalent_descriptions")
+    for group in equivalents.values() if isinstance(equivalents, dict) else []:
+        for item in group if isinstance(group, list) else []:
+            text = item.get("description") if isinstance(item, dict) else None
+            if isinstance(text, str):
+                found.add(text)
+    # "NC_000021.9(NM_000484.4):c.2149G>A" -> also "NM_000484.4:c.2149G>A", the form the others use.
+    for text in list(found):
+        selector = re.fullmatch(r"[A-Z]{2}_[0-9]+\.[0-9]+\(([A-Z]{2}_[0-9]+\.[0-9]+)\):(.+)", text)
+        if selector:
+            found.add(f"{selector.group(1)}:{selector.group(2)}")
+    return found
+
+
+# ----------------------------------------------------------------------------- agreement
+
+
+def _single(reading: _Reading, other: _Reading, warnings: list[str]) -> NormalisedVariant:
+    """A variant read by one service only, the other being unreachable."""
+    warnings.append(
+        f"single source: only {reading.service} answered ({other.service} unavailable: {other.down}); "
+        "this reading is not cross-checked."
+    )
+    return _build(reading, None, "single_source", [reading.service], warnings)
+
+
+def _build(
+    primary: _Reading, secondary: _Reading | None, agreement: str, services: list[str], warnings: list[str]
+) -> NormalisedVariant:
+    """Assemble the variant from the agreed reading(s): IDs from ClinGen, MANE fields from VariantValidator."""
+    readings = [r for r in (primary, secondary) if r is not None]
+    clingen = next((r for r in readings if r.service == SERVICE_CLINGEN), None)
+    vv = next((r for r in readings if r.service == SERVICE_VV), None)
+    mane_source = vv if vv is not None and vv.hgvs_c else clingen
+    hgvs_c = mane_source.hgvs_c if mane_source else None
+    if vv is not None and clingen is not None and vv.hgvs_c and clingen.hgvs_c and vv.hgvs_c != clingen.hgvs_c:
+        warnings.append(f"MANE c. differs: {SERVICE_VV} {vv.hgvs_c}, {SERVICE_CLINGEN} {clingen.hgvs_c}")
+    transcript = hgvs_c.split(":", 1)[0] if hgvs_c else None
+    if transcript is not None and not re.search(r"\.[0-9]+$", transcript):
+        warnings.append(f"MANE transcript {transcript} came without a version and is not reported")
+        transcript, hgvs_c = None, None
+    if hgvs_c is None:
+        warnings.append("no MANE Select transcript for this allele (intergenic, non-coding or not annotated)")
+    gnomad_id = (clingen.gnomad_id if clingen and clingen.gnomad_id else None) or (vv.gnomad_id if vv else None)
+    return NormalisedVariant(
+        clingen_ca_id=clingen.ca_id if clingen else None,
+        hgvs_g=str(primary.hgvs_g),
+        hgvs_c=hgvs_c,
+        hgvs_p=mane_source.hgvs_p if mane_source and hgvs_c else None,
+        transcript=transcript,
+        gene_hgnc_id=(vv.gene_hgnc_id if vv else None),
+        rsids=list(clingen.rsids) if clingen else [],
+        gnomad_id=gnomad_id,
+        clinvar_variation_ids=list(clingen.clinvar_ids) if clingen else [],
+        agreement=agreement,  # type: ignore[arg-type]
+        services=services,
+        warnings=warnings + [w for r in readings for w in r.warnings],
+    )
+
+
+def _describe(reading: _Reading) -> str:
+    """One service's answer in words, for a warning or refusal."""
+    if reading.hgvs_g:
+        return f"reads {reading.hgvs_g}"
+    if reading.rejected:
+        return f"rejected it ({reading.rejected})"
+    return f"was unavailable ({reading.down})"
+
+
+def _disagree(clingen: _Reading, vv: _Reading, note: str, warnings: list[str], services: list[str]) -> NormalisedVariant:
+    """The fail-closed result: both readings named, no allele handed on."""
+    warnings.append(f"disagreement: {SERVICE_CLINGEN} {_describe(clingen)}; {SERVICE_VV} {_describe(vv)}; {note}.")
+    return NormalisedVariant(
+        clingen_ca_id=None, hgvs_g="", hgvs_c=None, hgvs_p=None, transcript=None, gene_hgnc_id=None,
+        rsids=[], gnomad_id=None, clinvar_variation_ids=[], agreement="disagree", services=services,
+        warnings=warnings,
+    )
+
+
+def _tie_break(
+    http: GenomicsHTTPClient, hgvs: str, clingen: _Reading, vv: _Reading, warnings: list[str]
+) -> NormalisedVariant:
+    """Mutalyzer decides between two different readings; no clear winner means `disagree`."""
+    services = [SERVICE_CLINGEN, SERVICE_VV, SERVICE_MUTALYZER]
+    mutalyzer = _mutalyzer_descriptions(http, hgvs)
+    if mutalyzer is None:
+        return _disagree(clingen, vv, "Mutalyzer could not break the tie", warnings, services)
+    sides = [r for r in (clingen, vv) if r.hgvs_g and (mutalyzer & (r.descriptions | {r.hgvs_g}))]
+    if len(sides) != 1:
+        return _disagree(clingen, vv, "Mutalyzer did not side with exactly one of them", warnings, services)
+    winner = sides[0]
+    loser = vv if winner is clingen else clingen
+    warnings.append(
+        f"tie-break: {SERVICE_MUTALYZER} agrees with {winner.service} ({winner.hgvs_g}); {loser.service} "
+        f"{_describe(loser)}"
+    )
+    # Only the winner's reading is used: the loser's IDs belong to a different allele.
+    return _build(winner, None, "agree", services, warnings)
+
+
+def _normalise_hgvs(http: GenomicsHTTPClient, hgvs: str, warnings: list[str]) -> NormalisedVariant:
+    """Two-service normalisation of a checked HGVS string (contract 15.1)."""
+    clingen = _clingen_reading(http, hgvs)
+    vv = _vv_reading(http, hgvs)
+    if clingen.down and vv.down:
+        raise LLMError(f"both normalisers are unavailable: {clingen.down}; {vv.down}")
+    if clingen.rejected and vv.rejected:
+        raise InvalidVariant(
+            f"Both normalisers rejected {hgvs!r}: {SERVICE_CLINGEN}: {clingen.rejected}. {SERVICE_VV}: {vv.rejected}"
+        )
+    if (clingen.down and vv.rejected) or (vv.down and clingen.rejected):
+        raise InvalidVariant(
+            f"{hgvs!r} could not be cross-checked: {SERVICE_CLINGEN} {_describe(clingen)}; {SERVICE_VV} {_describe(vv)}"
+        )
+    if clingen.down and vv.hgvs_g:
+        return _single(vv, clingen, warnings)
+    if vv.down and clingen.hgvs_g:
+        return _single(clingen, vv, warnings)
+    if clingen.hgvs_g and clingen.hgvs_g == vv.hgvs_g:
+        return _build(clingen, vv, "agree", [SERVICE_CLINGEN, SERVICE_VV], warnings)
+    return _tie_break(http, hgvs, clingen, vv, warnings)
+
+
+# ----------------------------------------------------------------------------- gene and legacy protein
+
+
+def _mane_translation(http: GenomicsHTTPClient, ensembl_gene: str) -> tuple[str, str, str | None]:
+    """(MANE Select ENST.version, its ENSP.version, RefSeq match) for an Ensembl gene."""
+    doc = http.get_json(f"{ENSEMBL_BASE}/lookup/id/{quote(ensembl_gene, safe='')}", {"expand": 1, "mane": 1})
+    for transcript in (doc.get("Transcript") or []) if isinstance(doc, dict) else []:
+        if not isinstance(transcript, dict):
+            continue
+        mane = [m for m in transcript.get("MANE") or [] if isinstance(m, dict) and m.get("type") == "MANE_Select"]
+        translation = transcript.get("Translation")
+        if mane and isinstance(translation, dict) and translation.get("id") and translation.get("version"):
+            return (
+                f"{transcript['id']}.{transcript['version']}",
+                f"{translation['id']}.{translation['version']}",
+                mane[0].get("refseq_match"),
+            )
+    raise InvalidVariant(f"Ensembl lists no protein-coding MANE Select transcript for {ensembl_gene}.")
+
+
+def _uniprot_accession(http: GenomicsHTTPClient, identity: GeneIdentity) -> str:
+    """The one UniProt accession HGNC records for the gene, as its canonical entry.
+
+    HGNC is the authority for gene -> UniProt. Ensembl's xref for the MANE protein is not used: for MAPT
+    the MANE protein is the 2N4R isoform and Ensembl links it to no Swiss-Prot entry (checked 2026-11-03).
+    `GeneIdentity` does not carry the UniProt ids, so the HGNC record is read again by its stable id.
+    """
+    payload = http.get_json(f"{HGNC_BASE}/fetch/hgnc_id/{quote(identity.hgnc_id, safe='')}", accept="application/json")
+    docs = ((payload.get("response") or {}).get("docs") or []) if isinstance(payload, dict) else []
+    raw = docs[0].get("uniprot_ids") if len(docs) == 1 and isinstance(docs[0], dict) else None
+    accessions: set[str] = set()
+    for value in raw if isinstance(raw, list) else []:
+        try:
+            # Canonical entry on purpose: an isoform suffix is dropped, so the guard checks UniProt canonical.
+            accessions.add(split_accession(str(value))[0])
+        except ValueError:
+            continue
+    if len(accessions) != 1:
+        raise InvalidVariant(
+            f"HGNC records {len(accessions)} UniProt entries for {identity.symbol} ({identity.hgnc_id}); the "
+            "canonical sequence for the numbering check is ambiguous."
+        )
+    return accessions.pop()
+
+
+def _ensembl_protein_sequence(http: GenomicsHTTPClient, ensp: str) -> str:
+    """The amino-acid sequence of an Ensembl protein (the endpoint takes the unversioned id)."""
+    doc = http.get_json(f"{ENSEMBL_BASE}/sequence/id/{quote(ensp.split('.', 1)[0], safe='')}", {"type": "protein"})
+    sequence = doc.get("seq") if isinstance(doc, dict) else None
+    if not isinstance(sequence, str) or not sequence:
+        raise InvalidVariant(f"Ensembl returned no sequence for {ensp}.")
+    return sequence.strip().upper()
+
+
+def _one_letter(residue: str) -> str:
+    """One-letter code for a one- or three-letter residue ("Asn" -> "N", "Ter"/"*" -> "*")."""
+    if residue in {"*", "Ter"}:
+        return "*"
+    return residue if len(residue) == 1 else THREE_TO_ONE[residue.upper()]
+
+
+def _registered_transcript_allele(http: GenomicsHTTPClient, protein_hgvs: str) -> str | None:
+    """The single registered nucleotide change ClinGen links to a protein change, or None if none."""
+    try:
+        doc = http.get_json(CLINGEN_ALLELE_URL, _hgvs_query(protein_hgvs))
+    except LLMBadRequestError as exc:
+        raise InvalidVariant(f"ClinGen rejected {protein_hgvs}: {_clip(str(exc))}") from None
+    matches: list[str] = []
+    for allele in (doc.get("aminoAcidAlleles") or []) if isinstance(doc, dict) else []:
+        for item in allele.get("matchingRegisteredTranscripts") or [] if isinstance(allele, dict) else []:
+            hgvs = item.get("hgvs") if isinstance(item, dict) else None
+            if isinstance(hgvs, str) and hgvs not in matches:
+                matches.append(hgvs)
+    if len(matches) > 1:
+        raise AmbiguousVariant(
+            f"{protein_hgvs} can arise from several registered nucleotide changes ({', '.join(matches[:5])}"
+            f"{', ...' if len(matches) > 5 else ''}); give the c. description you mean."
+        )
+    return matches[0] if matches else None
+
+
+def _normalise_legacy(
+    http: GenomicsHTTPClient, query: VariantQuery, structure_http: StructureHttp | None, warnings: list[str]
+) -> NormalisedVariant | None:
+    """A legacy protein name: numbering guard against UniProt canonical first, then one registered allele."""
+    match = _LEGACY_RE.fullmatch(query.text.strip())
+    if match is None:
+        raise InvalidVariant("A legacy protein name must look like N370S, p.Asn370Ser or P301L.")
+    if structure_http is None:
+        raise InvalidVariant("Legacy protein names need UniProt access for the numbering check; none was configured.")
+    wild_type, position, mutant = _one_letter(match.group("wt")), int(match.group("pos")), _one_letter(match.group("mut"))
+    if mutant == wild_type:
+        raise InvalidVariant("A synonymous protein change cannot be traced to one nucleotide change.")
+    identity = resolve_gene_identity(http, str(query.gene))
+    if identity is None or not identity.ensembl_id:
+        return None
+    # The guard runs before anything about the variant itself is looked up (contract 15.1).
+    protein = fetch_protein(structure_http, _uniprot_accession(http, identity))
+    check = check_residue_numbering(protein, wild_type, position)
+    if not check.ok:
+        raise NumberingMismatch(
+            f"Numbering check failed: {protein.uniprot_id} (canonical, sequence version {protein.sequence_version}, "
+            f"release {protein.release}) has {check.found or 'no residue'} where {query.text.strip()} expects "
+            f"{check.expected}. Nothing was looked up. Use one of the candidate frames, or cite the paper's own "
+            "numbering statement and give the variant in that numbering.",
+            candidate_frames=check.candidate_frames,
+        )
+    _transcript, ensp, _refseq = _mane_translation(http, identity.ensembl_id)
+    if _ensembl_protein_sequence(http, ensp) != protein.sequence:
+        raise InvalidVariant(
+            f"The MANE Select protein {ensp} differs from UniProt canonical {protein.uniprot_id}, so the checked "
+            "numbering cannot be carried over. Give the c. description instead."
+        )
+    protein_hgvs = f"{ensp}:p.{ONE_TO_THREE[wild_type]}{position}{'Ter' if mutant == '*' else ONE_TO_THREE[mutant]}"
+    registered = _registered_transcript_allele(http, protein_hgvs)
+    if registered is None:
+        return None
+    # VariantValidator's RefSeq mode rejects an Ensembl transcript (checked 2026-11-03), so both services are
+    # given the RefSeq MANE description ClinGen lists for the registered allele, when it lists one.
+    refseq = _clingen_reading(http, registered).hgvs_c
+    described = refseq or registered
+    warnings.append(
+        f"legacy name {query.text.strip()!r}: numbering checked against UniProt {protein.uniprot_id} (sequence "
+        f"version {protein.sequence_version}, release {protein.release}); traced through {protein_hgvs} to the "
+        f"one registered nucleotide change {described} in {SERVICE_CLINGEN}. Other nucleotide changes giving "
+        "the same protein change are not registered there."
+    )
+    variant = _normalise_hgvs(http, check_hgvs(described), warnings)
+    if variant.agreement != "disagree" and variant.gene_hgnc_id and variant.gene_hgnc_id != identity.hgnc_id:
+        raise InvalidVariant(
+            f"The traced allele lies in {variant.gene_hgnc_id}, not in {identity.hgnc_id} ({identity.symbol})."
+        )
+    return variant
+
+
+def _check_named_gene(http: GenomicsHTTPClient, gene: str, variant: NormalisedVariant) -> None:
+    """Warn when the user's gene is not the gene the normalised allele lies in."""
+    if variant.agreement == "disagree":
+        return
+    try:
+        identity: GeneIdentity | None = resolve_gene_identity(http, gene)
+    except (LLMError, ValueError) as exc:
+        variant.warnings.append(f"could not resolve the gene {gene!r} to check it ({type(exc).__name__})")
+        return
+    if identity is None:
+        variant.warnings.append(f"the gene {gene!r} was not found in HGNC; it was not used")
+    elif variant.gene_hgnc_id is None:
+        # Never filled in from the user's word alone: only a normaliser may place the allele in a gene.
+        variant.warnings.append(f"no normaliser named a gene, so {identity.symbol} ({identity.hgnc_id}) is unchecked")
+    elif variant.gene_hgnc_id != identity.hgnc_id:
+        variant.warnings.append(
+            f"the allele lies in {variant.gene_hgnc_id}, not in {identity.symbol} ({identity.hgnc_id}) as given"
+        )
+
+
+# ----------------------------------------------------------------------------- entry point
+
+
+def normalise_variant(
+    http: GenomicsHTTPClient, query: VariantQuery, *, structure_http: StructureHttp | None = None
+) -> NormalisedVariant | None:
+    """Normalise a variant to one GRCh38 allele read by two services, or refuse.
+
+    Returns None when the variant is not found (an rsID dbSNP does not hold, a gene HGNC does not know, a
+    protein change with no registered nucleotide change). Raises a `VariantRefusal` subclass for unsupported
+    classes, a numbering mismatch (with candidate frames), invalid or ambiguous input. A `disagree` result is
+    returned, not raised, so the caller can show both readings; nothing downstream will use it.
+    """
+    reason = unsupported_reason(query)
+    if reason is not None:
+        raise UnsupportedVariant(reason)
+    warnings: list[str] = []
+    if query.numbering == "legacy_protein":
+        return _normalise_legacy(http, query, structure_http, warnings)
+    if query.numbering == "rsid":
+        resolved = resolve_rsid(http, query.text.strip())
+        if resolved is None:
+            return None
+        current, alleles, build = resolved
+        if current.lower() != query.text.strip().lower():
+            warnings.append(f"{query.text.strip()} was merged into {current} in dbSNP")
+        if len(alleles) != 1:
+            raise AmbiguousVariant(
+                f"{current} names {len(alleles)} alleles on GRCh38 ({', '.join(alleles[:6])}"
+                f"{', ...' if len(alleles) > 6 else ''}); give the HGVS of the one you mean."
+            )
+        warnings.append(f"{current} resolved through dbSNP build {build} to {alleles[0]}")
+        hgvs = check_hgvs(alleles[0])
+    elif query.numbering == "genomic":
+        hgvs = hgvs_from_genomic(query.text)
+    else:
+        hgvs = check_hgvs(query.text)
+    variant = _normalise_hgvs(http, hgvs, warnings)
+    if query.gene:
+        _check_named_gene(http, query.gene, variant)
+    if query.numbering == "rsid" and variant.agreement != "disagree" and current not in variant.rsids:
+        variant.rsids.append(current)
+    return variant
