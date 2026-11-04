@@ -32,12 +32,40 @@ def load(path, genes=(APOE_ENSEMBL,), cell_types=None, max_cells=100_000, seed=0
 # --------------------------------------------------------------------------- primary cells only
 
 
-def test_no_primary_cells_is_refused_with_the_reason(tmp_path):
+NON_PRIMARY_NOTE = "cells are a subset of a larger primary dataset; not combinable with other datasets"
+
+
+def test_no_primary_cells_loads_on_its_own_marked_non_primary_with_the_note(tmp_path):
+    # Contract 15.9 (owner's decision, amends 15.5): a single dataset with no primary cells may be analysed on
+    # its own; every result then carries primary_data False and the exact note.
     path = write_h5ad(tmp_path / "a.h5ad", donors=donors_of({"D1": 5, "D2": 5}), primary=[False] * 10)
-    with pytest.raises(LoadRefused) as info:
-        load(path)
-    assert "is_primary_data" in str(info.value)
-    assert not isinstance(info.value, NotIntegerCounts)
+    sliced = load(path)
+    info = sliced.uns["singlecell"]
+    assert sliced.n_obs == 10
+    assert info["primary_data"] is False
+    assert info["primary_note"] == NON_PRIMARY_NOTE
+    assert info["n_primary_cells"] == 0
+    assert info["n_cells_matching"] == 10
+
+
+def test_a_file_with_primary_cells_is_marked_primary_and_never_carries_the_non_primary_note(tmp_path):
+    path = write_h5ad(tmp_path / "a.h5ad", donors=donors_of({"D1": 5, "D2": 5}))
+    info = load(path).uns["singlecell"]
+    assert info["primary_data"] is True
+    assert info["primary_note"] != NON_PRIMARY_NOTE
+
+
+def test_combining_datasets_is_refused_when_any_lacks_primary_cells():
+    from bioagents.singlecell.load import combination_refusal
+
+    reason = combination_refusal([("ds-a", True), ("ds-b", False)])
+    assert reason is not None and reason.startswith("Refused")
+    assert NON_PRIMARY_NOTE in reason and "ds-b" in reason
+    assert combination_refusal([("ds-a", False), ("ds-b", False)]) is not None
+    # One dataset on its own is not a combination, whatever its cells; two all-primary datasets may combine.
+    assert combination_refusal([("ds-a", False)]) is None
+    assert combination_refusal([("ds-a", False), ("ds-a", False)]) is None
+    assert combination_refusal([("ds-a", True), ("ds-b", True)]) is None
 
 
 def test_only_primary_cells_are_loaded(tmp_path):
