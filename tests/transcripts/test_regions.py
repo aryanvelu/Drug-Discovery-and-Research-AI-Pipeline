@@ -14,7 +14,12 @@ from bioagents.transcripts.models import (
     TranslationMismatchError,
     split_transcript_id,
 )
-from bioagents.transcripts.regions import check_translation, list_transcripts, transcript_regions
+from bioagents.transcripts.regions import (
+    check_translation,
+    list_transcripts,
+    transcript_regions,
+    translation_check,
+)
 from tests.transcripts.helpers import (
     GENE_MODEL_VERSION,
     T1_CDS,
@@ -78,14 +83,18 @@ def test_an_n_codon_is_a_mismatch_not_a_wildcard():
         check_translation("ATGNNNAAATAA", "MAK", "ENST00000000001")
 
 
-def test_selenocysteine_is_refused_for_now():
-    # pending: selenocysteine decision
-    # TGA read as a stop by table 1 where Ensembl has U: the guard currently refuses the transcript and
-    # names selenocysteine as a possible reason. Change this test if the coordinator decides otherwise.
-    with pytest.raises(TranslationMismatchError) as caught:
-        check_translation("ATGTGAGCCTAA", "MUA", "ENST00000000004")
-    assert "residue 2 (* vs U)" in str(caught.value)
-    assert "selenocysteine" in str(caught.value)
+def test_selenocysteine_is_accepted_only_where_the_protein_has_u():
+    # Contract 15.9 (amends 15.3): a TGA translated `*` is Sec only where Ensembl's protein has U.
+    line = check_translation("ATGTGAGCCTAA", "MUA", "ENST00000000004")
+    assert "translation check passed" in line
+    assert "selenocysteine" in line and "residue 2" in line
+    assert translation_check("ATGTGAGCCTAA", "MUA", "ENST00000000004").sec_codons == [1]
+    # the same TGA where the protein has anything else is still a mismatch, naming the residue
+    for other in ("W", "C", "R", "X"):
+        with pytest.raises(TranslationMismatchError) as caught:
+            check_translation("ATGTGAGCCTAA", f"M{other}A", "ENST00000000004")
+        assert f"residue 2 (* vs {other})" in str(caught.value)
+        assert "selenocysteine" in str(caught.value).lower()  # names the accepted exception it is not
 
 
 def test_a_cds_that_is_not_whole_codons_is_refused():
@@ -182,13 +191,22 @@ def test_a_protein_mismatch_raises_translation_mismatch(make_client):
         transcript_regions(http, "ENST00000000001")
 
 
-def test_a_selenoprotein_from_ensembl_is_refused(make_client):
-    # pending: selenocysteine decision
+def test_a_selenoprotein_from_ensembl_is_accepted_only_where_its_protein_has_u(make_client):
     seleno = t1(stable_id="ENST00000000004", version=1, utr5="AAAAAA", cds="ATGTGAGCCTAA", utr3="A",
                 protein="MUA")
     http, _ = make_client(routes_for(seleno))
-    with pytest.raises(TranslationMismatchError, match="selenocysteine"):
-        transcript_regions(http, "ENST00000000004")
+    regions = transcript_regions(http, "ENST00000000004")
+    assert regions.selenoprotein is True
+    assert regions.sec_codons == [1]
+    assert regions.non_atg_start is False
+    assert (regions.utr5, regions.cds, regions.utr3) == ("AAAAAA", "ATGTGAGCCTAA", "A")
+    assert any("selenocysteine" in check and "residue 2" in check for check in regions.checks)
+    # the same transcript whose protein has W at that TGA is refused, never accepted as Sec
+    not_sec = t1(stable_id="ENST00000000004", version=1, utr5="AAAAAA", cds="ATGTGAGCCTAA", utr3="A",
+                 protein="MWA")
+    http2, _ = make_client(routes_for(not_sec))
+    with pytest.raises(TranslationMismatchError, match=r"residue 2 \(\* vs W\)"):
+        transcript_regions(http2, "ENST00000000004")
 
 
 def test_a_cds_absent_from_the_cdna_is_refused(make_client):

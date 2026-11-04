@@ -12,19 +12,22 @@ import threading
 import time
 from pathlib import Path
 
+import httpx
 import pytest
 
 from bioagents.genomics.cache import sha256_hex
+from bioagents.llm.errors import LLMError
 from bioagents.tools import ToolContext
 from bioagents.transcripts import tools as tools_module
 from bioagents.transcripts.background import (
     CACHE_FILE,
+    NO_PROTEIN_NOTE,
     background_checksum,
     background_from_texts,
     build_background,
     load_cached_background,
 )
-from bioagents.transcripts.mane import GTF_FILE, RNA_FASTA_FILE, SUMMARY_FILE
+from bioagents.transcripts.mane import GTF_FILE, PROTEIN_FASTA_FILE, RNA_FASTA_FILE, SUMMARY_FILE
 from bioagents.transcripts.models import TranscriptError
 from bioagents.transcripts.seqstats import FEATURES, cai_weights, kozak_score
 from tests.transcripts.helpers import (
@@ -39,6 +42,8 @@ from tests.transcripts.helpers import (
     Router,
     gz,
     mane_routes,
+    protein_fasta_text,
+    standard_proteins,
     standard_texts,
     summary_text,
     t1,
@@ -138,12 +143,18 @@ def test_build_downloads_once_records_file_hashes_and_caches(make_client, tmp_pa
     directory = tmp_path / "bg"
     built = build_background(http, directory)
     summary, fasta, gtf = standard_texts()
+    # Piece 5.4 (contract 15.9): the MANE Ensembl protein FASTA is downloaded too, and hashed like the rest.
     assert built.source_files == {
         SUMMARY_FILE: sha256_hex(gz(summary)),
         RNA_FASTA_FILE: sha256_hex(gz(fasta)),
         GTF_FILE: sha256_hex(gz(gtf)),
+        PROTEIN_FASTA_FILE: sha256_hex(gz(protein_fasta_text(standard_proteins()))),
     }
     assert built.n_transcripts == 2
+    assert built.notes == []  # the protein file was available: no fallback note
+    assert built.exclusions == EXPECTED_EXCLUSIONS  # T4 has no protein, so its internal TGA still excludes it
+    assert built.n_selenoproteins == 0
+    assert sum(1 for target in router.targets if target.endswith(PROTEIN_FASTA_FILE)) == 1
     assert (directory / CACHE_FILE).is_file()
     assert not list(directory.glob("*.part"))  # written atomically
 
@@ -210,6 +221,41 @@ def test_a_missing_cache_is_none(tmp_path):
 
 def test_a_valid_cache_round_trips(background_dir, background):
     assert load_cached_background(background_dir) == background
+
+
+@pytest.mark.parametrize("status", [400, 403, 404, 410])
+def test_a_4xx_protein_fasta_builds_without_proteins_and_records_a_note(make_client, tmp_path, status):
+    """Background docstring (piece 5.4): HTTP 4xx on the protein FASTA -> selenoproteins stay excluded, with a note."""
+    http, router = make_client(Router(mane_routes(protein=httpx.Response(status))))
+    directory = tmp_path / "bg"
+    built = build_background(http, directory)
+    assert built.notes == [NO_PROTEIN_NOTE]
+    assert PROTEIN_FASTA_FILE not in built.source_files  # nothing was downloaded, so nothing is hashed
+    assert set(built.source_files) == {SUMMARY_FILE, RNA_FASTA_FILE, GTF_FILE}
+    assert built.n_transcripts == 2
+    assert built.exclusions == EXPECTED_EXCLUSIONS
+    assert built.n_selenoproteins == 0
+    # the note survives the cache round trip, so a later reader still sees why selenoproteins are missing
+    assert load_cached_background(directory) == built
+    assert load_cached_background(directory).notes == [NO_PROTEIN_NOTE]
+
+
+def test_a_5xx_protein_fasta_never_silently_builds_without_proteins(make_client, tmp_path):
+    # A transient server failure must not become a permanently cached background without selenoproteins.
+    http, router = make_client(Router(mane_routes(protein=httpx.Response(503))))
+    with pytest.raises(LLMError):
+        build_background(http, tmp_path / "bg")
+    assert not (tmp_path / "bg" / CACHE_FILE).exists()
+
+
+def test_a_selenoprotein_with_its_protein_joins_the_background_through_the_download(make_client, tmp_path):
+    proteins = {**standard_proteins(), "ENST00000000004.1": "MUA"}
+    http, _ = make_client(Router(mane_routes(protein=protein_fasta_text(proteins))))
+    built = build_background(http, tmp_path / "bg")
+    assert built.n_transcripts == 3
+    assert built.n_selenoproteins == 1
+    assert "internal stop codon" not in built.exclusions
+    assert built.notes == []
 
 
 def test_a_readme_of_another_mane_version_stops_the_build(make_client, tmp_path):

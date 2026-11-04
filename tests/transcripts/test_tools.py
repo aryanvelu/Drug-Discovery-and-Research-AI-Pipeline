@@ -37,7 +37,11 @@ from tests.transcripts.helpers import (
 )
 
 FROZEN_NOW = datetime(2026, 11, 3, 12, 0, 0, tzinfo=UTC)
-TOOL_NAMES = ["list_transcripts", "get_transcript_regions", "transcript_sequence_stats", "find_orfs"]
+TOOL_NAMES = [
+    "list_transcripts", "get_transcript_regions", "transcript_sequence_stats", "find_orfs",
+    # piece 5.4 (contract 15.4)
+    "fold_rna_region", "mirna_seed_enrichment", "mirna_clip_interactions", "isoform_usage_gtex",
+]
 T1_ID = "ENST00000000001"
 
 
@@ -97,10 +101,11 @@ def ok_data(registry, name, arguments, ctx) -> dict[str, Any]:
 # ------------------------------------------------------------------------------------ registration
 
 
-def test_the_four_tools_register_with_strict_schemas_and_timeouts(build):
+def test_the_eight_tools_register_with_strict_schemas_and_timeouts(build):
     registry, _, _ = build()
     specs = registry.specs()
     assert [spec.name for spec in specs] == TOOL_NAMES
+    assert len(specs) == 8
     for spec in specs:
         assert spec.strict is True
         assert spec.input_schema["additionalProperties"] is False
@@ -278,15 +283,26 @@ def test_a_refusal_never_triggers_the_background_build(build, ctx, monkeypatch):
         assert run(registry, name, {"transcript_id": T1_ID}, ctx).data["status"] == "refused"
 
 
-def test_a_selenoprotein_is_refused_by_the_tools(build, ctx):
-    # pending: selenocysteine decision
+def test_a_selenoprotein_is_accepted_by_the_tools_only_where_the_protein_has_u(build, ctx):
+    # Contract 15.9: Sec accepted at TGA only where Ensembl's protein has U; flagged on the output.
     seleno = t1(stable_id="ENST00000000004", version=1, utr5="AAAAAA", cds="ATGTGAGCCTAA", utr3="A",
                 protein="MUA")
     registry, _, _ = build(seleno)
-    data = run(registry, "get_transcript_regions", {"transcript_id": "ENST00000000004"}, ctx).data
-    assert data["status"] == "refused"
-    assert data["refusal"] == "translation_mismatch"
-    assert "selenocysteine" in data["message"]
+    data = ok_data(registry, "get_transcript_regions", {"transcript_id": "ENST00000000004"}, ctx)
+    assert data["selenoprotein"] is True
+    assert data["sec_residues"] == [2]  # 1-based residue of the TGA read as Sec
+    assert "selenocysteine" in data["sec_note"].lower()
+    assert data["non_atg_start"] is False
+    assert any("selenocysteine" in check for check in data["checks"])
+    # TGA where the protein has anything else: still refused as a translation mismatch
+    not_sec = t1(stable_id="ENST00000000004", version=1, utr5="AAAAAA", cds="ATGTGAGCCTAA", utr3="A",
+                 protein="MWA")
+    registry2, _, _ = build(not_sec)
+    refused = run(registry2, "get_transcript_regions", {"transcript_id": "ENST00000000004"}, ctx).data
+    assert refused["status"] == "refused"
+    assert refused["refusal"] == "translation_mismatch"
+    assert "residue 2 (* vs W)" in refused["message"]
+    assert "selenoprotein" not in refused and "sec_residues" not in refused
 
 
 def test_an_ensembl_400_is_not_found_in_this_source_never_absent(build, ctx):
