@@ -283,6 +283,12 @@ def _fit(output: dict[str, Any], key: str, items: list[Any]) -> dict[str, Any]:
     return output
 
 
+def _record(handle: Any, output: dict[str, Any]) -> None:
+    """Set a short summary of what an internal step returned (rule 6); no-op when there is no logger."""
+    if handle is not None:
+        handle.set_output(output)
+
+
 def _clip(values: list[str], limit: int = MAX_LIST_SHOWN, chars: int = 120) -> dict[str, Any]:
     """The first few values (each clipped) and how many more there are."""
     return {"values": [v[:chars] for v in values[:limit]], "more": max(0, len(values) - limit)}
@@ -512,14 +518,19 @@ def _load_handle(support: SingleCellSupport, ctx: ToolContext, args: LoadScDatas
     if existing is not None:
         return existing
     with support.timed(ctx, "download_h5ad", {"dataset_version_id": dataset.dataset_version_id,
-                                              "bytes": dataset.h5ad_bytes}):
+                                              "bytes": dataset.h5ad_bytes}) as step:
         path = download_h5ad(dataset, support.cache_dir, settings=support.settings, **support.download_kwargs)
+        _record(step, {"sha256": cached_sha256(support.cache_dir, dataset.dataset_version_id),
+                       "size_bytes": path.stat().st_size})
     with support.timed(ctx, "load_slice", {"dataset_version_id": dataset.dataset_version_id, "genes": ensembl_ids,
-                                           "cell_types": args.cell_types, "max_cells": max_cells}):
+                                           "cell_types": args.cell_types, "max_cells": max_cells}) as step:
         adata = load_slice(path, genes=ensembl_ids, cell_types=args.cell_types, max_cells=max_cells,
                            seed=support.settings.random_seed)
-    with support.timed(ctx, "qc_report", {"handle_id": handle_id}):
+        n_donors = int(adata.obs["donor_id"].nunique()) if "donor_id" in adata.obs.columns else 0
+        _record(step, {"n_cells": int(adata.n_obs), "n_genes": int(adata.n_vars), "n_donors": n_donors})
+    with support.timed(ctx, "qc_report", {"handle_id": handle_id}) as step:
         report = qc_report(adata, settings=support.settings)
+        _record(step, {"n_cells_in": report.n_cells_in, "n_cells_kept": report.n_cells_kept})
     handle = ScHandle(handle_id=handle_id, dataset=dataset, adata=adata, qc=report, genes=identities,
                       sha256=cached_sha256(support.cache_dir, dataset.dataset_version_id),
                       loaded_at=support.now().isoformat(), parameters=provenance["parameters"])
@@ -690,8 +701,9 @@ def make_gene_by_celltype_tool(support: SingleCellSupport) -> Tool:
                                              "Load the dataset again with this gene."],
                          tier="database", licence=handle.dataset.licence,
                          commercial_use_ok=handle.dataset.commercial_use_ok, provenance=provenance)
-        with support.timed(ctx, "gene_by_celltype", {"handle_id": handle.handle_id, "ensembl_id": identity.ensembl_id}):
+        with support.timed(ctx, "gene_by_celltype", {"handle_id": handle.handle_id, "ensembl_id": identity.ensembl_id}) as step:
             rows = gene_by_celltype(handle.adata, identity)
+            _record(step, {"n_rows": len(rows)})
         found = bool(rows)
         output = _base("ok" if found else "not_found_in_source",
                        reasons=[] if found else [f"{identity.symbol} ({identity.ensembl_id}): {NOT_FOUND_NOTE}"],
@@ -704,10 +716,9 @@ def make_gene_by_celltype_tool(support: SingleCellSupport) -> Tool:
             "n_cells_in_slice": n_in,
             "n_cells_excluded_by_qc": n_in - n_pass,
             "note": f"{SUMMARY_NOTE} {REPLICATE_NOTE} {LABEL_NOTE}",
-            "cell_types": [
-                {k: v for k, v in r.model_dump().items() if not k.startswith("per_donor")} for r in rows
-            ],
         })
+        _fit(output, "cell_types",
+             [{k: v for k, v in r.model_dump().items() if not k.startswith("per_donor")} for r in rows])
         per_donor = [
             {"cell_type": r.cell_type, "donors": [
                 {"donor_id": d, "n_cells": r.per_donor_n_cells[d], "frac_expressing": r.per_donor_frac[d],
