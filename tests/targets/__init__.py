@@ -1,1 +1,1 @@
-"""Adversarial tests for piece 6.4, agent 12's Open Targets client (docs/CONTRACT.md 16, 16.0, 16.4, 16.10)."""
+"""Tests for bioagents.targets, agent 12: the Open Targets client (6.4) and the ranking (6.7)."""
