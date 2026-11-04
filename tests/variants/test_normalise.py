@@ -87,7 +87,7 @@ def test_disagreement_with_mutalyzer_siding_with_neither_hands_nothing_on(env):
 
 
 def test_mutalyzer_siding_with_clingen_keeps_only_the_winners_reading(env):
-    env.api.seed_disagreement(mutalyzer=p.mutalyzer_doc(p.V717I_G))
+    env.api.seed_disagreement(mutalyzer=p.mutalyzer_selector_doc(p.V717I_G))
     variant = norm(env, p.V717I_C)
     assert variant.agreement == "agree"
     assert variant.hgvs_g == p.V717I_G
@@ -98,7 +98,7 @@ def test_mutalyzer_siding_with_clingen_keeps_only_the_winners_reading(env):
 
 
 def test_mutalyzer_siding_with_variantvalidator_drops_clingens_ids(env):
-    env.api.seed_disagreement(mutalyzer=p.mutalyzer_doc(p.ALT_G))
+    env.api.seed_disagreement(mutalyzer=p.mutalyzer_selector_doc(p.ALT_G))
     variant = norm(env, p.V717I_C)
     assert variant.agreement == "agree"
     assert variant.hgvs_g == p.ALT_G
@@ -110,7 +110,7 @@ def test_mutalyzer_siding_with_variantvalidator_drops_clingens_ids(env):
 
 
 def test_mutalyzer_siding_with_both_is_still_a_disagreement(env):
-    env.api.seed_disagreement(mutalyzer=p.mutalyzer_doc(p.V717I_G, p.ALT_G))
+    env.api.seed_disagreement(mutalyzer=p.mutalyzer_selector_doc(p.V717I_G, p.ALT_G))
     assert norm(env, p.V717I_C).agreement == "disagree"
 
 
@@ -187,7 +187,7 @@ def test_one_service_rejecting_and_one_reading_goes_to_the_tie_break(env):
     """A rejection by one service is not agreement: Mutalyzer must be asked."""
     env.api.seed_v717i()
     env.api.vv[p.V717I_C] = p.vv_reference_mismatch()
-    env.api.mutalyzer[p.V717I_C] = p.mutalyzer_doc("NC_000021.9:g.1C>T")
+    env.api.mutalyzer[p.mutalyzer_key(p.V717I_C)] = p.mutalyzer_selector_doc("NC_000021.9:g.1C>T")
     variant = norm(env, p.V717I_C)
     assert variant.agreement == "disagree"
     assert len(env.api.on(MUTALYZER)) == 1
@@ -476,7 +476,7 @@ def test_encode_hgvs_escapes_every_reserved_character():
 
 def test_no_request_ever_carries_a_raw_greater_than(env):
     """Every outgoing URL (path and query) carries %3E, never `>` (contract 15.0)."""
-    env.api.seed_disagreement(mutalyzer=p.mutalyzer_doc(p.V717I_G))  # exercises ClinGen, VV and Mutalyzer
+    env.api.seed_disagreement(mutalyzer=p.mutalyzer_selector_doc(p.V717I_G))  # exercises ClinGen, VV and Mutalyzer
     env.api.seed_v717i()
     env.api.vv[p.V717I_C] = p.vv_doc(p.ALT_G, p.ALT_C, vcf=("21", "25891785", "C", "T"))
     variant = norm(env, p.V717I_C)
@@ -492,3 +492,6 @@ def test_no_request_ever_carries_a_raw_greater_than(env):
     assert hgvs_carrying, "the test did not exercise any HGVS-carrying request"
     for request in hgvs_carrying:
         assert b"%3E" in request.url.raw_path, request.url.raw_path
+    # The tie-break's chromosome-selector form is fully percent-encoded, parentheses and colon included.
+    mutalyzer_paths = [r.url.raw_path for r in env.api.on(MUTALYZER)]
+    assert mutalyzer_paths == [b"/api/normalize/NC_000021.9%28NM_000484.4%29%3Ac.2149G%3EA"], mutalyzer_paths

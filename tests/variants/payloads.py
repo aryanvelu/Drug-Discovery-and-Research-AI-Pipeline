@@ -151,8 +151,36 @@ def vv_reference_mismatch() -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- Mutalyzer
-def mutalyzer_doc(normalized: str, *equivalents: str) -> dict[str, Any]:
-    return {"normalized_description": normalized, "equivalent_descriptions": {"c": [{"description": e} for e in equivalents]}}
+# Contract 15.9 (Mutalyzer bullet) and normalise.py, verified live 2026-11-03: the tie-break asks Mutalyzer for
+# the chromosome-as-reference form, e.g. NC_000021.9(NM_000484.4):c.2149G>A (percent-encoded on the wire). That
+# answer keeps the c. form as `normalized_description` and lists the genomic allele in
+# `equivalent_descriptions.g` ([{"description": "NC_000021.9:g.25891784C>T"}]).
+V717I_CHROMOSOME = "NC_000021.9"
+
+
+def mutalyzer_key(hgvs: str, chromosome: str = V717I_CHROMOSOME) -> str:
+    """The description the tie-break sends Mutalyzer for `hgvs` (as VariantApi sees it, percent-decoded).
+
+    A bare RefSeq transcript description is re-written with the chromosome as reference and the transcript as
+    selector; anything else (a genomic description) is sent as it is.
+    """
+    accession, change = hgvs.split(":", 1)
+    if accession.startswith(("NM_", "NR_")) and "(" not in accession:
+        return f"{chromosome}({accession}):{change}"
+    return hgvs
+
+
+def mutalyzer_doc(normalized: str, *equivalents: str, g: Sequence[str] = ()) -> dict[str, Any]:
+    """A Mutalyzer `/api/normalize` answer: c. equivalents positionally, genomic equivalents in `g`."""
+    groups: dict[str, Any] = {"c": [{"description": e} for e in equivalents]}
+    if g:
+        groups["g"] = [{"description": allele} for allele in g]
+    return {"normalized_description": normalized, "equivalent_descriptions": groups}
+
+
+def mutalyzer_selector_doc(*g_alleles: str, hgvs_c: str = V717I_C, chromosome: str = V717I_CHROMOSOME) -> dict[str, Any]:
+    """The live shape of a chromosome-selector answer: the c. form normalised, genomic alleles in `g`."""
+    return mutalyzer_doc(mutalyzer_key(hgvs_c, chromosome), g=g_alleles)
 
 
 # --------------------------------------------------------------------------- E-utilities (ClinVar)
