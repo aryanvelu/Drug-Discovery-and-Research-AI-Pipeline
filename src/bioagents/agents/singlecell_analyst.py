@@ -4,13 +4,18 @@ The model finds a dataset, loads a slice, reads per-cell-type expression, runs d
 composition test, and searches the literature before (which cell types matter, known markers) and after
 (agreement or conflict with published single-cell work). Everything that decides what may be reported is code:
 
-* `submit_report` runs the real citation guard on literature claims (`check_cited_ids`, `check_cited_documents`,
-  `verify_quote` at 40 words) and returns the failures so the model can fix them. The last passing submission
-  wins; no passing submission means status "error", never free text passed off as a report.
+* `submit_report` runs agent 3's code checks on literature claims (`verify_claim`: cited ids, verbatim quote at 40
+  words, metadata value equal to the database column, numbers in the evidence; plus `metadata_only_reason`) with a
+  connection from `conn_factory` (no connection is a failure, never a pass), and the banned-word and absence rules
+  (contract 15.12). It returns the failures so the model can fix them. The last passing submission wins; no passing
+  submission means status "error", never free text passed off as a report.
 * A cell-type claim about a gene needs BOTH a tool result recorded in this run (gene_by_celltype or
   sc_pseudobulk_de, for that handle, gene and cell type) AND a verbatim quote from a retrieved chunk that names
-  the gene. Its statement may not use the banned words of contract 15.0, may not call a gene absent or not
-  expressed, and may not say "Alzheimer" when the dataset's disease labels do not ("dementia" is never reworded).
+  the gene. Its statement is checked against that one result (15.12): every number must appear in it as a whole
+  token; a gene_by_celltype claim may not use comparison words; a sc_pseudobulk_de claim must say "predicted" or
+  "computed", must carry the composition caveat when that gene's guard is set, and is refused for an unmeasured
+  gene. It may not use the banned words of contract 15.0, may not call a gene absent or not expressed, and may not
+  say "Alzheimer" or "AD" when the dataset's disease labels do not ("dementia" is never reworded).
 * The numbers in the report come from the tool results, not from the model: `results` is built from the run's
   ledger in code. Findings (kind `expression_result`, tier `database`) are written from fixed templates and only
   for per-cell-type expression read against the authors' labels. Pseudobulk DE and composition results are our
@@ -20,6 +25,7 @@ composition test, and searches the literature before (which cell types matter, k
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 import threading
@@ -31,6 +37,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from bioagents.agent import AgentResult, LoopConfig, run_agent
+from bioagents.agents.citation import metadata_only_reason, verify_claim
 from bioagents.agents.claims import Citation, Claim, Edge, Entity, Finding, Provenance
 from bioagents.config import Settings
 from bioagents.dossier.tools import make_dossier_lookup_tool
@@ -38,7 +45,6 @@ from bioagents.genomics.cache import GenomicsHTTPClient
 from bioagents.retrieval import (
     Embedder,
     RetrievalSession,
-    check_cited_documents,
     check_cited_ids,
     make_document_metadata_tool,
     make_get_chunk_tool,
@@ -60,6 +66,7 @@ from bioagents.singlecell.tools import (
     pick_gene,
 )
 from bioagents.singlecell.load import primary_note
+from bioagents.singlecell.pseudobulk import GUARD_BOTH_MOVE
 from bioagents.steplog import MemorySink, StepLogger
 from bioagents.tools import Tool, ToolContext, ToolRegistry
 
@@ -81,7 +88,21 @@ BANNED_WORDS_RE = re.compile(
 )
 # "Not found in this source" is never "absent" or "not expressed" (contract 15.0).
 ABSENCE_RE = re.compile(r"\b(absent|not\s+expressed|unexpressed)\b", re.IGNORECASE)
-ALZHEIMER_RE = re.compile(r"alzheimer", re.IGNORECASE)
+# "AD" is matched case-sensitively, so the abbreviation is caught without catching the word "ad".
+ALZHEIMER_RE = re.compile(r"(?i:alzheimer)|\bAD\b")
+# gene_by_celltype makes no comparison, so a claim resting on it may not state one (contract 15.12).
+COMPARISON_RE = re.compile(
+    r"\b(cases?|controls?|higher|lower|increased|decreased|differ\w*|significant\w*|chang\w*|"
+    r"(up|down)[-\s]?regulat\w*)\b",
+    re.IGNORECASE,
+)
+# Our statistics are worded as predictions (contract 15.0, 15.12).
+PREDICTION_WORD_RE = re.compile(r"\b(predicted|computed)\b", re.IGNORECASE)
+# Agent 8's whole-token number rule (copied, not imported): a token of digits not glued to a letter (so TREM2 is a
+# name), except an ordinal suffix (95th), which is still a number.
+_NUMBER = re.compile(r"(?<![\w.])[-−]?\d+(?:[.,]\d+)*(?:[eE][-+]?\d+)?(?=(?:st|nd|rd|th)\b|(?![\w'′’]))")
+MEAN_LOG_NORM_UNIT = "ln(1 + counts per 10,000)"
+_NO_DATABASE = "no database connection is available, so the citation cannot be verified (never passed unchecked)"
 
 SYSTEM_PROMPT = """\
 You are a single-cell analyst for human brain and chronic-disease research. You answer only from the tools provided.
@@ -107,8 +128,13 @@ chunk_id, quote) or document records (kind "metadata", document_id, field, value
 - A cell_type_claim states something about one gene in one author cell type. It names the gene, the cell_type label \
 exactly as the tool returned it, the handle_id and the source_tool (gene_by_celltype or sc_pseudobulk_de) whose result \
 supports it, AND cites at least one quote from a retrieved chunk that names the gene. Both are checked in code.
+- A cell_type_claim's statement is checked against the result it names: every number must appear in that result \
+exactly as returned. gene_by_celltype makes no comparison, so its claims never say case, control, higher, lower, \
+increased, decreased, differ, significant, change or up-/down-regulated. A sc_pseudobulk_de claim says "predicted" \
+or "computed", and when that gene's composition_guard is set it must say the difference "may reflect composition or \
+cell-state shift". A gene that was not measured is never the subject of a claim.
 - Disease labels are used exactly as the dataset states them: "dementia" stays "dementia" and is never reworded as \
-Alzheimer disease or any other diagnosis.
+Alzheimer disease, AD or any other diagnosis.
 - Our statistics (pseudobulk DE, composition, QC) are computational predictions derived from database data: never \
 present them as established fact. Never write proves, validates, confirms, establishes, causes, regulates, causal, \
 pathogenic, benign or damaging about our results. A gene missing from a dataset is "not found in this source", never \
@@ -176,12 +202,50 @@ class SubmitReportInput(BaseModel):
 # ------------------------------------------------------------------------------------------ the guard
 
 
-def _citation_failure(citation: Citation, session: RetrievalSession) -> str | None:
-    """Why one citation fails the 12.4 checks against what this run retrieved, or None if it passes."""
+class _Database:
+    """At most one connection per submission, opened only when a check needs one; a failure is remembered."""
+
+    def __init__(self, conn_factory: Callable[[], Any] | None) -> None:
+        self._factory = conn_factory
+        self._conn: Any = None
+        self._failed = False
+
+    def get(self) -> Any | None:
+        """The connection, or None when there is no factory or it failed (a submission failure, never a pass)."""
+        if self._conn is None and not self._failed and self._factory is not None:
+            try:
+                self._conn = self._factory()
+            except Exception as exc:  # noqa: BLE001 - the type only, so a driver message cannot leak a DSN
+                _log.warning("database connection failed: %s", type(exc).__name__)
+                self._failed = True
+        return self._conn
+
+    def close(self) -> None:
+        """Close the connection if one was opened."""
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:  # noqa: BLE001 - closing must not turn a verdict into a crash
+                _log.warning("closing the database connection failed")
+            self._conn = None
+
+
+def _citation_failure(citation: Citation, session: RetrievalSession, db: _Database) -> str | None:
+    """Why one citation of a cell-type claim fails the 12.4 checks, or None if it passes.
+
+    A metadata citation runs agent 3's `verify_claim` on the cited value alone, so the document must have been
+    returned in this run AND the value must equal its database column (contract 15.12).
+    """
     if citation.kind == "metadata":
-        if check_cited_documents([citation.document_id], session.retrieved_document_ids).ok:
-            return None
-        return f"document_id {citation.document_id} was not returned by any tool in this run"
+        conn = db.get()
+        if conn is None:
+            return f"document_id {citation.document_id}: {_NO_DATABASE}"
+        try:
+            probe = Claim(statement=citation.value or "", citations=[citation])
+        except ValueError:
+            return f"metadata citation for document_id {citation.document_id} has no usable value"
+        reason = verify_claim(probe, session, conn)
+        return None if reason is None else f"metadata citation for document_id {citation.document_id} failed: {reason}"
     if not check_cited_ids([citation.chunk_id], session.retrieved_ids).ok:
         return f"chunk_id {citation.chunk_id} was not retrieved in this run"
     chunk = session.get(citation.chunk_id)  # type: ignore[arg-type]  # a quote citation always has chunk_id
@@ -193,11 +257,13 @@ def _citation_failure(citation: Citation, session: RetrievalSession) -> str | No
     return f"quote for chunk_id {citation.chunk_id} failed: {check.reason} ({check.word_count} words)"
 
 
-def _citations_failures(prefix: str, citations: list[Citation], session: RetrievalSession) -> list[str]:
-    """Every failing citation of one claim, named by position."""
+def _citations_failures(
+    prefix: str, citations: list[Citation], session: RetrievalSession, db: _Database
+) -> list[str]:
+    """Every failing citation of one cell-type claim, named by position."""
     out: list[str] = []
     for index, citation in enumerate(citations):
-        failure = _citation_failure(citation, session)
+        failure = _citation_failure(citation, session, db)
         if failure is not None:
             out.append(f"{prefix}.citations[{index}]: {failure}")
     return out
@@ -209,8 +275,8 @@ def _names_gene(text: str, names: list[str]) -> bool:
     return any(name and re.search(rf"(?<![A-Za-z0-9]){re.escape(name)}(?![A-Za-z0-9])", clean) for name in names)
 
 
-def _wording_failures(prefix: str, statement: str, disease_labels: tuple[str, ...]) -> list[str]:
-    """Banned words, absence wording, and 'Alzheimer' used where the dataset's labels do not say it."""
+def _banned_and_absence_failures(prefix: str, statement: str) -> list[str]:
+    """Banned words and absence wording (contract 15.0); applied to every statement, literature claims included."""
     out: list[str] = []
     banned = BANNED_WORDS_RE.search(statement)
     if banned:
@@ -219,10 +285,76 @@ def _wording_failures(prefix: str, statement: str, disease_labels: tuple[str, ..
     if absent:
         out.append(f"{prefix}: {absent.group(0)!r} is not allowed; a gene missing from a source is 'not found in "
                    "this source', and a low value is a measured value")
+    return out
+
+
+def _wording_failures(prefix: str, statement: str, disease_labels: tuple[str, ...]) -> list[str]:
+    """Banned words, absence wording, and 'Alzheimer' or 'AD' used where the dataset's labels do not say it."""
+    out = _banned_and_absence_failures(prefix, statement)
     if ALZHEIMER_RE.search(statement) and not any(ALZHEIMER_RE.search(label) for label in disease_labels):
         labels = ", ".join(disease_labels) or "(none)"
         out.append(f"{prefix}: the dataset's disease labels are {labels}; 'dementia' is never reworded as "
-                   "Alzheimer disease")
+                   "Alzheimer disease or AD")
+    return out
+
+
+def _numbers(text: str) -> list[str]:
+    """Every number written in a statement, as written (minus signs and thousands separators normalised)."""
+    return [n.replace("−", "-").replace(",", "") for n in _NUMBER.findall(text)]
+
+
+def _number_in(number: str, haystack: str) -> bool:
+    """True when the number occurs in the tool result as a whole token (not inside a longer number, word or hash)."""
+    bare = number.lstrip("-")
+    pattern = r"(?<![\w.])" + re.escape(bare) + r"(?!\w|\.\d)"
+    return re.search(pattern, haystack) is not None
+
+
+def _de_gene_row(record: ResultRecord, hgnc_id: str, ensembl_id: str | None) -> dict[str, Any] | None:
+    """The matched gene's row in a sc_pseudobulk_de result, or None."""
+    ensembl = (ensembl_id or "").split(".", 1)[0]
+    for row in record.summary.get("genes", []):
+        if not isinstance(row, dict):
+            continue
+        if (hgnc_id and row.get("hgnc_id") == hgnc_id) or (ensembl and row.get("ensembl_id") == ensembl):
+            return row
+    return None
+
+
+def _result_text_failures(prefix: str, claim: CellTypeClaim, record: ResultRecord, identity: Any) -> list[str]:
+    """Contract 15.12: the statement is checked against the one tool result it names, never the run's pool."""
+    out: list[str] = []
+    # The claim's own cell-type label and gene names may hold digits ("L2/3 IT", "TREM2"); they were matched to
+    # the record already, so they are taken out before the numbers are read.
+    text = claim.statement
+    names = {claim.cell_type, claim.gene, identity.symbol, identity.hgnc_id, identity.ensembl_id or ""}
+    for name in sorted((n for n in names if n), key=len, reverse=True):
+        text = text.replace(name, " ")
+    haystack = json.dumps(record.summary, default=str)  # the summary only; provenance is not evidence
+    missing = [n for n in dict.fromkeys(_numbers(text)) if not _number_in(n, haystack)]
+    if missing:
+        out.append(f"{prefix}: the number(s) {', '.join(missing[:5])} do not appear in the {claim.source_tool} "
+                   "result it names; use numbers exactly as the tool returned them")
+    if claim.source_tool == "gene_by_celltype":
+        compared = COMPARISON_RE.search(claim.statement)
+        if compared:
+            out.append(f"{prefix}: gene_by_celltype makes no comparison, so {compared.group(0)!r} may not be "
+                       "used; cite sc_pseudobulk_de for a case-versus-control statement")
+        return out
+    row = _de_gene_row(record, identity.hgnc_id, identity.ensembl_id)
+    if row is None:
+        out.append(f"{prefix}: the sc_pseudobulk_de result has no row for {identity.symbol}")
+        return out
+    if not row.get("measured", False):
+        out.append(f"{prefix}: {identity.symbol} was not measured in this sc_pseudobulk_de result (not found in "
+                   "this source), so nothing may be claimed about it")
+    if not PREDICTION_WORD_RE.search(claim.statement):
+        out.append(f"{prefix}: a pseudobulk DE result is our statistic (computational_prediction); say "
+                   "'predicted' or 'computed'")
+    guard = row.get("composition_guard") or ""
+    if guard and GUARD_BOTH_MOVE not in " ".join(normalize_text(claim.statement).lower().split()):
+        out.append(f"{prefix}: this cell type's composition also differs, so the statement must say the "
+                   f"difference '{GUARD_BOTH_MOVE}'")
     return out
 
 
@@ -244,28 +376,49 @@ def _matching_record(claim: CellTypeClaim, records: list[ResultRecord]) -> tuple
 
 
 def _cell_type_claim_failures(
-    index: int, claim: CellTypeClaim, session: RetrievalSession, records: list[ResultRecord]
+    index: int, claim: CellTypeClaim, session: RetrievalSession, records: list[ResultRecord], db: _Database
 ) -> list[str]:
-    """Everything wrong with one cell-type claim: tool result, citations, gene named in a quote, wording."""
+    """Everything wrong with one cell-type claim: tool result, statement vs result, citations, gene quote, wording."""
     prefix = f"cell_type_claims[{index}]"
-    failures = _citations_failures(prefix, claim.citations, session)
+    failures = _citations_failures(prefix, claim.citations, session, db)
     record, reason = _matching_record(claim, records)
     if record is None:
         return [f"{prefix}: {reason}", *failures]
     identity, _ = pick_gene(claim.gene, list(record.genes))
     assert identity is not None
     names = [identity.symbol, *identity.prev_symbols, *identity.aliases]
-    quoted = [c for c in claim.citations if c.kind == "quote" and _citation_failure(c, session) is None]
+    quoted = [c for c in claim.citations if c.kind == "quote" and _citation_failure(c, session, db) is None]
     if not quoted:
         failures.append(f"{prefix}: needs at least one verified quote from a retrieved chunk")
     elif not any(_names_gene(session.get(c.chunk_id).text, names) for c in quoted if session.get(c.chunk_id)):  # type: ignore[arg-type]
         failures.append(f"{prefix}: no cited chunk names {identity.symbol}; cite a passage about this gene")
+    failures.extend(_result_text_failures(prefix, claim, record, identity))
     failures.extend(_wording_failures(prefix, claim.statement, record.disease_labels))
     return failures
 
 
+def _literature_claim_failures(index: int, claim: Claim, session: RetrievalSession, db: _Database) -> list[str]:
+    """Agent 3's code checks (contract 15.12) plus banned-word and absence wording.
+
+    The Alzheimer rule is not applied here: a cited paper may itself say Alzheimer, and its quote is checked.
+    """
+    prefix = f"claims[{index}]"
+    conn = db.get()
+    if conn is None:
+        failures = [f"{prefix}: {_NO_DATABASE}"]
+    else:
+        reason = verify_claim(claim, session, conn) or metadata_only_reason(claim)
+        failures = [f"{prefix}: {reason}"] if reason else []
+    failures.extend(_banned_and_absence_failures(prefix, claim.statement))
+    return failures
+
+
 def _submission_failures(
-    args: SubmitReportInput, session: RetrievalSession, records: list[ResultRecord], search_ran: Callable[[], bool]
+    args: SubmitReportInput,
+    session: RetrievalSession,
+    records: list[ResultRecord],
+    search_ran: Callable[[], bool],
+    conn_factory: Callable[[], Any] | None = None,
 ) -> list[str]:
     """All reasons a submission cannot be stored; an empty list means it passes."""
     if args.status == "not_found":
@@ -278,10 +431,14 @@ def _submission_failures(
     if not args.claims and not args.cell_type_claims:
         return ["ok needs at least one claim or cell_type_claim"]
     failures = []
-    for index, claim in enumerate(args.claims):
-        failures.extend(_citations_failures(f"claims[{index}]", claim.citations, session))
-    for index, claim in enumerate(args.cell_type_claims):
-        failures.extend(_cell_type_claim_failures(index, claim, session, records))
+    db = _Database(conn_factory)
+    try:
+        for index, claim in enumerate(args.claims):
+            failures.extend(_literature_claim_failures(index, claim, session, db))
+        for index, claim in enumerate(args.cell_type_claims):
+            failures.extend(_cell_type_claim_failures(index, claim, session, records, db))
+    finally:
+        db.close()
     run_labels = tuple(dict.fromkeys(label for record in records for label in record.disease_labels))
     failures.extend(_wording_failures("message", args.message, run_labels))
     return [f[:_MAX_FAILURE_CHARS] for f in failures]
@@ -293,13 +450,18 @@ def make_submit_report_tool(
     sink: list[SubmitReportInput],
     *,
     search_ran: Callable[[], bool] | None = None,
+    conn_factory: Callable[[], Any] | None = None,
 ) -> Tool:
-    """Build `submit_report`: run the guard, store a passing submission (last one wins), return any failures."""
+    """Build `submit_report`: run the guard, store a passing submission (last one wins), return any failures.
+
+    `conn_factory` is needed to verify literature claims and metadata citations (agent 3's `verify_claim`);
+    without it, or when it fails, such a submission is refused, never passed unchecked.
+    """
     has_searched = search_ran if search_ran is not None else lambda: bool(session.retrieved_ids)
 
     def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
         assert isinstance(args, SubmitReportInput)
-        failures = _submission_failures(args, session, ledger.for_run(ctx.run_id), has_searched)
+        failures = _submission_failures(args, session, ledger.for_run(ctx.run_id), has_searched, conn_factory)
         if failures:
             return {"accepted": False, "failures": failures[:40], "n_failures": len(failures),
                     "note": "Nothing was stored. Fix these and submit again."}
@@ -357,7 +519,7 @@ def _finding_statement(symbol: str, hgnc_id: str, row: dict[str, Any], record: R
         f"{record.dataset.dataset_version_id}): {100.0 * row['frac_expressing']:.1f}% of {row['n_cells']} QC-passing "
         f"cells of the loaded slice labelled '{row['cell_type']}' by the dataset authors had a raw count above zero, across "
         f"{row['n_donors']} donors (disease labels as stated: {labels}); mean log-normalised value "
-        f"{row['mean_log_norm']:.3f}."
+        f"{row['mean_log_norm']:.3f}, in {MEAN_LOG_NORM_UNIT}."
     )
     if record.summary.get("downsampled"):
         text += " The slice was down-sampled per donor with a fixed seed."
@@ -399,6 +561,7 @@ def findings_from_results(records: list[ResultRecord], *, run_id: str) -> list[F
                     "n_donors": row["n_donors"],
                     "frac_expressing": row["frac_expressing"],
                     "mean_log_norm": row["mean_log_norm"],
+                    "mean_log_norm_unit": MEAN_LOG_NORM_UNIT,
                     "per_donor_frac": row.get("per_donor_frac", {}),
                     "per_donor_n_cells": row.get("per_donor_n_cells", {}),
                     "disease_labels_as_stated": list(record.disease_labels),
@@ -503,7 +666,8 @@ def analyse_single_cell(
     registry.register(make_get_chunk_tool(conn_factory, session))
     registry.register(make_document_metadata_tool(conn_factory, session))
     registry.register(make_dossier_lookup_tool(conn_factory))  # read-only prior work (12.9), never citable
-    registry.register(make_submit_report_tool(session, ledger, sink, search_ran=searched.is_set))
+    registry.register(make_submit_report_tool(session, ledger, sink, search_ran=searched.is_set,
+                                              conn_factory=conn_factory))
 
     config = LoopConfig(model=settings.agent_model, system=SYSTEM_PROMPT, max_steps=_MAX_STEPS,
                         llm_timeout_s=settings.llm_timeout_s)
