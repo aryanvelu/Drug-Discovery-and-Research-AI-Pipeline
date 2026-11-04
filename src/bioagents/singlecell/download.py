@@ -17,7 +17,9 @@ Owner-approved bounded cache (rule 9): the owner set a 4 GB disk budget for sing
 asked for it to be enforced in code. Deleting our own cached copies to stay inside that budget is the approved
 behaviour, so it does not need a per-file prompt. Eviction is limited to files this module recorded in its
 manifest, inside its own cache directory (resolved paths compared, symlinks refused), with the recorded size.
-Anything else in the directory is counted against the budget but never touched.
+Anything else in the directory is counted against the budget but never touched. The same rules apply when a
+cache hit fails its re-check (size on every hit; SHA-256 when the file's mtime changed since it was recorded):
+our own copy is removed from the manifest and deleted, and the file is downloaded again.
 """
 from __future__ import annotations
 
@@ -360,21 +362,59 @@ def download_h5ad(
             "dataset_version_id": dataset.dataset_version_id,
             "created_at": stamp,
             "last_used": stamp,
+            "mtime_ns": final.stat().st_mtime_ns,  # a later change of mtime triggers a SHA-256 re-check
         }
         _write_manifest(cache_dir, files)
         evict_lru(cache_dir, budget_bytes=budget, keep=frozenset({name}))
         return final
 
 
+def _file_sha256(path: Path) -> str:
+    """SHA-256 of a file, read in chunks."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(CHUNK_BYTES), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _still_as_recorded(cache_dir: Path, name: str, entry: dict[str, Any], path: Path) -> bool:
+    """True when a cached file still holds what was downloaded.
+
+    Its size was already checked (`_owned_path`). The SHA-256 is re-computed only when the file's mtime differs
+    from the recorded one (or none was recorded), so an unchanged file costs one stat per hit.
+    """
+    mtime_ns = path.stat().st_mtime_ns
+    if entry.get("mtime_ns") == mtime_ns:
+        return True
+    if _file_sha256(path) != entry.get("sha256"):
+        return False
+    files = read_manifest(cache_dir)
+    if name in files:
+        files[name]["mtime_ns"] = mtime_ns  # same contents: remember the new mtime so the hash is not redone
+        _write_manifest(cache_dir, files)
+    return True
+
+
 def _cache_hit(cache_dir: Path, name: str, declared: int, now: Callable[[], float]) -> Path | None:
-    """The cached file when present with the declared size; refuses when a file we did not create is in the way."""
+    """The cached file when present with the declared size and its recorded contents; None when it must be
+    (re)downloaded; refuses when a file we did not create is in the way."""
     final = cache_dir / name
     if not final.exists() and not final.is_symlink():
         return None
     entry = read_manifest(cache_dir).get(name)
-    if entry is not None and _owned_path(cache_dir, name, entry) is not None and entry.get("bytes") == declared:
-        _touch(cache_dir, name, now)
-        return final
+    owned = _owned_path(cache_dir, name, entry) if entry is not None else None
+    if entry is not None and owned is not None and entry.get("bytes") == declared:
+        if _still_as_recorded(cache_dir, name, entry, owned):
+            _touch(cache_dir, name, now)
+            return final
+        # Our own manifest-listed file, past the same ownership checks as eviction, with changed contents.
+        logger.warning("cached %s no longer matches its recorded SHA-256; removing it and downloading again", name)
+        owned.unlink()
+        files = read_manifest(cache_dir)
+        files.pop(name, None)
+        _write_manifest(cache_dir, files)
+        return None
     if entry is None and not final.is_symlink() and final.is_file() and final.stat().st_size == declared:
         # Same name and size but not in our manifest: use it read-only, never adopt it (so never evict it).
         logger.warning("using %s, which is not in the cache manifest, read-only", name)

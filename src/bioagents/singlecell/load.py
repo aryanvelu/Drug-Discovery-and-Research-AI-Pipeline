@@ -255,7 +255,15 @@ def load_slice(
             source, source_var, counts_source = adata.raw.X, adata.raw.var, "raw.X"
         else:
             source, source_var, counts_source = adata.X, adata.var, "X"
-        symbols_var = source_var if "feature_name" in source_var.columns else adata.var
+        if "feature_name" in source_var.columns or "feature_name" not in adata.var.columns:
+            symbols_var = source_var
+        else:
+            # raw.var has no symbols: take them from var by gene id, never by position, because raw.var can list
+            # the genes in another order or hold genes var does not (those get no symbol, so are not MT-).
+            symbols_var = pd.DataFrame(
+                {"feature_name": adata.var["feature_name"].reindex(source_var.index).astype(str).to_numpy()},
+                index=source_var.index,
+            )
         gene_pos, found, not_found = _gene_positions(source_var.index, gene_ids)
         mito_pos = _mito_positions(symbols_var)
         counts_matrix, norm_matrix, metrics = _read_rows(source, rows, gene_pos, mito_pos)

@@ -385,20 +385,29 @@ class SingleCellSupport:
         self.download_kwargs = dict(download_kwargs or {})
         self.now = now
         self._loggers: dict[str, StepLogger] = {}
+        self._loggers_lock = threading.Lock()
 
     def step_logger(self, ctx: ToolContext) -> StepLogger | None:
-        """One StepLogger per run id (rule 6); None when no factory was given or it failed."""
+        """One StepLogger per run id (rule 6); None when no factory was given or it failed.
+
+        `logger_factory(run_id)` MUST return the run's existing StepLogger (the one the agent loop logs to), not
+        a new one: a second StepLogger for the same run restarts step_index at 0, and its rows collide with the
+        loop's in the database sink, where the insert error is swallowed and the steps vanish. The run's logger
+        is not reachable from ToolContext, so the factory is the only way to share it. The cache below is
+        locked so that tool calls running in parallel threads never call the factory twice for one run.
+        """
         if self.logger_factory is None:
             return None
-        existing = self._loggers.get(ctx.run_id)
-        if existing is None:
-            try:
-                existing = self.logger_factory(ctx.run_id)
-            except Exception as exc:  # logging must never break the analysis
-                logger.warning("could not build a step logger (%s)", type(exc).__name__)
-                return None
-            self._loggers[ctx.run_id] = existing
-        return existing
+        with self._loggers_lock:
+            existing = self._loggers.get(ctx.run_id)
+            if existing is None:
+                try:
+                    existing = self.logger_factory(ctx.run_id)
+                except Exception as exc:  # logging must never break the analysis
+                    logger.warning("could not build a step logger (%s)", type(exc).__name__)
+                    return None
+                self._loggers[ctx.run_id] = existing
+            return existing
 
     @contextmanager
     def timed(self, ctx: ToolContext, name: str, inputs: dict[str, Any]) -> Iterator[Any]:
@@ -428,13 +437,37 @@ class SingleCellSupport:
                     logger.warning("closing the database connection failed")
 
 
-def _matches_identity(term: str, identity: GeneIdentity) -> bool:
-    """True when a term names this gene by symbol, HGNC id, Ensembl id, previous symbol or alias."""
+def _matches_stable_name(term: str, identity: GeneIdentity) -> bool:
+    """True when a term names this gene by approved symbol, HGNC id or Ensembl id (version ignored)."""
     t = term.strip().casefold()
-    names = [identity.symbol, identity.hgnc_id, identity.ensembl_id, *identity.prev_symbols, *identity.aliases]
+    names = [identity.symbol, identity.hgnc_id, identity.ensembl_id]
     return any(t == n.casefold() for n in names if n) or (
         bool(identity.ensembl_id) and t.split(".", 1)[0] == identity.ensembl_id.casefold()
     )
+
+
+def _matches_alias(term: str, identity: GeneIdentity) -> bool:
+    """True when a term is one of this gene's previous symbols or aliases (these are not unique in HGNC)."""
+    t = term.strip().casefold()
+    return any(t == n.casefold() for n in [*identity.prev_symbols, *identity.aliases] if n)
+
+
+def _pick_loaded_gene(term: str, genes: list[GeneIdentity]) -> tuple[GeneIdentity | None, list[GeneIdentity]]:
+    """The loaded gene a term names, or (None, candidates) when it names none or several.
+
+    Approved symbol, HGNC id and Ensembl id are tried first. An alias or previous symbol is accepted only when
+    it names exactly one loaded gene, because HGNC aliases are shared between genes and picking the first would
+    return another gene's numbers.
+    """
+    stable = [i for i in genes if _matches_stable_name(term, i)]
+    if len(stable) == 1:
+        return stable[0], []
+    if stable:
+        return None, stable
+    aliased = [i for i in genes if _matches_alias(term, i)]
+    if len(aliased) == 1:
+        return aliased[0], []
+    return None, aliased
 
 
 # ------------------------------------------------------------------------------------------ tools
@@ -447,8 +480,12 @@ def make_find_sc_datasets_tool(support: SingleCellSupport) -> Tool:
         assert isinstance(args, FindScDatasetsInput)
         params = args.model_dump()
         provenance = _provenance(CXG_SOURCE, params, support.now, index_url=DATASETS_URL)
-        with support.timed(ctx, "cellxgene_index", params):
-            records = catalogue_records(support.cxg_http)
+        try:
+            with support.timed(ctx, "cellxgene_index", params):
+                records = catalogue_records(support.cxg_http)
+        except (LLMError, ValueError) as exc:  # network failure after retries, or a malformed index
+            return _base("error", reasons=[f"The CELLxGENE dataset index could not be read ({type(exc).__name__})."],
+                         tier="database", licence=CATALOGUE_LICENCE, commercial_use_ok=False, provenance=provenance)
         matched = filter_datasets(records, tissue=args.tissue, disease=args.disease, cell_type=args.cell_type)
         shown = matched[: args.max_results]
         rows = [_dataset_row(d, support.settings) for d in shown]
@@ -550,7 +587,11 @@ def make_load_sc_dataset_tool(support: SingleCellSupport) -> Tool:
         if max_cells > settings.sc_max_cells:
             return _refused("refused", [f"max_cells may not exceed {settings.sc_max_cells} (Settings.sc_max_cells)."],
                             None, provenance)
-        dataset = get_dataset(support.cxg_http, args.dataset_id)
+        try:
+            dataset = get_dataset(support.cxg_http, args.dataset_id)
+        except (LLMError, ValueError) as exc:  # network failure after retries, or a malformed index
+            return _refused("error", [f"The CELLxGENE dataset index could not be read ({type(exc).__name__})."],
+                            None, provenance)
         if dataset is None:
             return _refused("not_found", [f"Dataset {args.dataset_id} is not in the public CELLxGENE index."],
                             None, provenance)
@@ -558,13 +599,20 @@ def make_load_sc_dataset_tool(support: SingleCellSupport) -> Tool:
         reasons = not_loadable_reasons(dataset, settings)
         if reasons:
             return _refused("refused", reasons, dataset, provenance)
-        identities, gene_notes = _resolve_genes(support, args.genes)
+        try:
+            identities, gene_notes = _resolve_genes(support, args.genes)
+        except (LLMError, ValueError) as exc:  # HGNC unreachable after retries (and no dossier fallback)
+            return _refused("error", [f"Gene lookup through HGNC failed ({type(exc).__name__})."],
+                            dataset, provenance)
         try:
             handle = _load_handle(support, ctx, args, dataset, identities, max_cells, provenance)
         except (DownloadRefused, LoadRefused, PermissionError) as exc:
             return _refused("refused", [str(exc), *gene_notes], dataset, provenance)
         except LLMError as exc:  # network failure after the retries were used up
             return _refused("error", [f"Download failed: {exc}", *gene_notes], dataset, provenance)
+        except (OSError, ValueError) as exc:  # corrupt, truncated or evicted H5AD; the path is never echoed
+            return _refused("error", [f"The H5AD file could not be read or processed ({type(exc).__name__}).",
+                                      *gene_notes], dataset, provenance)
         info = handle.adata.uns["singlecell"]
         provenance["sha256"] = handle.sha256
         output = _base("ok", reasons=[], tier="database", licence=dataset.licence,
@@ -694,7 +742,15 @@ def make_gene_by_celltype_tool(support: SingleCellSupport) -> Tool:
         if handle is None:
             return _missing_handle(args.handle_id, support.now)
         provenance = _handle_provenance(handle, args.model_dump(), support.now)
-        identity = next((i for i in handle.genes if _matches_identity(args.gene, i)), None)
+        identity, candidates = _pick_loaded_gene(args.gene, handle.genes)
+        if identity is None and candidates:
+            named = ", ".join(f"{i.symbol} ({i.hgnc_id})" for i in candidates[:MAX_LIST_SHOWN])
+            more = len(candidates) - MAX_LIST_SHOWN
+            named += f" and {more} more" if more > 0 else ""
+            return _base("refused", reasons=[f"{args.gene} is ambiguous: it names several loaded genes ({named}). "
+                                             "Ask again with the approved symbol, HGNC id or Ensembl id."],
+                         tier="database", licence=handle.dataset.licence,
+                         commercial_use_ok=handle.dataset.commercial_use_ok, provenance=provenance)
         if identity is None:
             loaded = ", ".join(i.symbol for i in handle.genes) or "(none)"
             return _base("refused", reasons=[f"{args.gene} was not loaded into this handle (loaded: {loaded}). "
@@ -755,7 +811,10 @@ def make_gtex_single_nucleus_tool(support: SingleCellSupport) -> Tool:
                         "n_donors": None})
             return out
 
-        identity = support.resolve(args.gene)
+        try:
+            identity = support.resolve(args.gene)
+        except (LLMError, ValueError) as exc:  # HGNC unreachable after retries (and no dossier fallback)
+            return result("error", [f"Gene lookup through HGNC failed ({type(exc).__name__})."])
         if identity is None or not identity.ensembl_id:
             return result("not_found_in_source", [f"{args.gene}: not resolved to an Ensembl id. {NOT_FOUND_NOTE}"])
         try:
@@ -769,8 +828,13 @@ def make_gtex_single_nucleus_tool(support: SingleCellSupport) -> Tool:
                                                  f"{NOT_FOUND_NOTE}"])
             out["gene"] = gene_view
             return out
-        with support.timed(ctx, "gtex_single_nucleus", {"gencode_id": gencode_id}):
-            rows = gtex_single_nucleus_expression(support.http, gencode_id)
+        try:
+            with support.timed(ctx, "gtex_single_nucleus", {"gencode_id": gencode_id}):
+                rows = gtex_single_nucleus_expression(support.http, gencode_id)
+        except (LLMError, ValueError) as exc:
+            out = result("error", [f"GTEx single-nucleus lookup failed ({type(exc).__name__})."])
+            out["gene"] = gene_view
+            return out
         if args.tissue is not None:
             rows = [r for r in rows if r.tissue_site_detail_id == args.tissue]
         out = result("ok" if rows else "not_found_in_source",
