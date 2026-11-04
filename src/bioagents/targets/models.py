@@ -54,11 +54,23 @@ SAFETY_NOTE = (
     "list means Open Targets lists no liability for this target; it is NOT a statement that the target "
     "carries no risk, and absence of a record is not absence of a liability."
 )
+INDIRECT_NOTE = (
+    "Associations are INDIRECT (enableIndirect: true in our fixed query): evidence attached to descendant "
+    "diseases in the ontology is aggregated in, which is the Open Targets website's default view. A target "
+    "can therefore appear associated with a parent term on evidence that is really about one subtype."
+)
 DIRECT_ONLY_NOTE = (
     "Associations are DIRECT only (enableIndirect: false in our fixed query): evidence attached to "
     "descendant diseases in the ontology is not aggregated in, so these counts are lower than the Open "
     "Targets website's default view."
 )
+
+
+def rollup_note(enable_indirect: bool) -> str:
+    """The note saying which ontology rollup produced these associations. Every result carries one."""
+    return INDIRECT_NOTE if enable_indirect else DIRECT_ONLY_NOTE
+
+
 NOT_FOUND_NOTE = (
     "Not found in this source. Open Targets does not list it. That is NOT 'not a target', NOT 'no "
     "evidence' and NOT a negative result."

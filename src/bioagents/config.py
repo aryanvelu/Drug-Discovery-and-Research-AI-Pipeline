@@ -70,6 +70,22 @@ class Settings(BaseModel):
     # A redocking control above this RMSD refuses the setup: a box that cannot reproduce a known pose
     # cannot rank unknown compounds. UNCALIBRATED in the sense that 2.0 A is the field's convention.
     redock_rmsd_max_a: float = 2.0
+    screen_max_ligands: int = 5000
+    screen_total_budget_s: float = 36000.0
+    # agent 11: ChEMBL
+    chembl_max_rows: int = 2000
+    # agent 12: Open Targets. Owner's decision 2026-11-03: roll up evidence from descendant diseases
+    # (indirect), matching the Open Targets website's default. Direct-only misses subtype evidence --
+    # APP scores 0.815 against "Alzheimer disease" direct and 0.874 indirect, the gap being evidence
+    # filed under familial and early-onset subtypes. Every result says which mode produced it.
+    ot_enable_indirect: bool = True
+    ot_max_associations: int = 25
+    target_rank_weights: dict[str, float] = Field(
+        default_factory=lambda: {
+            "genetic_association": 0.4, "known_drug": 0.25, "animal_model": 0.15,
+            "expression": 0.1, "literature": 0.1,
+        }
+    )  # a proposal from the research, UNCALIBRATED
 
     def dsn(self) -> str:
         """Connection string including the password (never log this)."""

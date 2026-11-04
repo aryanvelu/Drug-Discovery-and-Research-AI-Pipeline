@@ -87,6 +87,9 @@ OPENTARGETS_HOSTS: frozenset[str] = frozenset({OPENTARGETS_HOST})
 # Open Targets documents no rate limit; the shared polite spacing of the genomics client is used.
 DEFAULT_MIN_INTERVAL_S = 0.34
 # Contract 16.8 proposes `Settings.ot_max_associations = 25`; until that field exists this is the default.
+# Owner's decision 2026-11-03: roll up evidence from descendant diseases, matching the Open Targets
+# website's default. Settings.ot_enable_indirect overrides it; the model never supplies it.
+DEFAULT_ENABLE_INDIRECT = True
 DEFAULT_MAX_ASSOCIATIONS = 25
 DEFAULT_MAX_TARGETS = 25
 DEFAULT_MAX_DRUG_ROWS = 50
@@ -102,7 +105,7 @@ _DISEASE_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]{1,19}_[A-Za-z0-9]{1,24}$")
 _META_FIELDS = "meta { dataVersion { year month iteration } }"
 
 TARGET_PROFILE_QUERY = """
-query BioagentsTargetProfile($ensemblId: String!, $size: Int!) {
+query BioagentsTargetProfile($ensemblId: String!, $size: Int!, $indirect: Boolean!) {
   meta { dataVersion { year month iteration } }
   target(ensemblId: $ensemblId) {
     id
@@ -120,7 +123,7 @@ query BioagentsTargetProfile($ensemblId: String!, $size: Int!) {
       studies { name description type }
     }
     drugAndClinicalCandidates { count }
-    associatedDiseases(enableIndirect: false, page: { index: 0, size: $size }) {
+    associatedDiseases(enableIndirect: $indirect, page: { index: 0, size: $size }) {
       count
       rows {
         score
@@ -133,12 +136,12 @@ query BioagentsTargetProfile($ensemblId: String!, $size: Int!) {
 """
 
 DISEASE_TARGETS_QUERY = """
-query BioagentsDiseaseTargets($efoId: String!, $size: Int!) {
+query BioagentsDiseaseTargets($efoId: String!, $size: Int!, $indirect: Boolean!) {
   meta { dataVersion { year month iteration } }
   disease(efoId: $efoId) {
     id
     name
-    associatedTargets(enableIndirect: false, page: { index: 0, size: $size }) {
+    associatedTargets(enableIndirect: $indirect, page: { index: 0, size: $size }) {
       count
       rows {
         score
@@ -428,7 +431,11 @@ def _dict_rows(value: Any, limit: int) -> list[dict[str, Any]]:
 
 
 def target_profile(
-    http: OpenTargetsHTTPClient, ensembl_id: str, *, max_associations: int = DEFAULT_MAX_ASSOCIATIONS
+    http: OpenTargetsHTTPClient,
+    ensembl_id: str,
+    *,
+    max_associations: int = DEFAULT_MAX_ASSOCIATIONS,
+    enable_indirect: bool = DEFAULT_ENABLE_INDIRECT,
 ) -> TargetProfile | None:
     """One target's Open Targets profile, or None when Open Targets does not list that Ensembl gene id.
 
@@ -437,7 +444,9 @@ def target_profile(
     """
     gene_id = check_ensembl_gene_id(ensembl_id)
     size = _page_size(max_associations, default=DEFAULT_MAX_ASSOCIATIONS)
-    data = _graphql(http, TARGET_PROFILE_QUERY, {"ensemblId": gene_id, "size": size})
+    data = _graphql(
+        http, TARGET_PROFILE_QUERY, {"ensemblId": gene_id, "size": size, "indirect": enable_indirect}
+    )
     release = _release_from_data(data)
     target = data.get("target")
     if not isinstance(target, dict):
@@ -465,7 +474,11 @@ def target_profile(
 
 
 def disease_targets(
-    http: OpenTargetsHTTPClient, efo_id: str, *, max_targets: int = DEFAULT_MAX_TARGETS
+    http: OpenTargetsHTTPClient,
+    efo_id: str,
+    *,
+    max_targets: int = DEFAULT_MAX_TARGETS,
+    enable_indirect: bool = DEFAULT_ENABLE_INDIRECT,
 ) -> list[Association]:
     """The highest-scoring targets Open Targets associates with one disease, each with its breakdown.
 
@@ -474,16 +487,24 @@ def disease_targets(
     does not know the disease id: never "no targets". `disease_targets_page` adds the total and the
     release, so a shown list always has its denominator.
     """
-    return disease_targets_page(http, efo_id, max_targets=max_targets).associations
+    return disease_targets_page(
+        http, efo_id, max_targets=max_targets, enable_indirect=enable_indirect
+    ).associations
 
 
 def disease_targets_page(
-    http: OpenTargetsHTTPClient, efo_id: str, *, max_targets: int = DEFAULT_MAX_TARGETS
+    http: OpenTargetsHTTPClient,
+    efo_id: str,
+    *,
+    max_targets: int = DEFAULT_MAX_TARGETS,
+    enable_indirect: bool = DEFAULT_ENABLE_INDIRECT,
 ) -> DiseaseTargetsPage:
     """One page of a disease's associated targets, with the disease name, the total and the release."""
     disease_id = check_disease_id(efo_id)
     size = _page_size(max_targets, default=DEFAULT_MAX_TARGETS)
-    data = _graphql(http, DISEASE_TARGETS_QUERY, {"efoId": disease_id, "size": size})
+    data = _graphql(
+        http, DISEASE_TARGETS_QUERY, {"efoId": disease_id, "size": size, "indirect": enable_indirect}
+    )
     release = _release_from_data(data)
     disease = data.get("disease")
     if not isinstance(disease, dict):

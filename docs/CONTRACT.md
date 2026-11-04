@@ -1038,3 +1038,23 @@ def screen(…) -> ScreenResult
 - **Alias matching.** Any tool choosing among loaded or candidate genes matches the approved symbol, HGNC id or Ensembl id first, and accepts an alias only when it names exactly one candidate.
 - **Shared HTTP cache.** `GenomicsHTTPClient.get_json` now caches only bodies that parse; `get_bytes`/`get_text` still cache before any format check, so a new caller of those must validate the body and pass `use_cache=False` plus an explicit write if a bad body could stick.
 - **Known open item, not for round 2:** `GenomicsHTTPClient` follows redirects without re-checking the host allow-list (confirmed by a debugger). The fix needs the live redirect targets of each source checked first; the coordinator will do it after wave 5.
+
+### 16.10 Decisions settled while building round 1 (binding on rounds 2 and later)
+
+**Open Targets rolls up descendant diseases (owner's decision 2026-11-03).** `Settings.ot_enable_indirect = True`. Direct-only loses evidence filed under subtypes: verified live, APP scores **0.815** against "Alzheimer disease" direct and **0.874** indirect, and the disease has 12,918 direct versus 13,006 indirect associated targets. For a neurodegeneration project much of the APP and PSEN1 evidence sits under familial and early-onset subtypes, so direct-only would quietly understate exactly the targets of interest. Applied to **both** directions (target -> diseases and disease -> targets) so one gene cannot score differently depending on which way it was asked. The cost is real and is stated in every result by `rollup_note()`: a target can appear associated with a parent term on evidence that is really about one subtype. The flag is configuration, never a model-supplied argument.
+
+**Wave 6 `Settings` are complete** (16.8): the docking fields came in with 6.3; `screen_max_ligands`, `screen_total_budget_s`, `chembl_max_rows`, `ot_enable_indirect`, `ot_max_associations` and `target_rank_weights` were added by the coordinator. Pieces that read them with `getattr` fallbacks can now read them directly.
+
+**Tool names, fixed now so rounds 2 can depend on them.** 6.1: `resolve_compound`, `find_chembl_targets`, `target_bioactivity`. 6.2: `standardise_smiles`, `compute_properties`, `cns_mpo_approx`. 6.3: `list_docking_sites`, `prepare_docking_setup`, `dock_compound`. 6.4: `get_target_profile`, `get_disease_targets`, `get_known_drugs`.
+
+**`median_pchembl` is human, binding (`B`), uncensored and unflagged only**, because the model field is one float while the "never mix binding and functional" rule needs separation. Per-assay-type and non-human medians travel beside it, each with its spread, so one number is never shown alone. A non-human target gets `median_pchembl = None` — which is not "no activity".
+
+**Docking is stateful by necessity.** The mandatory redocking control means a *setup* (receptor + box + passed control) must exist before any ligand is scored, so 6.3 added `DockingWorkspace` and three tools around it; `dock_compound` refuses without a verified setup. 16.6 still owns `screen()`; `dock_many` is the sequential-with-budget primitive it builds on.
+
+**Two code-level findings worth keeping:**
+- 6.3 imports `structure.numbering` directly, which 16.3's import list omits although its binding rule requires the guard. The guard wins; the import list was incomplete.
+- Wording assertions are applied to text **we generate**. Text we did not write — Vina's stderr, a ligand code such as `HIT`, a disease name such as "benign prostatic hyperplasia" — is substituted after the check or exempted when double-quoted, because otherwise a clean refusal turns into a crash. Quoted source material is data, not our claim.
+
+**Receptor partial charges are 0.000** and `--scoring` is never passed, because Vina's default function is atom-type based and ignores them. Switching to `ad4` scoring would require computing real charges first; it must not happen silently.
+
+**Not verified against the real engine.** No Vina binary is installed here, so the PDBQT files we write have never been parsed by Vina. The format is matched structurally and asserted in tests, but the first real run is the proof. `prepare.pdbqt_atom_line` and the ligand writer are where to look if it rejects them.

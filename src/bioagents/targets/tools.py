@@ -43,7 +43,7 @@ from bioagents.steplog.record import utcnow
 from bioagents.targets.models import (
     CHEMBL_SHARE_ALIKE_NOTE,
     DATABASE_TIER,
-    DIRECT_ONLY_NOTE,
+    rollup_note,
     DISCLAIMER,
     NOT_FOUND_NOTE,
     OPEN_TARGETS_DRUGS_LICENCE,
@@ -375,6 +375,10 @@ class _Support:
         """Run settings first, then the factory's, then the defaults."""
         return ctx.settings or self.settings or Settings()
 
+    def enable_indirect(self, ctx: ToolContext) -> bool:
+        """Whether to roll up evidence from descendant diseases. Configured, never model-supplied."""
+        return bool(getattr(self.settings_for(ctx), "ot_enable_indirect", DEFAULT_ENABLE_INDIRECT))
+
     def max_associations(self, ctx: ToolContext, requested: int) -> int:
         """The association page size: the model's request, capped by the configured maximum."""
         # Contract 16.8 proposes `Settings.ot_max_associations`; until that field exists the module
@@ -510,7 +514,8 @@ def make_get_target_profile_tool(support: _Support) -> Tool:
     def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
         assert isinstance(args, TargetProfileInput)
         size = support.max_associations(ctx, args.max_associations)
-        parameters = {"gene": _clip(args.gene, 64), "max_associations": size, "enable_indirect": False}
+        indirect = support.enable_indirect(ctx)
+        parameters = {"gene": _clip(args.gene, 64), "max_associations": size, "enable_indirect": indirect}
         provenance = support.provenance(parameters, None)
         licence = OPEN_TARGETS_LICENCE
         try:
@@ -543,7 +548,9 @@ def make_get_target_profile_tool(support: _Support) -> Tool:
             with support.timed(
                 ctx, "tool", "opentargets_target_profile", {"ensembl_id": identity.ensembl_id, "size": size}
             ):
-                profile = target_profile(support.http, identity.ensembl_id, max_associations=size)
+                profile = target_profile(
+                    support.http, identity.ensembl_id, max_associations=size, enable_indirect=indirect
+                )
         except (LLMError, ValueError, TypeError) as exc:
             return support.failure(exc, licence=licence, provenance=provenance, ctx=ctx, tool="get_target_profile")
         if profile is None:
@@ -568,7 +575,7 @@ def make_get_target_profile_tool(support: _Support) -> Tool:
             tractability_statement(profile, release),
             safety_statement(profile, release),
         ]
-        notes = [DIRECT_ONLY_NOTE, TRACTABILITY_NOTE, SAFETY_NOTE, PARTIAL_LIST_NOTE]
+        notes = [rollup_note(indirect), TRACTABILITY_NOTE, SAFETY_NOTE, PARTIAL_LIST_NOTE]
         if any(view["text_mined_datatypes"] for view in views):
             notes.insert(0, TEXT_MINED_NOTE)
         gene_view = _gene_view(identity, profile)
@@ -646,11 +653,14 @@ def make_get_disease_targets_tool(support: _Support) -> Tool:
                 notes=[NOT_FOUND_NOTE],
                 body={"rejected_value": _clip(args.disease_id, 48), "error_detail": _clip(exc, 200)},
             )
-        parameters = {"disease_id": disease_id, "max_targets": size, "enable_indirect": False}
+        indirect = support.enable_indirect(ctx)
+        parameters = {"disease_id": disease_id, "max_targets": size, "enable_indirect": indirect}
         provenance = support.provenance(parameters, None)
         try:
             with support.timed(ctx, "tool", "opentargets_disease_targets", {"disease_id": disease_id, "size": size}):
-                page = disease_targets_page(support.http, disease_id, max_targets=size)
+                page = disease_targets_page(
+                    support.http, disease_id, max_targets=size, enable_indirect=indirect
+                )
         except (LLMError, ValueError, TypeError) as exc:
             return support.failure(exc, licence=licence, provenance=provenance, ctx=ctx, tool="get_disease_targets")
         name, total, release = page.disease_name, page.targets_total, page.release
@@ -663,14 +673,14 @@ def make_get_disease_targets_tool(support: _Support) -> Tool:
                 licence=licence,
                 provenance=provenance,
                 release=release,
-                notes=[NOT_FOUND_NOTE, DIRECT_ONLY_NOTE],
+                notes=[NOT_FOUND_NOTE, rollup_note(indirect)],
                 body={"disease": {"disease_id": disease_id, "name": _clip(name, 200)}, "targets_total": total},
             )
         views = [
             _association_view(association, release, subject=association.target_symbol or association.target_id)
             for association in page.associations
         ]
-        notes = [DIRECT_ONLY_NOTE, PARTIAL_LIST_NOTE]
+        notes = [rollup_note(indirect), PARTIAL_LIST_NOTE]
         if any(view["text_mined_datatypes"] for view in views):
             notes.insert(0, TEXT_MINED_NOTE)
         statements = [
