@@ -467,7 +467,9 @@ def test_a_de_backed_cell_type_claim_is_accepted_but_still_writes_no_de_finding(
         turn(load_call(("APOE", "TREM2"))),
         turn(call("sc_pseudobulk_de", handle_id=handle, cell_type=MG, case_label="dementia")),
         turn(submit(cell_type_claims=[ct_claim(handle=handle, source_tool="sc_pseudobulk_de",
-                                               statement="APOE was tested at the donor level in microglia.")])),
+                                               # 15.12: a pseudobulk DE claim must be worded as our statistic
+                                               statement="APOE was tested at the donor level in microglia; the "
+                                                         "result is a computed statistic.")])),
         done(),
     ]
     run = Run(tmp_path, script, donors=standard_donors(4, 4, cells={MG: 15, AS: 12}))
