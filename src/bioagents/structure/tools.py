@@ -1,13 +1,20 @@
-"""Model-callable tools for agent 6's sources and numbering guard (contract section 14.1).
+"""Model-callable tools for agent 6 (contract sections 14.1 and 14.2).
 
-Five tools, all `database` tier: `resolve_protein`, `check_residue_numbering`, `find_structures`,
-`map_residue`, `fetch_structure`. Every argument is validated before anything runs (rule 4) and every
-result carries provenance (source, tool version, parameters, timestamp).
+Five `database`-tier source tools from piece 14.1: `resolve_protein`, `check_residue_numbering`,
+`find_structures`, `map_residue`, `fetch_structure`. Four `computational_prediction`-tier geometry tools
+from piece 14.2: `measure_geometry`, `interface_contacts`, `get_confidence`, `evaluate_claim`. Every
+argument is validated before anything runs (rule 4) and every result carries provenance (source, tool
+version, parameters, timestamp).
+
+The verdict is decided by code in `bioagents.structure.verdict`, never by the model, and is worded only
+`consistent_with`, `inconsistent_with` or `inconclusive`. The geometry tools take a structure's `kind` and
+`identifier`, exactly as `fetch_structure` does, and read coordinates only from the file that
+`fetch_structure_file` wrote into the server-side directory: no path from the model is ever opened.
 
 Deliberately absent (contract section 14.3): `submit_prediction` (needs a rented GPU the owner has not
 approved, and the AlphaFold 3 weights terms restrict who may run them) and `predict_mutation_effect`
 (across 1,154 mutations the correlation between predicted-structure change and stability change was near
-zero, so a wild-type versus mutant prediction is never evidence). Geometry and verdicts are piece 4.4.
+zero, so a wild-type versus mutant prediction is never evidence).
 """
 from __future__ import annotations
 
@@ -17,8 +24,20 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic_core import to_json
 
+from bioagents.steplog import StepLogger
+from bioagents.structure.geometry import (
+    DEFAULT_THRESHOLDS,
+    GEMMI_VERSION,
+    ConfidenceThresholds,
+    ResidueTarget,
+    StructureFileStore,
+    get_confidence,
+    interface_contacts,
+    measure_geometry,
+)
 from bioagents.structure.numbering import STOP_MESSAGE, check_residue_numbering
 from bioagents.structure.sources import (
     TOOL_VERSION,
@@ -32,11 +51,17 @@ from bioagents.structure.sources import (
     map_residue,
     pdb_entry_hit,
 )
+from bioagents.structure.verdict import CONTACT_RELATIONS, NUMERIC_RELATIONS, Claim, evaluate_claim
 from bioagents.tools import Tool, ToolContext
+from bioagents.tools.registry import MAX_CONTENT_CHARS
 
 logger = logging.getLogger(__name__)
 
 EVIDENCE_TIER = "database"  # identities, sequences and resolutions are curated database facts
+MEASUREMENT_TIER = "computational_prediction"  # anything we measure or decide is our own output
+# The registry cuts tool content at MAX_CONTENT_CHARS, which would leave invalid JSON, so output is built
+# to stay inside this budget and says when it had to drop items.
+MAX_OUTPUT_CHARS = MAX_CONTENT_CHARS - 1_000
 _MAX_TITLE_CHARS = 300
 _MAX_SEQUENCE_PREVIEW = 60
 _PREDICTION_NOTE = (
@@ -463,4 +488,505 @@ def make_structure_tools(http: StructureHttp, dest_dir: str | Path, *, now: Now 
         make_find_structures_tool(http, now=now),
         make_map_residue_tool(http, now=now),
         make_fetch_structure_tool(http, dest_dir, now=now),
+    ]
+
+
+# --------------------------------------------------------------------------------------------------
+# Piece 14.2: geometry and the verdict
+# --------------------------------------------------------------------------------------------------
+
+_CHAIN_FIELD_PATTERN = r"^[A-Za-z0-9_]{1,8}$"
+_MEASUREMENT_NOTE = (
+    "Every copy and every model in the file was measured and the range is reported, not one number. "
+    "Each distance carries the confidence of both of its residues. A distance with counts=false did not "
+    "pass the confidence gate and is not evidence in either direction."
+)
+_VERDICT_NOTE = (
+    "The verdict is decided by code from the measurements, not by you, and is only ever "
+    "'consistent_with', 'inconsistent_with' or 'inconclusive'. Never restate it as proof or validation."
+)
+
+
+def _structure_field() -> Any:
+    """A fresh structure-identifier field (PDB entry id, UniProt accession or AlphaFold model id)."""
+    return Field(
+        min_length=4, max_length=40, pattern=r"^[A-Za-z0-9_.-]+$",
+        description=(
+            "PDB entry id for kind='experimental' (e.g. 1TUP), or a UniProt accession or AlphaFold model "
+            "id for kind='predicted' (e.g. P10636 or AF-P10636-F1). Fetch it with fetch_structure first."
+        ),
+    )
+
+
+def _kind_field() -> Any:
+    """A fresh structure-kind field."""
+    return Field(description="experimental for a PDB entry, predicted for an AlphaFold DB model.")
+
+
+def _chain_field(description: str, *, optional: bool) -> Any:
+    """A fresh chain-identifier field, as written in the coordinate file (author chain id)."""
+    kwargs: dict[str, Any] = {"max_length": 8, "pattern": _CHAIN_FIELD_PATTERN, "description": description}
+    if optional:
+        return Field(default=None, **kwargs)
+    return Field(min_length=1, **kwargs)
+
+
+def _json_chars(value: Any) -> int:
+    """Length of the JSON the registry will make of `value`."""
+    return len(to_json(value, fallback=str, inf_nan_mode="null").decode("utf-8"))
+
+
+def _fit(output: dict[str, Any], key: str, items: list[Any]) -> dict[str, Any]:
+    """Put as many `items` under `key` as the output budget allows; flag `<key>_truncated` when some are cut."""
+    kept: list[Any] = []
+    truncated = False
+    for item in items:
+        candidate = [*kept, item]
+        if _json_chars({**output, key: candidate}) > MAX_OUTPUT_CHARS:
+            truncated = True
+            break
+        kept = candidate
+    output[key] = kept
+    if truncated:
+        logger.info("%s did not fit the tool output budget; %d item(s) returned", key, len(kept))
+        output[f"{key}_truncated"] = True
+    return output
+
+
+def _head_first(data: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    """Re-order a result so the status- and verdict-bearing keys serialise before any long body."""
+    head = {key: data.pop(key) for key in keys if key in data}
+    return {**head, **data}
+
+
+_MAX_REASONS = 20
+_MAX_REASON_CHARS = 240
+# Hard item caps per list, applied before the budget fit, so one structure with 40 models and 50 chain
+# copies cannot squeeze the status fields or the provenance out of the result.
+_MAX_LIST_ITEMS = {
+    "measurements": 60,
+    "contacts": 80,
+    "sites_a": 20,
+    "sites_b": 20,
+    "numbering": 4,
+    "chains": 30,
+    "warnings": 10,
+    "independent_support": 10,
+}
+
+
+def _clip_reasons(reasons: Any) -> list[str]:
+    """At most 20 reasons of at most 240 characters each: a reason must be readable, not a wall of text."""
+    if not isinstance(reasons, list):
+        return []
+    return [
+        text if len(text) <= _MAX_REASON_CHARS else text[: _MAX_REASON_CHARS - 3] + "..."
+        for text in (str(reason) for reason in reasons[:_MAX_REASONS])
+    ]
+
+
+class MeasureGeometryInput(BaseModel):
+    """Arguments for measure_geometry: two residues in UniProt numbering, in a structure already fetched."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    kind: Literal["experimental", "predicted"] = _kind_field()
+    identifier: str = _structure_field()
+    uniprot_id: str = _uniprot_field()
+    wild_type_a: str = Field(
+        min_length=1, max_length=1, pattern=r"^[ACDEFGHIKLMNPQRSTVWYacdefghiklmnpqrstvwy]$",
+        description="First residue's wild-type letter as the paper states it, e.g. R in R273.",
+    )
+    position_a: int = Field(ge=1, le=100_000, description="First residue's position in UniProt numbering.")
+    chain_a: str | None = _chain_field(
+        "Optional: measure the first residue only in this chain of the file.", optional=True
+    )
+    wild_type_b: str = Field(
+        min_length=1, max_length=1, pattern=r"^[ACDEFGHIKLMNPQRSTVWYacdefghiklmnpqrstvwy]$",
+        description="Second residue's wild-type letter.",
+    )
+    position_b: int = Field(ge=1, le=100_000, description="Second residue's position in UniProt numbering.")
+    chain_b: str | None = _chain_field(
+        "Optional: measure the second residue only in this chain of the file.", optional=True
+    )
+    distance_type: Literal["closest_heavy_atom", "ca", "centroid"] = Field(
+        default="closest_heavy_atom",
+        description=(
+            "closest_heavy_atom for a contact-style claim, ca for a CA-CA distance, centroid for "
+            "side-chain-centre to side-chain-centre."
+        ),
+    )
+
+
+class InterfaceContactsInput(BaseModel):
+    """Arguments for interface_contacts."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    kind: Literal["experimental", "predicted"] = _kind_field()
+    identifier: str = _structure_field()
+    chain_a: str = _chain_field("One side of the interface, as the coordinate file names it.", optional=False)
+    chain_b: str = _chain_field("The other side of the interface; must differ from chain_a.", optional=False)
+    cutoff_a: float = Field(
+        default=DEFAULT_THRESHOLDS.contact_cutoff_a, ge=1.0, le=20.0,
+        description="Heavy-atom distance in angstroms below which two residues count as in contact.",
+    )
+
+
+class GetConfidenceInput(BaseModel):
+    """Arguments for get_confidence."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    kind: Literal["experimental", "predicted"] = _kind_field()
+    identifier: str = _structure_field()
+    chain: str | None = _chain_field("Optional: only this chain of the file.", optional=True)
+
+
+class EvaluateClaimInput(MeasureGeometryInput):
+    """Arguments for evaluate_claim: the same two residues, plus the paper's claim as numbers."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    claim_statement: str = Field(
+        min_length=1, max_length=600,
+        description="The paper's own wording of the claim, quoted (at most 40 words are kept).",
+    )
+    relation: Literal[
+        "less_than", "at_most", "about", "at_least", "greater_than", "in_contact", "not_in_contact"
+    ] = Field(description="How the claim relates the measured distance to its number.")
+    claimed_distance_a: float | None = Field(
+        default=None, gt=0.0, le=1000.0,
+        description="The distance in angstroms the paper states. Required unless the relation is a contact.",
+    )
+    tolerance_a: float = Field(
+        default=0.5, ge=0.0, le=100.0,
+        description="Only for relation='about': how far from the stated distance still counts as 'about'.",
+    )
+    compares_wild_type_and_mutant: bool = Field(
+        default=False,
+        description=(
+            "True if the claim is about a difference between a wild-type and a mutant structure. Such a "
+            "claim is always inconclusive here: no tool predicts a mutant structure."
+        ),
+    )
+    independent_support: list[str] = Field(
+        default=[], max_length=10,
+        description=(
+            "PMIDs, PMCIDs, DOIs or retrieved chunk ids that support the interaction independently of the "
+            "structure. Required before a cross-chain measurement on a predicted model means anything."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _distance_matches_relation(self) -> EvaluateClaimInput:
+        """Rule 4: a numeric claim needs its number, and a contact claim must not carry one."""
+        if self.relation in NUMERIC_RELATIONS and self.claimed_distance_a is None:
+            raise ValueError(f"relation {self.relation} needs claimed_distance_a")
+        if self.relation in CONTACT_RELATIONS and self.claimed_distance_a is not None:
+            raise ValueError(
+                f"relation {self.relation} takes no claimed_distance_a: the contact cutoff is used"
+            )
+        return self
+
+
+def _targets(args: MeasureGeometryInput) -> tuple[ResidueTarget, ResidueTarget]:
+    """The two claimed residues as geometry targets."""
+    return (
+        ResidueTarget(wild_type=args.wild_type_a, uniprot_position=args.position_a, chain=args.chain_a),
+        ResidueTarget(wild_type=args.wild_type_b, uniprot_position=args.position_b, chain=args.chain_b),
+    )
+
+
+def _geometry_parameters(args: MeasureGeometryInput, thresholds: ConfidenceThresholds) -> dict[str, Any]:
+    """The parameters that produced a measurement, for provenance."""
+    return {
+        "kind": args.kind,
+        "identifier": args.identifier.upper(),
+        "uniprot_id": args.uniprot_id.upper(),
+        "residue_a": f"{args.wild_type_a.upper()}{args.position_a}",
+        "residue_b": f"{args.wild_type_b.upper()}{args.position_b}",
+        "chain_a": args.chain_a,
+        "chain_b": args.chain_b,
+        "distance_type": args.distance_type,
+        "reader": f"gemmi {GEMMI_VERSION}",
+        "thresholds": thresholds.model_dump(),
+    }
+
+
+_GEOMETRY_SOURCE = (
+    "Coordinates from the RCSB PDB file service or AlphaFold DB (downloaded by fetch_structure); "
+    "measured locally with gemmi"
+)
+_GEOMETRY_HEAD = (
+    "status", "stop", "message", "forces_inconclusive", "usable_measurements",
+    "requires_independent_literature_support", "reasons",
+)
+_VERDICT_HEAD = (
+    "verdict", "confidence", "wording", "reasons", "measurements_counted", "measurements_total",
+)
+
+
+def _geometry_output(
+    report_dump: dict[str, Any],
+    *,
+    head: tuple[str, ...],
+    long_keys: tuple[str, ...],
+    tail: dict[str, Any],
+) -> dict[str, Any]:
+    """One geometry result: status first, then the tail (notes, provenance), then the long lists.
+
+    The tail is added *before* the lists are fitted, so the budget check sees the whole result and the
+    provenance can never be the part that falls off the end.
+    """
+    capped: dict[str, tuple[list[Any], bool]] = {}
+    for key in long_keys:
+        items = list(report_dump.pop(key, []))
+        limit = _MAX_LIST_ITEMS.get(key, 50)
+        capped[key] = (items[:limit], len(items) > limit)
+    report_dump["reasons"] = _clip_reasons(report_dump.get("reasons"))
+    output = _head_first(report_dump, head)
+    output.update(tail)
+    for key, (items, over_limit) in capped.items():
+        _fit(output, key, items)
+        if over_limit:
+            output[f"{key}_truncated"] = True
+    return output
+
+
+def make_measure_geometry_tool(
+    http: StructureHttp,
+    dest_dir: str | Path,
+    *,
+    store: StructureFileStore | None = None,
+    thresholds: ConfidenceThresholds = DEFAULT_THRESHOLDS,
+    now: Now = _utcnow,
+    step_logger: StepLogger | None = None,
+) -> Tool:
+    """Build `measure_geometry`: one residue-residue distance, in every copy and model, with confidence."""
+    files = store or StructureFileStore(http, dest_dir)
+
+    def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
+        assert isinstance(args, MeasureGeometryInput)
+        target_a, target_b = _targets(args)
+        report = measure_geometry(
+            http, files, uniprot_id=args.uniprot_id, kind=args.kind, identifier=args.identifier,
+            target_a=target_a, target_b=target_b, distance_type=args.distance_type,
+            thresholds=thresholds, step_logger=step_logger,
+        )
+        return _geometry_output(
+            report.model_dump(),
+            head=_GEOMETRY_HEAD,
+            long_keys=("measurements", "sites_a", "sites_b", "numbering", "warnings"),
+            tail={
+                "evidence_tier": MEASUREMENT_TIER,
+                "note": _MEASUREMENT_NOTE,
+                "provenance": _provenance(
+                    _GEOMETRY_SOURCE, _geometry_parameters(args, thresholds), now
+                ),
+            },
+        )
+
+    return Tool(
+        name="measure_geometry",
+        description=(
+            "Measure the distance between two residues (given in UniProt numbering) in a structure you "
+            "have fetched. The residue-numbering guard runs first and stops the measurement if the "
+            "paper's wild-type residue is not that residue in UniProt. Every chain copy and every model "
+            "is measured and the range is reported, with pLDDT beside every distance for a predicted "
+            "model. A distance with counts=false did not pass the confidence gate. This tool gives no "
+            "verdict: use evaluate_claim for that."
+        ),
+        input_model=MeasureGeometryInput,
+        fn=run,
+        timeout_s=300.0,
+    )
+
+
+def make_interface_contacts_tool(
+    http: StructureHttp,
+    dest_dir: str | Path,
+    *,
+    store: StructureFileStore | None = None,
+    thresholds: ConfidenceThresholds = DEFAULT_THRESHOLDS,
+    now: Now = _utcnow,
+    step_logger: StepLogger | None = None,
+) -> Tool:
+    """Build `interface_contacts`: the residue contacts between two chains, per model, with confidence."""
+    files = store or StructureFileStore(http, dest_dir)
+
+    def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
+        assert isinstance(args, InterfaceContactsInput)
+        report = interface_contacts(
+            files, kind=args.kind, identifier=args.identifier, chain_a=args.chain_a,
+            chain_b=args.chain_b, cutoff_a=args.cutoff_a, thresholds=thresholds, step_logger=step_logger,
+        )
+        return _geometry_output(
+            report.model_dump(),
+            head=("status", "usable", "requires_independent_literature_support", "reasons",
+                  "contact_count_min", "contact_count_max"),
+            long_keys=("contacts", "warnings"),
+            tail={
+                "evidence_tier": MEASUREMENT_TIER,
+                "note": _MEASUREMENT_NOTE,
+                "provenance": _provenance(
+                    _GEOMETRY_SOURCE,
+                    {
+                        "kind": args.kind, "identifier": args.identifier.upper(),
+                        "chain_a": args.chain_a, "chain_b": args.chain_b, "cutoff_a": args.cutoff_a,
+                        "reader": f"gemmi {GEMMI_VERSION}",
+                    },
+                    now,
+                ),
+            },
+        )
+
+    return Tool(
+        name="interface_contacts",
+        description=(
+            "List the residue-residue contacts between two chains of a structure you have fetched, in "
+            "every model, with each residue's confidence. For a predicted complex the result is marked "
+            "unusable as evidence: a precomputed predicted complex needs independent literature support, "
+            "and PAE and ipTM are not available in this version."
+        ),
+        input_model=InterfaceContactsInput,
+        fn=run,
+        timeout_s=300.0,
+    )
+
+
+def make_get_confidence_tool(
+    http: StructureHttp,
+    dest_dir: str | Path,
+    *,
+    store: StructureFileStore | None = None,
+    thresholds: ConfidenceThresholds = DEFAULT_THRESHOLDS,
+    now: Now = _utcnow,
+    step_logger: StepLogger | None = None,
+) -> Tool:
+    """Build `get_confidence`: what confidence a structure actually carries, and what it does not."""
+    files = store or StructureFileStore(http, dest_dir)
+
+    def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
+        assert isinstance(args, GetConfidenceInput)
+        report = get_confidence(
+            files, kind=args.kind, identifier=args.identifier, chain=args.chain,
+            thresholds=thresholds, step_logger=step_logger,
+        )
+        return _geometry_output(
+            report.model_dump(),
+            head=("status", "metric", "reasons"),
+            long_keys=("chains", "warnings"),
+            tail={
+                "evidence_tier": MEASUREMENT_TIER,
+                "provenance": _provenance(
+                    _GEOMETRY_SOURCE,
+                    {
+                        "kind": args.kind, "identifier": args.identifier.upper(), "chain": args.chain,
+                        "reader": f"gemmi {GEMMI_VERSION}", "thresholds": thresholds.model_dump(),
+                    },
+                    now,
+                ),
+            },
+        )
+
+    return Tool(
+        name="get_confidence",
+        description=(
+            "Report the confidence of a structure you have fetched: per-chain pLDDT for an AlphaFold "
+            "model, or method, resolution and B-factors for an experimental entry. B-factors are NOT "
+            "pLDDT. PAE and ipTM are published separately and are unavailable in this version, so a "
+            "cross-chain or inter-domain measurement on a predicted model cannot be confident."
+        ),
+        input_model=GetConfidenceInput,
+        fn=run,
+        timeout_s=180.0,
+    )
+
+
+def make_evaluate_claim_tool(
+    http: StructureHttp,
+    dest_dir: str | Path,
+    *,
+    store: StructureFileStore | None = None,
+    thresholds: ConfidenceThresholds = DEFAULT_THRESHOLDS,
+    now: Now = _utcnow,
+    step_logger: StepLogger | None = None,
+) -> Tool:
+    """Build `evaluate_claim`: measure, then let code alone decide consistent / inconsistent / inconclusive."""
+    files = store or StructureFileStore(http, dest_dir)
+
+    def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
+        assert isinstance(args, EvaluateClaimInput)
+        claim = Claim(
+            statement=args.claim_statement,
+            relation=args.relation,
+            distance_a=args.claimed_distance_a,
+            tolerance_a=args.tolerance_a,
+            compares_wild_type_and_mutant=args.compares_wild_type_and_mutant,
+        )
+        target_a, target_b = _targets(args)
+        report = measure_geometry(
+            http, files, uniprot_id=args.uniprot_id, kind=args.kind, identifier=args.identifier,
+            target_a=target_a, target_b=target_b, distance_type=args.distance_type,
+            thresholds=thresholds, step_logger=step_logger,
+        )
+        evaluation = evaluate_claim(
+            claim, report, independent_support=args.independent_support, thresholds=thresholds
+        )
+        return _geometry_output(
+            evaluation.model_dump(),
+            head=_VERDICT_HEAD,
+            long_keys=("measurements", "warnings", "independent_support"),
+            tail={
+                "evidence_tier": MEASUREMENT_TIER,
+                "geometry_status": report.status,
+                "note": f"{_VERDICT_NOTE} {_MEASUREMENT_NOTE}",
+                "provenance": _provenance(
+                    _GEOMETRY_SOURCE,
+                    {
+                        **_geometry_parameters(args, thresholds),
+                        "relation": args.relation,
+                        "claimed_distance_a": args.claimed_distance_a,
+                        "tolerance_a": args.tolerance_a,
+                    },
+                    now,
+                ),
+            },
+        )
+
+    return Tool(
+        name="evaluate_claim",
+        description=(
+            "Check a paper's structural claim against a structure you have fetched and return the verdict, "
+            "which code decides from the measurements: 'consistent_with', 'inconsistent_with' or "
+            "'inconclusive'. Give the claim as a relation and a distance, not as prose. Weak evidence (an "
+            "unobserved residue, pLDDT below 50, copies that disagree, a predicted complex with no "
+            "independent literature support, or a wild-type versus mutant comparison) always returns "
+            "'inconclusive'. Never report the result as proof or validation."
+        ),
+        input_model=EvaluateClaimInput,
+        fn=run,
+        timeout_s=300.0,
+    )
+
+
+def make_geometry_tools(
+    http: StructureHttp,
+    dest_dir: str | Path,
+    *,
+    thresholds: ConfidenceThresholds = DEFAULT_THRESHOLDS,
+    now: Now = _utcnow,
+    step_logger: StepLogger | None = None,
+) -> list[Tool]:
+    """All four of agent 6's geometry tools, sharing one coordinate-file store."""
+    files = StructureFileStore(http, dest_dir)
+    shared: dict[str, Any] = {
+        "store": files, "thresholds": thresholds, "now": now, "step_logger": step_logger,
+    }
+    return [
+        make_measure_geometry_tool(http, dest_dir, **shared),
+        make_interface_contacts_tool(http, dest_dir, **shared),
+        make_get_confidence_tool(http, dest_dir, **shared),
+        make_evaluate_claim_tool(http, dest_dir, **shared),
     ]
