@@ -179,9 +179,17 @@ def satisfies(distance_a: float, claim: Claim, cutoff_a: float) -> bool:
 
 
 def _confidence_level(
-    report: GeometryReport, counted: Sequence[Measurement], thresholds: ConfidenceThresholds
+    report: GeometryReport,
+    counted: Sequence[Measurement],
+    thresholds: ConfidenceThresholds,
+    verdict: Verdict,
 ) -> Literal["high", "moderate", "low"]:
     """How much weight this evidence can carry, from pLDDT, resolution and whether copies agree."""
+    if verdict == "inconclusive":
+        # An inconclusive verdict means the structure did not answer the question, however good the
+        # model is. Labelling it "high" would read downstream as a strong result. The copies-disagree
+        # branch reaches this function instead of _inconclusive(), so the rule is enforced here too.
+        return "low"
     if not counted:
         return "low"
     if report.kind == "experimental":
@@ -353,7 +361,7 @@ def evaluate_claim(
     reasons.extend(support_problems)
     evaluation = ClaimEvaluation(
         verdict=verdict,
-        confidence=_confidence_level(report, counted, thresholds),
+        confidence=_confidence_level(report, counted, thresholds, verdict),
         wording=_wording(verdict, claim, report, measured, cutoff),
         reasons=reasons,
         claim=claim,
