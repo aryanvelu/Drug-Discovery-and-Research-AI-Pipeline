@@ -22,6 +22,13 @@ Response shapes verified live on 2026-11-03 (no secrets involved):
 * Mutalyzer `GET https://mutalyzer.nl/api/normalize/{hgvs}` -> `normalized_description`, plus
   `equivalent_descriptions.c[].description` ("NC_000021.9(NM_000484.4):c.2149G>A") for a genomic input.
   An error answers 4xx with `custom.errors[]` (e.g. ESEQUENCEMISMATCH).
+  Tie-break form, verified live 2026-11-03 (piece 5.2): a bare `NM_000484.4:c.2149G>A` returns
+  `equivalent_descriptions` = {} (no genomic form). `NC_000021.9(NM_000484.4):c.2149G>A` (fully
+  percent-encoded, parentheses included, also works) returns `equivalent_descriptions.g` =
+  [{"description": "NC_000021.9:g.25891784C>T"}]; likewise `NC_000001.11(NM_000157.4):c.1226A>G` ->
+  `NC_000001.11:g.155235843T>C`. The wrong chromosome (`NC_000001.11(NM_000484.4):...`) and an Ensembl
+  selector (`NC_000001.11(ENST00000368373.8):...`) answer 422 ENOSELECTORFOUND; a wrong reference base
+  answers 422 ESEQUENCEMISMATCH. `NC_000021.9:g.25891784C>T` returns itself as `normalized_description`.
 * Ensembl `GET /lookup/id/{ENSG}?expand=1&mane=1` lists the MANE Select transcript (ENST00000368373 v8,
   refseq_match NM_000157.4) and its `Translation` (ENSP00000357357 v3); `/sequence/id/{ENSP}?type=protein`
   (unversioned id; the versioned one answers 400) gives `seq`.
@@ -43,21 +50,25 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote
 
+from pydantic import BaseModel
+
 from bioagents.config import Settings
 from bioagents.genomics.cache import EUTILS_HOST, HGNC_HOST, GenomicsHTTPClient, HttpCache
 from bioagents.genomics.ids import HGNC_BASE, GeneIdentity, resolve_gene_identity
 from bioagents.llm.errors import LLMBadRequestError, LLMError
 from bioagents.llm.retry import RetryPolicy
-from bioagents.structure.numbering import check_residue_numbering
+from bioagents.structure.numbering import NumberingCheck, check_residue_numbering
 from bioagents.structure.sources import THREE_TO_ONE, StructureHttp, fetch_protein, split_accession
 from bioagents.variants.dbsnp import DBSNP_HOST, resolve_rsid
 from bioagents.variants.models import (
     AmbiguousVariant,
     InvalidVariant,
     NormalisedVariant,
+    NotQueryable,
     NumberingMismatch,
     UnsupportedVariant,
     VariantQuery,
+    require_agreement,
 )
 
 logger = logging.getLogger(__name__)
@@ -439,27 +450,52 @@ def _vv_reading(http: GenomicsHTTPClient, hgvs: str) -> _Reading:
     return reading
 
 
-def _mutalyzer_descriptions(http: GenomicsHTTPClient, hgvs: str) -> set[str] | None:
-    """Mutalyzer's normalised description and its equivalents; None when Mutalyzer cannot answer."""
-    try:
-        doc = http.get_json(f"{MUTALYZER_NORMALIZE_URL}/{encode_hgvs(hgvs)}")
-    except (LLMError, ValueError) as exc:
-        logger.info("Mutalyzer did not resolve the description (%s)", type(exc).__name__)
-        return None
-    if not isinstance(doc, dict) or not isinstance(doc.get("normalized_description"), str):
-        return None
-    found = {doc["normalized_description"]}
+def _mutalyzer_requests(hgvs: str, chromosomes: set[str]) -> list[str]:
+    """The descriptions to send Mutalyzer so that its answer carries a GRCh38 genomic allele.
+
+    Verified live 2026-11-03: a bare transcript input (`NM_000484.4:c.2149G>A`) returns no genomic form at
+    all, while the same change with the chromosome as reference and the transcript as selector
+    (`NC_000021.9(NM_000484.4):c.2149G>A`) lists `equivalent_descriptions.g[]` ("NC_000021.9:g.25891784C>T").
+    A chromosome that does not carry the transcript, or an Ensembl selector, answers 422 ENOSELECTORFOUND, so
+    Ensembl and RefSeqGene (NG_) inputs get no request and the tie stays a disagreement. A genomic input is
+    sent as it is: its `normalized_description` is the normalised g. form.
+    """
+    match = _HGVS_RE.fullmatch(hgvs)
+    if match is None:
+        return []
+    accession = match.group("ref")
+    if accession in GRCH38_ACCESSIONS:  # already on a GRCh38 chromosome (with or without a selector)
+        return [hgvs]
+    if match.group("sel") is None and accession.startswith(("NM_", "NR_")):
+        change = f"{match.group('kind')}.{match.group('desc')}"
+        return [f"{chromosome}({accession}):{change}" for chromosome in sorted(chromosomes)]
+    return []
+
+
+def _genomic_alleles(doc: Any) -> set[str]:
+    """The GRCh38 genomic descriptions in one Mutalyzer answer (normalised form and listed equivalents)."""
+    if not isinstance(doc, dict):
+        return set()
+    candidates: list[Any] = [doc.get("normalized_description")]
     equivalents = doc.get("equivalent_descriptions")
-    for group in equivalents.values() if isinstance(equivalents, dict) else []:
-        for item in group if isinstance(group, list) else []:
-            text = item.get("description") if isinstance(item, dict) else None
-            if isinstance(text, str):
-                found.add(text)
-    # "NC_000021.9(NM_000484.4):c.2149G>A" -> also "NM_000484.4:c.2149G>A", the form the others use.
-    for text in list(found):
-        selector = re.fullmatch(r"[A-Z]{2}_[0-9]+\.[0-9]+\(([A-Z]{2}_[0-9]+\.[0-9]+)\):(.+)", text)
-        if selector:
-            found.add(f"{selector.group(1)}:{selector.group(2)}")
+    group = equivalents.get("g") if isinstance(equivalents, dict) else None
+    candidates += [item.get("description") for item in group or [] if isinstance(item, dict)]
+    return {
+        text for text in candidates
+        if isinstance(text, str) and ":g." in text and text.split(":", 1)[0] in GRCH38_ACCESSIONS
+    }
+
+
+def _mutalyzer_genomic(http: GenomicsHTTPClient, hgvs: str, chromosomes: set[str]) -> set[str]:
+    """Every GRCh38 genomic allele Mutalyzer maps the input to; empty when it maps it to none."""
+    found: set[str] = set()
+    for description in _mutalyzer_requests(hgvs, chromosomes):
+        try:
+            doc = http.get_json(f"{MUTALYZER_NORMALIZE_URL}/{encode_hgvs(description)}")
+        except (LLMError, ValueError) as exc:  # a 422 for the wrong chromosome is expected here
+            logger.info("Mutalyzer did not map %s (%s)", _clip(description, 120), type(exc).__name__)
+            continue
+        found |= _genomic_alleles(doc)
     return found
 
 
@@ -533,13 +569,18 @@ def _tie_break(
 ) -> NormalisedVariant:
     """Mutalyzer decides between two different readings; no clear winner means `disagree`.
 
-    A side counts only if Mutalyzer lists that side's GRCh38 genomic allele. Transcript descriptions are not
-    compared: both services echo the input transcript HGVS, which says nothing about the genomic allele.
+    Mutalyzer is asked for the chromosomal mapping (see `_mutalyzer_requests`) and only GENOMIC alleles are
+    compared: a side counts only if its GRCh38 g. description is one Mutalyzer maps the input to. Transcript
+    descriptions are never compared, because every service echoes the input transcript HGVS.
     """
     services = [SERVICE_CLINGEN, SERVICE_VV, SERVICE_MUTALYZER]
-    mutalyzer = _mutalyzer_descriptions(http, hgvs)
-    if mutalyzer is None:
-        return _disagree(clingen, vv, "Mutalyzer could not break the tie", warnings, services)
+    chromosomes = {
+        r.hgvs_g.split(":", 1)[0] for r in (clingen, vv)
+        if r.hgvs_g and r.hgvs_g.split(":", 1)[0] in GRCH38_ACCESSIONS
+    }
+    mutalyzer = _mutalyzer_genomic(http, hgvs, chromosomes)
+    if not mutalyzer:
+        return _disagree(clingen, vv, "Mutalyzer gave no GRCh38 genomic mapping to break the tie", warnings, services)
     sides = [r for r in (clingen, vv) if r.hgvs_g and r.hgvs_g in mutalyzer]
     if len(sides) != 1:
         return _disagree(clingen, vv, "Mutalyzer did not side with exactly one of them", warnings, services)
@@ -732,6 +773,89 @@ def _check_named_gene(http: GenomicsHTTPClient, gene: str, variant: NormalisedVa
         variant.warnings.append(
             f"the allele lies in {variant.gene_hgnc_id}, not in {identity.symbol} ({identity.hgnc_id}) as given"
         )
+
+
+# ----------------------------------------------------------------------------- protein site (piece 5.2)
+
+_PROTEIN_CHANGE_RE = re.compile(rf"^p\.\(?(?P<wt>{_AA3})(?P<pos>[1-9][0-9]{{0,4}})(?P<rest>[^()]*)\)?$")
+
+
+class ProteinSite(BaseModel):
+    """The UniProt canonical residue a variant's MANE Select protein change sits on, numbering checked."""
+
+    uniprot_id: str
+    sequence_version: int
+    release: str
+    wild_type: str  # one letter
+    position: int  # UniProt canonical numbering (identical to the MANE protein, checked)
+    hgvs_p: str
+    mane_protein: str  # Ensembl ENSP.version of the MANE Select transcript
+    check: NumberingCheck
+
+
+def protein_change(hgvs_p: str | None) -> tuple[str, int, str] | None:
+    """(one-letter wild type, position, rest) of a protein HGVS such as "NP_000475.1:p.(Val717Ile)".
+
+    None for "p.?", "p.0", "p.=" and anything that does not start at one standard residue.
+    """
+    if not hgvs_p or ":" not in hgvs_p:
+        return None
+    match = _PROTEIN_CHANGE_RE.fullmatch(hgvs_p.split(":", 1)[1].strip())
+    if match is None:
+        return None
+    return _one_letter(match.group("wt")), int(match.group("pos")), match.group("rest")
+
+
+def protein_site(http: GenomicsHTTPClient, structure_http: StructureHttp, variant: NormalisedVariant) -> ProteinSite:
+    """Carry a normalised variant's MANE protein position over to UniProt canonical, or refuse.
+
+    The position is handed over only when the MANE Select protein is identical to UniProt canonical (so
+    the numbering is the same, not just the one residue) and `check_residue_numbering` passes. For MAPT the
+    MANE protein is 2N4R tau while UniProt canonical is the 758-aa isoform, so this refuses with candidate
+    frames instead of handing agent 6 a residue in the wrong frame.
+    """
+    require_agreement(variant)
+    change = protein_change(variant.hgvs_p)
+    if change is None:
+        raise NotQueryable("The variant has no single-residue protein change on MANE Select; nothing to hand over.")
+    wild_type, position, _rest = change
+    if not variant.gene_hgnc_id:
+        raise NotQueryable("No normaliser placed the allele in a gene, so no UniProt entry can be chosen.")
+    identity = resolve_gene_identity(http, variant.gene_hgnc_id)
+    if identity is None or not identity.ensembl_id:
+        raise NotQueryable(f"{variant.gene_hgnc_id} has no Ensembl gene in HGNC; the MANE protein cannot be read.")
+    protein = fetch_protein(structure_http, _uniprot_accession(http, identity))
+    _transcript, ensp, refseq = _mane_translation(http, identity.ensembl_id)
+    if variant.transcript and refseq and refseq != variant.transcript:
+        raise InvalidVariant(
+            f"Ensembl's MANE Select ({refseq}) is not the transcript the normalisers used ({variant.transcript}); "
+            "the protein position is not handed over."
+        )
+    check = check_residue_numbering(protein, wild_type, position)
+    mane_sequence = _ensembl_protein_sequence(http, ensp)
+    if mane_sequence != protein.sequence:
+        # Even a matching residue here may be coincidence: the two sequences number differently somewhere.
+        frames = check.candidate_frames or [
+            f"isoform {iso}: fetch it and compare with the MANE protein ({len(mane_sequence)} aa)"
+            for iso in protein.isoforms if iso.upper() != protein.uniprot_id.upper()
+        ][:10]
+        raise NumberingMismatch(
+            f"The MANE Select protein {ensp} ({len(mane_sequence)} aa) is not identical to UniProt canonical "
+            f"{protein.uniprot_id} ({len(protein.sequence)} aa, sequence version {protein.sequence_version}, release "
+            f"{protein.release}), so position {position} of {variant.hgvs_p} is not handed over in UniProt numbering. "
+            "No structure was looked up.",
+            candidate_frames=frames,
+        )
+    if not check.ok:
+        raise NumberingMismatch(
+            f"Numbering check failed: {protein.uniprot_id} has {check.found or 'no residue'} where {variant.hgvs_p} "
+            f"expects {check.expected}. No structure was looked up.",
+            candidate_frames=check.candidate_frames,
+        )
+    return ProteinSite(
+        uniprot_id=protein.uniprot_id, sequence_version=protein.sequence_version, release=protein.release,
+        wild_type=wild_type, position=position, hgvs_p=str(variant.hgvs_p), mane_protein=ensp, check=check,
+    )
 
 
 # ----------------------------------------------------------------------------- entry point

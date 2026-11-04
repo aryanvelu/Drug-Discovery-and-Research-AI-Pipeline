@@ -49,6 +49,9 @@ LICENCES: dict[str, Licence] = {
     "spliceai": Licence(licence="CC BY-NC 4.0 / Illumina academic", commercial_use_ok=False),
     "cadd": Licence(licence="terms not verified", commercial_use_ok=False),
     "uniprot": Licence(licence="UniProt CC BY 4.0 (terms page not read)", commercial_use_ok=False),
+    # research/01: the PDB archive policy page was read ([V]); the AFDB licence only from a page snippet.
+    "pdb": Licence(licence="PDB archive CC0 1.0 (rcsb.org/pages/policies)", commercial_use_ok=True),
+    "alphafold_db": Licence(licence="AlphaFold DB CC BY 4.0 (page snippet only, not verified)", commercial_use_ok=False),
 }
 
 
