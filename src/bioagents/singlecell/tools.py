@@ -1,5 +1,9 @@
-"""Model-callable single-cell tools (contract 15.5): find_sc_datasets, load_sc_dataset, sc_qc_report,
-gene_by_celltype, gtex_single_nucleus.
+"""Model-callable single-cell tools: find_sc_datasets, load_sc_dataset, sc_qc_report, gene_by_celltype,
+gtex_single_nucleus (contract 15.5), and the donor-level statistics sc_pseudobulk_de and sc_composition (15.6).
+
+Non-primary cells (contract 15.9): a dataset with no primary cells may be analysed on its own. Every result
+computed from it carries `primary_data: false` and the note "cells are a subset of a larger primary dataset; not
+combinable with other datasets", and any analysis that would combine it with another dataset is refused.
 
 The model supplies allow-listed labels, a dataset id, gene terms, cell-type labels and a handle id: never a URL,
 a path or a filter expression. Download URLs come from the curation API; files live in a cache directory chosen
@@ -16,6 +20,7 @@ import hashlib
 import logging
 import re
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -51,7 +56,23 @@ from bioagents.singlecell.celltype import (
 )
 from bioagents.singlecell.download import BYTES_PER_GB, DownloadRefused, cached_sha256, download_h5ad, gb_to_bytes
 from bioagents.singlecell.licences import is_approved, licence_for, refusal_message
-from bioagents.singlecell.load import LoadRefused, load_slice
+from bioagents.genomics.stats import StatisticsRefused
+from bioagents.singlecell.composition import (
+    SAMPLED_FRACTION_WARNING,
+    CompositionRefused,
+    CompositionResult,
+    composition_from_file,
+)
+from bioagents.singlecell.load import NON_PRIMARY_NOTE, LoadRefused, combination_refusal, load_slice, primary_note
+from bioagents.singlecell.pseudobulk import (
+    PSEUDOBULK_METHOD,
+    REPLICATE_NOTE as DONOR_REPLICATE_NOTE,
+    PseudobulkCounts,
+    PseudobulkRefused,
+    composition_guard,
+    pseudobulk_counts,
+    pseudobulk_de,
+)
 from bioagents.singlecell.qc import QC_PASS_COLUMN, QCReport, qc_report
 from bioagents.steplog.logger import StepLogger
 from bioagents.steplog.record import utcnow
@@ -60,18 +81,25 @@ from bioagents.tools.registry import MAX_CONTENT_CHARS
 
 logger = logging.getLogger(__name__)
 
-TOOL_VERSION = "bioagents.singlecell/0.1"
+TOOL_VERSION = "bioagents.singlecell/0.2"
 MAX_OUTPUT_CHARS = MAX_CONTENT_CHARS - 1_000
 MAX_FIND_RESULTS = 20
 MAX_GENES_PER_LOAD = 20
 MAX_CELL_TYPES_PER_LOAD = 10
 MAX_HANDLES = 4  # slices held in memory at once; the oldest is released first
 MAX_LIST_SHOWN = 8
+MAX_HANDLES_PER_COMPOSITION = 4
+MAX_PSEUDOBULK_CACHED = 2  # genes x donors matrices kept so a second gene list does not re-read the file
+DEADLINE_MARGIN_S = 2.0
+GENE_BY_CELLTYPE_TIMEOUT_S = 120.0
+PSEUDOBULK_TIMEOUT_S = 3_600.0  # two passes over a file of up to 1.5 GB plus a DESeq2 fit over all genes
+COMPOSITION_TIMEOUT_S = 600.0
 
 GENE_TERM_RE = r"^[A-Za-z0-9][A-Za-z0-9:._@\-]{0,63}$"
 CELL_TYPE_LABEL_RE = r"^[A-Za-z0-9][A-Za-z0-9 ,+/()'.\-]{0,99}$"
 DATASET_ID_RE = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 HANDLE_ID_RE = r"^sch_[0-9a-f]{16}$"
+DISEASE_LABEL_RE = r"^[A-Za-z0-9][A-Za-z0-9 ,'()/|.\-]{0,119}$"
 
 CXG_SOURCE = "CZ CELLxGENE Discover curation API (api.cellxgene.cziscience.com)"
 GTEX_SOURCE = "GTEx Portal API v2, snRNA-seq pilot (gtexportal.org)"
@@ -201,6 +229,51 @@ class GeneByCelltypeInput(HandleInput):
     gene: str = Field(pattern=GENE_TERM_RE, description="A gene that was loaded into this handle.")
 
 
+class PseudobulkDEInput(HandleInput):
+    """Arguments the model may pass to sc_pseudobulk_de."""
+
+    cell_type: str = Field(pattern=CELL_TYPE_LABEL_RE, description="One author cell type label, exactly as listed.")
+    case_label: str = Field(
+        pattern=DISEASE_LABEL_RE, description="Disease label of the case donors, exactly as the dataset states it."
+    )
+    control_label: str = Field(
+        default="normal", pattern=DISEASE_LABEL_RE, description="Disease label of the control donors (verbatim)."
+    )
+    genes: list[str] = Field(
+        default=[], max_length=MAX_GENES_PER_LOAD,
+        description="Loaded genes to report (symbol, HGNC id or Ensembl id); empty reports every loaded gene.",
+    )
+
+    @field_validator("genes")
+    @classmethod
+    def _gene_terms(cls, values: list[str]) -> list[str]:
+        for gene in values:
+            if not re.fullmatch(GENE_TERM_RE, gene):
+                raise ValueError(f"{gene[:40]!r} is not a gene symbol or id")
+        return values
+
+
+class CompositionInput(BaseModel):
+    """Arguments the model may pass to sc_composition."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    handle_ids: list[str] = Field(
+        min_length=1, max_length=MAX_HANDLES_PER_COMPOSITION,
+        description="handle_id of one loaded dataset. Several datasets cannot be combined (refused).",
+    )
+    case_label: str = Field(pattern=DISEASE_LABEL_RE, description="Disease label of the case donors (verbatim).")
+    control_label: str = Field(default="normal", pattern=DISEASE_LABEL_RE, description="Control label (verbatim).")
+
+    @field_validator("handle_ids")
+    @classmethod
+    def _handle_ids(cls, values: list[str]) -> list[str]:
+        for value in values:
+            if not re.fullmatch(HANDLE_ID_RE, value):
+                raise ValueError(f"{value[:40]!r} is not a handle id")
+        return values
+
+
 class GtexSingleNucleusInput(BaseModel):
     """Arguments the model may pass to gtex_single_nucleus."""
 
@@ -225,6 +298,46 @@ class ScHandle:
     sha256: str | None
     loaded_at: str
     parameters: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def primary_data(self) -> bool:
+        """True when the slice holds primary cells; False for a non-primary-only dataset (contract 15.9)."""
+        return bool(self.adata.uns.get("singlecell", {}).get("primary_data", True))
+
+
+@dataclass(frozen=True)
+class ResultRecord:
+    """One single-cell result the model was shown in a run: what the report check and findings are built from."""
+
+    run_id: str
+    tool: str
+    handle_id: str
+    dataset: ScDataset
+    primary_data: bool
+    genes: tuple[GeneIdentity, ...]
+    cell_types: tuple[str, ...]
+    disease_labels: tuple[str, ...]
+    summary: dict[str, Any] = field(default_factory=dict)
+    sha256: str | None = None
+    timestamp: str = ""
+
+
+class ResultLedger:
+    """Thread-safe record of the results each run's tools returned, keyed by run id."""
+
+    def __init__(self) -> None:
+        self._items: list[ResultRecord] = []
+        self._lock = threading.Lock()
+
+    def record(self, item: ResultRecord) -> None:
+        """Add one result."""
+        with self._lock:
+            self._items.append(item)
+
+    def for_run(self, run_id: str) -> list[ResultRecord]:
+        """Every result recorded for a run, in the order they were returned."""
+        with self._lock:
+            return [item for item in self._items if item.run_id == run_id]
 
 
 class HandleStore:
@@ -329,6 +442,7 @@ def _dataset_row(dataset: ScDataset, settings: Settings) -> dict[str, Any]:
         "schema_version": dataset.schema_version,
         "cell_count": dataset.cell_count,
         "primary_cell_count": dataset.primary_cell_count,
+        **primary_data_view(dataset),
         "donor_count": dataset.donor_count,
         "size_gb": round(dataset.h5ad_bytes / BYTES_PER_GB, 3),
         "diseases_as_stated": _clip(dataset.diseases),
@@ -348,12 +462,18 @@ def not_loadable_reasons(dataset: ScDataset, settings: Settings) -> list[str]:
             f"File is {dataset.h5ad_bytes / BYTES_PER_GB:.2f} GB, above the {settings.sc_max_file_gb:g} GB "
             "per-file limit."
         )
-    if dataset.primary_cell_count == 0:
-        reasons.append(
-            "No primary cells (is_primary_data is False for every cell: they are copies of cells published in "
-            "another dataset). Only primary cells are used."
-        )
+    # No primary cells is no longer a refusal (contract 15.9): such a dataset may be analysed on its own, and
+    # `primary_data_view` says so on every row and result.
     return reasons
+
+
+def primary_data_view(dataset: ScDataset) -> dict[str, Any]:
+    """Whether a dataset's cells are primary, as discovery sees it, with the 15.9 note when they are not."""
+    if dataset.primary_cell_count == 0:
+        return {"primary_data": False, "primary_note": f"{NON_PRIMARY_NOTE}; it may be analysed on its own only"}
+    if dataset.primary_cell_count is None:
+        return {"primary_data": None, "primary_note": "the index does not say how many cells are primary"}
+    return {"primary_data": True, "primary_note": primary_note(True)}
 
 
 # ------------------------------------------------------------------------------------------ support
@@ -374,6 +494,8 @@ class SingleCellSupport:
         logger_factory: LoggerFactory | None = None,
         download_kwargs: dict[str, Any] | None = None,
         now: Clock = utcnow,
+        ledger: ResultLedger | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self.http = http
         self.cxg_http = cxg_http
@@ -384,8 +506,44 @@ class SingleCellSupport:
         self.logger_factory = logger_factory
         self.download_kwargs = dict(download_kwargs or {})
         self.now = now
+        self.ledger = ledger if ledger is not None else ResultLedger()
+        self.monotonic = monotonic
         self._loggers: dict[str, StepLogger] = {}
         self._loggers_lock = threading.Lock()
+        self._pseudobulk: OrderedDict[tuple[str, str, str], PseudobulkCounts] = OrderedDict()
+        self._pseudobulk_lock = threading.Lock()
+
+    def cached_pseudobulk(self, key: tuple[str, str, str]) -> PseudobulkCounts | None:
+        """A pseudobulk matrix built earlier for (dataset version, sha256, cell type), or None."""
+        with self._pseudobulk_lock:
+            found = self._pseudobulk.get(key)
+            if found is not None:
+                self._pseudobulk.move_to_end(key)
+            return found
+
+    def keep_pseudobulk(self, key: tuple[str, str, str], value: PseudobulkCounts) -> None:
+        """Keep a pseudobulk matrix, releasing the oldest beyond MAX_PSEUDOBULK_CACHED."""
+        with self._pseudobulk_lock:
+            self._pseudobulk[key] = value
+            self._pseudobulk.move_to_end(key)
+            while len(self._pseudobulk) > MAX_PSEUDOBULK_CACHED:
+                self._pseudobulk.popitem(last=False)
+
+    def deadline(self, timeout_s: float) -> float:
+        """The monotonic time after which a tool must not record a result (its caller has stopped waiting)."""
+        return self.monotonic() + timeout_s - DEADLINE_MARGIN_S
+
+    def record_result(self, item: ResultRecord, deadline: float) -> bool:
+        """Record a result the model is about to see; refuses (False) once the tool's deadline has passed.
+
+        The registry abandons a worker thread that outlives its timeout but cannot stop it, and a late record
+        would let a report cite a result the model was told never arrived.
+        """
+        if self.monotonic() > deadline:
+            logger.warning("single-cell result for %s arrived after its deadline; not recorded", item.tool)
+            return False
+        self.ledger.record(item)
+        return True
 
     def step_logger(self, ctx: ToolContext) -> StepLogger | None:
         """One StepLogger per run id (rule 6); None when no factory was given or it failed.
@@ -468,6 +626,11 @@ def _pick_loaded_gene(term: str, genes: list[GeneIdentity]) -> tuple[GeneIdentit
     if len(aliased) == 1:
         return aliased[0], []
     return None, aliased
+
+
+def pick_gene(term: str, genes: list[GeneIdentity]) -> tuple[GeneIdentity | None, list[GeneIdentity]]:
+    """Public form of the 15.10 alias rule: stable names first, an alias only when it names exactly one gene."""
+    return _pick_loaded_gene(term, list(genes))
 
 
 # ------------------------------------------------------------------------------------------ tools
@@ -620,6 +783,7 @@ def make_load_sc_dataset_tool(support: SingleCellSupport) -> Tool:
         found = set(info["genes_found"])
         output.update({
             "handle_id": handle.handle_id,
+            **_primary_fields(handle),
             "dataset": {"dataset_id": dataset.dataset_id, "title": dataset.title[:160],
                         "citation": dataset.citation[:400]},
             "cells": {k: info[k] for k in ("n_cells_in_file", "n_primary_cells", "n_cells_without_donor_excluded",
@@ -644,9 +808,11 @@ def make_load_sc_dataset_tool(support: SingleCellSupport) -> Tool:
         name="load_sc_dataset",
         description=(
             "Load a bounded slice of one CELLxGENE dataset (by dataset_id from find_sc_datasets): the genes and "
-            "author cell types you name, primary cells only, down-sampled per donor with a fixed seed, with QC "
-            "flags computed. Refuses datasets whose licence the owner has not approved, files above the size "
-            "cap and datasets without primary cells. Returns a handle_id for sc_qc_report and gene_by_celltype."
+            "author cell types you name, primary cells when the dataset has any (else its cells, marked "
+            "primary_data false: usable on their own, never combined with another dataset), down-sampled per "
+            "donor with a fixed seed for display, with QC flags computed. Refuses datasets whose licence the owner "
+            "has not approved and files above the size cap. Returns a handle_id for sc_qc_report, "
+            "gene_by_celltype, sc_pseudobulk_de and sc_composition."
         ),
         input_model=LoadScDatasetInput,
         fn=run,
@@ -679,6 +845,11 @@ def _fit_output(output: dict[str, Any], trimmable: tuple[str, ...]) -> dict[str,
     return output
 
 
+def _primary_fields(handle: ScHandle) -> dict[str, Any]:
+    """primary_data and its note, carried by every result computed from a slice (contract 15.9)."""
+    return {"primary_data": handle.primary_data, "primary_note": primary_note(handle.primary_data)}
+
+
 def _missing_handle(handle_id: str, now: Clock) -> dict[str, Any]:
     """Result for an unknown or released handle."""
     return _base("not_found", reasons=[f"No loaded slice has handle {handle_id} (unknown or released from memory). "
@@ -709,6 +880,7 @@ def make_sc_qc_report_tool(support: SingleCellSupport) -> Tool:
                        provenance=_handle_provenance(handle, args.model_dump(), support.now))
         output.update({
             "derived_from": "database",
+            **_primary_fields(handle),
             "n_cells_in": report.n_cells_in,
             "n_cells_kept": report.n_cells_kept,
             "flags": report.flags,
@@ -738,6 +910,7 @@ def make_gene_by_celltype_tool(support: SingleCellSupport) -> Tool:
 
     def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
         assert isinstance(args, GeneByCelltypeInput)
+        deadline = support.deadline(GENE_BY_CELLTYPE_TIMEOUT_S)
         handle = support.store.get(args.handle_id)
         if handle is None:
             return _missing_handle(args.handle_id, support.now)
@@ -769,6 +942,7 @@ def make_gene_by_celltype_tool(support: SingleCellSupport) -> Tool:
         n_pass = int(handle.adata.obs[QC_PASS_COLUMN].sum()) if QC_PASS_COLUMN in handle.adata.obs else n_in
         output.update({
             "gene": {"symbol": identity.symbol, "hgnc_id": identity.hgnc_id, "ensembl_id": identity.ensembl_id},
+            **_primary_fields(handle),
             "n_cells_in_slice": n_in,
             "n_cells_excluded_by_qc": n_in - n_pass,
             "note": f"{SUMMARY_NOTE} {REPLICATE_NOTE} {LABEL_NOTE}",
@@ -781,6 +955,8 @@ def make_gene_by_celltype_tool(support: SingleCellSupport) -> Tool:
                  "mean_log_norm": r.per_donor_mean_log_norm[d]} for d in r.per_donor_frac]}
             for r in rows
         ]
+        if found and not support.record_result(_celltype_record(ctx, handle, identity, rows, support), deadline):
+            raise TimeoutError("gene_by_celltype finished after its deadline; the result was not recorded")
         return _fit(output, "per_donor", per_donor)
 
     return Tool(
@@ -792,7 +968,7 @@ def make_gene_by_celltype_tool(support: SingleCellSupport) -> Tool:
         ),
         input_model=GeneByCelltypeInput,
         fn=run,
-        timeout_s=120.0,
+        timeout_s=GENE_BY_CELLTYPE_TIMEOUT_S,
     )
 
 
@@ -856,12 +1032,318 @@ def make_gtex_single_nucleus_tool(support: SingleCellSupport) -> Tool:
     )
 
 
+# ------------------------------------------------------------------------------------------ donor-level statistics
+
+
+def _disease_labels(handle: ScHandle) -> tuple[str, ...]:
+    """The disease labels of a slice, exactly as stated, sorted."""
+    if "disease" not in handle.adata.obs.columns:
+        return ()
+    return tuple(sorted(set(handle.adata.obs["disease"].astype(str))))
+
+
+def _celltype_record(ctx: ToolContext, handle: ScHandle, identity: GeneIdentity, rows: list[Any],
+                     support: SingleCellSupport) -> ResultRecord:
+    """The ledger entry for a gene_by_celltype result (the facts a database-tier finding is built from)."""
+    return ResultRecord(
+        run_id=ctx.run_id, tool="gene_by_celltype", handle_id=handle.handle_id, dataset=handle.dataset,
+        primary_data=handle.primary_data, genes=(identity,), cell_types=tuple(r.cell_type for r in rows),
+        disease_labels=_disease_labels(handle),
+        summary={"rows": [r.model_dump() for r in rows],
+                 "downsampled": bool(handle.adata.uns.get("singlecell", {}).get("downsampled", False))},
+        sha256=handle.sha256, timestamp=support.now().isoformat(),
+    )
+
+
+def _stats_base(status: str, reasons: list[str], handle: ScHandle, provenance: dict[str, Any]) -> dict[str, Any]:
+    """The head of a statistics result: our numbers, so computational_prediction derived from database."""
+    out = _base(status, reasons=reasons, tier="computational_prediction", licence=handle.dataset.licence,
+                commercial_use_ok=handle.dataset.commercial_use_ok, provenance=provenance)
+    out.update({"derived_from": "database", **_primary_fields(handle)})
+    return out
+
+
+def _pick_genes(terms: list[str], handle: ScHandle) -> tuple[list[GeneIdentity], list[str]]:
+    """Loaded genes named by the terms (all loaded genes when none are named), and why any term failed."""
+    if not terms:
+        return list(handle.genes), []
+    picked: list[GeneIdentity] = []
+    problems: list[str] = []
+    for term in terms:
+        identity, candidates = _pick_loaded_gene(term, handle.genes)
+        if identity is None and candidates:
+            named = ", ".join(f"{i.symbol} ({i.hgnc_id})" for i in candidates[:MAX_LIST_SHOWN])
+            problems.append(f"{term} is ambiguous: it names several loaded genes ({named}); use the approved "
+                            "symbol, HGNC id or Ensembl id.")
+        elif identity is None:
+            loaded = ", ".join(i.symbol for i in handle.genes) or "(none)"
+            problems.append(f"{term} was not loaded into this handle (loaded: {loaded}).")
+        elif all(i.hgnc_id != identity.hgnc_id for i in picked):
+            picked.append(identity)
+    return picked, problems
+
+
+def _file_for(support: SingleCellSupport, ctx: ToolContext, handle: ScHandle) -> Path:
+    """The cached H5AD behind a handle (re-downloaded if evicted); refuses when it is not the file that was loaded."""
+    dataset = handle.dataset
+    with support.timed(ctx, "download_h5ad", {"dataset_version_id": dataset.dataset_version_id,
+                                              "bytes": dataset.h5ad_bytes}) as step:
+        path = download_h5ad(dataset, support.cache_dir, settings=support.settings, **support.download_kwargs)
+        sha = cached_sha256(support.cache_dir, dataset.dataset_version_id)
+        _record(step, {"sha256": sha})
+    if handle.sha256 and sha and sha != handle.sha256:
+        raise LoadRefused("Refused: the cached file is not the one this handle was loaded from; load it again")
+    return path
+
+
+def _de_gene_view(gene: Any, by_ensembl: dict[str, GeneIdentity], guard_genes: dict[str, str]) -> dict[str, Any]:
+    """One requested gene's pseudobulk DE numbers, named by HGNC, with the composition guard beside it."""
+    key = (gene.row_id or gene.symbol).split(".", 1)[0]
+    identity = by_ensembl.get(key)
+    return {
+        "symbol": identity.symbol if identity else gene.symbol,
+        "hgnc_id": identity.hgnc_id if identity else None,
+        "ensembl_id": key,
+        "measured": gene.measured,
+        "log2_fold_change": gene.log2_fold_change,
+        "lfc_se": gene.lfc_se,
+        "p_value": gene.p_value,
+        "fdr": gene.fdr,
+        "significant": gene.significant,
+        "base_mean": gene.base_mean,
+        "case_median_cpm": gene.case_median,
+        "control_median_cpm": gene.control_median,
+        "composition_guard": guard_genes.get(key, ""),
+        "flags": gene.flags,
+    }
+
+
+def _composition_for(path: Path, handle: ScHandle, case_label: str, control_label: str,
+                     settings: Settings) -> tuple[CompositionResult | None, str]:
+    """The composition result for the same file and labels, or None with the reason it is not available."""
+    try:
+        return composition_from_file(path, case_label=case_label, control_label=control_label,
+                                     dataset_id=handle.dataset.dataset_version_id, settings=settings), ""
+    except CompositionRefused as exc:
+        return None, str(exc)
+    except (OSError, ValueError) as exc:
+        return None, f"composition could not be computed ({type(exc).__name__})"
+
+
+def _build_pseudobulk(support: SingleCellSupport, ctx: ToolContext, handle: ScHandle, path: Path,
+                      cell_type: str) -> PseudobulkCounts:
+    """The genes x donors pseudobulk for one cell type, from the run's small cache or built from the file."""
+    key = (handle.dataset.dataset_version_id, handle.sha256 or "", cell_type)
+    cached = support.cached_pseudobulk(key)
+    if cached is not None:
+        return cached
+    with support.timed(ctx, "pseudobulk_counts", {"handle_id": handle.handle_id, "cell_type": cell_type}) as step:
+        built = pseudobulk_counts(path, cell_type=cell_type, dataset_id=handle.dataset.dataset_version_id,
+                                  settings=support.settings)
+        _record(step, {"genes": int(built.frame.shape[0]), "donors": int(built.frame.shape[1]),
+                       "n_cells_selected": built.n_cells_selected})
+    support.keep_pseudobulk(key, built)
+    return built
+
+
+def make_sc_pseudobulk_de_tool(support: SingleCellSupport) -> Tool:
+    """Build `sc_pseudobulk_de`: donor-level DESeq2 for one author cell type, shown with its composition result."""
+
+    def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
+        assert isinstance(args, PseudobulkDEInput)
+        deadline = support.deadline(PSEUDOBULK_TIMEOUT_S)
+        handle = support.store.get(args.handle_id)
+        if handle is None:
+            return _missing_handle(args.handle_id, support.now)
+        provenance = _handle_provenance(handle, args.model_dump(), support.now)
+        genes, problems = _pick_genes(args.genes, handle)
+        if problems or not genes:
+            return _stats_base("refused", problems or ["No genes were loaded into this handle; load the dataset "
+                                                       "again with the genes to report."], handle, provenance)
+        try:
+            path = _file_for(support, ctx, handle)
+            pb = _build_pseudobulk(support, ctx, handle, path, args.cell_type)
+            with support.timed(ctx, "de_rnaseq_counts", {"cell_type": args.cell_type, "case": args.case_label,
+                                                         "control": args.control_label}) as step:
+                de, _ = pseudobulk_de(pb, case_label=args.case_label, control_label=args.control_label,
+                                      genes=[g.ensembl_id for g in genes], settings=support.settings)
+                _record(step, {"n_case": de.n_case, "n_control": de.n_control, "genes_tested": de.genes_tested})
+        except StatisticsRefused as exc:
+            return _stats_base("refused", [*exc.reasons, exc.what_to_do], handle, provenance)
+        except (PseudobulkRefused, DownloadRefused, LoadRefused, PermissionError) as exc:
+            return _stats_base("refused", [str(exc)], handle, provenance)
+        except LLMError as exc:  # download failed after the retries were used up
+            return _stats_base("error", [f"Download failed: {exc}"], handle, provenance)
+        except (OSError, ValueError) as exc:  # corrupt or unreadable file; the path is never echoed
+            return _stats_base("error", [f"The H5AD file could not be read or processed ({type(exc).__name__})."],
+                               handle, provenance)
+        composition, unavailable = _composition_for(path, handle, args.case_label, args.control_label,
+                                                    support.settings)
+        guard = composition_guard(de, args.cell_type, composition, unavailable)
+        by_ensembl = {g.ensembl_id.split(".", 1)[0]: g for g in genes}
+        gene_views = [_de_gene_view(g, by_ensembl, guard["genes"]) for g in de.genes]
+        output = _stats_base("ok", [], handle, provenance)
+        output.update({
+            "method": PSEUDOBULK_METHOD,
+            "test": de.method,
+            "cell_type": args.cell_type,
+            "contrast": de.contrast,
+            "n_case_donors": de.n_case,
+            "n_control_donors": de.n_control,
+            "alpha": de.alpha,
+            "genes": gene_views,
+            "composition": guard,
+            "rank_test": _rank_view(de),
+            "genes_tested": de.genes_tested,
+            "significant_genes": de.significant_genes,
+            "lambda_inflation": de.lambda_inflation,
+            "lambda_flagged": de.lambda_flagged,
+            "covariates_used": de.covariates_used,
+            "covariates_skipped": de.covariates_skipped,
+            "pseudobulk": {
+                "n_cells_selected": pb.n_cells_selected, "n_cells_qc_flagged": pb.n_cells_qc_flagged,
+                "counts_source": pb.counts_source, "min_cells_per_donor": support.settings.sc_min_cells_per_pseudobulk,
+                "n_donors_excluded_too_few_cells": len(pb.excluded_too_few_cells),
+                "n_donors_excluded_mixed_labels": len(pb.excluded_mixed_labels),
+            },
+            "warnings": de.warnings,
+            "notes": [DONOR_REPLICATE_NOTE, SAMPLED_FRACTION_WARNING, LABEL_NOTE, *de.notes],
+        })
+        donors = [{"donor_id": d, "disease_as_stated": pb.donor_disease[d], "n_cells": n}
+                  for d, n in pb.donor_cells.items()]
+        top = [{"symbol": pb.row_symbols.get(g.row_id, g.row_id), "ensembl_id": g.row_id,
+                "log2_fold_change": g.log2_fold_change, "fdr": g.fdr} for g in de.top_genes]
+        record = ResultRecord(
+            run_id=ctx.run_id, tool="sc_pseudobulk_de", handle_id=handle.handle_id, dataset=handle.dataset,
+            primary_data=handle.primary_data, genes=tuple(genes), cell_types=(args.cell_type,),
+            disease_labels=tuple(sorted(set(pb.donor_disease.values()))),
+            summary={"genes": gene_views, "case_label": args.case_label, "control_label": args.control_label,
+                     "n_case": de.n_case, "n_control": de.n_control, "composition_available":
+                     guard["composition_available"], "composition_moved": guard.get("composition_moved", False)},
+            sha256=handle.sha256, timestamp=support.now().isoformat(),
+        )
+        if not support.record_result(record, deadline):
+            raise TimeoutError("sc_pseudobulk_de finished after its deadline; the result was not recorded")
+        _fit(output, "top_genes", top)
+        _fit(output, "donors", donors)
+        return _fit_output(output, ("donors", "top_genes", "notes", "warnings", "genes"))
+
+    return Tool(
+        name="sc_pseudobulk_de",
+        description=(
+            "Donor-level differential expression for ONE author cell type of a loaded dataset (by handle_id): raw "
+            "counts of every QC-passing cell of each donor are summed over all genes (pseudobulk, before any "
+            "down-sampling), donors are grouped by the dataset's disease label exactly as stated (case_label vs "
+            "control_label), and PyDESeq2 is run with sex and age covariates when usable; the rank test is added "
+            "at 20+ donors per group. Reports the loaded genes, shown beside the composition result for that cell "
+            "type. Donors are the replicates. Results are our statistics (computational_prediction), never fact."
+        ),
+        input_model=PseudobulkDEInput,
+        fn=run,
+        timeout_s=PSEUDOBULK_TIMEOUT_S,
+    )
+
+
+def _rank_view(de: Any) -> dict[str, Any] | None:
+    """The rank test run beside DESeq2 at 20+ donors per group, compactly; None when it was not run."""
+    if de.rank_test is None:
+        return None
+    return {
+        "method": de.rank_test.method,
+        "genes": [{"ensembl_id": g.row_id, "p_value": g.p_value, "fdr": g.fdr, "significant": g.significant}
+                  for g in de.rank_test.genes],
+        "agreement": de.rank_test.agreement[:1_500],
+        "note": de.rank_test.note,
+    }
+
+
+def make_sc_composition_tool(support: SingleCellSupport) -> Tool:
+    """Build `sc_composition`: per-donor author cell-type fractions, case versus control, for one dataset."""
+
+    def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
+        assert isinstance(args, CompositionInput)
+        deadline = support.deadline(COMPOSITION_TIMEOUT_S)
+        handles: list[ScHandle] = []
+        for handle_id in dict.fromkeys(args.handle_ids):
+            found = support.store.get(handle_id)
+            if found is None:
+                return _missing_handle(handle_id, support.now)
+            handles.append(found)
+        handle = handles[0]
+        provenance = _handle_provenance(handle, args.model_dump(), support.now)
+        datasets = [(h.dataset.dataset_version_id, h.primary_data) for h in handles]
+        if len({d for d, _ in datasets}) > 1:
+            reason = combination_refusal(datasets) or (
+                "Refused: a composition test needs every cell of each donor from ONE file; v1 never combines "
+                "datasets for it, even when every cell is primary."
+            )
+            out = _stats_base("refused", [reason], handle, provenance)
+            out["primary_data"] = all(p for _, p in datasets)
+            return out
+        try:
+            path = _file_for(support, ctx, handle)
+            with support.timed(ctx, "composition", {"handle_id": handle.handle_id, "case": args.case_label,
+                                                    "control": args.control_label}) as step:
+                result = composition_from_file(path, case_label=args.case_label, control_label=args.control_label,
+                                               dataset_id=handle.dataset.dataset_version_id,
+                                               settings=support.settings)
+                _record(step, {"cell_types": len(result.rows), "n_case": result.n_case, "n_control": result.n_control})
+        except (CompositionRefused, DownloadRefused, LoadRefused, PermissionError) as exc:
+            return _stats_base("refused", [str(exc)], handle, provenance)
+        except LLMError as exc:
+            return _stats_base("error", [f"Download failed: {exc}"], handle, provenance)
+        except (OSError, ValueError) as exc:
+            return _stats_base("error", [f"The H5AD file could not be read or processed ({type(exc).__name__})."],
+                               handle, provenance)
+        output = _stats_base("ok", [], handle, provenance)
+        output.update({
+            "method": result.method,
+            "case_label": result.case_label,
+            "control_label": result.control_label,
+            "n_case_donors": result.n_case,
+            "n_control_donors": result.n_control,
+            "exploratory": result.exploratory,
+            "alpha": result.alpha,
+            "warnings": result.warnings,
+            "notes": [*result.notes, LABEL_NOTE],
+            "n_donors_excluded": len(result.excluded_donors),
+        })
+        record = ResultRecord(
+            run_id=ctx.run_id, tool="sc_composition", handle_id=handle.handle_id, dataset=handle.dataset,
+            primary_data=handle.primary_data, genes=(), cell_types=tuple(r.cell_type for r in result.rows),
+            disease_labels=(result.case_label, result.control_label),
+            summary={"rows": [r.model_dump() for r in result.rows], "exploratory": result.exploratory},
+            sha256=handle.sha256, timestamp=support.now().isoformat(),
+        )
+        if not support.record_result(record, deadline):
+            raise TimeoutError("sc_composition finished after its deadline; the result was not recorded")
+        _fit(output, "cell_types", [r.model_dump() for r in result.rows])
+        _fit(output, "per_donor", result.per_donor)
+        return _fit_output(output, ("per_donor", "notes", "warnings", "cell_types"))
+
+    return Tool(
+        name="sc_composition",
+        description=(
+            "Cell-type composition of ONE loaded dataset (by handle_id): per donor, the fraction of its cells in "
+            "each author cell type, counted over every cell before down-sampling; case versus control by "
+            "Mann-Whitney on donor fractions, Benjamini-Hochberg across cell types; fewer than 8 donors per group "
+            "is exploratory (no p-value). Refuses a file holding a single cell type and any request that would "
+            "combine datasets. These are sampled fractions, not tissue fractions."
+        ),
+        input_model=CompositionInput,
+        fn=run,
+        timeout_s=COMPOSITION_TIMEOUT_S,
+    )
+
+
 def make_singlecell_tools(support: SingleCellSupport) -> list[Tool]:
-    """All five single-cell tools of piece 5.5, in the order an agent would normally use them."""
+    """All single-cell tools (pieces 5.5 and 5.6), in the order an agent would normally use them."""
     return [
         make_find_sc_datasets_tool(support),
         make_load_sc_dataset_tool(support),
         make_sc_qc_report_tool(support),
         make_gene_by_celltype_tool(support),
+        make_sc_pseudobulk_de_tool(support),
+        make_sc_composition_tool(support),
         make_gtex_single_nucleus_tool(support),
     ]
