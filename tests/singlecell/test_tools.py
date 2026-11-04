@@ -26,6 +26,7 @@ from tests.singlecell.helpers import (
     DECOY_ENSEMBL,
     DEFAULT_GENES,
     DEFAULT_SYMBOLS,
+    OTHER_VERSION_ID,
     UNLISTED_COLLECTION_ID,
     VERSION_ID,
     cxg_record,
@@ -231,22 +232,59 @@ def test_unknown_handle_is_not_found(env):
 # --------------------------------------------------------------------------- refusals before download
 
 
-def test_dataset_without_primary_cells_is_refused_before_download(tmp_path, env_factory):
-    body = make_file(tmp_path)
+NON_PRIMARY_NOTE = "cells are a subset of a larger primary dataset; not combinable with other datasets"
+
+
+def test_dataset_the_index_says_has_no_primary_cells_is_listed_loadable_and_marked(tmp_path, env_factory):
+    # Contract 15.9: no primary cells is no longer a refusal; discovery says so on the row.
+    body = make_file(tmp_path, primary=[False] * 36)
     env = env_factory(records=[cxg_record(filesize=len(body), primary_cell_count=0)], files={VERSION_ID: body})
-    _, out = env.run_json("load_sc_dataset", {"dataset_id": DATASET_ID})
-    assert out["status"] == "refused"
-    assert any("primary" in r for r in out["reasons"])
-    assert env.asset.requests == []
+    _, found = env.run_json("find_sc_datasets", {})
+    row = found["datasets"][0]
+    assert row["loadable"] is True and row["not_loadable_reasons"] == []
+    assert row["primary_data"] is False
+    assert NON_PRIMARY_NOTE in row["primary_note"]
+    _, out = env.run_json("load_sc_dataset", {"dataset_id": DATASET_ID, "genes": ["APOE"]})
+    assert out["status"] == "ok", out["reasons"]
+    assert out["primary_data"] is False
+    assert out["primary_note"] == NON_PRIMARY_NOTE
+    assert len(env.asset.requests) == 1
 
 
-def test_file_with_no_primary_cells_is_refused_with_the_reason_after_download(tmp_path, env_factory):
+def test_file_with_no_primary_cells_loads_on_its_own_with_primary_data_false_and_the_note(tmp_path, env_factory):
     body = make_file(tmp_path, primary=[False] * 36)
     env = env_factory(records=[cxg_record(filesize=len(body), primary_cell_count=None)], files={VERSION_ID: body})
     _, out = env.run_json("load_sc_dataset", {"dataset_id": DATASET_ID, "genes": ["APOE"]})
+    assert out["status"] == "ok", out["reasons"]
+    assert HANDLE_RE.fullmatch(out["handle_id"])
+    assert out["primary_data"] is False
+    assert out["primary_note"] == NON_PRIMARY_NOTE
+    assert out["cells"]["n_primary_cells"] == 0
+    assert out["cells"]["n_cells_loaded"] == 36
+    _, qc = env.run_json("sc_qc_report", {"handle_id": out["handle_id"]})
+    _, expr = env.run_json("gene_by_celltype", {"handle_id": out["handle_id"], "gene": "APOE"})
+    for result in (qc, expr):
+        assert result["primary_data"] is False
+        assert result["primary_note"] == NON_PRIMARY_NOTE
+
+
+def test_combining_a_non_primary_dataset_with_another_is_refused(tmp_path, env_factory):
+    first = make_file(tmp_path, name="a.h5ad", primary=[False] * 36)
+    second = make_file(tmp_path, name="b.h5ad", seed=5)
+    other_id = "22222222-3333-4444-8555-666666666666"
+    env = env_factory(
+        records=[cxg_record(filesize=len(first), primary_cell_count=0),
+                 cxg_record(dataset_id=other_id, version_id=OTHER_VERSION_ID, filesize=len(second))],
+        files={VERSION_ID: first, OTHER_VERSION_ID: second},
+    )
+    a = load_ok(env)["handle_id"]
+    _, out_b = env.run_json("load_sc_dataset", {"dataset_id": other_id, "genes": ["APOE"]})
+    b = out_b["handle_id"]
+    _, out = env.run_json("sc_composition", {"handle_ids": [a, b], "case_label": "dementia"})
     assert out["status"] == "refused"
-    assert any("is_primary_data" in r for r in out["reasons"])
-    assert "handle_id" not in out
+    assert any(NON_PRIMARY_NOTE in r for r in out["reasons"])
+    assert out["primary_data"] is False
+    assert "cell_types" not in out and "per_donor" not in out
 
 
 def test_api_declared_two_gb_file_is_refused_without_contacting_the_asset_host(tmp_path, env_factory):
@@ -574,9 +612,16 @@ def test_internal_steps_record_what_they_returned(env):
 
 
 def test_a_failed_internal_step_is_logged_with_its_error(tmp_path, env_factory):
-    body = make_file(tmp_path, primary=[False] * 36)
+    # raw.X holding non-integer values is not raw counts: load_slice raises inside its logged step.
+    import numpy as np
+
+    halves = np.full((36, len(DEFAULT_GENES)), 0.5, dtype=np.float32)
+    body = make_file(tmp_path, counts=halves)
     env = env_factory(records=[cxg_record(filesize=len(body), primary_cell_count=None)], files={VERSION_ID: body},
                       log_steps=True)
-    env.run("load_sc_dataset", {"dataset_id": DATASET_ID})
+    _, out = env.run_json("load_sc_dataset", {"dataset_id": DATASET_ID})
+    assert out["status"] == "refused"
+    assert "handle_id" not in out
     errors = {r.name: r.error for r in env.sink.records if r.error}
-    assert "load_slice" in errors and "is_primary_data" in errors["load_slice"]
+    assert "load_slice" in errors and "NotIntegerCounts" in errors["load_slice"]
+    assert "non-integer" in errors["load_slice"]
