@@ -49,9 +49,9 @@ def test_applied_versions_empty_on_fresh_database(raw_conn: psycopg.Connection) 
 
 
 def test_apply_on_fresh_database_creates_all_tables(raw_conn: psycopg.Connection) -> None:
-    assert apply_migrations(raw_conn) == ["0001_init", "0002_genes_dossier", "0003_dossier_integrity"]
+    assert apply_migrations(raw_conn) == ["0001_init", "0002_genes_dossier", "0003_dossier_integrity", "0004_finding_kinds"]
     assert table_names(raw_conn) >= EXPECTED_TABLES
-    assert applied_versions(raw_conn) == ["0001_init", "0002_genes_dossier", "0003_dossier_integrity"]
+    assert applied_versions(raw_conn) == ["0001_init", "0002_genes_dossier", "0003_dossier_integrity", "0004_finding_kinds"]
     ext = raw_conn.execute("SELECT 1 AS x FROM pg_extension WHERE extname = 'vector'").fetchone()
     assert ext is not None
 
@@ -66,11 +66,11 @@ def test_apply_creates_indexes(raw_conn: psycopg.Connection) -> None:
 
 
 def test_second_apply_is_a_noop(raw_conn: psycopg.Connection) -> None:
-    assert apply_migrations(raw_conn) == ["0001_init", "0002_genes_dossier", "0003_dossier_integrity"]
+    assert apply_migrations(raw_conn) == ["0001_init", "0002_genes_dossier", "0003_dossier_integrity", "0004_finding_kinds"]
     stamp = raw_conn.execute("SELECT applied_at FROM schema_migrations WHERE version = '0001_init'").fetchone()
     assert apply_migrations(raw_conn) == []
-    assert applied_versions(raw_conn) == ["0001_init", "0002_genes_dossier", "0003_dossier_integrity"]
-    assert count(raw_conn, "schema_migrations") == 3
+    assert applied_versions(raw_conn) == ["0001_init", "0002_genes_dossier", "0003_dossier_integrity", "0004_finding_kinds"]
+    assert count(raw_conn, "schema_migrations") == 4
     again = raw_conn.execute("SELECT applied_at FROM schema_migrations WHERE version = '0001_init'").fetchone()
     assert again == stamp
 
@@ -79,7 +79,7 @@ def test_apply_from_a_second_connection_is_a_noop(temp_db_dsn: str) -> None:
     first = connect(dsn=temp_db_dsn)
     second = connect(dsn=temp_db_dsn)
     try:
-        assert apply_migrations(first) == ["0001_init", "0002_genes_dossier", "0003_dossier_integrity"]
+        assert apply_migrations(first) == ["0001_init", "0002_genes_dossier", "0003_dossier_integrity", "0004_finding_kinds"]
         assert apply_migrations(second) == []
     finally:
         first.close()

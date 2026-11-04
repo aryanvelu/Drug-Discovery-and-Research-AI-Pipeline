@@ -63,6 +63,7 @@ from bioagents.targets.models import (
     tractability_statement,
 )
 from bioagents.targets.opentargets import (
+    DEFAULT_ENABLE_INDIRECT,
     DEFAULT_MAX_ASSOCIATIONS,
     DEFAULT_MAX_DRUG_ROWS,
     DEFAULT_MAX_TARGETS,
