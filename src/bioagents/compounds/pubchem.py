@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 from bioagents.compounds.models import (
@@ -123,9 +123,30 @@ def pubchem_identity(http: GenomicsHTTPClient, text: str) -> tuple[Compound, lis
     return by_cid[chosen_cids[0]], chosen_cids
 
 
-def inchikey_agreement(chembl: Compound, pubchem: Compound | None) -> list[str]:
-    """Notes comparing ChEMBL's InChIKey with PubChem's; never changes either reading."""
+CrossCheckOutcome = Literal["checked", "absent", "ambiguous", "unavailable"]
+
+
+def inchikey_agreement(
+    chembl: Compound, pubchem: Compound | None, outcome: CrossCheckOutcome = "absent"
+) -> list[str]:
+    """Notes comparing ChEMBL's InChIKey with PubChem's; never changes either reading.
+
+    `outcome` says why there is no PubChem compound when there is none. A lookup that FAILED or came back
+    ambiguous is not the same as PubChem having no record, and must never be worded as one: that would turn
+    "we could not read the source" into "the source says nothing", which contract 16.0 forbids outright.
+    """
     if pubchem is None:
+        if outcome == "unavailable":
+            return [
+                "The PubChem cross-check could not be completed: the request to PubChem failed. This is a "
+                "failure to read the source, NOT a statement that PubChem has no record."
+            ]
+        if outcome == "ambiguous":
+            return [
+                "The PubChem cross-check was not conclusive: PubChem returned several records with "
+                "different InChIKeys, so the sources disagree and nothing was merged. This is NOT a "
+                "statement that PubChem has no record."
+            ]
         return ["PubChem lists no record for this InChIKey, so the identity is not cross-checked."]
     if pubchem.inchikey == chembl.inchikey:
         return [f"PubChem lists the same InChIKey ({chembl.inchikey})."]

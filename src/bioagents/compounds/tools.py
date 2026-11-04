@@ -235,6 +235,13 @@ def _fit(output: dict[str, Any]) -> dict[str, Any]:
         logger.warning("a compound tool result did not fit the output budget even after trimming")
         ordered["statements"] = [_clip(s, 200) for s in ordered.get("statements", [])[:4]]
         ordered["statements_truncated"] = True
+    # A count that describes a list we just shortened has to shrink with it. The model reads the count to
+    # decide whether it has seen everything, so a stale one is worse than no count at all.
+    for key in _TRIMMABLE_KEYS:
+        count_key = f"{key}_listed"
+        value = ordered.get(key)
+        if count_key in ordered and isinstance(value, list):
+            ordered[count_key] = len(value)
     return ordered
 
 
@@ -440,13 +447,14 @@ def make_resolve_compound_tool(support: _Support) -> Tool:
                 lambda: pubchem_identity(support.http, compound.inchikey),
             )
             pubchem_compound, cids = found if found is not None else (None, [])
+            cross_check = "checked" if pubchem_compound is not None else "absent"
         except AmbiguousCompound as exc:  # two PubChem records for one InChIKey: report, never merge
-            pubchem_compound, cids = None, []
+            pubchem_compound, cids, cross_check = None, [], "ambiguous"
             logger.info("PubChem cross-check was ambiguous: %s", exc.message)
         except (LLMError, ValueError) as exc:
-            pubchem_compound, cids = None, []
+            pubchem_compound, cids, cross_check = None, [], "unavailable"
             logger.info("PubChem cross-check unavailable (%s)", type(exc).__name__)
-        agreement = inchikey_agreement(compound, pubchem_compound)
+        agreement = inchikey_agreement(compound, pubchem_compound, cross_check)
         return support.result(
             "ok",
             f"Resolved to InChIKey {compound.inchikey}.",
@@ -460,6 +468,10 @@ def make_resolve_compound_tool(support: _Support) -> Tool:
                 "compound": _compound_view(compound),
                 "chembl_records_with_this_structure": len(candidates),
                 "pubchem": {
+                    # "absent" means PubChem answered and had nothing; "unavailable" means we could not
+                    # read PubChem at all; "ambiguous" means it answered with several structures. An empty
+                    # cids list below means nothing on its own without this field.
+                    "cross_check": cross_check,
                     "cids": cids[:MAX_LISTED],
                     "inchikey": pubchem_compound.inchikey if pubchem_compound else None,
                     "title": _clip(pubchem_compound.pref_name, 120) if pubchem_compound and pubchem_compound.pref_name else None,
