@@ -244,13 +244,29 @@ class GenomicsHTTPClient:
         accept: str = "application/json",
         use_cache: bool = True,
     ) -> Any:
-        """Response body parsed as JSON; a malformed body raises ValueError."""
-        raw = self.get_bytes(url, params, accept=accept, use_cache=use_cache)
+        """Response body parsed as JSON; a malformed body raises ValueError.
+
+        Only a body that parses is written to the cache, so a transient HTML error page answered with
+        HTTP 200 is never cached. A cached body that no longer parses is ignored and fetched again.
+        """
+        host = self._check_url(url)
+        caching = use_cache and self._cache is not None
+        key = cache_key(url, params)
+        if caching:
+            cached = self._cache.read(key)
+            if cached is not None:
+                try:
+                    return json.loads(cached)
+                except ValueError:
+                    logger.warning("cached body for %s is not valid JSON; fetching again", host)
+        raw = self.get_bytes(url, params, accept=accept, use_cache=False)
         try:
-            return json.loads(raw)
+            parsed = json.loads(raw)
         except ValueError:
-            host = urlsplit(url).hostname or url
             raise ValueError(f"{host} returned a body that is not valid JSON") from None
+        if caching:
+            self._cache.write(key, raw)
+        return parsed
 
     def exists(self, url: str, params: Mapping[str, Any] | None = None) -> bool:
         """True if a HEAD on the URL answers 2xx; False for 403/404 (never cached, no body downloaded)."""
