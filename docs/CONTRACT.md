@@ -884,3 +884,138 @@ Live-verified values above are fixtures. Test-writers attack: legacy numbering s
 
 - **Agent 9, non-primary cells (amends 15.5 "uses `is_primary_data=True` only").** SEA-AD's 48 per-cell-type files on CELLxGENE are all `is_primary_data=False` (subsets of the two "Whole Taxonomy" files, which hold the primary copies and are 50+ GB each; verified 2026-11-03). The primary-only rule exists to stop the same cell being counted twice when datasets are combined. New rule: a **single dataset analysed on its own** may use non-primary cells; every result then carries `primary_data: false` and the note "cells are a subset of a larger primary dataset; not combinable with other datasets". **Combining two or more datasets in one analysis is refused** unless every cell used is primary. Primary cells are still preferred when a dataset has both. Built in piece 5.6, which owns `singlecell/` in round 2.
 - **Agent 8, selenocysteine (amends the 15.3 translation guard).** A TGA codon translated as `*` is accepted as selenocysteine **only** at positions where Ensembl's protein has `U`; any other difference is still a mismatch. Results for such transcripts carry `selenoprotein: true`, and the CAI, ENC and GC3 statistics treat those TGA codons as Sec, not as stops (excluded from synonymous-codon statistics). Non-ATG MANE starts (for example MYC CTG) are checked live in round 2: if Ensembl's protein starts with `M` at a near-cognate start codon, the first codon is accepted as the initiator and flagged `non_atg_start: true`; otherwise it remains a mismatch. Built in piece 5.4, which owns `transcripts/` in round 2.
+
+## 16. Wave 6: agents 10, 11 and 12. Source: `research/03-chemistry-docking-safety.md`, `research/04-targets-pathways-trials-patents.md`
+
+Owner's approvals, 2026-11-03: **AutoDock Vina** (Apache-2.0) for agent 10, screens of **thousands of compounds**; **RDKit** (BSD-3-Clause) for agent 11; agent 12 needs nothing new. Verified the same day: ChEMBL REST 200, Open Targets GraphQL answered a real query (APOE, 2,836 associated diseases), PubChem PUG REST 200, RDKit 2026.09.1 imports and computes descriptors on Python 3.14 (aspirin MW 180.16, logP 1.31, TPSA 63.6).
+
+**Vina is a binary, not a Python package.** The `vina` PyPI wheel fails to build here (it needs Boost headers). Release v1.2.7 publishes `vina_1.2.7_mac_aarch64`, a native Apple Silicon binary, which is what this machine needs. It is run through `subprocess` with an argument list (never a shell string), its path comes from `Settings.vina_binary`, and it is **never downloaded automatically**: if the binary is absent every docking tool refuses with instructions. The binary is not committed.
+
+Rounds: **Round 1** = pieces 6.1, 6.2, 6.3, 6.4 (data, engines and tools, built in parallel, no dependency on each other). **Round 2** = pieces 6.5, 6.6, 6.7 (statistics, ranking and the agentic layers, after round 1 merges).
+
+### 16.0 Shared rules for all of wave 6 (binding)
+
+These are the rules that stop this wave producing confident drug-discovery nonsense. They are not advisory.
+
+- **A docking score is not a binding affinity and not a prediction of activity.** Vina's score is a scoring-function number in kcal/mol whose correlation with measured affinity is weak. Never "binds", "will bind", "is active", "is a hit", "is potent", "is selective", or any claim of efficacy. Allowed wording: "scores -9.1 kcal/mol under AutoDock Vina 1.2.7, which ranks it Nth of M in this screen". Tier is always `computational_prediction`.
+- **Generated, screened or selected molecules are never claims of efficacy or safety** (CLAUDE.md, Track B rules). No tool in this wave may rank, filter or optimise for toxicity, and no tool exposes an option to do so.
+- **A property rule is a heuristic, not a prediction.** Lipinski, Veber and CNS MPO are chemists' rules of thumb with many approved-drug exceptions. Report the number, the rule's own threshold and the fact that it is a heuristic. Never "is brain penetrant" or "is orally bioavailable"; say "satisfies N of 5 Lipinski criteria".
+- **An association score is not causality.** Open Targets aggregates evidence of differing strength; a score driven by text mining is not the same as one driven by genetics. Every association is reported with its `datatypeScores` breakdown, never the overall number alone.
+- Every result carries `evidence_tier`, `licence` and `commercial_use_ok` (wave 5's rule, 15.0). Licences here: ChEMBL **CC BY-SA 3.0** (`commercial_use_ok=True`, share-alike applies to redistributed data), Open Targets **CC0** (True), PubChem **public domain** (True), RDKit **BSD-3-Clause** (True), AutoDock Vina **Apache-2.0** (True). A ChEMBL-derived result must carry the share-alike note.
+- Gene and protein identity goes through `genomics.ids.resolve_gene_identity` and `structure.sources.fetch_protein`. Compound identity is the **InChIKey**, never a name: names are ambiguous and ChEMBL ids are not stable across unrelated databases.
+- HTTP reuses `genomics.cache.GenomicsHTTPClient` with each piece's own `allowed_hosts`. Hosts: `www.ebi.ac.uk` (ChEMBL), `api.platform.opentargets.org`, `pubchem.ncbi.nlm.nih.gov`.
+- Rule 4 on every tool, provenance on every result, step logging per run (rule 6), output fitted to the registry budget with `status` first (see `.claude/skills/write-a-tool`).
+- "Not found in this source" is never "inactive", "non-toxic", "not a target" or "no evidence".
+
+### 16.1 Piece 6.1, round 1: `bioagents.compounds` identity and bioactivity (may import: config, llm.retry, llm.errors, tools, steplog, genomics.cache, genomics.ids)
+
+Files: `models.py`, `chembl.py`, `pubchem.py`, `tools.py`, `__init__.py`. No RDKit here (6.2 owns it).
+
+```python
+class Compound(BaseModel): chembl_id: str | None; inchikey: str; smiles: str; pref_name: str | None; max_phase: float | None; first_approval: int | None; molecule_type: str | None; withdrawn: bool
+class Activity(BaseModel):
+    molecule_chembl_id: str; target_chembl_id: str; standard_type: str; standard_relation: str; standard_value: float | None
+    standard_units: str | None; pchembl_value: float | None; assay_type: str; assay_description: str; target_organism: str | None
+    data_validity_comment: str | None; document_chembl_id: str | None
+class BioactivitySummary(BaseModel): target_chembl_id: str; n_activities: int; n_compounds: int; by_type: dict[str, int]; median_pchembl: float | None; censored_excluded: int; organisms: dict[str, int]
+def resolve_compound(http, text: str) -> Compound | None
+def target_chembl_ids(http, uniprot_id: str) -> list[str]
+def activities_for_target(http, target_chembl_id: str, *, max_rows: int = 2000) -> list[Activity]
+def summarise_bioactivity(activities: Sequence[Activity]) -> BioactivitySummary
+```
+Binding rules, each from a real property of the data:
+- **`standard_relation` must be honoured.** A row with `>` or `<` is **censored**: `Kd > 10000 nM` means the compound did *not* bind measurably. Treating it as `10000` inverts the conclusion. Censored rows are excluded from medians and counted in `censored_excluded`, never silently dropped and never used as values. Verified live: ChEMBL activity for CHEMBL4361 returns `standard_relation ">"`, `standard_value 10000.0`, `pchembl_value None`.
+- **`pchembl_value` is `None` for censored and for non-convertible rows.** Never compute it ourselves from a censored value.
+- **`assay_type` is reported and filterable**: `B` binding, `F` functional, `A` ADMET, `T` toxicity, `P` physicochemical. Mixing binding and functional values into one median is wrong; `by_type` keeps them apart.
+- `data_validity_comment` (for example "Potential transcription error") is surfaced on every affected row; such rows are excluded from summaries.
+- Non-human `target_organism` rows are kept but reported separately; a human claim may not rest on them.
+- Compound identity resolves to an **InChIKey**; a name that matches several compounds returns the candidates and refuses to pick.
+
+### 16.2 Piece 6.2, round 1: `bioagents.compounds.properties` descriptors and rule sets (may import: config, tools, steplog, rdkit, numpy)
+
+Files: `properties.py`, `rules.py`, `property_tools.py`. Pure computation, no network.
+
+```python
+class Descriptors(BaseModel): inchikey: str; mw: float; logp: float; tpsa: float; hbd: int; hba: int; rotb: int; arom_rings: int; heavy_atoms: int; fsp3: float; formal_charge: int; qed: float
+class RuleResult(BaseModel): rule: str; criteria: list[str]; passes: int; total: int; failures: list[str]; note: str
+class CNSProfile(BaseModel): inchikey: str; mpo_score: float; components: dict[str, float]; flags: list[str]; note: str
+def descriptors(smiles: str) -> Descriptors
+def lipinski(d: Descriptors) -> RuleResult
+def veber(d: Descriptors) -> RuleResult
+def cns_mpo(d: Descriptors, *, pka_basic: float | None = None) -> CNSProfile
+def standardise_smiles(smiles: str) -> str     # canonical, largest fragment, neutralised; returns the InChIKey too
+```
+- `cns_mpo` without a measured pKa computes the other five components and reports `mpo_score` out of 5.0 with `flags` naming the missing one. It must not guess a pKa.
+- Every `RuleResult.note` states that the rule is a heuristic with known approved-drug exceptions. `CNSProfile.note` states that MPO is a prioritisation aid, not a prediction of brain penetration.
+- `standardise_smiles` refuses an unparseable SMILES rather than returning an empty molecule. A molecule that loses all heavy atoms after fragment selection is a refusal.
+
+### 16.3 Piece 6.3, round 1: `bioagents.docking` receptor and ligand preparation and the Vina runner (may import: config, llm.retry, llm.errors, tools, steplog, structure.sources, structure.geometry, rdkit, numpy)
+
+Files: `models.py`, `prepare.py`, `box.py`, `vina.py`, `tools.py`, `__init__.py`.
+
+```python
+class DockingBox(BaseModel): center: tuple[float, float, float]; size: tuple[float, float, float]; origin: Literal["ligand","residues"]; reference: str; padding_a: float
+class Pose(BaseModel): rank: int; score_kcal_mol: float; rmsd_lb: float; rmsd_ub: float
+class DockingResult(BaseModel):
+    status: Literal["ok","refused","failed"]; inchikey: str; receptor: str; box: DockingBox; poses: list[Pose]
+    best_score: float | None; exhaustiveness: int; seed: int; vina_version: str; wording: str; warnings: list[str]; refusal_reasons: list[str]
+def box_from_ligand(structure_path: Path, ligand_resname: str, *, padding_a: float = 4.0) -> DockingBox
+def box_from_residues(structure_path: Path, residues: Sequence[int], *, padding_a: float = 5.0) -> DockingBox
+def prepare_receptor(structure_path: Path, dest: Path) -> Path
+def prepare_ligand(smiles: str, dest: Path, *, seed: int) -> Path
+def dock(binary: Path, receptor: Path, ligand: Path, box: DockingBox, *, exhaustiveness: int, seed: int, timeout_s: float) -> DockingResult
+def redock_control(binary: Path, structure_path: Path, ligand_resname: str, **kw) -> float   # RMSD of the re-docked crystal ligand
+```
+- **The box is never guessed.** It comes from a co-crystallised ligand in the structure, or from residue numbers the caller supplies, which go through agent 6's `check_residue_numbering` first. A blind whole-protein box is refused: it produces scores that mean nothing.
+- **A redocking control is mandatory before a screen** when the receptor has a co-crystallised ligand: re-dock the known ligand and report the RMSD. Above `Settings.redock_rmsd_max_a` (2.0 A) the setup is `refused`, because a box that cannot reproduce a known pose cannot rank unknowns.
+- The receptor comes only from a file written by `fetch_structure` (14.1). Waters, ions and other heteroatoms are removed and the removals listed. A **predicted** receptor is allowed but every result then carries the pLDDT of the box residues and the note that side-chain placement in a predicted model is unreliable for docking.
+- `seed` is fixed and recorded; `exhaustiveness` is recorded. Vina is run with an argument **list** via `subprocess`, never a shell string, with a timeout and a per-ligand working directory. Nothing from the model reaches the command line: ligands arrive as SMILES and are written to files by us.
+- `wording` is generated in code and may never contain binds / will bind / active / hit / potent / selective / efficacy / safe / drug.
+- A screen of thousands of ligands runs sequentially with a per-ligand timeout and a total budget; partial results are returned with the count attempted and the count completed, so a truncated screen can never look complete.
+
+### 16.4 Piece 6.4, round 1: `bioagents.targets` Open Targets client (may import: config, llm.retry, llm.errors, tools, steplog, genomics.cache, genomics.ids)
+
+Files: `models.py`, `opentargets.py`, `tools.py`, `__init__.py`. One GraphQL endpoint, `POST https://api.platform.opentargets.org/api/v4/graphql`. Queries are **fixed strings in our code with variables**; the model never supplies a query.
+
+```python
+class DatatypeScore(BaseModel): id: str; score: float
+class Association(BaseModel): disease_id: str; disease_name: str; score: float; datatype_scores: list[DatatypeScore]
+class TargetProfile(BaseModel):
+    ensembl_id: str; symbol: str; biotype: str; tractability: list[dict]; safety_liabilities: list[dict]
+    known_drugs_count: int; associations: list[Association]; release: str
+def target_profile(http, ensembl_id: str, *, max_associations: int = 25) -> TargetProfile | None
+def disease_targets(http, efo_id: str, *, max_targets: int = 25) -> list[Association]
+def known_drugs(http, ensembl_id: str) -> list[dict]
+```
+- Every `Association` **must** carry its `datatype_scores`; a tool result that reports `score` without the breakdown is a bug. Verified live: APOE / hyperlipoproteinemia type 3 scores 0.803 overall, from `genetic_association` 0.936, `genetic_literature` 0.847, `animal_model` 0.553, `literature` 0.350.
+- `literature` and `genetic_literature` are **text-mined**: they mean "co-mentioned in papers", not "demonstrated". Any result containing them says so.
+- Tractability and safety liabilities are quoted and attributed to Open Targets, never restated as our own assessment. A safety liability is reported; its absence is never reported as "safe".
+- The Open Targets data release is recorded on every result.
+
+### 16.5 Piece 6.5, round 2: agent 11 compound and medchem agentic layer: `agents/medchem.py` (may import 16.1, 16.2 plus agent, llm, retrieval, dossier.tools, agents.claims)
+
+Registry: 16.1 and 16.2 tools + `vector_search` + `get_chunk` + dossier lookup + `submit_report`. RAG before the tools (what the literature says about this chemotype and target) and after (whether a measured value matches a published one). `max_steps` 14, `settings.agent_model`. Findings: kind `compound`, tier `database`, only from ChEMBL/PubChem database facts with their ids and release; descriptors and rule results are returned to the user but **not written to the dossier**, matching wave 5's rule that only `database`-tier facts compound.
+
+### 16.6 Piece 6.6, round 2: agent 10 screening ledger and agentic layer: `docking/screen.py`, `agents/docking_agent.py` (may import 16.1, 16.2, 16.3 plus agent, llm, retrieval, dossier.tools, agents.claims)
+
+```python
+class ScreenResult(BaseModel):
+    status: str; receptor: str; box: DockingBox; redock_rmsd_a: float | None; n_requested: int; n_docked: int; n_failed: int
+    ranked: list[dict]; score_distribution: dict[str, float]; controls: list[dict]; wording: str; caveats: list[str]
+def screen(…) -> ScreenResult
+```
+- **Known actives and decoys are docked alongside the library** when available from 16.1 (ChEMBL actives for the same target). A screen whose known actives do not score better than its decoys is reported as **uninformative**, and its rankings must not be presented as meaningful. This is the docking equivalent of the denominator rule.
+- `score_distribution` is always reported, so one good score is never shown without the spread it came from.
+- `ranked` entries carry the compound's InChIKey, score, rank and the number screened. The top of a ranking is wording-checked like everything else: it is "ranked first of 2,000 by Vina score", never "the best candidate".
+- Findings: a docking result is `computational_prediction` and is written to the dossier only as "scored X under Vina 1.2.7 against receptor Y, box from Z", never as an activity claim.
+
+### 16.7 Piece 6.7, round 2: agent 12 target prioritisation and agentic layer: `targets/rank.py`, `agents/target_prioritiser.py` (may import 16.4, 16.1 plus agent, llm, retrieval, dossier.tools, agents.claims)
+
+- Ranking is **pure code** with the weights in `Settings`, and every ranked row shows the component scores that produced it, so the ranking can be argued with rather than trusted.
+- Genetic evidence and text-mined evidence are never summed into one number without the split being shown.
+- The agent reports what it did **not** find: a target with no genetic evidence is reported as such, not omitted from the ranking.
+- Findings: kind `target`, tier `database`, statements quoting Open Targets' own numbers with the release.
+
+### 16.8 `Settings` additions for wave 6
+
+`vina_binary: Path | None = None`, `vina_exhaustiveness: int = 8`, `vina_seed: int = 0`, `vina_timeout_s: float = 300.0`, `vina_box_padding_a: float = 4.0`, `redock_rmsd_max_a: float = 2.0`, `screen_max_ligands: int = 5000`, `screen_total_budget_s: float = 36000.0`, `chembl_max_rows: int = 2000`, `ot_max_associations: int = 25`, `target_rank_weights: dict[str, float]` (genetic_association 0.4, known_drug 0.25, animal_model 0.15, expression 0.1, literature 0.1 — a proposal, uncalibrated).

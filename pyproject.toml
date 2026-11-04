@@ -24,6 +24,10 @@ dependencies = [
     "anndata>=0.13",      # agent 9: read H5AD single-cell files (BSD-3-Clause)
     "scanpy>=1.12",       # agent 9: QC metrics and normalisation (BSD-3-Clause)
     "ViennaRNA>=2.7",     # agent 8: RNA folding (custom licence: no redistribution for a fee; research use)
+    # approved by owner 2026-11-03 (wave 6)
+    "rdkit>=2026.9",      # agent 11: descriptors, rule sets; agent 10: ligand prep (BSD-3-Clause)
+    # AutoDock Vina (Apache-2.0) is NOT a Python package here: the PyPI wheel needs Boost and fails to
+    # build. The official mac_aarch64 binary is used via subprocess, path in Settings.vina_binary.
 ]
 
 [tool.pytest.ini_options]
