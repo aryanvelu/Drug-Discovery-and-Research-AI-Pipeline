@@ -32,6 +32,7 @@ from pydantic_core import to_json
 from bioagents.config import Settings
 from bioagents.genomics.cache import GenomicsHTTPClient
 from bioagents.genomics.ids import GeneIdentity, resolve_gene_identity
+from bioagents.llm.errors import LLMError
 from bioagents.steplog.logger import StepLogger
 from bioagents.steplog.record import utcnow
 from bioagents.tools import Tool, ToolContext
@@ -44,6 +45,7 @@ from bioagents.transcripts.mane import (
     SUMMARY_FILE,
     ManeRecord,
     fetch_summary,
+    fetch_versions,
     mane_select_for_gene,
     records_by_transcript,
 )
@@ -308,10 +310,17 @@ def _target_transcript(context: _Context, args: TranscriptTarget) -> tuple[str |
     if args.transcript_id is not None:
         return args.transcript_id, None
     assert args.hgnc_id is not None
-    identity = context.resolve_gene(args.hgnc_id)
+    try:
+        identity = context.resolve_gene(args.hgnc_id)
+    except TranscriptError as exc:  # HGNC answered for a different gene
+        return None, _status_output("refused", str(exc))
     if identity is None:
         return None, _status_output("not_found", f"HGNC does not list {args.hgnc_id}. {NOT_FOUND_NOTE}")
-    row = mane_select_for_gene(context.mane_rows(), identity.hgnc_id)
+    rows = context.mane_rows()
+    try:
+        row = mane_select_for_gene(rows, identity.hgnc_id)
+    except ValueError as exc:  # more than one MANE Select row for the gene
+        return None, _status_output("refused", str(exc))
     if row is None:
         return None, _status_output(
             "not_found",
@@ -331,6 +340,10 @@ def _regions_or_refusal(
     context: _Context, ctx: ToolContext, transcript_id: str
 ) -> tuple[TranscriptRegions | None, dict[str, Any] | None]:
     """Regions of a transcript, or a not_found/refused output carrying the reason first."""
+    try:
+        fetch_versions(context.http)  # raises ValueError when the MANE README is not the pinned release
+    except ValueError as exc:
+        return None, _status_output("refused", str(exc), transcript_id=transcript_id)
     try:
         with context.timed(ctx, "tool", "transcript_regions", {"transcript_id": transcript_id}):
             regions = transcript_regions(context.http, transcript_id)
@@ -365,13 +378,30 @@ def make_list_transcripts_tool(context: _Context) -> Tool:
 
     def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
         assert isinstance(args, ListTranscriptsInput)
-        identity = context.resolve_gene(args.hgnc_id)
+        try:
+            identity = context.resolve_gene(args.hgnc_id)
+        except TranscriptError as exc:  # HGNC answered for a different gene
+            identity, refusal = None, _status_output("refused", str(exc))
+        else:
+            refusal = _status_output("not_found", f"HGNC does not list {args.hgnc_id}. {NOT_FOUND_NOTE}")
         if identity is None:
-            output = _status_output("not_found", f"HGNC does not list {args.hgnc_id}. {NOT_FOUND_NOTE}")
-            return _common_tail(output, DATABASE_TIER, context.provenance("HGNC", {"hgnc_id": args.hgnc_id}, None))
-        with context.timed(ctx, "tool", "ensembl_lookup_gene", {"ensembl_id": identity.ensembl_id}):
-            transcripts = list_transcripts(context.http, identity)
-        version = _gene_model_version(context)
+            version = _best_effort_version(context)
+            refusal["gene_model_version"] = version
+            provenance = context.provenance("HGNC", {"hgnc_id": args.hgnc_id}, version)
+            return _common_tail(refusal, DATABASE_TIER, provenance)
+        try:
+            with context.timed(ctx, "tool", "ensembl_lookup_gene", {"ensembl_id": identity.ensembl_id}):
+                transcripts = list_transcripts(context.http, identity)
+            version = _gene_model_version(context)
+        except (TranscriptError, ValueError) as exc:  # no Ensembl gene id, or a MANE README that is not v1.5
+            version = _best_effort_version(context)
+            output = _status_output("refused", str(exc), gene_model_version=version)
+            provenance = context.provenance(
+                f"{ENSEMBL_SOURCE}; {MANE_SOURCE}",
+                {"hgnc_id": args.hgnc_id, "ensembl_gene_id": identity.ensembl_id},
+                version,
+            )
+            return _common_tail(output, DATABASE_TIER, provenance)
         provenance = context.provenance(
             f"{ENSEMBL_SOURCE}; {MANE_SOURCE}",
             {"hgnc_id": args.hgnc_id, "ensembl_gene_id": identity.ensembl_id},
@@ -417,6 +447,18 @@ def _gene_model_version(context: _Context) -> str:
     return gene_model_version(context.http)
 
 
+def _best_effort_version(context: _Context) -> str:
+    """The gene-model version for a refusal; an explicit "unknown" when the lookup itself fails."""
+    try:
+        return _gene_model_version(context)
+    except (ValueError, LLMError) as exc:  # wrong MANE README, no Ensembl release, or an HTTP failure
+        logger.warning("gene model version lookup failed (%s)", type(exc).__name__)
+        return UNKNOWN_VERSION
+
+
+UNKNOWN_VERSION = "unknown (lookup failed)"
+
+
 # ---------------------------------------------------------------- get_transcript_regions
 
 
@@ -428,8 +470,10 @@ def _target_parameters(args: TranscriptTarget) -> dict[str, Any]:
 def _refusal_with_tail(
     context: _Context, output: dict[str, Any], args: TranscriptTarget, tier: str
 ) -> dict[str, Any]:
-    """A not_found/refused output with tier, licence and provenance attached."""
-    provenance = context.provenance(f"{ENSEMBL_SOURCE}; {MANE_SOURCE}", _target_parameters(args), None)
+    """A not_found/refused output with the gene model version, tier, licence and provenance attached."""
+    version = _best_effort_version(context)
+    output["gene_model_version"] = version
+    provenance = context.provenance(f"{ENSEMBL_SOURCE}; {MANE_SOURCE}", _target_parameters(args), version)
     return _common_tail(output, tier, provenance)
 
 
