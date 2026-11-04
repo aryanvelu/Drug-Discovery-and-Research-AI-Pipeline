@@ -49,12 +49,14 @@ def assert_error_result(result: Any, out: Any, *, tier: str) -> None:
 @pytest.mark.parametrize(
     "mutalyzer",
     [
-        p.mutalyzer_doc(p.V717I_C),  # verified live: only the echoed c. description
-        p.mutalyzer_doc(p.V717I_C, "NC_000021.9(NM_000484.4):c.2149G>A"),  # chromosome-selector c. form only
+        p.mutalyzer_doc(p.V717I_C),  # only the echoed transcript c. description
+        p.mutalyzer_doc(p.mutalyzer_key(p.V717I_C)),  # live shape with no `g` group: chromosome-selector c. only
+        p.mutalyzer_doc(p.V717I_C, p.mutalyzer_key(p.V717I_C), "ENST00000346798.8:c.2149G>A"),  # c. forms only
     ],
-    ids=["echo_only", "selector_c_only"],
+    ids=["echo_only", "selector_c_only", "several_c_forms"],
 )
 def test_mutalyzer_with_only_transcript_descriptions_ends_in_disagree(make_env, mutalyzer):
+    """An echoed c. description never counts as siding with anyone: only genomic alleles are compared."""
     api = VariantApi().seed_disagreement(mutalyzer=mutalyzer)
     env = make_env(api)
     result, out = env.run("normalise_variant", {"variant": p.V717I_C})
@@ -65,10 +67,75 @@ def test_mutalyzer_with_only_transcript_descriptions_ends_in_disagree(make_env, 
     assert out["variant"]["agreement"] == "disagree"
     assert out["variant"]["hgvs_g"] == ""
     assert len(api.on(MUTALYZER)) == 1
+    # Mutalyzer is asked for the chromosomal mapping, never for the bare transcript description.
+    assert api.on(MUTALYZER)[0].url.path == f"/api/normalize/{p.mutalyzer_key(p.V717I_C)}"
+
+
+@pytest.mark.parametrize(
+    "mutalyzer",
+    [
+        p.mutalyzer_selector_doc("NC_000021.9:g.99999C>T"),  # a third allele
+        p.mutalyzer_selector_doc(p.V717I_G, p.ALT_G),  # both sides' alleles
+        p.mutalyzer_selector_doc("NC_000021.8:g.27264096C>T"),  # a GRCh37 allele only: never compared
+    ],
+    ids=["neither", "both", "grch37_only"],
+)
+def test_transcript_tie_break_without_exactly_one_side_in_the_genomic_alleles_is_disagree(make_env, mutalyzer):
+    api = VariantApi().seed_disagreement(mutalyzer=mutalyzer)
+    env = make_env(api)
+    result, out = env.run("normalise_variant", {"variant": p.V717I_C})
+    assert result.ok, out
+    assert out["status"] == "refused" and out["refusal_kind"] == "disagree"
+    assert out["variant"]["hgvs_g"] == ""
+
+
+def test_transcript_tie_break_counts_a_side_only_through_equivalent_g(make_env):
+    """New rule (15.9): ClinGen's GRCh38 hgvs_g listed in Mutalyzer's `equivalent_descriptions.g` wins, even
+    though `normalized_description` is still the c. form."""
+    api = VariantApi().seed_disagreement(mutalyzer=p.mutalyzer_selector_doc(p.V717I_G))
+    env = make_env(api)
+    result, out = env.run("normalise_variant", {"variant": p.V717I_C})
+    assert result.ok, out
+    assert out["status"] == "ok"
+    assert out["variant"]["agreement"] == "agree"
+    assert out["variant"]["hgvs_g"] == p.V717I_G
+    assert out["variant"]["services"] == [SERVICE_CLINGEN, SERVICE_MUTALYZER]
+
+
+@pytest.mark.parametrize(
+    "text, clingen_doc, vv_doc",
+    [
+        (  # Ensembl transcript input: Mutalyzer rejects an Ensembl selector (422 ENOSELECTORFOUND)
+            "ENST00000346798.8:c.2149G>A",
+            p.clingen_v717i(),
+            p.vv_doc(p.ALT_G, p.ALT_C, vcf=("21", "25891785", "C", "T")),
+        ),
+        (  # RefSeqGene input: no chromosome-selector form exists for it
+            "NG_007376.2:g.278283G>A",
+            p.clingen_v717i(),
+            p.vv_doc(p.ALT_G, p.ALT_C, vcf=("21", "25891785", "C", "T")),
+        ),
+    ],
+    ids=["ENST", "NG"],
+)
+def test_ensembl_and_refseqgene_inputs_fail_safe_to_disagree(make_env, text, clingen_doc, vv_doc):
+    """No Mutalyzer form can carry a genomic allele for these inputs, so the tie stays a disagreement. Even an
+    answer siding with ClinGen, were one ever requested, must not be used."""
+    api = VariantApi()
+    api.clingen[text] = clingen_doc
+    api.vv[text] = vv_doc
+    api.mutalyzer[text] = p.mutalyzer_doc(p.V717I_G)  # would side with ClinGen if it were (wrongly) asked
+    api.seed_gene(p.APP)
+    env = make_env(api)
+    result, out = env.run("normalise_variant", {"variant": text})
+    assert result.ok, out
+    assert out["status"] == "refused" and out["refusal_kind"] == "disagree"
+    assert out["variant"]["hgvs_g"] == ""
+    assert api.on(MUTALYZER) == []
 
 
 def test_clingen_winning_tie_break_names_only_clingen_and_mutalyzer(make_env):
-    api = VariantApi().seed_disagreement(mutalyzer=p.mutalyzer_doc(p.V717I_G))
+    api = VariantApi().seed_disagreement(mutalyzer=p.mutalyzer_selector_doc(p.V717I_G))
     env = make_env(api)
     result, out = env.run("normalise_variant", {"variant": p.V717I_C})
     assert result.ok, out
@@ -85,7 +152,7 @@ def test_clingen_winning_tie_break_names_only_clingen_and_mutalyzer(make_env):
 
 
 def test_variantvalidator_winning_tie_break_names_it_and_not_clingen(make_env):
-    api = VariantApi().seed_disagreement(mutalyzer=p.mutalyzer_doc(p.ALT_G))
+    api = VariantApi().seed_disagreement(mutalyzer=p.mutalyzer_selector_doc(p.ALT_G))
     env = make_env(api)
     result, out = env.run("normalise_variant", {"variant": p.V717I_C})
     assert result.ok, out

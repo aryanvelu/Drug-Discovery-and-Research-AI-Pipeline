@@ -157,10 +157,16 @@ class VariantApi:
         return self
 
     def seed_disagreement(self, text: str = p.V717I_C, mutalyzer: Any = None) -> VariantApi:
-        """ClinGen reads V717I_G, VariantValidator reads ALT_G; Mutalyzer answers `mutalyzer`."""
+        """ClinGen reads V717I_G, VariantValidator reads ALT_G; Mutalyzer answers `mutalyzer`.
+
+        Both readings are on chromosome 21, so the tie-break sends Mutalyzer exactly one request, keyed here on
+        the chromosome-as-reference form (`p.mutalyzer_key`). The default answer maps to neither reading.
+        """
         self.clingen[text] = p.clingen_v717i()
         self.vv[text] = p.vv_doc(p.ALT_G, p.ALT_C, tlr="NP_000475.1:p.(Val716Ile)", vcf=("21", "25891785", "C", "T"))
-        self.mutalyzer[text] = mutalyzer if mutalyzer is not None else p.mutalyzer_doc("NC_000021.9:g.99999C>T")
+        self.mutalyzer[p.mutalyzer_key(text)] = (
+            mutalyzer if mutalyzer is not None else p.mutalyzer_selector_doc("NC_000021.9:g.99999C>T")
+        )
         self.seed_gene(p.APP)
         return self
 
@@ -196,6 +202,8 @@ class VariantApi:
                 return self._answer(self.vv[hgvs], request)
             return self._missing(request)
         if host == MUTALYZER and path.startswith("/api/normalize/"):
+            # `url.path` is percent-decoded, so keys are plain descriptions such as
+            # NC_000021.9(NM_000484.4):c.2149G>A; the raw path is asserted separately where it matters.
             hgvs = path[len("/api/normalize/"):]
             if hgvs in self.mutalyzer:
                 return self._answer(self.mutalyzer[hgvs], request)
