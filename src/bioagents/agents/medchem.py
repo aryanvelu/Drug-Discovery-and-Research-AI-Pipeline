@@ -740,7 +740,6 @@ def _target_finding(
         return None
     payload: dict[str, Any] = {
         "subkind": "chembl_target_bioactivity_counts",
-        "requested_kind": "compound",  # contract 16.5 names this kind; see the module note on `kind`
         "target_chembl_id": outcome.target_chembl_id,
         "target_type": target_type,
         "target_organism": organism,
@@ -759,7 +758,7 @@ def _target_finding(
     }
     return Finding(
         hgnc_id=hgnc_id,
-        kind="other",
+        kind="compound",
         evidence_tier=DATABASE_TIER,
         statement=statement,
         payload=payload,
@@ -816,7 +815,6 @@ def _compound_finding(
         return None
     payload: dict[str, Any] = {
         "subkind": "chembl_compound_target_rows",
-        "requested_kind": "compound",
         "inchikey": identity.inchikey,
         "molecule_chembl_id": identity.chembl_id,
         "pref_name": compound.get("pref_name"),
@@ -842,7 +840,7 @@ def _compound_finding(
     }
     return Finding(
         hgnc_id=hgnc_id,
-        kind="other",
+        kind="compound",
         evidence_tier=DATABASE_TIER,
         statement=statement,
         payload=payload,

@@ -449,12 +449,11 @@ def findings_from_assessments(
             hgnc_id=identity.hgnc_id,
             # Contract 16.7 asks for kind `target`, which is not in FindingKind or the dossier's CHECK
             # constraint; `other` plus `payload.subkind` keeps the finding curatable (see the report).
-            kind="other",
+            kind="target",
             evidence_tier="database",
             statement=statement,
             payload={
                 "subkind": "target_disease_association",
-                "requested_kind": "target",
                 "disease_id": row.disease_id,
                 "disease_name": row.disease_name,
                 "ensembl_id": row.target_id,

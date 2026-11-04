@@ -1067,3 +1067,24 @@ The 15.4 method could never report enrichment: 200 shuffles make the smallest em
 - **Expected count and p-value from a fitted null, not the empirical floor.** From the shuffles take the mean m and variance v of the site count. If v <= m use Poisson(m); else a negative binomial with that mean and variance. p = P(X >= observed). The empirical p = (k+1)/(N+1) is reported beside it, and the fitted p is reported as "model-based". Shuffles for this test: new `Settings.mirna_shuffles` (default 1,000; the coordinator adds the field), seeded.
 - BH across families; enriched = q < `Settings.mirna_fdr`. Families with observed 0 are not tested. Wording stays "predicted seed matches, enriched over composition-matched shuffled sequence".
 - A planted-site fixture (6 x 8mer for one family in a 3 kb background) must come out enriched, and an unplanted shuffle must not; these are required tests.
+
+### 16.11 Finding kinds `compound` and `target` now exist (coordinator's decision 2026-11-03)
+
+Pieces 6.5 and 6.7 both hit the same wall: `FindingKind` and `0002_genes_dossier.sql` allowed only `literature_claim`, `expression_result`, `structure`, `variant` and `other`, so both agents were filing findings as `other` with the real kind buried in `payload.requested_kind`. That defeats the dossier's purpose — "every compound finding for APOE" should be a query, not a JSON scan.
+
+**Migration `0004_finding_kinds.sql` widens the CHECK to add `compound` and `target`**, and `FindingKind` matches. This is additive: the tier rules of 0003 key on `evidence_tier`, not on `kind`, `graph_edges.subject_type` already accepted `compound`, and no existing row moves because the table is append-only. Applied to the live `bioagents` database and the two migration-list tests updated. Both agents now emit their real kind and the `requested_kind` workaround is gone.
+
+### 16.12 A bug I introduced, and the gap that let it through
+
+The indirect switch of 16.10 used `DEFAULT_ENABLE_INDIRECT` inside a function in `targets/tools.py` but the import never landed, because the edit assumed `from .opentargets import` while the file uses `from bioagents.targets.opentargets import`. **Importing the module cannot catch this**: an unresolved global only raises when the function runs, so every `get_target_profile` and `get_disease_targets` call raised `NameError`, which the registry converted into a quiet tool error. It was found by the next builder reading the code, not by any check.
+
+Two lessons worth keeping: verify a change by **calling** the path it touches, not by importing the module; and this class of bug is exactly what a linter catches for free, which is another argument for the CI step the repo still lacks.
+
+### 16.13 Open items from round 2, for the test-writers and the next wave
+
+- **`known_drug` is an assumed Open Targets datatype id**, not verified live, used as a weight key in `target_rank_weights`. If the id is wrong the component silently reads 0.0 and is reported as "missing" rather than erroring. Verify it before the weights are calibrated.
+- **The weights are uncalibrated** and every ranking says so (`weights_calibrated: false`). Component values are the max of their datatype scores and the composite is the weighted sum over the total weight, so any row can be re-derived by hand. Both choices are the coordinator's, not the research's.
+- **`rank_targets` ranks disease -> targets only.** Ranking a caller-supplied gene shortlist was deliberately left out: a gene's top-N association page may not contain the disease, which would read as "no evidence" when it only means "not in this page".
+- **The genetics guard in agent 12 is keyword-based** — a floor, not a proof. A claim phrased without any trigger word is not caught.
+- **Agent 11 has no `get_document_metadata` tool**, so metadata citations are unreachable for it; the fail-closed branch is kept. Possibly an omission in 16.5.
+- **`targets/__init__.py` and `structure/__init__.py` docstrings are stale**, both still saying the thing they now contain is "not built here".
