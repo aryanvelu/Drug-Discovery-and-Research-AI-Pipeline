@@ -6,6 +6,7 @@ package assigns its own pathogenic/benign or ACMG label (owner's decision, 2026-
 from __future__ import annotations
 
 import re
+from collections.abc import Collection, Mapping
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -76,13 +77,24 @@ BANNED_WORDS_RE = re.compile(
 _ATTRIBUTED_QUOTE_RE = re.compile(
     r"\b(ClinVar|AlphaMissense|VEP|gnomAD|dbSNP|Ensembl|SpliceAI|CADD)\b"
     r"(?: (?:germline classification|classification|review status|class|consequence))?"
-    r":\s*\"[^\"\n]*\""
+    r":\s*\"([^\"\n]*)\""
 )
 
 
-def banned_words(statement: str) -> list[str]:
-    """Banned words in a statement we generated, ignoring attributed verbatim database labels."""
-    stripped = _ATTRIBUTED_QUOTE_RE.sub(" ", statement)
+def banned_words(statement: str, allowed_labels: Mapping[str, Collection[str]] | None = None) -> list[str]:
+    """Banned words in a statement, ignoring attributed verbatim database labels.
+
+    With `allowed_labels` None (this package's own templates), every attributed quote is exempt. Given a mapping
+    from source name to labels a tool actually returned (contract 15.12), a quoted span is exempt only if it equals
+    one of that source's labels; any other quoted text is checked like the rest of the statement.
+    """
+
+    def exempt(match: re.Match[str]) -> str:
+        if allowed_labels is None or match.group(2) in allowed_labels.get(match.group(1), ()):
+            return " "
+        return match.group(0)
+
+    stripped = _ATTRIBUTED_QUOTE_RE.sub(exempt, statement)
     return sorted({match.group(0).lower() for match in BANNED_WORDS_RE.finditer(stripped)})
 
 

@@ -4,9 +4,10 @@ The model gathers evidence with the 15.1 variant tools, `summarise_evidence`, `l
 retrieval and the dossier lookup, then calls `submit_report`. Code decides everything that matters:
 
 * `submit_report` runs the real citation guard (`check_cited_ids`, `check_cited_documents`, `verify_quote` at
-  40 words) on every literature claim and the banned-word check on every statement and the message, and
-  returns the failures so the model can correct itself. The last passing submission wins; none at loop end
-  is `status="error"`, never free text passed off as a report.
+  40 words), then agent 3's `verify_claim` and `metadata_only_reason` (contract 15.12) on every literature claim,
+  and the banned-word check on every statement and the message (a quoted label is exempt only if a tool
+  returned it in this run), and returns the failures so the model can correct itself. The last passing
+  submission wins; none at loop end is `status="error"`, never free text passed off as a report.
 * `ok` needs a `summarise_evidence` result for the variant named; `refused` / `unsupported` / `not_found`
   need a tool in this run to have returned that outcome, so the model cannot invent a refusal.
 * The evidence and the dossier findings come from code (`variants.evidence`), never from model text:
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -28,6 +30,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from bioagents.agent import AgentResult, LoopConfig, run_agent
+from bioagents.agents.citation import metadata_only_reason, verify_claim
 from bioagents.agents.claims import Citation, Claim, Edge, Entity, Finding, Provenance
 from bioagents.config import Settings
 from bioagents.dossier.tools import make_dossier_lookup_tool
@@ -48,7 +51,7 @@ from bioagents.tools import Tool, ToolContext, ToolRegistry
 from bioagents.variants.evidence import EVIDENCE_TOOL_VERSION, VariantEvidence, dossier_items
 from bioagents.variants.gnomad import GnomadHTTPClient
 from bioagents.variants.models import DISCLAIMER, banned_words
-from bioagents.variants.tools import make_variant_interpreter_tools
+from bioagents.variants.tools import DEADLINE_MARGIN_S, make_variant_interpreter_tools
 
 _log = logging.getLogger(__name__)
 
@@ -59,8 +62,9 @@ _MAX_CLAIMS = 30  # with 5 citations each, the failure list still fits the regis
 _MAX_MESSAGE_CHARS = 2000
 _MAX_QUERY_CHARS = 2000
 
-# Tool outcomes that justify each non-ok report status.
-_REFUSAL_STATUSES = frozenset({"refused", "numbering_mismatch", "invalid", "ambiguous"})
+# Tool outcomes that justify a `refused` report. A normaliser disagreement reaches the model as "refused".
+# "invalid" is not here: it means the model's own arguments were wrong, so it corrects the call instead.
+_REFUSAL_STATUSES = frozenset({"refused", "numbering_mismatch", "ambiguous"})
 _VARIANT_TOOLS = frozenset({
     "normalise_variant", "get_clinvar_record", "get_population_frequency", "get_vep_annotation",
     "get_dbsnp_history", "summarise_evidence", "link_variant_to_structure",
@@ -74,8 +78,9 @@ How to work:
 1. Before the variant tools, retrieve: dossier_lookup for the gene, then vector_search for papers naming the \
 variant, its legacy names and the numbering the papers use (for example GBA1 N370S is N409S in UniProt numbering).
 2. Normalise the variant with normalise_variant. Legacy protein names (N370S, P301L) need gene and \
-numbering="legacy_protein". If any tool returns status refused, unsupported, numbering_mismatch, invalid or \
-ambiguous, stop looking the variant up: report that outcome with submit_report and do not work around it.
+numbering="legacy_protein". If any tool returns status refused, unsupported, numbering_mismatch or ambiguous, \
+stop looking the variant up: report that outcome with submit_report and do not work around it. Status invalid \
+means your arguments were wrong: read its message, correct the call and try again.
 3. Call summarise_evidence for the variant. Its statements, ACMG code suggestions (each ending in "?"), conflicts \
 and gaps are written by code; report them, do not reword them into a classification. Use \
 link_variant_to_structure only to hand the protein position to structure work; it measures nothing.
@@ -160,8 +165,52 @@ class _RunState:
             matches = [e for e in self.evidence if e.variant.hgvs_g == hgvs_g]
         return matches[-1] if matches else None
 
+    def labels(self) -> dict[str, set[str]]:
+        """Database labels the tools returned in this run, by source name as a statement attributes them: ClinVar
+        classification and review status, AlphaMissense class, VEP consequence terms (contract 15.12)."""
+        found: dict[str, set[str]] = {"ClinVar": set(), "AlphaMissense": set(), "VEP": set()}
+        with self._lock:
+            summaries = list(self.evidence)
+        for evidence in summaries:
+            for record in evidence.clinvar:
+                found["ClinVar"].update((record.classification, record.review_status))
+            if evidence.vep is not None:
+                found["VEP"].update((evidence.vep.most_severe_consequence, *evidence.vep.consequence_terms))
+                if evidence.vep.alphamissense_class:
+                    found["AlphaMissense"].add(evidence.vep.alphamissense_class)
+        return found
+
 
 # ----------------------------------------------------------------------------- guard
+
+
+def _verification_failures(
+    claims: list[tuple[int, Claim]], session: RetrievalSession, conn_factory: Any
+) -> list[str]:
+    """Agent 3's code checks on each (position, claim) (contract 15.12): `verify_claim` (cited ids, verbatim
+    quotes, metadata values equal to the document record, every number in the statement found in its citations)
+    plus 12.8's metadata-only rule. Fails closed: no connection factory or a failed connection rejects them all."""
+    if not claims:
+        return []
+    if conn_factory is None:
+        return ["claims cannot be verified: no database connection is configured"]
+    try:
+        conn = conn_factory()
+    except Exception as exc:  # noqa: BLE001 - fail closed; the type only, so a driver message cannot leak a DSN
+        _log.warning("database connection for claim verification failed: %s", type(exc).__name__)
+        return ["claims cannot be verified: the database connection failed"]
+    failures: list[str] = []
+    try:
+        for claim_index, claim in claims:
+            reason = verify_claim(claim, session, conn) or metadata_only_reason(claim)
+            if reason is not None:
+                failures.append(f"claims[{claim_index}]: {reason}")
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001 - closing must not turn a verdict into a crash
+            _log.warning("closing the claim verification connection failed")
+    return failures
 
 
 def _citation_failure(citation: Citation, session: RetrievalSession) -> str | None:
@@ -181,21 +230,32 @@ def _citation_failure(citation: Citation, session: RetrievalSession) -> str | No
     return f"quote for chunk_id {citation.chunk_id} failed: {check.reason} ({check.word_count} words)"
 
 
-def _claim_failures(claims: list[Claim], session: RetrievalSession) -> list[str]:
-    """Every guard and wording failure across the claims, naming claim and citation positions (0-based)."""
+def _claim_failures(
+    claims: list[Claim], session: RetrievalSession, labels: dict[str, set[str]], conn_factory: Any
+) -> list[str]:
+    """Every guard and wording failure across the claims, naming claim and citation positions (0-based).
+
+    A quoted database label is exempt from the banned-word check only if a tool returned it in this run. Claims
+    whose citations pass the session checks then go through agent 3's `verify_claim` and metadata-only rule."""
     failures: list[str] = []
+    to_verify: list[tuple[int, Claim]] = []
     for claim_index, claim in enumerate(claims):
-        found = banned_words(claim.statement)
+        found = banned_words(claim.statement, labels)
         if found:
             failures.append(
                 f"claims[{claim_index}].statement uses banned wording {found}; report what the source says, "
-                'attributed, or quote the database label (e.g. ClinVar: "Pathogenic")'
+                "attributed, or quote verbatim a label a tool returned in this run "
+                '(e.g. ClinVar: "Pathogenic")'
             )
-        for citation_index, citation in enumerate(claim.citations):
-            failure = _citation_failure(citation, session)
-            if failure is not None:
-                failures.append(f"claims[{claim_index}].citations[{citation_index}]: {failure}")
-    return failures
+        citation_failures = [
+            f"claims[{claim_index}].citations[{citation_index}]: {failure}"
+            for citation_index, citation in enumerate(claim.citations)
+            if (failure := _citation_failure(citation, session)) is not None
+        ]
+        failures.extend(citation_failures)
+        if not citation_failures:
+            to_verify.append((claim_index, claim))
+    return failures + _verification_failures(to_verify, session, conn_factory)
 
 
 def _status_failures(args: SubmitReportInput, state: _RunState) -> list[str]:
@@ -217,25 +277,32 @@ def _status_failures(args: SubmitReportInput, state: _RunState) -> list[str]:
     return []
 
 
-def _submission_failures(args: SubmitReportInput, state: _RunState, session: RetrievalSession) -> list[str]:
+def _submission_failures(
+    args: SubmitReportInput, state: _RunState, session: RetrievalSession, conn_factory: Any = None
+) -> list[str]:
     """All reasons a submission cannot be stored; an empty list means it passes."""
     failures = _status_failures(args, state)
-    found = banned_words(args.message)
+    labels = state.labels()
+    found = banned_words(args.message, labels)
     if found:
         failures.append(f"message uses banned wording {found}")
     if args.status != "ok" and args.claims:
         failures.append(f"{args.status} must not carry claims")
-    return failures + _claim_failures(args.claims, session)
+    return failures + _claim_failures(args.claims, session, labels, conn_factory)
 
 
-def make_submit_report_tool(state: _RunState, session: RetrievalSession, sink: list[SubmitReportInput]) -> Tool:
+def make_submit_report_tool(
+    state: _RunState, session: RetrievalSession, sink: list[SubmitReportInput],
+    conn_factory: Callable[[], Any] | None = None,
+) -> Tool:
     """Build `submit_report`: run the citation guard and status checks, store a passing submission, else return
-    the failures. The last passing submission in `sink` is the one that counts."""
+    the failures. The last passing submission in `sink` is the one that counts. `conn_factory` gives the
+    connection `verify_claim` reads document records with; without it any submission carrying claims fails."""
 
     def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
         assert isinstance(args, SubmitReportInput)
         # Failures are returned, not raised: the registry cuts exception text short.
-        failures = _submission_failures(args, state, session)
+        failures = _submission_failures(args, state, session, conn_factory)
         if failures:
             return {"accepted": False, "failures": failures, "note": "Nothing was stored. Fix these and submit again."}
         sink.append(args.model_copy(deep=True))
@@ -246,7 +313,8 @@ def make_submit_report_tool(state: _RunState, session: RetrievalSession, sink: l
         description=(
             "Submit the final variant report. Checks in code that the status matches what the tools returned, that "
             "cited chunk ids, document ids and verbatim quotes (40 words or fewer) were actually retrieved in this "
-            "run, and that no statement uses banned wording. Returns accepted true, or accepted false with the "
+            "run, that metadata values match the document record, that every number in a statement appears in its "
+            "citations, and that no statement uses banned wording. Returns accepted true, or accepted false with the "
             "failures to fix. The evidence and dossier findings are taken from summarise_evidence, not from you."
         ),
         input_model=SubmitReportInput,
@@ -305,14 +373,20 @@ def findings_from_evidence(
 # ----------------------------------------------------------------------------- the run
 
 
-def _observed(tool: Tool, state: _RunState) -> Tool:
-    """The tool, with each result's status recorded so submit_report can check the reported outcome."""
+def _observed(tool: Tool, state: _RunState, monotonic: Callable[[], float] = time.monotonic) -> Tool:
+    """The tool, with each result's status recorded so submit_report can check the reported outcome. A result
+    that outlives the tool's timeout is not recorded: the registry already told the model the call failed."""
     inner = tool.fn
+    timeout_s = tool.timeout_s
 
     def run(args: BaseModel, ctx: ToolContext) -> Any:
+        deadline = monotonic() + timeout_s - DEADLINE_MARGIN_S
         result = inner(args, ctx)
         if isinstance(result, dict) and isinstance(result.get("status"), str):
-            state.record(tool.name, result["status"])
+            if monotonic() > deadline:
+                _log.warning("%s finished after its deadline; outcome not recorded", tool.name)
+            else:
+                state.record(tool.name, result["status"])
         return result
 
     return tool.model_copy(update={"fn": run})
@@ -393,7 +467,7 @@ def interpret_variant(
     registry.register(make_document_metadata_tool(conn_factory, session))
     # Read-only prior work (12.9): it records nothing in the session, so a finding can never be cited.
     registry.register(make_dossier_lookup_tool(conn_factory))
-    registry.register(make_submit_report_tool(state, session, sink))
+    registry.register(make_submit_report_tool(state, session, sink, conn_factory))
 
     config = LoopConfig(
         model=settings.agent_model, system=SYSTEM_PROMPT, max_steps=_MAX_STEPS, llm_timeout_s=settings.llm_timeout_s

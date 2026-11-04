@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -816,6 +817,8 @@ def make_get_dbsnp_history_tool(support: _Support) -> Tool:
 
 LoggerFactory = Callable[[str], StepLogger]
 _PREDICTOR_LICENCE_KEYS = {"AlphaMissense": "alphamissense", "CADD": "cadd", "SpliceAI": "spliceai"}
+SUMMARISE_EVIDENCE_TIMEOUT_S = 420.0  # three lookups, one of them behind gnomAD's 6.5 s spacing
+DEADLINE_MARGIN_S = 2.0  # stop recording a little before the registry stops waiting
 _EVIDENCE_SOURCE = "ClinVar + gnomAD r4 + Ensembl VEP, summarised in code (bioagents.variants.evidence)"
 
 
@@ -864,16 +867,20 @@ def _gather_evidence(support: _Support, variant: NormalisedVariant) -> tuple[Var
     return evidence, releases
 
 
-def make_summarise_evidence_tool(support: _Support, sink: list[VariantEvidence] | None = None) -> Tool:
+def make_summarise_evidence_tool(
+    support: _Support, sink: list[VariantEvidence] | None = None, *, monotonic: Callable[[], float] = time.monotonic
+) -> Tool:
     """Build `summarise_evidence`: ClinVar, gnomAD and VEP in fixed templates, ACMG codes only suggested.
 
     Each successful summary is appended to `sink` (when given) so the agentic layer can build dossier findings
-    from code-written statements rather than from anything the model wrote.
+    from code-written statements rather than from anything the model wrote. A summary finished after the tool's
+    deadline is never appended: the registry has already told the model the call timed out.
     """
     lock = threading.Lock()
 
     def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
         assert isinstance(args, VariantInput)
+        deadline = monotonic() + SUMMARISE_EVIDENCE_TIMEOUT_S - DEADLINE_MARGIN_S
         licence = combined_licence("clinvar", "gnomad", "ensembl")
         provenance = support.provenance(_EVIDENCE_SOURCE, _parameters(args), None)
         variant, refused = support.normalised(args, tier=DATABASE, licence=licence, provenance=provenance)
@@ -881,8 +888,11 @@ def make_summarise_evidence_tool(support: _Support, sink: list[VariantEvidence] 
             return refused or {}
         evidence, releases = _gather_evidence(support, variant)
         if sink is not None:
-            with lock:
-                sink.append(evidence)
+            if monotonic() > deadline:
+                logger.warning("summarise_evidence finished after its deadline; summary not recorded")
+            else:
+                with lock:
+                    sink.append(evidence)
         provenance["release"] = releases
         provenance["parameters"]["hgvs_g"] = variant.hgvs_g
         has_prediction = any(i.tier == PREDICTION for i in evidence.items)
@@ -915,7 +925,7 @@ def make_summarise_evidence_tool(support: _Support, sink: list[VariantEvidence] 
             support, run, tier=DATABASE, licence_of=lambda _args: combined_licence("clinvar", "gnomad", "ensembl"),
             source=_EVIDENCE_SOURCE,
         ),
-        timeout_s=420.0,  # three lookups, one of them behind gnomAD's 6.5 s spacing
+        timeout_s=SUMMARISE_EVIDENCE_TIMEOUT_S,
     )
 
 
