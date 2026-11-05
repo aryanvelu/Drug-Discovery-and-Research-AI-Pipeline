@@ -122,6 +122,10 @@ class AtlasRefused(ValueError):
     """The Gene Expression answer cannot be used as asked (wrong gene, snapshot mismatch, malformed body)."""
 
 
+class AtlasSnapshotMismatch(AtlasRefused):
+    """The filters answer names a different snapshot than the expression values it would be matched against."""
+
+
 class AtlasTissue(BaseModel):
     """One tissue, from CELLxGENE's un-rolled tissue statistics."""
 
@@ -197,12 +201,15 @@ class AtlasHTTPClient(GenomicsHTTPClient):
     host allow-list, per-host spacing and lock, retry policy with Retry-After, error mapping, body cap and disk cache.
     """
 
-    def post_json(self, url: str, payload: Any, *, use_cache: bool = True) -> Any:
-        """POST a JSON body to an allow-listed URL and parse the JSON answer (cached by URL + body hash)."""
+    def post_json(self, url: str, payload: Any, *, use_cache: bool = True, refresh: bool = False) -> Any:
+        """POST a JSON body to an allow-listed URL and parse the JSON answer (cached by URL + body hash).
+
+        `refresh=True` skips the cached copy but writes the fresh answer over it.
+        """
         host = self._check_url(url)
         body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         key = cache_key(url, {"post_body_sha256": sha256_hex(body)})
-        if use_cache and self._cache is not None:
+        if use_cache and not refresh and self._cache is not None:
             cached = self._cache.read(key)
             if cached is not None:
                 try:
@@ -297,9 +304,12 @@ def _unversioned(ensembl_id: str) -> str:
     return value
 
 
-def fetch_expression(http: AtlasHTTPClient, ensembl_id: str) -> dict[str, Any]:
-    """The raw /wmg/v2/query answer for one gene; raises ValueError when it is not the documented shape."""
-    payload = http.post_json(WMG_QUERY_URL, query_body(ensembl_id))
+def fetch_expression(http: AtlasHTTPClient, ensembl_id: str, *, refresh: bool = False) -> dict[str, Any]:
+    """The raw /wmg/v2/query answer for one gene; raises ValueError when it is not the documented shape.
+
+    `refresh=True` asks the API again, bypassing (and then overwriting) the cached answer.
+    """
+    payload = http.post_json(WMG_QUERY_URL, query_body(ensembl_id), refresh=refresh)
     if not isinstance(payload, dict) or not isinstance(payload.get("snapshot_id"), str):
         raise ValueError(f"{WMG_HOST} returned a Gene Expression answer without a snapshot_id")
     return payload
@@ -318,9 +328,10 @@ def fetch_annotated_cell_types(http: AtlasHTTPClient, ensembl_id: str, tissue_id
         if not isinstance(terms, list):
             raise ValueError(f"{WMG_HOST} returned a filters answer without cell_type_terms")
         return {key for item in terms if isinstance(item, dict) for key in item if isinstance(key, str)}
-    raise AtlasRefused(
+    raise AtlasSnapshotMismatch(
         "Refused: the cell-type annotation check came from a different CELLxGENE snapshot than the expression "
-        "values, so rows cannot be matched safely. Try again later."
+        "values, even after asking for both again without the cache, so rows cannot be matched safely. "
+        "Try again later."
     )
 
 
@@ -386,9 +397,14 @@ def tissue_label(labels: dict[str, Any], tissue_id: str) -> tuple[str, bool, int
     return tissue_id, False, total
 
 
-def parse_tissues(section: dict[str, Any], labels: dict[str, Any]) -> list[AtlasTissue]:
-    """Every tissue with un-rolled tissue statistics (rows with a missing number are skipped, never filled in)."""
+def parse_tissues(section: dict[str, Any], labels: dict[str, Any]) -> tuple[list[AtlasTissue], int]:
+    """Every tissue with un-rolled tissue statistics, and how many inconsistent rows were dropped.
+
+    Rows with a missing number are skipped, never filled in. A row with more expressing cells than the tissue's
+    total, or a fraction outside [0, 1], is inconsistent: it is counted and never ranked or stated.
+    """
     out: list[AtlasTissue] = []
+    inconsistent = 0
     for tissue_id, node in section.items():
         agg = _aggregated(node.get(TISSUE_STATS_KEY)) if isinstance(node, dict) else None
         if agg is None:
@@ -397,9 +413,12 @@ def parse_tissues(section: dict[str, Any], labels: dict[str, Any]) -> list[Atlas
         if n is None or tpc is None or me is None:
             continue
         label, resolved, total = tissue_label(labels, tissue_id)
+        if not 0.0 <= tpc <= 1.0 or (total is not None and n > total):
+            inconsistent += 1
+            continue
         out.append(AtlasTissue(tissue_id=tissue_id, tissue_label=label, label_resolved=resolved, frac_expressing=tpc,
                                n_expressing=n, n_cells=total, mean_ln_cptt_expressing=me))
-    return out
+    return out, inconsistent
 
 
 def parse_cell_types(section: dict[str, Any], labels: dict[str, Any]) -> tuple[list[AtlasCellType], int]:
@@ -525,6 +544,28 @@ def expression_across_body(
         raise ValueError("min_cells must be a positive integer")
     ensembl_id = _unversioned(gene.ensembl_id)
     payload = fetch_expression(http, ensembl_id)
+    try:
+        return _expression_from(http, gene, ensembl_id, payload, top_n, min_cells, max_filter_calls)
+    except AtlasSnapshotMismatch:
+        # The cached query may predate a new snapshot: ask once more uncached (overwriting the cache) before refusing.
+        fresh = fetch_expression(http, ensembl_id, refresh=True)
+        if fresh["snapshot_id"] == payload["snapshot_id"]:
+            raise
+        logger.info("cached Gene Expression answer was from snapshot %s; using fresh snapshot %s",
+                    payload["snapshot_id"], fresh["snapshot_id"])
+        return _expression_from(http, gene, ensembl_id, fresh, top_n, min_cells, max_filter_calls)
+
+
+def _expression_from(
+    http: AtlasHTTPClient,
+    gene: GeneIdentity,
+    ensembl_id: str,
+    payload: dict[str, Any],
+    top_n: int,
+    min_cells: int,
+    max_filter_calls: int,
+) -> AtlasResult:
+    """The ranked result for one query answer; raises AtlasSnapshotMismatch when the filters snapshot differs."""
     snapshot = payload["snapshot_id"]
     section, source_symbol = gene_section(payload, ensembl_id)
     notes = [UNITS_NOTE, ROLLUP_NOTE, RANKING_NOTE.format(floor=min_cells), WORDING_NOTE]
@@ -536,7 +577,8 @@ def expression_across_body(
                           "source does not list it; that says nothing about whether the gene is expressed."]
         return result
     labels = _cell_type_labels(payload)
-    tissues, tissues_below = rank_tissues(parse_tissues(section, labels), min_cells)
+    parsed_tissues, tissues_inconsistent = parse_tissues(section, labels)
+    tissues, tissues_below = rank_tissues(parsed_tissues, min_cells)
     rows, unlabelled = parse_cell_types(section, labels)
     ranked, rows_below = rank_cell_types(rows, min_cells)
     kept, checked, rollup_only, stopped = keep_annotated(
@@ -549,6 +591,7 @@ def expression_across_body(
         "tissues_listed": len(section),
         "tissues_ranked": len(tissues),
         "tissues_below_floor": tissues_below,
+        "tissue_rows_inconsistent_dropped": tissues_inconsistent,
         "cell_type_rows_labelled": len(rows),
         "cell_type_rows_unlabelled_duplicates_dropped": unlabelled,
         "cell_type_rows_below_floor": rows_below,

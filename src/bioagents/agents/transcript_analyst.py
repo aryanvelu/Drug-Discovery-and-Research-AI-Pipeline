@@ -364,11 +364,20 @@ def _numbers(text: str) -> list[str]:
 _OUTPUT_NUMBER = re.compile(r"(?<![\w.])\d+(?:\.\d+)?(?:[eE][-+]?\d+)?(?!\w|\.\d)")
 
 
+def _significant_digits(number: Decimal) -> int:
+    """Significant digits as written: leading zeros do not count, trailing ones do ("0.050" has two)."""
+    digits = list(number.as_tuple().digits)
+    while digits and digits[0] == 0:
+        digits.pop(0)
+    return len(digits)
+
+
 def _same_at_precision(written: str, value: Decimal) -> bool:
     """True when `value` equals the written number, or rounds to it at the written number's decimal places.
 
-    "95" matches 95.0, "0.2936" matches 0.29358 and a fully written float matches itself (coordinator's rule,
-    2026-11-05, as 16.14's precision-aware matching). A number written with an exponent must be equal.
+    Coordinator's stricter rule (2026-11-05): a whole number ("95", no decimal point) matches only an equal value
+    (95.0), so "1" never matches 1.25. A decimal matches a value that rounds to it only when it has at least two
+    significant digits: "0.29" matches 0.29358, "0.3" does not. A number written with an exponent must be equal.
     """
     try:
         target = Decimal(written)
@@ -376,9 +385,9 @@ def _same_at_precision(written: str, value: Decimal) -> bool:
         return False
     if value == target:
         return True
-    if "e" in written.lower():
+    if "e" in written.lower() or "." not in written or _significant_digits(target) < 2:
         return False
-    places = len(written.split(".", 1)[1]) if "." in written else 0
+    places = len(written.split(".", 1)[1])
     quantum = Decimal(1).scaleb(-places)
     try:
         return any(value.quantize(quantum, rounding=mode) == target for mode in (ROUND_HALF_UP, ROUND_HALF_EVEN))

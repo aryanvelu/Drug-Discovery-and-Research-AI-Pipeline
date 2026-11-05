@@ -910,12 +910,20 @@ def _label_counts(adata: anndata.AnnData, column: str) -> list[dict[str, Any]]:
 
 
 def _fit_output(output: dict[str, Any], trimmable: tuple[str, ...]) -> dict[str, Any]:
-    """Trim the named list bodies (last one first) until the output fits the budget."""
+    """Trim the named bodies, in the order given, until the output fits the budget.
+
+    A list keeps its leading items and is flagged `<key>_truncated`; any other value (a dict block) is kept whole
+    or, if it must go, replaced by None and flagged, so a dropped block is never mistaken for an empty result.
+    """
     for key in trimmable:
         if _json_chars(output) <= MAX_OUTPUT_CHARS:
             break
         items = output.pop(key, [])
-        _fit(output, key, items if isinstance(items, list) else [])
+        if isinstance(items, list):
+            _fit(output, key, items)
+        else:
+            output[key] = None
+            output[f"{key}_truncated"] = True
     if _json_chars(output) > MAX_OUTPUT_CHARS:
         logger.warning("a single-cell result did not fit the tool output budget even after trimming")
         output["budget_note"] = "parts of this result were dropped to fit the tool output limit"
@@ -1501,7 +1509,8 @@ def make_compare_cell_types_tool(support: SingleCellSupport) -> Tool:
             "composition": {**{k: v for k, v in result.composition.items() if k != "per_donor"},
                             "per_donor_rows_omitted": len(result.composition.get("per_donor", []))},
         })
-        return _fit_output(output, ("covered", "notes", "composition", "expression"))
+        # The large per-gene expression body goes first; the coverage note in `notes` is never trimmed.
+        return _fit_output(output, ("expression", "composition", "covered"))
 
     return Tool(
         name="compare_cell_types",
