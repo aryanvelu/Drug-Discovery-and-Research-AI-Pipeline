@@ -6,9 +6,14 @@ from pathlib import Path
 from urllib.parse import quote
 
 from dotenv import dotenv_values
+from typing import Literal
+
 from pydantic import BaseModel, Field, SecretStr
 
-EMBEDDING_DIM = 1536  # text-embedding-3-large shortened; must match vector(1536) in the schema
+# Wave 7 (owner approved 2026-11-05): embeddings moved from OpenAI text-embedding-3-large (shortened to
+# 1536) to the local BAAI/bge-large-en-v1.5, which is 1024-dimensional. Must match vector(1024) in the
+# schema (migration 0005). Per-run overrides go through Settings.embedding_dim (env EMBEDDING_DIM).
+EMBEDDING_DIM = 1024
 MIN_PUB_YEAR = 2020   # literature scope: 2020-01-01 onwards
 DEFAULT_RETRIEVAL_MIN_SCORE = 0.25  # UNCALIBRATED starting value; see Settings.retrieval_min_score
 
@@ -26,7 +31,8 @@ class Settings(BaseModel):
 
     agent_model: str = "claude-haiku-5-5"       # loops and bulk steps
     reasoning_model: str = "claude-opus-5-5"    # hard reasoning only
-    embedding_model: str = "text-embedding-3-large"
+    embedder: Literal["local", "openai"] = "local"  # 'local' = BAAI/bge-large-en-v1.5 on this machine
+    embedding_model: str = "text-embedding-3-large"  # only used when embedder == 'openai'
     embedding_dim: int = EMBEDDING_DIM
 
     # Relevance floor for vector hits (cosine similarity). UNCALIBRATED: 0.25 is a placeholder and must be
@@ -118,6 +124,8 @@ def load_settings(env_file: str | os.PathLike[str] | None = ".env", environ: dic
         ("database_url", "DATABASE_URL"),
         ("agent_model", "AGENT_MODEL"),
         ("reasoning_model", "REASONING_MODEL"),
+        ("embedder", "EMBEDDER"),             # 'local' or 'openai'
+        ("embedding_dim", "EMBEDDING_DIM"),   # must match the chunks.embedding column
         ("vina_binary", "VINA_BINARY"),   # path to the hand-installed AutoDock Vina binary (never in git)
     ]:
         if (v := get(env)) is not None:
