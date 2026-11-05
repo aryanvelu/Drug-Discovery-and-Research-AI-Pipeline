@@ -34,10 +34,13 @@ from bioagents.genomics.gtex import (
 )
 from bioagents.genomics.ids import (
     GeneIdentity,
+    PairCheck,
     gtex_gencode_id,
+    identity_http_client,
     resolve_gene_identity,
     search_terms,
     source_symbol,
+    verify_gene_protein_pair,
 )
 from bioagents.genomics.ledger import AnalysisLedger, GeneEffect, LedgerEntry, LedgerSummary
 from bioagents.genomics.stats import (
@@ -78,6 +81,7 @@ __all__ = [
     "HttpCache",
     "LedgerEntry",
     "LedgerSummary",
+    "PairCheck",
     "QCReport",
     "SampleRecord",
     "SeriesDetail",
@@ -96,6 +100,7 @@ __all__ = [
     "de_rnaseq_counts",
     "gdc_status",
     "gtex_gencode_id",
+    "identity_http_client",
     "inspect_geo_series",
     "load_ncbi_counts",
     "make_genomics_tools",
@@ -113,4 +118,5 @@ __all__ = [
     "search_terms",
     "source_symbol",
     "tissue_sites",
+    "verify_gene_protein_pair",
 ]

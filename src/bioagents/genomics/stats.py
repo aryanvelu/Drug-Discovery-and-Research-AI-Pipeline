@@ -103,7 +103,8 @@ COMPOSITION_NOTE = (
     "rather than regulation inside a cell type."
 )
 NOT_MEASURED_NOTE = (
-    "A gene that is absent from the matrix is not_measured in this dataset: that is a property of the "
+    "A gene that is absent from the matrix - or, on a matrix keyed by NCBI GeneIDs, one whose GeneID could "
+    "not be resolved - is not_measured in this dataset: that is a property of the "
     "platform or pipeline, never evidence that the gene is unexpressed or unchanged."
 )
 CONFIRMATION_FIX = (
@@ -924,7 +925,7 @@ def _row_lookup(matrix: ExpressionMatrix) -> dict[str, str]:
 
 
 def find_row(matrix: ExpressionMatrix, symbol: str, identity: GeneIdentity | None = None) -> str | None:
-    """The matrix row for a gene, trying the symbol, then its stable ids, previous symbols and aliases."""
+    """The matrix row for a gene: the symbol, then its stable ids, previous symbols, aliases, NCBI GeneID."""
     return _find_row(_row_lookup(matrix), symbol, identity)
 
 
@@ -935,6 +936,11 @@ def _find_row(lookup: Mapping[str, str], symbol: str, identity: GeneIdentity | N
         candidates.extend([identity.symbol, identity.hgnc_id, identity.ensembl_id])
         candidates.extend(identity.prev_symbols)
         candidates.extend(identity.aliases)
+        # The NCBI GeneID is what GEO's uniform counts matrices are keyed by (contract 13.5: the header
+        # column is `GeneID`). It is tried last, so a symbol or Ensembl match always wins, and a gene whose
+        # Entrez id HGNC does not give stays unmatched - not_measured, never "not expressed".
+        if identity.entrez_id:
+            candidates.append(identity.entrez_id)
     for candidate in candidates:
         text = str(candidate or "").strip().upper()
         if text and text in lookup:
@@ -1236,8 +1242,8 @@ def _marker_ratios(
         warnings_out.append(
             f"cell-composition marker(s) {', '.join(missing)} are not in this matrix"
             + (
-                " (its rows are NCBI GeneIDs, which this pipeline cannot map to symbols), so the composition "
-                "check is incomplete"
+                " (its rows are NCBI GeneIDs, and no Entrez id could be resolved for these markers), so the "
+                "composition check is incomplete"
                 if matrix.row_id_type == "entrez"
                 else ", so the composition check is incomplete"
             )

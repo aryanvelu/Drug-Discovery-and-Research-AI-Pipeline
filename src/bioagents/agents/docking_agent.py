@@ -92,9 +92,11 @@ _log = logging.getLogger(__name__)
 SOURCE_AGENT = "docking_agent"
 _MAX_STEPS = 16
 # The loop's wall clock has to be able to hold one whole screen plus the setup that precedes it, or a
-# screen the registry allowed to run for an hour is discarded at the 15-minute default (contract 16.8's
-# budget, `screen.SCREEN_TOOL_TIMEOUT_S` and this number are the three limits that have to agree).
-_MAX_WALL_S = SCREEN_TOOL_TIMEOUT_S * 2
+# screen the registry allowed to run to its timeout is discarded at the 15-minute default (contract 16.8's
+# budget, `screen.SCREEN_TOOL_TIMEOUT_S` and this number are the three limits that have to agree, and they
+# rise in that order: clamped budget 35,880 s < tool timeout 36,000 s < this wall clock 39,600 s).
+_SETUP_HEADROOM_S = 3_600.0  # structure fetch, box, redocking control and the model's own turns
+_MAX_WALL_S = SCREEN_TOOL_TIMEOUT_S + _SETUP_HEADROOM_S
 _MAX_QUOTE_WORDS = 40
 _MAX_CLAIMS = 15
 _MAX_SCORE_CLAIMS = 15

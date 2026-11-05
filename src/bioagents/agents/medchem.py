@@ -22,6 +22,11 @@ a measured value matches a published one). Everything that decides what may be r
   PubChem facts with their ids and release. Descriptors, Lipinski/Veber counts and CNS MPO are returned to
   the caller but are never written back: a rule result is a heuristic, not a conclusion, and only
   database-tier facts compound (contract 16.5, wave 5's rule). Findings are returned; `curate` is not called.
+* The (HGNC id, UniProt accession) pair the caller gives is **verified in code before any finding exists**
+  (`genomics.ids.verify_gene_protein_pair`, contract 16.14): HGNC must list that accession for that HGNC id
+  and UniProt's entry for the accession must name that gene, cross-reference that HGNC id and be human.
+  Anything else - including "the services could not be reached" - produces no finding and is reported with
+  both readings. The report is still produced: a refusal is an answer, not an error.
 * ONE `StepLogger` per run, passed to `run_agent` and to the tools through `logger_factory=lambda _id: logger`
   (contract 15.10), so every step lands in one numbered sequence against the run's own id (rule 6).
 
@@ -66,6 +71,8 @@ from bioagents.compounds.tools import make_compound_tools
 from bioagents.config import Settings
 from bioagents.dossier.tools import make_dossier_lookup_tool
 from bioagents.genomics.cache import GenomicsHTTPClient
+from bioagents.genomics.ids import PairCheck, verify_gene_protein_pair
+from bioagents.llm.errors import LLMError
 from bioagents.retrieval import (
     Embedder,
     RetrievalSession,
@@ -91,6 +98,7 @@ _MAX_MESSAGE_CHARS: Final = 2000
 _MAX_REQUEST_CHARS: Final = 2000
 _MAX_FAILURE_CHARS: Final = 320
 _MAX_FAILURES_SHOWN: Final = 40
+_MAX_PAIR_MESSAGE_CHARS: Final = 500  # both services' readings, clipped: external text is never unbounded
 _HGNC_PATTERN: Final = r"^HGNC:[0-9]+$"
 _UNIPROT_PATTERN: Final = (
     r"^([OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){1,2})$"
@@ -123,12 +131,21 @@ HEURISTIC_CAVEAT: Final = (
     "Lipinski, Veber and CNS MPO are heuristics with known approved-drug exceptions. Report the count, the "
     "rule's own threshold and the denominator; a rule result is never a conclusion about the compound."
 )
-PAIR_NOT_VERIFIED_NOTE: Final = (
-    "The (HGNC id, UniProt accession) pair that places these findings is the caller's and is NOT verified "
-    "here: the run checks that the ChEMBL target lists that accession as a component, not that the "
-    "accession is that gene's protein. Nothing in agent 11's clients can check it (HGNC is not in their "
-    "host allow-list and GeneIdentity carries no accession), so a mis-paired argument would file the right "
-    "ChEMBL rows under the wrong gene. Pass the pair from a resolved gene identity, never by hand."
+PAIR_UNCHECKED_NOTE: Final = (
+    "The (HGNC id, UniProt accession) pair could NOT be checked in this run, so no dossier finding was "
+    "written. This is not evidence that the pair is wrong: it means the check did not run. Give "
+    "analyse_compound an identity client that can reach HGNC and UniProt "
+    "(genomics.ids.identity_http_client), and run again when both services answer."
+)
+PAIR_REFUSED_NOTE: Final = (
+    "The (HGNC id, UniProt accession) pair was checked and the two services do not agree that it is one "
+    "human gene, so NO dossier finding was written: a mis-paired argument would file the right ChEMBL rows "
+    "under the wrong gene. Pass a pair from a resolved gene identity, never by hand."
+)
+PAIR_VERIFIED_NOTE: Final = (
+    "The (HGNC id, UniProt accession) pair was checked in both directions before any finding was written: "
+    "HGNC lists that accession for that HGNC id, and UniProt's entry for the accession names that gene, "
+    "cross-references that HGNC id and is Homo sapiens."
 )
 NO_GENE_NOTE: Final = (
     "No gene was given for this run (gene_hgnc_id and gene_uniprot_id), so no dossier finding was written. "
@@ -412,6 +429,8 @@ class MedchemReport(BaseModel):
     findings: list[Finding] = []
     run_id: str = ""
     notes: list[str] = []
+    # The gene/protein pair check, when a gene was given: None means it never ran.
+    pair_check: PairCheck | None = None
 
 
 class SubmitReportInput(BaseModel):
@@ -761,7 +780,23 @@ def _result_view(outcome: ToolOutcome) -> dict[str, Any]:
 # --------------------------------------------------------------------------------- dossier findings
 
 
-def _licence_payload() -> dict[str, Any]:
+def pair_note(check: PairCheck | None) -> str:
+    """What the gene/protein pair check found, in one sentence, or that it could not run at all.
+
+    `unavailable` (and no identity client at all) is reported as "we could not check", never as "the pair
+    is wrong": the two readings of a real disagreement and the absence of a reading are different outcomes.
+    """
+    if check is None:
+        return PAIR_UNCHECKED_NOTE
+    detail = check.message[:_MAX_PAIR_MESSAGE_CHARS]
+    if check.ok:
+        return f"{PAIR_VERIFIED_NOTE} Checked: {'; '.join(check.checked) or 'nothing'}. {detail}"
+    if check.reason == "unavailable":
+        return f"{PAIR_UNCHECKED_NOTE} What happened: {detail}"
+    return f"{PAIR_REFUSED_NOTE} Outcome {check.reason}: {detail}"
+
+
+def _licence_payload(check: PairCheck | None) -> dict[str, Any]:
     """The ChEMBL + PubChem licence block every compound finding carries (contract 16.0)."""
     licence = combined_licence("chembl", "pubchem")
     return {
@@ -775,7 +810,7 @@ def _licence_payload() -> dict[str, Any]:
             ORGANISM_NOTE,
             NOT_FOUND_NOTE,
             IDENTITY_NOTE,
-            PAIR_NOT_VERIFIED_NOTE,
+            pair_note(check),
         ],
     }
 
@@ -803,7 +838,14 @@ def _as_int(value: Any) -> int | None:
 
 
 def _target_finding(
-    outcome: ToolOutcome, record: dict[str, Any], *, hgnc_id: str, uniprot_id: str, run_id: str, now: Clock
+    outcome: ToolOutcome,
+    record: dict[str, Any],
+    *,
+    hgnc_id: str,
+    uniprot_id: str,
+    run_id: str,
+    now: Clock,
+    pair: PairCheck,
 ) -> Finding | None:
     """A target-level `database` finding quoting ChEMBL's own counts for the target, with its release."""
     result = outcome.result
@@ -842,7 +884,8 @@ def _target_finding(
         # unflagged). They travel in the payload, labelled, and never in the statement.
         "medians_human_derived_from_chembl_rows": result.get("medians_human"),
         "medians_non_human_derived_from_chembl_rows": result.get("medians_non_human"),
-        **_licence_payload(),
+        "gene_protein_pair_check": pair.model_dump(),
+        **_licence_payload(pair),
     }
     return Finding(
         hgnc_id=hgnc_id,
@@ -869,6 +912,7 @@ def _compound_finding(
     uniprot_id: str,
     run_id: str,
     now: Clock,
+    pair: PairCheck,
 ) -> Finding | None:
     """A compound-level `database` finding: ChEMBL's rows for one molecule against one target, as read."""
     result = outcome.result
@@ -924,7 +968,8 @@ def _compound_finding(
         "censored_rows_named": censored,
         "standard_types": types,
         "assay_type_filter": result.get("assay_type_filter"),
-        **_licence_payload(),
+        "gene_protein_pair_check": pair.model_dump(),
+        **_licence_payload(pair),
     }
     return Finding(
         hgnc_id=hgnc_id,
@@ -962,15 +1007,25 @@ def findings_from_results(
     uniprot_id: str | None,
     run_id: str,
     now: Clock = utcnow,
+    pair: PairCheck | None = None,
 ) -> list[Finding]:
     """Database-tier findings from ChEMBL and PubChem facts only, filed under the caller's gene.
 
-    A fact is filed under the gene only through the chain the run itself established: the caller's HGNC id
-    and UniProt accession, a `find_chembl_targets` result for that accession, and a `target_bioactivity`
-    result for a target it listed. Descriptors, Lipinski/Veber counts and CNS MPO are never written back
-    (contract 16.5): a rule result is a heuristic and only `database`-tier facts compound.
+    A fact is filed under the gene only through the chain the run itself established: a `PairCheck` that
+    **verified** this exact (HGNC id, UniProt accession) pair against HGNC and UniProt, a
+    `find_chembl_targets` result for that accession, and a `target_bioactivity` result for a target it
+    listed. Without a verified pair this returns nothing at all: an unchecked or disagreeing pair would
+    file the right ChEMBL rows under the wrong gene (contract 16.14). Descriptors, Lipinski/Veber counts
+    and CNS MPO are never written back (contract 16.5): a rule result is a heuristic and only
+    `database`-tier facts compound.
     """
     if not hgnc_id or not uniprot_id:
+        return []
+    if pair is None or not pair.ok or pair.hgnc_id != hgnc_id or pair.uniprot_id != uniprot_id:
+        _log.info(
+            "no dossier finding written: the gene/protein pair is %s",
+            "unchecked" if pair is None else pair.reason,
+        )
         return []
     findings: list[Finding] = []
     seen: set[tuple[str, str | None]] = set()
@@ -983,7 +1038,7 @@ def findings_from_results(
         key = ("target", outcome.target_chembl_id)
         if key not in seen:
             finding = _target_finding(
-                outcome, record, hgnc_id=hgnc_id, uniprot_id=uniprot_id, run_id=run_id, now=now
+                outcome, record, hgnc_id=hgnc_id, uniprot_id=uniprot_id, run_id=run_id, now=now, pair=pair
             )
             if finding is not None:
                 findings.append(finding)
@@ -1000,7 +1055,14 @@ def findings_from_results(
             if identity is None or (outcome.target_chembl_id, identity.inchikey) in seen:
                 continue
             finding = _compound_finding(
-                outcome, identity, record, hgnc_id=hgnc_id, uniprot_id=uniprot_id, run_id=run_id, now=now
+                outcome,
+                identity,
+                record,
+                hgnc_id=hgnc_id,
+                uniprot_id=uniprot_id,
+                run_id=run_id,
+                now=now,
+                pair=pair,
             )
             if finding is not None:
                 findings.append(finding)
@@ -1044,6 +1106,7 @@ def _report(
     hgnc_id: str | None,
     uniprot_id: str | None,
     now: Clock,
+    pair: PairCheck | None,
 ) -> MedchemReport:
     """Turn the loop's outcome into the report; model text outside a passing submission never becomes one."""
     views = [_result_view(outcome) for outcome in state.outcomes()]
@@ -1051,7 +1114,7 @@ def _report(
     if not hgnc_id or not uniprot_id:
         notes.append(NO_GENE_NOTE)
     else:
-        notes.append(PAIR_NOT_VERIFIED_NOTE)
+        notes.append(pair_note(pair))
     if result.status == "refused":
         return MedchemReport(
             status="refused",
@@ -1059,6 +1122,7 @@ def _report(
             results=views,
             run_id=run_id,
             notes=notes,
+            pair_check=pair,
         )
     if not sink:
         if result.status == "max_steps":
@@ -1068,6 +1132,7 @@ def _report(
                 results=views,
                 run_id=run_id,
                 notes=notes,
+                pair_check=pair,
             )
         detail = result.error or "the model ended its turn without a verified submission"
         return MedchemReport(
@@ -1076,12 +1141,15 @@ def _report(
             results=views,
             run_id=run_id,
             notes=notes,
+            pair_check=pair,
         )
     if result.status != "ok":
         _log.warning("loop ended with %s after a stored submission: %s", result.status, result.error)
     submitted = sink[-1]
     findings = (
-        findings_from_results(state, hgnc_id=hgnc_id, uniprot_id=uniprot_id, run_id=run_id, now=now)
+        findings_from_results(
+            state, hgnc_id=hgnc_id, uniprot_id=uniprot_id, run_id=run_id, now=now, pair=pair
+        )
         if submitted.status == "ok"
         else []
     )
@@ -1094,11 +1162,39 @@ def _report(
         findings=findings,
         run_id=run_id,
         notes=notes,
+        pair_check=pair,
     )
 
 
 def _error(message: str, run_id: str = "") -> MedchemReport:
     return MedchemReport(status="error", message=message, run_id=run_id)
+
+
+def _check_pair(
+    identity_http: GenomicsHTTPClient | None,
+    hgnc_id: str,
+    uniprot_id: str,
+    run_logger: StepLogger,
+) -> PairCheck | None:
+    """Verify the caller's (HGNC id, UniProt accession) pair, logged as one step; None if it could not run.
+
+    A client that cannot reach HGNC and UniProt, or a service that does not answer, leaves the pair
+    unchecked. Unchecked is not "wrong" and not "fine": it produces no dossier finding and says why.
+    """
+    if identity_http is None:
+        _log.warning("no identity client was given, so the gene/protein pair could not be checked")
+        return None
+    with run_logger.timed(
+        "tool", "verify_gene_protein_pair", {"hgnc_id": hgnc_id, "uniprot_id": uniprot_id}
+    ) as step:
+        try:
+            check = verify_gene_protein_pair(identity_http, hgnc_id, uniprot_id)
+        except (LLMError, ValueError) as exc:  # a bad argument or a client that cannot reach the services
+            _log.warning("the gene/protein pair check could not run (%s)", type(exc).__name__)
+            step.set_output({"status": "unavailable", "error": type(exc).__name__})
+            return None
+        step.set_output({"status": check.reason, "ok": check.ok, "checked": check.checked})
+    return check
 
 
 def analyse_compound(
@@ -1112,6 +1208,7 @@ def analyse_compound(
     session: RetrievalSession,
     gene_hgnc_id: str | None = None,
     gene_uniprot_id: str | None = None,
+    identity_http: GenomicsHTTPClient | None = None,
     logger: StepLogger | None = None,
     now: Clock = utcnow,
 ) -> MedchemReport:
@@ -1122,10 +1219,11 @@ def analyse_compound(
     `gene_hgnc_id` with `gene_uniprot_id` to let the run produce dossier findings: a compound fact is filed
     under a gene only through the ChEMBL target that lists that gene's accession as a component.
 
-    **The pair itself is taken on trust** (`PAIR_NOT_VERIFIED_NOTE`, on every finding and in the report):
-    `("HGNC:620", "P37840")` would file SNCA's rows under APP. Resolving it here is not possible with the
-    clients this agent is given - `http` may only reach ChEMBL and PubChem, and `GeneIdentity` carries no
-    UniProt accession - so callers must pass a pair they resolved.
+    **The pair is verified before any finding is emitted** (contract 16.14). `identity_http` is a client
+    that can reach HGNC and UniProt (`genomics.ids.identity_http_client`), kept separate because `http` may
+    only reach ChEMBL and PubChem. `verify_gene_protein_pair` checks both directions; unless it returns
+    `verified`, the run emits **no** findings and the report says which reading disagreed, or that the check
+    could not run. `("HGNC:620", "P37840")` - APP with SNCA's accession - is refused, not filed.
     """
     if not isinstance(request, str) or not request.strip():
         return _error("the request is empty")
@@ -1142,6 +1240,13 @@ def analyse_compound(
     # steps form one numbered sequence against the run's own id (rule 6).
     run_logger = logger if logger is not None else StepLogger(str(uuid.uuid4()), [MemorySink()])
     run_id = run_logger.run_id
+    # Before anything else: is the gene the caller named the gene whose protein they named? An unverified
+    # pair does not stop the run, it stops the findings (contract 16.14).
+    pair = (
+        _check_pair(identity_http, gene_hgnc_id, gene_uniprot_id, run_logger)
+        if gene_hgnc_id is not None and gene_uniprot_id is not None
+        else None
+    )
     state = _RunState()
     sink: list[SubmitReportInput] = []
     searched = threading.Event()
@@ -1168,7 +1273,22 @@ def analyse_compound(
     task = f"Request: {request.strip()}"
     if gene_hgnc_id is not None:
         task += f"\n\nThe gene under study is {gene_hgnc_id}, UniProt {gene_uniprot_id}."
+        if pair is None or not pair.ok:
+            # The model is told, in its own task, that the identity behind the request is not established.
+            task += (
+                "\nThe (HGNC id, UniProt accession) pair was NOT verified in this run "
+                f"({'the check could not run' if pair is None else pair.reason}), so nothing will be filed "
+                "under that gene. Report what ChEMBL and PubChem hold for the accession and say that the "
+                "gene it belongs to is unconfirmed; do not state that this accession is that gene."
+            )
     result = run_agent(llm, registry, task, config, ctx, logger=run_logger)
     return _report(
-        result, sink, state, run_id=run_id, hgnc_id=gene_hgnc_id, uniprot_id=gene_uniprot_id, now=now
+        result,
+        sink,
+        state,
+        run_id=run_id,
+        hgnc_id=gene_hgnc_id,
+        uniprot_id=gene_uniprot_id,
+        now=now,
+        pair=pair,
     )
