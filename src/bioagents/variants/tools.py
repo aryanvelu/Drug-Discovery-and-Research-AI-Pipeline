@@ -34,6 +34,7 @@ from bioagents.config import Settings
 from bioagents.genomics.cache import GenomicsHTTPClient
 from bioagents.llm.errors import LLMError
 from bioagents.steplog import StepLogger
+from bioagents.structure.numbering import NumberingCheck
 from bioagents.structure.sources import StructureHit, StructureHttp, find_structures
 from bioagents.tools import Tool, ToolContext
 from bioagents.tools.registry import MAX_CONTENT_CHARS
@@ -959,21 +960,70 @@ def _structure_view(hit: StructureHit) -> dict[str, Any]:
     }
 
 
+def _check_view(check: NumberingCheck) -> dict[str, Any]:
+    """The fields of one numbering check the model and the step log see."""
+    return {
+        "ok": check.ok, "reason": check.reason, "expected": check.expected,
+        "found": check.found, "isoform_used": check.isoform_used,
+    }
+
+
 def _site_view(site: ProteinSite) -> dict[str, Any]:
-    """What the model sees of the checked UniProt site."""
+    """What the model sees of the checked UniProt site: both frames named, and how one maps to the other.
+
+    `uniprot_id` and `position` stay at the top level and are always the canonical frame (the handoff frame).
+    """
+    isoform = None
+    if site.isoform_id is not None:
+        isoform = {
+            "uniprot_id": site.isoform_id,
+            "position": site.isoform_position,
+            "numbering_check": _check_view(site.isoform_check) if site.isoform_check else None,
+            "note": "the MANE Select protein; hgvs_p is numbered on it",
+        }
+    mane = {
+        "protein": site.mane_protein,
+        "position": site.mane_position,
+        "numbering_check": _check_view(site.mane_check) if site.mane_check else None,
+        "note": "hgvs_p is numbered on this protein",
+    }
+    other = [{"uniprot_id": iso, "position": pos} for iso, pos in sorted(site.isoform_positions.items())]
     return {
         "uniprot_id": site.uniprot_id,
         "position": site.position,
         "wild_type": site.wild_type,
+        "frame": "UniProt canonical",
         "hgvs_p": site.hgvs_p,
         "mane_protein": site.mane_protein,
         "sequence_version": site.sequence_version,
         "release": site.release,
-        "numbering_check": {
-            "ok": site.check.ok, "reason": site.check.reason, "expected": site.check.expected,
-            "found": site.check.found, "isoform_used": site.check.isoform_used,
+        "numbering_check": _check_view(site.check),
+        "canonical": {"uniprot_id": site.uniprot_id, "position": site.position},
+        "isoform": isoform,
+        "mane": mane,
+        "mapping": {
+            "method": site.mapping, "detail": _clip(site.mapping_detail, 400),
+            "note": (
+                "identical sequences, same numbering" if site.mapping == "mane_identical_to_canonical"
+                else "exact local sequence match; not a claim that the frames share an exon"
+            ),
         },
+        "other_isoform_positions": other[:_MAX_LISTED],
     }
+
+
+def _guard_output(site: ProteinSite) -> dict[str, Any]:
+    """What the guard step records for a passed check: the canonical check, plus the isoform frame if used."""
+    output = _check_view(site.check)
+    if site.mapping != "mane_identical_to_canonical":
+        output.update(
+            canonical_position=site.position, mane_position=site.mane_position, mapping=site.mapping,
+            isoform_id=site.isoform_id, isoform_position=site.isoform_position,
+            isoform_check=_check_view(site.isoform_check) if site.isoform_check else None,
+            mane_check=_check_view(site.mane_check) if site.mane_check else None,
+            isoform_positions=dict(sorted(site.isoform_positions.items())[:_MAX_LISTED]),
+        )
+    return output
 
 
 def _log_guard(logger_factory: LoggerFactory | None, ctx: ToolContext, inputs: dict[str, Any], output: Any) -> None:
@@ -985,12 +1035,46 @@ def _log_guard(logger_factory: LoggerFactory | None, ctx: ToolContext, inputs: d
 
 def _structure_statements(site: ProteinSite, hits: list[StructureHit] | None, error: str | None) -> list[str]:
     """Template statements for a checked site and the structures found for it."""
-    statements = [
-        f"UniProt {site.uniprot_id} (sequence version {site.sequence_version}, release {site.release}) has "
-        f"{site.wild_type} at position {site.position}, matching {site.hgvs_p}; the MANE Select protein "
-        f"{site.mane_protein} is identical to UniProt canonical, so the position is in UniProt numbering. "
-        "Numbering check: ok."
-    ]
+    wt = site.wild_type
+    canonical = (
+        f"{wt}{site.position} in canonical UniProt {site.uniprot_id} (sequence version {site.sequence_version}, "
+        f"release {site.release})"
+    )
+    mapping_line = (
+        f"Mapping: {_clip(site.mapping_detail, 300)}. The frames correspond by an exact local sequence match; "
+        "this does not say they share an exon. Structures and AlphaFold DB use canonical numbering, so canonical "
+        f"position {site.position} is handed over."
+    )
+    if site.mapping == "mane_identical_to_canonical":
+        statements = [
+            f"UniProt {site.uniprot_id} (sequence version {site.sequence_version}, release {site.release}) has "
+            f"{wt} at position {site.position}, matching {site.hgvs_p}; the MANE Select protein "
+            f"{site.mane_protein} is identical to UniProt canonical, so the position is in UniProt numbering. "
+            "Numbering check: ok."
+        ]
+    elif site.isoform_id is not None:
+        statements = [
+            f"{wt}{site.isoform_position} in isoform {site.isoform_id} (the MANE Select protein "
+            f"{site.mane_protein}, on which {site.hgvs_p} is numbered) corresponds to {canonical}. Numbering "
+            "check: ok in both frames.",
+            mapping_line,
+        ]
+    else:
+        statements = [
+            f"{wt}{site.mane_position} in the MANE Select protein {site.mane_protein} (on which {site.hgvs_p} is "
+            f"numbered; identical to no UniProt isoform) corresponds to {canonical}. Numbering check: ok in both "
+            "frames.",
+            mapping_line,
+        ]
+    if site.isoform_positions:
+        listed = sorted(site.isoform_positions.items())[:10]
+        more = len(site.isoform_positions) - len(listed)
+        statements.append(
+            "The same window occurs exactly once, with the same residue, in UniProt "
+            + ", ".join(f"isoform {iso} at {wt}{pos}" for iso, pos in listed)
+            + (f" and {more} more" if more > 0 else "")
+            + " (exact local sequence match, not a shared-exon claim)."
+        )
     if hits is None:
         statements.append(f"The structure search failed ({error}); nothing is concluded about available structures.")
         return statements
@@ -1042,9 +1126,11 @@ def make_link_variant_to_structure_tool(support: _Support, *, logger_factory: Lo
             return support.refusal(exc, tier=DATABASE, licence=licence, provenance=provenance)
         except (LLMError, ValueError) as exc:
             return support.error(exc, tier=DATABASE, licence=licence, provenance=provenance)
-        _log_guard(logger_factory, ctx, guard_inputs, _site_view(site)["numbering_check"])
+        _log_guard(logger_factory, ctx, guard_inputs, _guard_output(site))
         provenance["release"] = f"UniProt {site.release}"
-        provenance["parameters"].update(uniprot_id=site.uniprot_id, sequence_version=site.sequence_version)
+        provenance["parameters"].update(
+            uniprot_id=site.uniprot_id, sequence_version=site.sequence_version, isoform_id=site.isoform_id,
+        )
         hits: list[StructureHit] | None
         error: str | None = None
         try:
@@ -1082,9 +1168,12 @@ def make_link_variant_to_structure_tool(support: _Support, *, logger_factory: Lo
         name="link_variant_to_structure",
         description=(
             "Hand a variant's protein position to agent 6: carries the MANE Select protein change over to UniProt "
-            "canonical numbering (only when the MANE protein is identical to UniProt canonical), runs the residue "
-            "numbering check, and lists experimental PDB entries then AlphaFold DB models. It measures nothing. "
-            "On a numbering mismatch it stops with candidate frames. Refuses a variant the normalisers disagree on."
+            "canonical numbering (directly when the MANE protein is identical to canonical; otherwise through the "
+            "one UniProt isoform identical to the MANE protein, or from the MANE protein itself when none is, by an "
+            "exact, unique flanking-window match; other isoforms' positions are listed by the same rule), runs "
+            "the residue numbering check in each frame, and lists experimental PDB entries then AlphaFold DB "
+            "models for the canonical position. It measures nothing. On a numbering mismatch or an ambiguous "
+            "mapping it stops with candidate frames. Refuses a variant the normalisers disagree on."
         ),
         input_model=LinkStructureInput,
         fn=_guarded(
