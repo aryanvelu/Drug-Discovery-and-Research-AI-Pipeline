@@ -60,6 +60,8 @@ from bioagents.variants.normalise import (
     SERVICE_CLINGEN,
     SERVICE_MUTALYZER,
     SERVICE_VV,
+    LegacyFrame,
+    LegacyNormalisedVariant,
     ProteinSite,
     normalise_variant,
     protein_site,
@@ -331,8 +333,8 @@ def _guarded(
 
 
 def _variant_view(variant: NormalisedVariant) -> dict[str, Any]:
-    """What the model sees of a normalised variant."""
-    return {
+    """What the model sees of a normalised variant (with the numbering frame for a legacy protein name)."""
+    view: dict[str, Any] = {
         "agreement": variant.agreement,
         "hgvs_g": variant.hgvs_g,
         "hgvs_c": variant.hgvs_c,
@@ -346,6 +348,28 @@ def _variant_view(variant: NormalisedVariant) -> dict[str, Any]:
         "clinvar_variation_ids": _capped(variant.clinvar_variation_ids),
         "services": variant.services,
         "warnings": _capped(variant.warnings),
+    }
+    if isinstance(variant, LegacyNormalisedVariant):
+        view["numbering_frame"] = _frame_view(variant.numbering_frame)
+    return view
+
+
+def _frame_view(frame: LegacyFrame) -> dict[str, Any]:
+    """The numbering convention a legacy name was read in (contract 17.7), compact for the model."""
+    return {
+        "kind": frame.frame,
+        "convention": frame.convention,
+        "frame_id": frame.frame_id,
+        "offset": frame.offset,
+        "source": _clip(frame.source, 300),
+        "legacy_name": frame.legacy_name,
+        "mane_protein": frame.mane_protein,
+        "mane_position": frame.mane_position,
+        "canonical_id": frame.canonical_id,
+        "canonical_position": frame.canonical_position,
+        "uniprot_sequence_version": frame.sequence_version,
+        "uniprot_release": frame.release,
+        "statement": frame.statement,
     }
 
 
@@ -405,6 +429,8 @@ def make_normalise_variant_tool(support: _Support) -> Tool:
         if variant.hgvs_c:
             protein = f", protein {variant.hgvs_p}" if variant.hgvs_p else ""
             statements.append(f"MANE Select: {variant.hgvs_c}{protein}.")
+        if isinstance(variant, LegacyNormalisedVariant):
+            statements.append(f"Numbering: {variant.numbering_frame.statement}.")
         if variant.agreement == "single_source":
             statements.append("Only one normaliser answered, so this reading is not cross-checked.")
         return support.result(
