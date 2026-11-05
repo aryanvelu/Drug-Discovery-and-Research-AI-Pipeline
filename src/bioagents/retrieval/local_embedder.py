@@ -23,6 +23,9 @@ from bioagents.retrieval.embedder import _check_texts
 logger = logging.getLogger(__name__)
 
 MODEL_NAME = "BAAI/bge-large-en-v1.5"  # MIT licence, 1024 dims (owner approved 2026-11-05)
+# Words at or under this length always tokenize into real sub-words, so the [UNK] check skips
+# them. bge's WordPiece limit is 100 characters; this stays below it with room to spare.
+_UNK_WORD_CHECK_FROM_CHARS = 80
 LOCAL_EMBEDDING_DIM = 1024
 DEFAULT_BATCH_SIZE = 16
 DEFAULT_DEVICE = "cpu"
@@ -159,6 +162,42 @@ class LocalEmbedder:
                 f"(starts: {text[:60]!r}); split it into smaller pieces. Embedding it would silently use only "
                 f"the first {self._max_tokens} tokens while the whole text stayed stored and citable."
             )
+        self._reject_if_unknown_words(text, label=label)
+
+    def _reject_if_unknown_words(self, text: str, *, label: str) -> None:
+        """Refuse text holding a word the tokenizer discards as `[UNK]`, which loses it without truncating.
+
+        The 512-token ceiling is not the only way content can vanish. bge's WordPiece tokenizer has a
+        `max_input_chars_per_word` (100 for this model), and any longer unbroken run collapses to a single
+        `[UNK]`. Measured: a 4,800-character run counts as **3** tokens, passes every length check, and
+        embeds happily -- and two *different* 4,800-character runs produce vectors with cosine 1.0000,
+        because both reduce to `[CLS] [UNK] [SEP]`. The chunk would be stored and cited as if embedded
+        while the model never saw a character of it. That is the same silent-loss failure as truncation,
+        so it gets the same answer: refuse, and say which word.
+
+        Detected by asking the tokenizer rather than reading a private attribute: a long word that encodes
+        to exactly one unknown token is one the model cannot see.
+        """
+        tokenizer = getattr(self._model, "tokenizer", None)
+        unk_id = getattr(tokenizer, "unk_token_id", None)
+        if tokenizer is None or unk_id is None:
+            return  # a stand-in model/tokenizer with no unknown token; nothing to check
+        for word in text.split():
+            if len(word) <= _UNK_WORD_CHECK_FROM_CHARS:
+                continue
+            ids = tokenizer(word, add_special_tokens=False, truncation=False,
+                            verbose=False)["input_ids"]
+            # Any unknown token in a long run, not just a run that is exactly one: WordPiece splits
+            # trailing punctuation off, so "<4800 chars>?" tokenizes to [UNK] + "?" -- two tokens, with
+            # the whole payload still lost. Checking for one token missed exactly that case.
+            if unk_id in ids:
+                raise ValueError(
+                    f"{label} contains a {len(word)}-character unbroken run that {self._model_name} "
+                    f"reduces to a single unknown token, so the model would never see it (starts: "
+                    f"{word[:60]!r}). It is not too long by the token count -- it counts as one token -- "
+                    f"but its content is lost, and two different runs like this embed to the same vector. "
+                    f"Split or drop it before embedding."
+                )
 
     def _check_model_dim(self) -> None:
         """Fail loudly if the loaded model's output size is not the `dim` the database column expects."""

@@ -1338,3 +1338,17 @@ The mechanism: `ToolRegistry.specs()` considers `critical` tools first and downg
 Measured before the fix: agent 10, 12 tools, `submit_report strict=False`; agent 11, 10 tools, same; agent 12, 9 tools, same. After adding `critical=True` to each factory: `submit_report strict=True` in all three, with `dossier_lookup` plus one other non-critical tool downgraded instead, which is what 15.13 intends — arguments are validated in `execute` either way (rule 4).
 
 **Why the tests missed it:** `tests/tools/test_strict_budget.py` is the canonical place for this check -- it drives each agent's real registry and asserts its submit tool strict by name -- but it covers agents 1, 2, 7, 8 and 9 only. **Wave 6 never added agents 10-12 to it.** That omission is the whole story, and the file now covers them (verified non-vacuous: removing `critical=True` again makes it fail). Separately, `tests/agents/wave6_fakes.py` asserted only `strict_budget(list(request.tools)).fits`, which is true whether or not the critical tool is the one downgraded. The shared fake now asserts `submit_report` is strict by name. A budget assertion cannot catch a priority bug, and that is the general lesson: assert the property you care about, not an aggregate that happens to hold.
+
+### 18.20 The 512-token wall is not the only way a chunk can vanish (found 2026-11-05)
+
+Found while building 7.15, and it amends 18.12: bge's WordPiece tokenizer discards any unbroken run longer than its `max_input_chars_per_word` (100 for this model) as a single `[UNK]`.
+
+Measured on the installed model: a **4,800-character** run counts as **3 tokens** (`[CLS] [UNK] [SEP]`), passes every length check, and embeds without complaint. Worse, **two different 4,800-character runs embed to vectors with cosine 1.0000**, because both reduce to the same three tokens. The chunk would be stored, indexed and cited as though embedded while the model never saw a character of it — the same silent loss as truncation, arriving by a different door, and invisible to a token-count guard because the count is *small*.
+
+`LocalEmbedder` therefore refuses any whitespace-separated run over 80 characters that the tokenizer maps onto an unknown token, on both the document and the query path, naming the run and saying that its content is lost rather than merely too long. Detection asks the tokenizer rather than reading a private attribute, so it survives a tokenizer change.
+
+Two notes for anyone touching this guard:
+- The first version checked for a run tokenizing to **exactly one** unknown token, and missed `"<4,800 chars>?"` — WordPiece splits the trailing punctuation off, giving `[UNK]` plus `"?"`, two tokens, with the whole payload still lost. The check is for *any* unknown token in a long run.
+- It must not refuse real text. Verified passing: ordinary prose, a 100-character word made of real sub-words (`immunohistochemistry` x5, 32 tokens), a SMILES string (`CC(=O)Oc1ccccc1C(=O)O`) and an identifier list (`ENSG00000130203 / HGNC:613 / P02649`). Verified refused: a bare 4,800-character run, the same run with trailing punctuation, one in brackets, a 200-character run, and an over-long query.
+
+The chunker (7.15) raises on a single word over the *token* limit, which this case never reaches, so the guard has to live in the embedder.
