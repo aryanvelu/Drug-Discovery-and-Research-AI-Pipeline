@@ -1367,3 +1367,29 @@ Both found by the test-writer, both fixed, both the same shape as 18.17 item 3 (
 Live: "P301L" for MAPT is ambiguous under the exact isoform rule (two UniProt isoforms carry P301: P10636-8 = 2N4R, mapping to MANE P693, and P10636-5, mapping to P724), and GBA1 "N370S" / APOE "C112R" use mature-protein numbering. Owner chose a documented frame table: `variants/legacy_frames.py` holds, per gene (HGNC id), the literature's established numbering frame with its source, e.g. MAPT -> isoform P10636-8 (2N4R tau); GBA1 -> mature protein, offset +39 (signal peptide 1-39; N370S = N409S); APOE -> mature protein, offset +18 (C112R = C130R). The agent applies the gene's frame only when the name does not pass on canonical, states the convention used in a structured field and the statement, and still runs the exact checks: the residue must match in that frame, and the position must map to the MANE protein by the exact unique +-15 window (or by the stated offset for mature-protein frames, then verified against the sequence). Genes not in the table keep the 17.x exact-isoform rule and refuse when ambiguous. Every table entry cites a source the coordinator verified; adding an entry is a contract change.
 
 The gene profile's narrative runs retrieval (vector search) and the read-only dossier lookup in code before its loop, and the model reads them through `get_profile_section`; this satisfies CLAUDE.md's "every agent gets vector_tool and a dossier lookup" for this orchestrating run (recorded after the wave 5b review).
+
+### 18.22 Piece 7.16: `bioagents.cli` -- one command that runs any built agent
+
+Until now every agent was a Python function whose dependencies had to be wired by hand: an LLM client, a connection factory (`Callable[[], Connection]`, *not* a context manager), an embedder, one or more rate-limited HTTP clients with the right host allow-list, a `RetrievalSession`, a `StepLogger` and a cache directory — different for each agent. The agents were therefore reachable only from pytest or a hand-written harness, which is why the owner could not try them. This piece is that wiring, in one place, built from `.env` through `Settings`.
+
+`python -m bioagents <subcommand>`:
+
+| Subcommand | Agent(s) | Needs |
+|---|---|---|
+| `doctor` | none | nothing; reports keys (presence only), Postgres, migrations, embedder, Vina |
+| `tools` | 5, 6, 12, 13 tool layers | network only — no database, no embedder, no Claude call |
+| `ask` | 1-4 | database, embedder, Claude, NCBI |
+| `variant` | 7 | + gnomAD |
+| `transcripts` | 8 | + Ensembl/GTEx |
+| `singlecell` | 9 | + CELLxGENE, cache budget |
+| `dock` | 10 | + `VINA_BINARY` |
+| `compound` | 11 | + ChEMBL |
+| `targets` | 12 | + Open Targets |
+
+Binding rules for this piece: **it never changes what an agent decides.** Every guard, refusal, wording check and citation check stays in the agent and its tools; the CLI only builds dependencies, prints the result and returns an exit code. It prints key **presence**, never a value or a length. `--json` dumps the whole result so nothing is lost to formatting, `--log-file` writes the step log as JSON lines (rule 6), and `--env-file` overrides the default, which is the repo's own `.env` resolved from the module path so the CLI works from any directory.
+
+Agents 5 and 6 have no subcommand because they have no agentic layer yet (18.13, 18.14); `tools` reaches their data layers.
+
+**Two wiring traps this piece exists to stop being rediscovered**, both of which cost time already:
+- `ConnFactory` is `Callable[[], Connection]`. Returning the `connect(...)` context manager instead gives `'_GeneratorContextManager' object has no attribute 'cursor'`, far from the cause.
+- The client that may reach **UniProt** is `genomics.ids.identity_http_client`, not a bare `GenomicsHTTPClient`, whose host allow-list excludes UniProt. Using the wrong one does not raise: it logs "UniProt could not be read" and leaves a gene/protein pair **unchecked**, which is exactly the quiet degradation 18.0 forbids. Found by running the CLI, not by reading it.
