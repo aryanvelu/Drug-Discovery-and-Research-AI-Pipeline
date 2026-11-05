@@ -44,6 +44,12 @@ Response shapes verified live on 2026-11-03 (no secrets involved):
   - CACNA1C's MANE protein ENSP00000382563.1 (NM_000719.7, 2138 aa) is byte-identical to Q13936-12 (canonical
     Q13936 is 2221 aa): NM_000719.7:c.1216G>A = p.(Gly406Arg) maps to canonical G406 by a unique 31-residue window.
   - GBA1 N409S and APP V717I keep the direct path (MANE protein identical to canonical P04062 / P05067).
+* Legacy names through an isoform frame (coordinator-approved 2026-11-05; checked live, UniProt 2026_04): when
+  canonical fails the guard, the name is read in the ONE named isoform holding the stated residue, mapped to the
+  MANE protein by the same exact unique window rule, and the frame is stated (`LegacyFrame`). MAPT P301L is
+  ambiguous under this rule: P10636-8 (2N4R) and P10636-5 (410 aa) both have P301, and the two readings land on
+  MANE P693 and P724, so it refuses with both readings listed. GBA1 N370S (no isoform has N370; mature-protein
+  frame N409 listed) and APOE C112R (no named isoforms; mature frame C130 listed) also refuse.
 * The GRCh38 chromosome -> RefSeq accession table below was read from Ensembl
   `/info/assembly/homo_sapiens?synonyms=1` (GRCh38.p14) on 2026-11-03.
 
@@ -711,10 +717,193 @@ def _registered_transcript_allele(http: GenomicsHTTPClient, protein_hgvs: str) -
     return matches[0] if matches else None
 
 
+class LegacyFrame(BaseModel):
+    """The numbering frame a legacy protein name was read in, and where its residue sits on the MANE protein.
+
+    `frame` is "canonical" when UniProt canonical holds the stated wild type at that position, "isoform" when
+    canonical does not and exactly one named UniProt isoform does. `mane_position` is the number used in the
+    protein change handed to ClinGen; `canonical_position` is None when the window rule could not place it.
+    """
+
+    legacy_name: str
+    frame: Literal["canonical", "isoform"]
+    frame_id: str  # the UniProt accession or isoform id whose numbering was used, e.g. P10636-8
+    wild_type: str  # one letter
+    position: int  # as written in the legacy name
+    mane_protein: str  # Ensembl ENSP.version of the MANE Select transcript
+    mane_position: int
+    canonical_id: str
+    canonical_position: int | None
+    sequence_version: int
+    release: str
+    mapping_detail: str
+    statement: str  # e.g. "P301L read in isoform P10636-8 numbering; MANE protein position P693; canonical P618"
+
+
+class LegacyNormalisedVariant(NormalisedVariant):
+    """A normalised variant that started as a legacy protein name, with the numbering frame it was read in."""
+
+    numbering_frame: LegacyFrame
+
+
+def _legacy_protein(
+    http: GenomicsHTTPClient, structure_http: StructureHttp, gene: str
+) -> tuple[GeneIdentity, Protein] | None:
+    """(gene identity, UniProt canonical) for a legacy name's gene, or None when HGNC lists no Ensembl gene."""
+    identity = resolve_gene_identity(http, gene)
+    if identity is None or not identity.ensembl_id:
+        return None
+    return identity, fetch_protein(structure_http, _uniprot_accession(http, identity))
+
+
+def _canonical_frame(
+    http: GenomicsHTTPClient, identity: GeneIdentity, protein: Protein, name: str, wild_type: str, position: int
+) -> LegacyFrame:
+    """Canonical holds the stated residue: the MANE protein must be identical to canonical to carry it over."""
+    _transcript, ensp, _refseq = _mane_translation(http, str(identity.ensembl_id))
+    if _ensembl_protein_sequence(http, ensp) != protein.sequence:
+        raise InvalidVariant(
+            f"The MANE Select protein {ensp} differs from UniProt canonical {protein.uniprot_id}, so the checked "
+            "numbering cannot be carried over. Give the c. description instead."
+        )
+    return LegacyFrame(
+        legacy_name=name, frame="canonical", frame_id=protein.uniprot_id, wild_type=wild_type, position=position,
+        mane_protein=ensp, mane_position=position, canonical_id=protein.uniprot_id, canonical_position=position,
+        sequence_version=protein.sequence_version, release=protein.release,
+        mapping_detail=f"the MANE Select protein {ensp} is identical to UniProt canonical {protein.uniprot_id}, so "
+        "the numbering is the same",
+        statement=f"{name} read in UniProt canonical {protein.uniprot_id} numbering; MANE protein position "
+        f"{wild_type}{position}; canonical {wild_type}{position}",
+    )
+
+
+def _isoform_frame_lines(isoforms: list[Protein], wild_type: str, position: int) -> list[str]:
+    """One candidate-frame line per fetched isoform: the residue at `position`, or that it is out of range."""
+    lines: list[str] = []
+    for isoform in isoforms:
+        size = len(isoform.sequence)
+        if position > size:
+            lines.append(f"isoform {isoform.uniprot_id} ({size} aa): position {position} is beyond its end")
+            continue
+        residue = isoform.sequence[position - 1]
+        verdict = "matches" if residue == wild_type else f"no match, that position is {residue}"
+        lines.append(f"isoform {isoform.uniprot_id} ({size} aa): position {position} is {residue} ({verdict})")
+    return lines
+
+
+def _ambiguous_frame_lines(
+    matching: list[Protein], mane_sequence: str, mane_label: str, wild_type: str, position: int, flank: int
+) -> list[str]:
+    """What each of several matching isoform readings would mean on the MANE protein; shown, never used."""
+    lines: list[str] = []
+    for isoform in matching:
+        mapped, how = _window_map(isoform.sequence, f"isoform {isoform.uniprot_id}", mane_sequence, mane_label,
+                                  position, flank)
+        reading = f"{wild_type}{position} would be MANE protein position {mapped}" if mapped is not None else how
+        lines.append(f"isoform {isoform.uniprot_id} reading: {reading}")
+    return lines
+
+
+def _isoform_frame(
+    http: GenomicsHTTPClient,
+    structure_http: StructureHttp,
+    identity: GeneIdentity,
+    canonical: Protein,
+    check: NumberingCheck,
+    name: str,
+    wild_type: str,
+    position: int,
+    flank: int | None = None,
+) -> LegacyFrame:
+    """Canonical failed the guard: read the name in the ONE named isoform holding the stated residue, or refuse.
+
+    The isoform position is carried to the MANE protein by the exact, unique +-`flank` window rule (default
+    ISOFORM_MAP_FLANK) and the MANE residue must equal the stated wild type. Zero or several matching isoforms,
+    a non-unique window or a different MANE residue all refuse with every candidate frame. Nothing about the
+    variant is looked up first.
+    """
+    flank = ISOFORM_MAP_FLANK if flank is None else flank
+    head = (
+        f"Numbering check failed: {canonical.uniprot_id} (canonical, sequence version {canonical.sequence_version}, "
+        f"release {canonical.release}) has {check.found or 'no residue'} where {name} expects {check.expected}."
+    )
+    tail = (
+        " Nothing was looked up for the variant itself. Use one of the candidate frames, or cite the paper's own "
+        "numbering statement and give the variant in that numbering (or as a c. description)."
+    )
+    # UniProt only until one isoform is known to match: an empty MANE sequence makes _mane_isoform just fetch.
+    try:
+        _identical, _notes, fetched = _mane_isoform(structure_http, canonical, "")
+    except NumberingMismatch:  # too many isoforms to compare: a unique match could not be shown
+        raise NumberingMismatch(
+            f"{head} UniProt names more than {MAX_ISOFORMS_COMPARED} isoforms for {canonical.uniprot_id}, so a "
+            f"single isoform frame cannot be shown.{tail}",
+            candidate_frames=check.candidate_frames,
+        ) from None
+    # The "fetch the isoform" hints are answered by the residue lines now, so only the other frames are kept.
+    frames = [f for f in check.candidate_frames if not f.startswith(("isoform ", "canonical "))]
+    frames += _isoform_frame_lines(fetched, wild_type, position)
+    matching = [iso for iso in fetched if position <= len(iso.sequence) and iso.sequence[position - 1] == wild_type]
+    if not matching:
+        raise NumberingMismatch(
+            f"{head} No named UniProt isoform of {canonical.uniprot_id} has {wild_type} at position {position} "
+            f"either.{tail}",
+            candidate_frames=frames,
+        )
+    _transcript, ensp, _refseq = _mane_translation(http, str(identity.ensembl_id))
+    mane_sequence = _ensembl_protein_sequence(http, ensp)
+    mane_label = f"the MANE Select protein {ensp}"
+    if len(matching) > 1:
+        ids = ", ".join(iso.uniprot_id for iso in matching)
+        raise NumberingMismatch(
+            f"{head} {len(matching)} named UniProt isoforms have {wild_type}{position} ({ids}), so the numbering "
+            f"frame is ambiguous and none is chosen.{tail}",
+            candidate_frames=[*frames, *_ambiguous_frame_lines(matching, mane_sequence, mane_label, wild_type,
+                                                               position, flank)],
+        )
+    isoform = matching[0]
+    isoform_check = check_residue_numbering(isoform, wild_type, position, isoform=isoform.uniprot_id)
+    if not isoform_check.ok:  # cannot happen after the residue match above; kept so the guard always runs
+        raise NumberingMismatch(head + tail, candidate_frames=frames)
+    label = f"isoform {isoform.uniprot_id}"
+    mane_position, detail = _window_map(isoform.sequence, label, mane_sequence, mane_label, position, flank)
+    if mane_position is None:
+        raise NumberingMismatch(
+            f"{head} Only {label} has {wild_type}{position}, but it could not be placed on {mane_label}: {detail}. "
+            f"The MANE position is never guessed.{tail}",
+            candidate_frames=frames,
+        )
+    if mane_sequence[mane_position - 1] != wild_type:
+        raise NumberingMismatch(
+            f"{head} {label} {wild_type}{position} maps to {mane_label} position {mane_position} ({detail}), but "
+            f"the MANE protein has {mane_sequence[mane_position - 1]} there.{tail}",
+            candidate_frames=frames,
+        )
+    canonical_position, canonical_detail = _window_map(
+        isoform.sequence, label, canonical.sequence, f"canonical {canonical.uniprot_id}", position, flank)
+    if canonical_position is not None and canonical.sequence[canonical_position - 1] != wild_type:
+        canonical_detail = (f"{canonical_detail}, but canonical has {canonical.sequence[canonical_position - 1]} "
+                            "there, so no canonical position is given")
+        canonical_position = None
+    in_canonical = f"{wild_type}{canonical_position}" if canonical_position is not None else "not placed"
+    logger.info("legacy %s read in %s: MANE %s %d, canonical %s", name, isoform.uniprot_id, ensp, mane_position,
+                in_canonical)
+    return LegacyFrame(
+        legacy_name=name, frame="isoform", frame_id=isoform.uniprot_id, wild_type=wild_type, position=position,
+        mane_protein=ensp, mane_position=mane_position, canonical_id=canonical.uniprot_id,
+        canonical_position=canonical_position, sequence_version=canonical.sequence_version, release=canonical.release,
+        mapping_detail=f"canonical {canonical.uniprot_id} has {check.found or f'no residue at {position}'}; of "
+        f"{len(fetched)} named isoforms only {isoform.uniprot_id} has {wild_type}{position}; {detail}; "
+        f"canonical: {canonical_detail}",
+        statement=f"{name} read in isoform {isoform.uniprot_id} numbering; MANE protein position "
+        f"{wild_type}{mane_position}; canonical {in_canonical}",
+    )
+
+
 def _normalise_legacy(
     http: GenomicsHTTPClient, query: VariantQuery, structure_http: StructureHttp | None, warnings: list[str]
 ) -> NormalisedVariant | None:
-    """A legacy protein name: numbering guard against UniProt canonical first, then one registered allele."""
+    """A legacy protein name: numbering guard (canonical, else exactly one isoform frame), then one registered allele."""
     match = _LEGACY_RE.fullmatch(query.text.strip())
     if match is None:
         raise InvalidVariant("A legacy protein name must look like N370S, p.Asn370Ser or P301L.")
@@ -723,27 +912,19 @@ def _normalise_legacy(
     wild_type, position, mutant = _one_letter(match.group("wt")), int(match.group("pos")), _one_letter(match.group("mut"))
     if mutant == wild_type:
         raise InvalidVariant("A synonymous protein change cannot be traced to one nucleotide change.")
-    identity = resolve_gene_identity(http, str(query.gene))
-    if identity is None or not identity.ensembl_id:
+    found = _legacy_protein(http, structure_http, str(query.gene))
+    if found is None:
         return None
+    identity, protein = found
+    name = query.text.strip()
     # The guard runs before anything about the variant itself is looked up (contract 15.1).
-    protein = fetch_protein(structure_http, _uniprot_accession(http, identity))
     check = check_residue_numbering(protein, wild_type, position)
-    if not check.ok:
-        raise NumberingMismatch(
-            f"Numbering check failed: {protein.uniprot_id} (canonical, sequence version {protein.sequence_version}, "
-            f"release {protein.release}) has {check.found or 'no residue'} where {query.text.strip()} expects "
-            f"{check.expected}. Nothing was looked up. Use one of the candidate frames, or cite the paper's own "
-            "numbering statement and give the variant in that numbering.",
-            candidate_frames=check.candidate_frames,
-        )
-    _transcript, ensp, _refseq = _mane_translation(http, identity.ensembl_id)
-    if _ensembl_protein_sequence(http, ensp) != protein.sequence:
-        raise InvalidVariant(
-            f"The MANE Select protein {ensp} differs from UniProt canonical {protein.uniprot_id}, so the checked "
-            "numbering cannot be carried over. Give the c. description instead."
-        )
-    protein_hgvs = f"{ensp}:p.{ONE_TO_THREE[wild_type]}{position}{'Ter' if mutant == '*' else ONE_TO_THREE[mutant]}"
+    if check.ok:
+        frame = _canonical_frame(http, identity, protein, name, wild_type, position)
+    else:
+        frame = _isoform_frame(http, structure_http, identity, protein, check, name, wild_type, position)
+    mutant3 = "Ter" if mutant == "*" else ONE_TO_THREE[mutant]
+    protein_hgvs = f"{frame.mane_protein}:p.{ONE_TO_THREE[wild_type]}{frame.mane_position}{mutant3}"
     registered = _registered_transcript_allele(http, protein_hgvs)
     if registered is None:
         return None
@@ -752,9 +933,10 @@ def _normalise_legacy(
     _refuse_unsupported_hgvs(registered)
     refseq = _clingen_reading(http, registered).hgvs_c
     described = refseq or registered
+    warnings.append(f"numbering frame: {frame.statement} ({frame.mapping_detail})")
     warnings.append(
-        f"legacy name {query.text.strip()!r}: numbering checked against UniProt {protein.uniprot_id} (sequence "
-        f"version {protein.sequence_version}, release {protein.release}); traced through {protein_hgvs} to the "
+        f"legacy name {name!r}: numbering checked against UniProt {frame.frame_id} (sequence version "
+        f"{protein.sequence_version}, release {protein.release}); traced through {protein_hgvs} to the "
         f"one registered nucleotide change {described} in {SERVICE_CLINGEN}. Other nucleotide changes giving "
         "the same protein change are not registered there."
     )
@@ -763,7 +945,7 @@ def _normalise_legacy(
         raise InvalidVariant(
             f"The traced allele lies in {variant.gene_hgnc_id}, not in {identity.hgnc_id} ({identity.symbol})."
         )
-    return variant
+    return LegacyNormalisedVariant(**variant.model_dump(), numbering_frame=frame)
 
 
 def _check_named_gene(http: GenomicsHTTPClient, gene: str, variant: NormalisedVariant) -> None:

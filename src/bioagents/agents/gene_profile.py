@@ -2,7 +2,9 @@
 
 Code, not the model, gathers everything, each step logged on ONE StepLogger for the run (15.10):
 
-1. identity through `genomics.ids.resolve_gene_identity` (HGNC first);
+1. identity through `genomics.ids.resolve_gene_identity` (HGNC first), then the read-only `dossier_lookup` for the
+   gene (contract 12.9): prior findings kept as the `dossier` section, readable through `get_profile_section` but
+   never a statement section and never citable; a dossier or database failure is a gap;
 2. CELLxGENE Gene Expression across the body (17.2, `expression_across_body`);
 3. GTEx tissue ranking with the dominant isoform per tissue (17.3, `tissue_expression_ranking`);
 4. per variant (at most `MAX_VARIANTS`): agent 7's `summarise_evidence` (normaliser, ClinVar quoted, gnomAD, VEP,
@@ -51,6 +53,7 @@ from bioagents.agents.citation import metadata_only_reason, verify_claim
 from bioagents.agents.claims import Claim, Finding, Provenance
 from bioagents.agents.variant_interpreter import findings_from_evidence
 from bioagents.config import Settings
+from bioagents.dossier.tools import make_dossier_lookup_tool
 from bioagents.genomics.cache import GenomicsHTTPClient, HttpCache
 from bioagents.genomics.ids import GeneIdentity, identity_http_client, resolve_gene_identity
 from bioagents.llm.errors import LLMError
@@ -90,6 +93,11 @@ MAX_ISOFORMS = 100
 LITERATURE_K = 5
 TOP_FINDINGS = 5  # top tissues / top cell types written as findings
 SUMMARY_TOP = 3
+DOSSIER_LIMIT = 20  # newest prior findings read from the dossier (the lookup tool allows 1..50)
+DOSSIER_NOTE = (
+    "Prior work from the gene dossier, read-only. A dossier finding is not a source: no statement or claim may "
+    "cite it, and it is never literature. Each finding keeps its own evidence_tier."
+)
 SEA_AD_CONTROL_LABEL = "normal"
 SEA_AD_CASE_LABEL = "dementia"  # CELLxGENE's own label, reported verbatim (15.8: never reworded)
 _MAX_STATEMENTS = 20
@@ -110,8 +118,9 @@ WITHHELD = "details withheld (the source text used wording this agent may not re
 StatementSection = Literal[
     "identity", "body_expression", "tissue_ranking", "variant_evidence", "variant_isoforms", "sea_ad",
 ]
+# "dossier" is readable but never a StatementSection: prior work is context, not a source (contract 12.9).
 ReadableSection = Literal[
-    "identity", "body_expression", "tissue_ranking", "variant_evidence", "variant_isoforms", "sea_ad",
+    "identity", "dossier", "body_expression", "tissue_ranking", "variant_evidence", "variant_isoforms", "sea_ad",
     "literature", "gaps",
 ]
 _VARIANT_SECTIONS = frozenset({"variant_evidence", "variant_isoforms"})
@@ -198,6 +207,7 @@ class ProfileSections(BaseModel):
     """The gathered sections of a gene profile."""
 
     identity: SectionResult | None = None
+    dossier: SectionResult | None = None  # prior findings, read-only; never citable (contract 12.9)
     body_expression: SectionResult | None = None
     tissue_ranking: SectionResult | None = None
     variants: list[VariantProfile] = []
@@ -400,6 +410,7 @@ class _Gatherer:
             registry.register(next(t for t in variant_tools if t.name == "summarise_evidence"))
         registry.register(self._recording_search(make_vector_search_tool(conn_factory, embedder, self.session,
                                                                          settings=self.settings)))
+        registry.register(make_dossier_lookup_tool(conn_factory))
         return registry
 
     def _recording_search(self, tool: Tool) -> Tool:
@@ -445,6 +456,29 @@ class _Gatherer:
             self.gaps.append(f"HGNC does not list {gene!r} (not found in this source); nothing else was run")
             return None, "not_found"
         return identity, None
+
+    def dossier(self, identity: GeneIdentity) -> SectionResult:
+        """What the gene dossier already holds (read-only, prior work, never citable); a DB failure is a gap."""
+        parameters = {"gene": identity.hgnc_id, "limit": DOSSIER_LIMIT}
+        output, error = self.execute("dossier_lookup", parameters)
+        provenance = {"source": "gene dossier (dossier_findings, read-only lookup)", "tool_version": TOOL_VERSION,
+                      "parameters": parameters}
+        base = {"hgnc_id": identity.hgnc_id, "symbol": identity.symbol, "note": DOSSIER_NOTE}
+        if error is not None and error.startswith("exception: ValueError: gene not found"):
+            # The dossier has no record of the gene at all: nothing known yet, which is not a failure.
+            return SectionResult(name="dossier", status="ok", provenance=provenance,
+                                 message=f"the dossier holds no record of {identity.symbol} yet",
+                                 data={**base, "n_findings": 0, "findings": [], "truncated": False})
+        if not isinstance(output, dict):
+            section = SectionResult(name="dossier", status="error", provenance=provenance,
+                                    message=_clip(error or "the dossier lookup returned no result", 600))
+            return self._noted(section, "gene dossier lookup")
+        findings = [f for f in output.get("findings") or [] if isinstance(f, dict)]
+        message = (f"{len(findings)} prior finding(s) on record, newest first" if findings
+                   else f"the dossier holds no findings for {identity.symbol} yet")
+        return SectionResult(name="dossier", status="ok", message=message, provenance=provenance,
+                             data={**base, "n_findings": len(findings), "findings": findings,
+                                   "truncated": bool(output.get("truncated"))})
 
     def body_expression(self, identity: GeneIdentity) -> SectionResult:
         """CELLxGENE Gene Expression across the body (17.2)."""
@@ -633,6 +667,25 @@ def select_sea_ad_datasets(records: Sequence[ScDataset], settings: Settings) -> 
 # ============================================================================== summary lines (code templates)
 
 
+def _dossier_lines(symbol: str, section: SectionResult | None) -> list[str]:
+    """The gene dossier: how many prior findings were on record, by tier; prior work, never a source."""
+    if section is None:
+        return []
+    if section.status != "ok":
+        return [f"Gene dossier lookup for {symbol}: {section.status} ({_clip(section.message, 200)})."]
+    findings = section.data.get("findings") or []
+    if not findings:
+        return [f"Gene dossier: {section.message}."]
+    tiers: dict[str, int] = {}
+    for finding in findings:
+        tier = str(finding.get("evidence_tier") or "unknown")
+        tiers[tier] = tiers.get(tier, 0) + 1
+    listed = ", ".join(f"{n} {tier}" for tier, n in sorted(tiers.items()))
+    more = " (list shortened to fit; newest shown)" if section.data.get("truncated") else ""
+    return [f"Gene dossier: {len(findings)} prior finding(s) read for {symbol} ({listed}){more}; prior work "
+            "from earlier runs, not a source for any statement here."]
+
+
 def _atlas_lines(symbol: str, section: SectionResult | None) -> list[str]:
     """CELLxGENE: top cell types and tissues by fraction of cells expressing."""
     if section is None:
@@ -739,6 +792,7 @@ def summary_lines_for(profile: GeneProfile) -> list[str]:
     symbol = identity.symbol
     sections = profile.sections
     lines = [f"{symbol} ({identity.hgnc_id}; Ensembl {identity.ensembl_id or 'none listed'}), resolved through HGNC."]
+    lines += _dossier_lines(symbol, sections.dossier)
     lines += _atlas_lines(symbol, sections.body_expression)
     lines += _gtex_lines(symbol, sections.tissue_ranking)
     for variant in sections.variants:
@@ -1093,6 +1147,15 @@ def make_get_profile_section_tool(profile: GeneProfile) -> Tool:
             head = {"status": "ok", "section": "literature", "evidence_tier": "literature"}
         elif args.section == "gaps":
             body, head = {"gaps": profile.gaps}, {"status": "ok", "section": "gaps"}
+        elif args.section == "dossier":
+            dossier = profile.sections.dossier
+            if index.identity is None or args.target.strip().upper() not in index.gene_names():
+                return {"status": "not_found", "message": "the target of dossier is the gene's HGNC id"}
+            if dossier is None:
+                return {"status": "not_found", "message": "the dossier section was not gathered in this run"}
+            head = {"status": dossier.status, "message": dossier.message, "section": "dossier",
+                    "target": args.target, "citable": False, "note": DOSSIER_NOTE}
+            body = {"data": dossier.data}
         else:
             section, _names, why = index.find(args.section, args.target)
             if section is None:
@@ -1108,9 +1171,10 @@ def make_get_profile_section_tool(profile: GeneProfile) -> Tool:
     return Tool(
         name="get_profile_section",
         description=(
-            "Read one section of the gene profile that code already gathered: identity, body_expression (CELLxGENE), "
-            "tissue_ranking (GTEx), variant_evidence (agent 7), variant_isoforms (17.3), sea_ad, literature (chunks "
-            "retrieved by code) or gaps. Read-only. statistic_fields lists the computed fields of a section."
+            "Read one section of the gene profile that code already gathered: identity, dossier (prior findings "
+            "from earlier runs; context only, never citable), body_expression (CELLxGENE), tissue_ranking (GTEx), "
+            "variant_evidence (agent 7), variant_isoforms (17.3), sea_ad, literature (chunks retrieved by code) or "
+            "gaps. Read-only. statistic_fields lists the computed fields of a section."
         ),
         input_model=GetSectionInput,
         fn=run,
@@ -1160,8 +1224,11 @@ You write a short, checked narrative for a gene profile that code has already ga
 only tools are get_profile_section (read a section) and submit_report. You have no other source of facts.
 
 How to work:
-1. Read the sections you need with get_profile_section. Target: the gene's HGNC id for identity, body_expression, \
-tissue_ranking, sea_ad, literature and gaps; the variant exactly as listed for variant_evidence and variant_isoforms.
+1. Read the sections you need with get_profile_section. Target: the gene's HGNC id for identity, dossier, \
+body_expression, tissue_ranking, sea_ad, literature and gaps; the variant exactly as listed for variant_evidence and \
+variant_isoforms. Read dossier first: it holds prior findings from earlier runs. A dossier finding is prior work, \
+not a source: never cite it or copy its numbers; a statement still names a gathered section and a claim cites a \
+retrieved chunk or document record.
 2. Call submit_report once with a few statements (where the gene is expressed across the body and in which cell \
 types, which tissues and isoforms GTEx shows, what each variant's evidence and isoform map say) and, only if \
 literature chunks were retrieved, literature claims.
@@ -1195,6 +1262,9 @@ def _narrative_task(profile: GeneProfile) -> str:
     assert identity is not None
     sections = profile.sections
     rows = [f"- identity: {identity.hgnc_id}: ok"]
+    dossier = sections.dossier
+    rows.append(f"- dossier (prior work, not citable): {identity.hgnc_id}: "
+                + (f"{dossier.status} ({dossier.data.get('n_findings', 0)} findings)" if dossier else "not gathered"))
     for name in ("body_expression", "tissue_ranking", "sea_ad"):
         section = getattr(sections, name)
         rows.append(f"- {name}: {identity.hgnc_id}: {section.status if section else 'not gathered'}")
@@ -1283,6 +1353,7 @@ def build_gene_profile(
         name="identity", status="ok", evidence_tier=_DATABASE, licence="HGNC REST data (terms not verified here)",
         commercial_use_ok=False, provenance={"source": "HGNC REST (rest.genenames.org)", "tool_version": TOOL_VERSION},
         data=identity.model_dump()))
+    sections.dossier = gatherer.dossier(identity)  # prior work first, before any new source is read (12.9)
     sections.body_expression = gatherer.body_expression(identity)
     sections.tissue_ranking = gatherer.tissue_ranking(identity)
     wanted = list(dict.fromkeys(v.strip() for v in variants if isinstance(v, str) and v.strip()))
