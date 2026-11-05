@@ -161,7 +161,12 @@ CTGOV_NOTES: tuple[str, ...] = (REGISTRY_NOTE, COVERAGE_NOTE, PHASE_NOTE, ENROLM
 # "terminated", "withdrawn" and "suspended" are NOT banned: they are the registry's own status values and
 # have to be sayable.
 BANNED_WORDS_RE = re.compile(
-    r"\b(fail(s|ed|ing|ure)?|ineffective|efficacious|effective|unsafe|harmless|well[- ]tolerated"
+    # `efficac(y|ies)` belongs here: without it the real azeliragon whyStopped text ("Not due to safety
+    # but due to a lack of efficacy at the 5 mg dose") was sayable in our own voice, unquoted, which is
+    # precisely the readout-as-our-conclusion that 18.0 forbids. The enum id `efficacy_readout_recorded`
+    # of 18.7 is unaffected: it is an identifier, never a statement.
+    r"\b(fail(s|ed|ing|ure)?|ineffective|efficac(y|ies)|efficacious|effective|unsafe|harmless"
+    r"|well[- ]tolerated"
     r"|succeed(s|ed|ing)?|success(ful)?|work(s|ed)|prov(e|es|ed|en|ing)|proof|validat\w*|confirm\w*"
     r"|establish\w*|caus(e|es|ed|al|ing)|safe|non-?toxic)\b",
     re.IGNORECASE,
@@ -1116,7 +1121,15 @@ def enrolment_statement(study: Study) -> str:
 
 def coverage_statement(provenance: CtProvenance) -> str:
     """What was asked, what the registry said it holds, and the coverage caveat, in one sentence."""
-    asked = "; ".join(f"{key}={value}" for key, value in sorted(provenance.query.items()) if key != "fields")
+    # The echoed query is quoted, not bare. "Heart Failure" is a legitimate chronic-disease query that
+    # `check_condition` accepts, but the word "Failure" matches the `fail` stem, so the mandatory coverage
+    # sentence used to raise and no coverage could be stated at all -- breaking 18.0's "coverage is stated,
+    # always" for a query the guard had already allowed. Same shape as the gene FTO in 18.17 item 3.
+    # Quoting marks these as values we are echoing, not words we are asserting, and the sentence already
+    # attributes them to ClinicalTrials.gov. It also makes the wider `efficacy` stem above safe to add.
+    asked = "; ".join(
+        f"{key}={quoted(value)}" for key, value in sorted(provenance.query.items()) if key != "fields"
+    )
     total = "not reported" if provenance.total_count is None else str(provenance.total_count)
     shown = f"{provenance.returned} record(s) read"
     tail = " (more match than were read)" if provenance.truncated else ""
