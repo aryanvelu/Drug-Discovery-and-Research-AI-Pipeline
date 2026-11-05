@@ -11,7 +11,7 @@ from typing import Any, Protocol
 
 import openai
 
-from bioagents.config import EMBEDDING_DIM, load_settings
+from bioagents.config import EMBEDDING_DIM, Settings, load_settings
 from bioagents.llm.errors import (
     LLMAuthError,
     LLMBadRequestError,
@@ -184,6 +184,30 @@ class OpenAIEmbedder:
             if len(vector) != self.dim:
                 raise LLMBadRequestError(f"embedding has {len(vector)} dimensions, expected {self.dim}")
         return vectors
+
+
+def make_embedder(settings: Settings | None = None) -> Embedder:
+    """Build the embedder `Settings.embedder` selects: `local` (bge-large-en-v1.5, the default) or `openai`.
+
+    The single place that choice is made, so no call site can quietly go back to hard-coding a provider. The
+    local embedder loads its model here, which takes seconds and needs the warmed HuggingFace cache: a missing
+    model must fail at start-up, not inside an agent run.
+    """
+    settings = load_settings() if settings is None else settings
+    choice = settings.embedder
+    if choice == "local":
+        # Imported inside the function on purpose: the local embedder's backend pulls in torch (slow, ~1 GB of
+        # imports) and most code that imports this module never embeds anything. It also keeps the import
+        # one-directional -- local_embedder imports _check_texts from here.
+        from bioagents.retrieval.local_embedder import LocalEmbedder
+
+        logger.info("using the local embedder (%d dims)", settings.embedding_dim)
+        return LocalEmbedder(dim=settings.embedding_dim)
+    if choice == "openai":
+        key = settings.openai_api_key.get_secret_value() if settings.openai_api_key else None
+        logger.info("using the OpenAI embedder %s (%d dims)", settings.embedding_model, settings.embedding_dim)
+        return OpenAIEmbedder(api_key=key, model=settings.embedding_model, dim=settings.embedding_dim)
+    raise ValueError(f"unknown embedder setting {choice!r}: use 'local' or 'openai'")
 
 
 class FakeEmbedder:

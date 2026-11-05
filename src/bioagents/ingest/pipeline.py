@@ -136,7 +136,9 @@ def _index_article(
         report.skipped_existing += 1
         return
     enriched, body = _with_full_text(ncbi, article, report)
-    drafts = chunk_sections(_sections_to_chunk(enriched, body))
+    # The embedder goes in so chunks are sized by its own tokenizer: an over-long chunk is refused, not
+    # truncated (contract 18.12), so the producer has to respect the limit of the model that will embed it.
+    drafts = chunk_sections(_sections_to_chunk(enriched, body), embedder=embedder)
     if not drafts:
         report.failures.append(f"{_article_label(article)}: no abstract or licensed full text to index; not stored")
         return

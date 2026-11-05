@@ -29,7 +29,7 @@ from bioagents.dossier.store import resolve_gene
 from bioagents.literature import NCBIClient
 from bioagents.llm import AnthropicClient, LLMAuthError, RetryingClient
 from bioagents.llm.types import LLMClient
-from bioagents.retrieval import Embedder, OpenAIEmbedder, RetrievalSession
+from bioagents.retrieval import Embedder, RetrievalSession, make_embedder
 from bioagents.steplog import PostgresSink, StepLogger, create_run, finish_run
 from bioagents.steplog.runs import RunStatus
 
@@ -362,11 +362,10 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _build_clients(settings: Settings) -> tuple[LLMClient, ConnFactory, Embedder]:
-    """The real clients for the command line: retrying Claude client, connection factory, OpenAI embedder."""
+    """The real clients for the command line: retrying Claude client, connection factory, configured embedder."""
     api_key = settings.anthropic_api_key.get_secret_value() if settings.anthropic_api_key else None
     llm = RetryingClient(AnthropicClient(api_key=api_key))
-    embedder_key = settings.openai_api_key.get_secret_value() if settings.openai_api_key else None
-    embedder = OpenAIEmbedder(api_key=embedder_key, model=settings.embedding_model, dim=settings.embedding_dim)
+    embedder = make_embedder(settings)  # Settings.embedder decides: local bge or OpenAI
     return llm, lambda: connect(settings), embedder
 
 

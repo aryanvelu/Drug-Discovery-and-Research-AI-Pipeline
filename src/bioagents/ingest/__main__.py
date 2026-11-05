@@ -12,7 +12,7 @@ from bioagents.db import connect
 from bioagents.ingest.pipeline import MAX_RESULTS_CAP, IngestReport, ingest_gene, ingest_query
 from bioagents.literature import NCBIClient
 from bioagents.llm.errors import LLMAuthError
-from bioagents.retrieval.embedder import OpenAIEmbedder
+from bioagents.retrieval.embedder import make_embedder
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -28,8 +28,7 @@ def _parser() -> argparse.ArgumentParser:
 
 def _run(args: argparse.Namespace, settings: Settings) -> IngestReport:
     key = settings.ncbi_api_key.get_secret_value() if settings.ncbi_api_key else None
-    embedder_key = settings.openai_api_key.get_secret_value() if settings.openai_api_key else None
-    embedder = OpenAIEmbedder(api_key=embedder_key, model=settings.embedding_model, dim=settings.embedding_dim)
+    embedder = make_embedder(settings)  # Settings.embedder decides: local bge or OpenAI
     with NCBIClient(settings.ncbi_email or "", api_key=key) as ncbi:
         conn = connect(settings)
         try:
