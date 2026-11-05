@@ -33,6 +33,16 @@ Response shapes verified live on 2026-11-03 (no secrets involved):
   refseq_match NM_000157.4) and its `Translation` (ENSP00000357357 v3); `/sequence/id/{ENSP}?type=protein`
   (unversioned id; the versioned one answers 400) gives `seq`.
 * HGNC `fetch/hgnc_id/{id}` -> `uniprot_ids`: MAPT ["P10636"], GBA1 ["P04062"], APOE ["P02649"].
+* Isoform frames in `protein_site` (checked live 2026-11-04, UniProt release 2026_04):
+  - MAPT's MANE Select is NOT 2N4R: Ensembl gives ENST00000262410.10 / ENSP00000262410.6, refseq_match
+    NM_001377265.1, an 833-aa protein. It is byte-identical to none of P10636's named isoforms (-2 352 aa,
+    -3 316, -4 381, -5 410, -6 383, -7 412, -8 441, -9 776; canonical 758). Both NM_005910.6:c.902C>T and
+    NM_005910.5:c.902C>T normalise (agree, CA225444) to NM_001377265.1:c.2078C>T / NP_001364194.1:p.Pro693Leu,
+    so tau P301L still refuses here. For the record, the 31-residue 2N4R window around P301 occurs exactly
+    once in the MANE protein (P693) and once in canonical P10636 (P618).
+  - CACNA1C's MANE protein ENSP00000382563.1 (NM_000719.7, 2138 aa) is byte-identical to Q13936-12 (canonical
+    Q13936 is 2221 aa): NM_000719.7:c.1216G>A = p.(Gly406Arg) maps to canonical G406 by a unique 31-residue window.
+  - GBA1 N409S and APP V717I keep the direct path (MANE protein identical to canonical P04062 / P05067).
 * The GRCh38 chromosome -> RefSeq accession table below was read from Ensembl
   `/info/assembly/homo_sapiens?synonyms=1` (GRCh38.p14) on 2026-11-03.
 
@@ -47,7 +57,7 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 from pydantic import BaseModel
@@ -58,7 +68,7 @@ from bioagents.genomics.ids import HGNC_BASE, GeneIdentity, resolve_gene_identit
 from bioagents.llm.errors import LLMBadRequestError, LLMError
 from bioagents.llm.retry import RetryPolicy
 from bioagents.structure.numbering import NumberingCheck, check_residue_numbering
-from bioagents.structure.sources import THREE_TO_ONE, StructureHttp, fetch_protein, split_accession
+from bioagents.structure.sources import THREE_TO_ONE, Protein, StructureHttp, fetch_protein, split_accession
 from bioagents.variants.dbsnp import DBSNP_HOST, resolve_rsid
 from bioagents.variants.models import (
     AmbiguousVariant,
@@ -780,17 +790,38 @@ def _check_named_gene(http: GenomicsHTTPClient, gene: str, variant: NormalisedVa
 _PROTEIN_CHANGE_RE = re.compile(rf"^p\.\(?(?P<wt>{_AA3})(?P<pos>[1-9][0-9]{{0,4}})(?P<rest>[^()]*)\)?$")
 
 
-class ProteinSite(BaseModel):
-    """The UniProt canonical residue a variant's MANE Select protein change sits on, numbering checked."""
+# Residues on each side of the site that must match canonical exactly (and only once) when an isoform position
+# is carried over to canonical. A definition of what counts as an unambiguous mapping, not an evidence
+# threshold; protein_site takes it as a keyword so it can be changed without editing this file.
+ISOFORM_MAP_FLANK = 15
+# Most UniProt isoforms compared with the MANE protein. More than this is refused rather than half-searched,
+# because a match among the unread ones would make the one we found non-unique.
+MAX_ISOFORMS_COMPARED = 40
 
-    uniprot_id: str
+SiteMapping = Literal["mane_identical_to_canonical", "isoform_flanking_window_exact"]
+
+
+class ProteinSite(BaseModel):
+    """The UniProt canonical residue a variant's MANE Select protein change sits on, numbering checked.
+
+    `uniprot_id` and `position` are always the CANONICAL frame, which structures and AlphaFold DB are indexed
+    on. When the MANE protein is a non-canonical UniProt isoform, `isoform_id` and `isoform_position` give the
+    frame `hgvs_p` is numbered in, and `mapping` / `mapping_detail` say how one was carried to the other.
+    """
+
+    uniprot_id: str  # canonical accession, e.g. P10636
     sequence_version: int
     release: str
     wild_type: str  # one letter
-    position: int  # UniProt canonical numbering (identical to the MANE protein, checked)
+    position: int  # UniProt canonical numbering
     hgvs_p: str
     mane_protein: str  # Ensembl ENSP.version of the MANE Select transcript
-    check: NumberingCheck
+    check: NumberingCheck  # the guard in the canonical frame, at `position`
+    isoform_id: str | None = None  # e.g. P10636-8, the UniProt isoform identical to the MANE protein
+    isoform_position: int | None = None  # the position in `hgvs_p`, numbered on that isoform
+    isoform_check: NumberingCheck | None = None  # the guard in the isoform frame, at `isoform_position`
+    mapping: SiteMapping = "mane_identical_to_canonical"
+    mapping_detail: str = ""
 
 
 def protein_change(hgvs_p: str | None) -> tuple[str, int, str] | None:
@@ -806,14 +837,146 @@ def protein_change(hgvs_p: str | None) -> tuple[str, int, str] | None:
     return _one_letter(match.group("wt")), int(match.group("pos")), match.group("rest")
 
 
-def protein_site(http: GenomicsHTTPClient, structure_http: StructureHttp, variant: NormalisedVariant) -> ProteinSite:
+def _mane_isoform(
+    structure_http: StructureHttp, canonical: Protein, mane_sequence: str
+) -> tuple[list[Protein], list[str]]:
+    """Every named UniProt isoform whose sequence is byte-identical to the MANE protein, plus one frame note each."""
+    names = [iso for iso in canonical.isoforms if iso.upper() != canonical.uniprot_id.upper()]
+    if len(names) > MAX_ISOFORMS_COMPARED:
+        raise NumberingMismatch(
+            f"UniProt {canonical.uniprot_id} names {len(names)} isoforms, more than the {MAX_ISOFORMS_COMPARED} "
+            "this tool compares, so a unique match with the MANE protein cannot be shown. No structure was looked up.",
+        )
+    matches: list[Protein] = []
+    notes: list[str] = []
+    for name in names:
+        isoform = fetch_protein(structure_http, name)
+        same = isoform.sequence == mane_sequence
+        notes.append(
+            f"isoform {isoform.uniprot_id}: {len(isoform.sequence)} aa, "
+            f"{'identical to' if same else 'not identical to'} the MANE protein ({len(mane_sequence)} aa)"
+        )
+        if same:
+            matches.append(isoform)
+    return matches, notes
+
+
+def _occurrences(text: str, window: str) -> list[int]:
+    """Every 0-based start of `window` in `text`, overlapping ones included."""
+    starts: list[int] = []
+    start = text.find(window)
+    while start != -1:
+        starts.append(start)
+        start = text.find(window, start + 1)
+    return starts
+
+
+def _map_to_canonical(
+    isoform: Protein, canonical: Protein, position: int, flank: int
+) -> tuple[int | None, str]:
+    """(canonical position, how) for an isoform position, from an exact and unique flanking-window match.
+
+    The window is the residue plus `flank` residues each side, cut only where the isoform itself ends. It must
+    occur exactly once in canonical; anything else returns (None, why). Nothing is aligned with gaps or scored.
+    """
+    sequence = isoform.sequence
+    if not 1 <= position <= len(sequence):
+        return None, f"position {position} is outside isoform {isoform.uniprot_id} ({len(sequence)} aa)"
+    start, end = max(0, position - 1 - flank), min(len(sequence), position + flank)
+    window = sequence[start:end]
+    if len(window) < flank + 1:
+        return None, f"isoform {isoform.uniprot_id} is too short for a {flank}-residue flanking window"
+    hits = _occurrences(canonical.sequence, window)
+    where = f"the {len(window)}-residue window {start + 1}-{end} of isoform {isoform.uniprot_id} (+-{flank} around {position}"
+    where += ", cut at the isoform's end)" if len(window) < 2 * flank + 1 else ")"
+    if len(hits) != 1:
+        return None, f"{where} occurs {len(hits)} times in canonical {canonical.uniprot_id}, not exactly once"
+    mapped = hits[0] + (position - start)
+    return mapped, (
+        f"{where} occurs exactly once in canonical {canonical.uniprot_id}, at {hits[0] + 1}-{hits[0] + len(window)}, "
+        f"so isoform position {position} is canonical position {mapped}"
+    )
+
+
+def _isoform_site(
+    structure_http: StructureHttp,
+    canonical: Protein,
+    variant: NormalisedVariant,
+    ensp: str,
+    mane_sequence: str,
+    wild_type: str,
+    position: int,
+    canonical_as_given: NumberingCheck,
+    flank: int,
+) -> ProteinSite:
+    """The MANE protein is a non-canonical UniProt isoform: check the isoform frame, then carry it to canonical."""
+    matches, notes = _mane_isoform(structure_http, canonical, mane_sequence)
+    described = (
+        f"The MANE Select protein {ensp} ({len(mane_sequence)} aa) is not identical to UniProt canonical "
+        f"{canonical.uniprot_id} ({len(canonical.sequence)} aa, sequence version {canonical.sequence_version}, "
+        f"release {canonical.release})"
+    )
+    if len(matches) != 1:
+        # The old "fetch the isoform" hints are answered by the notes now, so only the other frames are kept.
+        frames = [f for f in canonical_as_given.candidate_frames if not f.startswith(("isoform ", "canonical "))]
+        found = "no named UniProt isoform is" if not matches else f"{len(matches)} UniProt isoforms are"
+        raise NumberingMismatch(
+            f"{described}, and {found} identical to it, so position {position} of {variant.hgvs_p} is not handed "
+            "over. No structure was looked up.",
+            candidate_frames=[*frames, *notes],
+        )
+    isoform = matches[0]
+    isoform_check = check_residue_numbering(isoform, wild_type, position, isoform=isoform.uniprot_id)
+    if not isoform_check.ok:
+        raise NumberingMismatch(
+            f"Numbering check failed: isoform {isoform.uniprot_id} (identical to the MANE Select protein {ensp}) has "
+            f"{isoform_check.found or 'no residue'} where {variant.hgvs_p} expects {isoform_check.expected}. No "
+            "structure was looked up.",
+            candidate_frames=isoform_check.candidate_frames,
+        )
+    mapped, detail = _map_to_canonical(isoform, canonical, position, flank)
+    in_isoform = f"{wild_type}{position} in isoform {isoform.uniprot_id} (identical to the MANE Select protein {ensp})"
+    if mapped is None:
+        raise NumberingMismatch(
+            f"{in_isoform} could not be placed in canonical {canonical.uniprot_id}: {detail}. The canonical position "
+            "is never guessed, so nothing is handed over. No structure was looked up.",
+            candidate_frames=[f"isoform {isoform.uniprot_id}: position {position} is {wild_type} (matches)", *notes],
+        )
+    canonical_check = check_residue_numbering(canonical, wild_type, mapped)
+    if not canonical_check.ok:
+        raise NumberingMismatch(
+            f"{in_isoform} maps to canonical {canonical.uniprot_id} position {mapped} ({detail}), but canonical has "
+            f"{canonical_check.found or 'no residue'} there, not {wild_type}. No structure was looked up.",
+            candidate_frames=canonical_check.candidate_frames,
+        )
+    logger.info("isoform site %s %s%d -> canonical %s %d", isoform.uniprot_id, wild_type, position,
+                canonical.uniprot_id, mapped)
+    return ProteinSite(
+        uniprot_id=canonical.uniprot_id, sequence_version=canonical.sequence_version, release=canonical.release,
+        wild_type=wild_type, position=mapped, hgvs_p=str(variant.hgvs_p), mane_protein=ensp, check=canonical_check,
+        isoform_id=isoform.uniprot_id, isoform_position=position, isoform_check=isoform_check,
+        mapping="isoform_flanking_window_exact", mapping_detail=detail,
+    )
+
+
+def protein_site(
+    http: GenomicsHTTPClient,
+    structure_http: StructureHttp,
+    variant: NormalisedVariant,
+    *,
+    flank: int = ISOFORM_MAP_FLANK,
+) -> ProteinSite:
     """Carry a normalised variant's MANE protein position over to UniProt canonical, or refuse.
 
-    The position is handed over only when the MANE Select protein is identical to UniProt canonical (so
-    the numbering is the same, not just the one residue) and `check_residue_numbering` passes. For MAPT the
-    MANE protein is 2N4R tau while UniProt canonical is the 758-aa isoform, so this refuses with candidate
-    frames instead of handing agent 6 a residue in the wrong frame.
+    When the MANE Select protein is identical to UniProt canonical the numbering is the same and
+    `check_residue_numbering` must pass at that position. Otherwise the one named UniProt isoform that is
+    byte-identical to the MANE protein is found, the guard runs in that isoform's frame, and the position is
+    carried to canonical by an exact, unique +-`flank` window match; canonical must then hold the same
+    wild-type residue. No matching isoform, several, a non-unique window or a different canonical residue all
+    refuse with candidate frames: the canonical position is never guessed.
     """
+    if isinstance(flank, bool) or not isinstance(flank, int) or flank < 1:
+        raise ValueError("flank must be an integer >= 1")
     require_agreement(variant)
     change = protein_change(variant.hgvs_p)
     if change is None:
@@ -839,18 +1002,8 @@ def protein_site(http: GenomicsHTTPClient, structure_http: StructureHttp, varian
     check = check_residue_numbering(protein, wild_type, position)
     mane_sequence = _ensembl_protein_sequence(http, ensp)
     if mane_sequence != protein.sequence:
-        # Even a matching residue here may be coincidence: the two sequences number differently somewhere.
-        frames = check.candidate_frames or [
-            f"isoform {iso}: fetch it and compare with the MANE protein ({len(mane_sequence)} aa)"
-            for iso in protein.isoforms if iso.upper() != protein.uniprot_id.upper()
-        ][:10]
-        raise NumberingMismatch(
-            f"The MANE Select protein {ensp} ({len(mane_sequence)} aa) is not identical to UniProt canonical "
-            f"{protein.uniprot_id} ({len(protein.sequence)} aa, sequence version {protein.sequence_version}, release "
-            f"{protein.release}), so position {position} of {variant.hgvs_p} is not handed over in UniProt numbering. "
-            "No structure was looked up.",
-            candidate_frames=frames,
-        )
+        # Even a matching residue at `position` of canonical may be coincidence: the two number differently.
+        return _isoform_site(structure_http, protein, variant, ensp, mane_sequence, wild_type, position, check, flank)
     if not check.ok:
         raise NumberingMismatch(
             f"Numbering check failed: {protein.uniprot_id} has {check.found or 'no residue'} where {variant.hgvs_p} "
@@ -860,6 +1013,9 @@ def protein_site(http: GenomicsHTTPClient, structure_http: StructureHttp, varian
     return ProteinSite(
         uniprot_id=protein.uniprot_id, sequence_version=protein.sequence_version, release=protein.release,
         wild_type=wild_type, position=position, hgvs_p=str(variant.hgvs_p), mane_protein=ensp, check=check,
+        mapping="mane_identical_to_canonical",
+        mapping_detail=f"the MANE Select protein {ensp} is identical to UniProt canonical {protein.uniprot_id}, so "
+        "the numbering is the same",
     )
 
 
