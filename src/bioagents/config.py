@@ -33,7 +33,9 @@ class Settings(BaseModel):
     reasoning_model: str = "claude-opus-5-5"    # hard reasoning only
     embedder: Literal["local", "openai"] = "local"  # 'local' = BAAI/bge-large-en-v1.5 on this machine
     embedding_model: str = "text-embedding-3-large"  # only used when embedder == 'openai'
-    embedding_dim: int = EMBEDDING_DIM
+    # gt=0 because without it EMBEDDING_DIM=0 or -1024 loaded happily and only failed much later, at an
+    # embedder's own dim check or at Postgres rejecting the vector -- far from the setting that caused it.
+    embedding_dim: int = Field(default=EMBEDDING_DIM, gt=0)
 
     # Relevance floor for vector hits (cosine similarity). UNCALIBRATED: 0.25 is a placeholder and must be
     # tuned on the evaluation set in piece 1.3 before anything relies on it.

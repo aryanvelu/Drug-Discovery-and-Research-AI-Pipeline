@@ -130,9 +130,11 @@ def texts_of(n: int) -> list[str]:
 
 class TestFakeEmbedder:
     def test_default_dimension_is_the_schema_dimension(self) -> None:
+        # The number comes from config (1024 since contract 18.12), never from a literal here: the schema
+        # column and this default have to move together.
         fake = FakeEmbedder()
-        assert fake.dim == EMBEDDING_DIM == 1536
-        assert len(fake.embed(["TREM2 R47H"])[0]) == 1536
+        assert fake.dim == EMBEDDING_DIM
+        assert len(fake.embed(["TREM2 R47H"])[0]) == EMBEDDING_DIM
 
     def test_custom_dimension(self) -> None:
         fake = FakeEmbedder(dim=16)
@@ -237,9 +239,9 @@ class TestOpenAIEmbedderRequest:
         embedder = OpenAIEmbedder(client=client)
         embedder.embed(["x"])
         call = client.calls[0]
-        assert embedder.dim == 1536
+        assert embedder.dim == EMBEDDING_DIM
         assert call["model"] == "text-embedding-3-large"
-        assert call["dimensions"] == 1536
+        assert call["dimensions"] == EMBEDDING_DIM
         assert call["timeout"] == 60.0
         assert call["encoding_format"] == "float"
 

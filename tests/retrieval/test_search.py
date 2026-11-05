@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 from pgvector import Vector
 
+from bioagents.config import EMBEDDING_DIM
 from bioagents.llm.errors import LLMServerError
 from bioagents.retrieval.search import (
     ALLOWED_TIERS,
@@ -25,13 +26,17 @@ from bioagents.retrieval.search import (
 )
 from tests.retrieval.helpers import FakeConnection, make_chunk, make_row, search_responder
 
-VALID_EMBEDDING = [0.01] * 1536
+# Built from the configured dimension, never a literal: the dimension has changed once (1536 -> 1024)
+# and will change again if the embedder changes.
+VALID_EMBEDDING = [0.01] * EMBEDDING_DIM
 
 
 class CountingEmbedder:
     """Embedder double that records calls and returns a fixed vector."""
 
-    def __init__(self, vector: list[float] | None = None, error: Exception | None = None, dim: int = 1536) -> None:
+    def __init__(
+        self, vector: list[float] | None = None, error: Exception | None = None, dim: int = EMBEDDING_DIM
+    ) -> None:
         self.dim = dim
         self.calls: list[list[str]] = []
         self._vector = vector if vector is not None else [0.01] * dim
@@ -107,24 +112,27 @@ class TestValidationBeforeAnySql:
             hybrid_search(conn, embedder, "TREM2", **bad)  # type: ignore[arg-type]
         assert conn.executed == [] and embedder.calls == []  # no SQL and no wasted embedding call
 
-    @pytest.mark.parametrize("length", [0, 1, 1535, 1537, 3072])
-    def test_embedding_must_have_1536_values(self, length: int) -> None:
+    @pytest.mark.parametrize(
+        "length", [0, 1, EMBEDDING_DIM - 1, EMBEDDING_DIM + 1, EMBEDDING_DIM * 2],
+        ids=["empty", "one", "one_short", "one_long", "double"],
+    )
+    def test_embedding_must_have_exactly_the_configured_number_of_values(self, length: int) -> None:
         conn = FakeConnection()
-        with pytest.raises(ValueError, match="1536"):
+        with pytest.raises(ValueError, match=str(EMBEDDING_DIM)):
             vector_search(conn, [0.1] * length)
         assert conn.executed == []
 
     @pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf"), "0.1", None, True, [0.1], 1 + 0j])
     def test_embedding_must_be_finite_numbers(self, bad_value: Any) -> None:
         conn = FakeConnection()
-        embedding = [0.1] * 1535 + [bad_value]
+        embedding = [0.1] * (EMBEDDING_DIM - 1) + [bad_value]
         with pytest.raises(ValueError, match="finite"):
             vector_search(conn, embedding)
         assert conn.executed == []
 
     def test_nan_hidden_in_the_middle_is_found(self) -> None:
-        embedding = [0.1] * 1536
-        embedding[700] = math.nan
+        embedding = [0.1] * EMBEDDING_DIM
+        embedding[EMBEDDING_DIM // 2] = math.nan
         with pytest.raises(ValueError):
             vector_search(FakeConnection(), embedding)
 
@@ -144,7 +152,12 @@ class TestValidationBeforeAnySql:
 
     @pytest.mark.parametrize(
         "vector",
-        [[0.1] * 100, [0.1] * 1537, [math.nan] * 1536, [math.inf] + [0.1] * 1535],
+        [
+            [0.1] * 100,
+            [0.1] * (EMBEDDING_DIM + 1),
+            [math.nan] * EMBEDDING_DIM,
+            [math.inf] + [0.1] * (EMBEDDING_DIM - 1),
+        ],
         ids=["short", "long", "nan", "inf"],
     )
     def test_hybrid_rejects_a_bad_embedding_from_the_embedder_before_any_sql(self, vector: list[float]) -> None:
@@ -185,7 +198,8 @@ class TestValidationBeforeAnySql:
 
     def test_embedding_may_hold_ints_and_floats(self) -> None:
         conn = FakeConnection()
-        vector_search(conn, [1, 0.5] * 768)
+        mixed = [1 if i % 2 == 0 else 0.5 for i in range(EMBEDDING_DIM)]
+        vector_search(conn, mixed)
         assert len(conn.executed) == 2
 
 

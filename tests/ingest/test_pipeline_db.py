@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from bioagents.config import EMBEDDING_DIM
 from bioagents.ingest import ingest_gene, ingest_query
 from bioagents.llm.errors import LLMServerError
 from bioagents.retrieval.guard import verify_quote
@@ -39,7 +40,7 @@ class FailingEmbedder:
     """Embeds everything except texts holding `marker`, where it fails like a provider outage."""
 
     def __init__(self, marker: str) -> None:
-        self.dim = 1536
+        self.dim = EMBEDDING_DIM
         self.marker = marker
         self._inner = CountingEmbedder()
 
@@ -71,7 +72,7 @@ def test_one_paper_with_full_text_lands_in_documents_and_chunks(ingest_conn, mak
     chunks = rows(ingest_conn, "SELECT * FROM chunks ORDER BY chunk_index")
     assert [c["section"] for c in chunks] == ["abstract", "results"]
     assert all(c["evidence_tier"] == "literature" for c in chunks)
-    assert all(len(c["embedding"].to_list()) == 1536 for c in chunks)
+    assert all(len(c["embedding"].to_list()) == EMBEDDING_DIM for c in chunks)
     assert [list(c["gene_ids"]) for c in chunks] == [["HGNC:18618"], ["HGNC:18618", "HGNC:613"]]
     assert len(embedder.calls) == 1 and len(embedder.texts) == 2
 

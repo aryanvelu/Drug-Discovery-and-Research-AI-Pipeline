@@ -16,7 +16,7 @@ import pytest
 from bioagents.agents import literature_qa as qa
 from bioagents.agents.claims import Claim
 from bioagents.agents.literature_qa import QAOutput, SYSTEM_PROMPT, answer_question, make_submit_answer_tool
-from bioagents.config import Settings
+from bioagents.config import EMBEDDING_DIM, Settings
 from bioagents.llm.errors import LLMAuthError, LLMServerError, LLMTimeoutError
 from bioagents.llm.fake import FakeLLMClient, text_response, tool_call_response
 from bioagents.llm.retry import RetryingClient, RetryPolicy
@@ -80,7 +80,7 @@ def default_corpus() -> Corpus:
 
 
 class BrokenEmbedder:
-    dim = 1536
+    dim = EMBEDDING_DIM
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         raise LLMServerError("embedding service down")

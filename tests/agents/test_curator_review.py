@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 
 from bioagents.agents.claims import Edge, Entity, Finding, Provenance
+from bioagents.config import EMBEDDING_DIM
 from bioagents.agents.curator import curate
 from bioagents.retrieval.embedder import FakeEmbedder
 
@@ -122,7 +123,7 @@ def prediction_finding(statement: str, tier: str = "computational_prediction") -
 
 
 def run_curate(conn: FakeConnection, finding: Finding) -> tuple[list[int], str | None]:
-    result = curate(conn, FakeEmbedder(1536), [finding])
+    result = curate(conn, FakeEmbedder(EMBEDDING_DIM), [finding])
     reason = result.rejected[0][1] if result.rejected else None
     return result.accepted, reason
 

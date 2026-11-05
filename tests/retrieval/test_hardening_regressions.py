@@ -8,7 +8,7 @@ import pytest
 from pgvector import Vector
 from psycopg.conninfo import make_conninfo
 
-from bioagents.config import load_settings
+from bioagents.config import EMBEDDING_DIM, load_settings
 from bioagents.retrieval.embedder import FakeEmbedder
 from bioagents.retrieval.guard import check_cited_ids, normalize_text, verify_quote
 from bioagents.retrieval.search import vector_search
@@ -185,7 +185,7 @@ class _RecordingConnection:
 
 def test_vector_search_sets_iterative_scan_before_the_select_without_ending_the_transaction() -> None:
     conn = _RecordingConnection()
-    vector_search(conn, [0.0] * 1536, k=3)  # type: ignore[arg-type]
+    vector_search(conn, [0.0] * EMBEDDING_DIM, k=3)  # type: ignore[arg-type]
     assert len(conn.statements) == 2
     assert conn.statements[0] == "SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true)"
     assert conn.statements[1].lstrip().startswith("SELECT")

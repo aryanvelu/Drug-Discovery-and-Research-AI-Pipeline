@@ -37,7 +37,7 @@ PROVENANCE = Provenance(
 
 
 def zero_vector() -> Vector:
-    """A valid vector(1536) value; the tests never compare embeddings for meaning."""
+    """A valid vector of the configured dimension; the tests never compare embeddings for meaning."""
     return Vector([0.0] * EMBEDDING_DIM)
 
 

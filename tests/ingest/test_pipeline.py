@@ -12,6 +12,7 @@ import httpx
 import psycopg
 import pytest
 
+from bioagents.config import EMBEDDING_DIM
 from bioagents.ingest import IngestReport, build_gene_query, ingest_gene, ingest_query
 from bioagents.ingest.pipeline import DISEASE_SCOPE, HUMAN_SCOPE_EXCLUSION, MAX_RESULTS_CAP
 from bioagents.retrieval.guard import verify_quote
@@ -338,7 +339,7 @@ def test_an_embedding_of_the_wrong_size_fails_each_paper_without_stopping_the_ru
     )
     assert run.report.new_documents == 0 and run.chunks == []
     assert len(run.report.failures) == 3
-    assert all("expected 1536" in failure for failure in run.report.failures)
+    assert all(f"expected {EMBEDDING_DIM}" in failure for failure in run.report.failures)
 
 
 def test_a_paper_with_neither_abstract_nor_licensed_full_text_is_not_stored(make_ncbi) -> None:

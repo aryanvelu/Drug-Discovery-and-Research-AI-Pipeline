@@ -13,7 +13,12 @@ import re
 
 import pytest
 
-from bioagents.ingest.chunker import ChunkDraft, chunk_sections
+from bioagents.ingest.chunker import (
+    ESTIMATED_TOKENS_PER_WORD,
+    ChunkDraft,
+    chunk_sections,
+    estimate_tokens,
+)
 from bioagents.literature.models import Section
 from bioagents.retrieval.guard import normalize_text, verify_quote
 
@@ -283,7 +288,11 @@ def test_one_enormous_word_still_becomes_one_chunk() -> None:
     word = "a" * 5000
     (draft,) = chunk_sections([Section(name="abstract", text=word)], target_words=5, overlap_words=2, max_words=10)
     assert draft.text == word
-    assert draft.token_count == 1
+    # One word, but not one token: the estimate rounds 1 * 1.7 up to 2. The count is an estimate here
+    # because no embedder was passed. With one, a run this long is refused outright -- bge reduces any
+    # unbroken run over ~100 characters to a single [UNK], so its content never reaches the model
+    # (contract 18.20).
+    assert draft.token_count == estimate_tokens(word)
 
 
 def test_a_sentence_with_no_punctuation_at_all_is_split_by_max_words() -> None:
@@ -330,12 +339,19 @@ def test_empty_sections_do_not_disturb_the_indexes_of_the_others() -> None:
     assert [(d.chunk_index, d.section) for d in drafts] == [(0, "results")]
 
 
-def test_token_count_is_words_times_one_point_three_rounded() -> None:
+def test_token_count_uses_the_estimate_only_when_no_tokenizer_is_available() -> None:
+    """Contract 18.18 repudiated the 1.3 constant: measured on real biomedical prose the ratio is ~1.7.
+
+    300 words of a PMC paper is 560 real tokens, not the 390 that 1.3 predicted, so the old defaults
+    emitted chunks over bge's 512-token limit. The estimate survives only as a fallback for callers with
+    no tokenizer (OpenAIEmbedder, test fakes) and only to choose a first split; with an embedder present
+    every count here is a real `count_tokens` call. This test pins the fallback, not a truth about text.
+    """
     section = uniform_section(3, 10)
     drafts = chunk_sections([section], target_words=10, overlap_words=0, max_words=10)
     for draft in drafts:
-        assert draft.token_count == round(len(draft.text.split(" ")) * 1.3)
-    assert [d.token_count for d in drafts] == [13, 13, 13]
+        assert draft.token_count == estimate_tokens(draft.text)
+    assert [d.token_count for d in drafts] == [round(10 * ESTIMATED_TOKENS_PER_WORD)] * 3
 
 
 def test_chunking_is_deterministic() -> None:

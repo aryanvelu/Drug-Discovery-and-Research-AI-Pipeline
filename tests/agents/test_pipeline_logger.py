@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from bioagents.agents.pipeline import _logger_for_run, ask
-from bioagents.config import Settings
+from bioagents.config import EMBEDDING_DIM, Settings
 from bioagents.llm.fake import FakeLLMClient, text_response, tool_call_response
 from bioagents.llm.types import ToolCall
 from bioagents.retrieval.embedder import FakeEmbedder
@@ -60,7 +60,7 @@ def run_ask(logger: StepLogger | None) -> Any:
         not_found_llm(),
         FakeConnectionFactory(responder),
         None,  # the NCBI client is only touched when ingestion runs, and ingest_if_thin is False
-        FakeEmbedder(1536),
+        FakeEmbedder(EMBEDDING_DIM),
         "Is APOE linked to amyloid burden?",
         settings=SETTINGS,
         logger=logger,
@@ -106,7 +106,7 @@ class TestTheRunRowIsAlwaysClosed:
             not_found_llm(),
             factory,
             None,
-            FakeEmbedder(1536),
+            FakeEmbedder(EMBEDDING_DIM),
             "Is APOE linked to amyloid burden?",
             settings=SETTINGS,
             gene=None,

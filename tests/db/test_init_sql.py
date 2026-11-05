@@ -11,8 +11,14 @@ from bioagents.db.migrate import DEFAULT_MIGRATIONS_DIR
 
 CONTRACT = Path(__file__).resolve().parents[2] / "docs" / "CONTRACT.md"
 SQL_FILE = DEFAULT_MIGRATIONS_DIR / "0001_init.sql"
+DIM_MIGRATION = DEFAULT_MIGRATIONS_DIR / "0005_embedding_dim.sql"
 
 TABLES = ["documents", "chunks", "runs", "run_steps", "citations"]
+
+# 0001 is history, not current state: it was written when embeddings came from OpenAI at 1536 dims, and an
+# applied migration must never be edited (every existing database has already run it with this text). The
+# dimension in force now lives in 0005; see contract 18.12.
+INIT_SQL_HISTORICAL_DIM = 1536
 
 
 def normalize(sql_text: str) -> str:
@@ -50,9 +56,39 @@ def test_exactly_five_domain_tables(sql_text: str) -> None:
     assert re.findall(r"create table (\w+)\(", sql_text) == TABLES
 
 
-def test_embedding_column_dimension_matches_config(sql_text: str) -> None:
-    assert f"embedding vector({EMBEDDING_DIM})" in sql_text
-    assert "vector(1536)" in sql_text
+def test_init_still_holds_the_dimension_it_was_applied_with(sql_text: str) -> None:
+    """0001 keeps its original vector(1536): an applied migration is history and is never rewritten."""
+    assert f"embedding vector({INIT_SQL_HISTORICAL_DIM})" in sql_text
+
+
+def test_the_dimension_in_force_comes_from_migration_0005_and_matches_config() -> None:
+    """The current dimension is config's EMBEDDING_DIM, and 0005 is where the column was moved to it."""
+    dim_sql = normalize(DIM_MIGRATION.read_text(encoding="utf-8"))
+    assert f"alter table chunks alter column embedding type vector({EMBEDDING_DIM});" in dim_sql
+
+
+def test_0005_rebuilds_the_hnsw_cosine_index() -> None:
+    """The index is built for a dimension, so it is dropped and recreated rather than altered."""
+    dim_sql = normalize(DIM_MIGRATION.read_text(encoding="utf-8"))
+    assert "drop index chunks_embedding_hnsw;" in dim_sql
+    assert "create index chunks_embedding_hnsw on chunks using hnsw(embedding vector_cosine_ops);" in dim_sql
+
+
+def test_0005_explains_the_refusal_and_the_recovery_in_the_file() -> None:
+    """The reason has to survive in the file a future reader opens, not only in the contract."""
+    text = DIM_MIGRATION.read_text(encoding="utf-8")
+    assert "refuses to run" in text.lower()
+    assert "re-embed" in text
+    assert "chunks WHERE embedding IS NOT NULL" in text  # the guard counts rows rather than trusting a flag
+
+
+def test_a_dimension_change_is_a_new_migration_never_an_edit_to_0001(sql_text: str) -> None:
+    """If config has moved away from 1536, 0001 must be untouched and a later migration must do the work."""
+    if EMBEDDING_DIM == INIT_SQL_HISTORICAL_DIM:
+        pytest.skip("the dimension is still the one 0001 created")
+    assert f"vector({EMBEDDING_DIM})" not in sql_text
+    later = sorted(p for p in DEFAULT_MIGRATIONS_DIR.glob("*.sql") if p.name > SQL_FILE.name)
+    assert any(f"vector({EMBEDDING_DIM})" in normalize(p.read_text(encoding="utf-8")) for p in later)
 
 
 def test_publication_year_floor_matches_config(sql_text: str) -> None:

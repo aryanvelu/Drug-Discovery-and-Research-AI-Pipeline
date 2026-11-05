@@ -20,7 +20,7 @@ from typing import Any
 import pytest
 from pydantic_core import to_json
 
-from bioagents.config import DEFAULT_RETRIEVAL_MIN_SCORE, Settings
+from bioagents.config import DEFAULT_RETRIEVAL_MIN_SCORE, EMBEDDING_DIM, Settings
 from bioagents.llm.errors import LLMRateLimitError, LLMServerError
 from bioagents.llm.retry import RetryPolicy
 from bioagents.retrieval import (
@@ -44,7 +44,7 @@ from tests.retrieval.helpers import FakeConnection, FakeConnectionFactory, make_
 from tests.retrieval.test_embedder import make_embedder, status_error, timeout_error
 
 CTX = ToolContext(run_id="review-fixes")
-EMBEDDING = [0.01] * 1536
+EMBEDDING = [0.01] * EMBEDDING_DIM  # the configured dimension, never a literal
 METADATA_KEYS = {"document_id", "title", "authors", "journal", "pub_year", "pub_date", "doi", "pmid", "pmcid", "license", "url"}
 
 
@@ -61,7 +61,7 @@ class FakeClock:
 class ClockEmbedder:
     """Embeds like FakeEmbedder; can advance a FakeClock and/or wait on a gate while 'embedding'."""
 
-    dim = 1536
+    dim = EMBEDDING_DIM
 
     def __init__(self, clock: FakeClock | None = None, advance_s: float = 0.0, gate: threading.Event | None = None) -> None:
         self._clock = clock

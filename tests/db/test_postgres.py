@@ -15,6 +15,7 @@ from psycopg import errors
 
 from bioagents.config import EMBEDDING_DIM
 from bioagents.db import applied_versions, apply_migrations, connect
+from bioagents.db.migrate import DEFAULT_MIGRATIONS_DIR
 from tests.db.helpers import count, insert_chunk, insert_document, insert_run
 
 pytestmark = [
@@ -23,6 +24,10 @@ pytestmark = [
 ]
 
 EXPECTED_TABLES = {"documents", "chunks", "runs", "run_steps", "citations", "schema_migrations"}
+
+# Read from the shipped directory, not hardcoded: a new migration must not fail these tests (wave 7 added
+# 0005_embedding_dim and a hardcoded list of four broke them).
+SHIPPED_VERSIONS = sorted(path.stem for path in DEFAULT_MIGRATIONS_DIR.glob("*.sql"))
 
 
 def table_names(conn: psycopg.Connection) -> set[str]:
@@ -49,9 +54,9 @@ def test_applied_versions_empty_on_fresh_database(raw_conn: psycopg.Connection) 
 
 
 def test_apply_on_fresh_database_creates_all_tables(raw_conn: psycopg.Connection) -> None:
-    assert apply_migrations(raw_conn) == ["0001_init", "0002_genes_dossier", "0003_dossier_integrity", "0004_finding_kinds"]
+    assert apply_migrations(raw_conn) == SHIPPED_VERSIONS
     assert table_names(raw_conn) >= EXPECTED_TABLES
-    assert applied_versions(raw_conn) == ["0001_init", "0002_genes_dossier", "0003_dossier_integrity", "0004_finding_kinds"]
+    assert applied_versions(raw_conn) == SHIPPED_VERSIONS
     ext = raw_conn.execute("SELECT 1 AS x FROM pg_extension WHERE extname = 'vector'").fetchone()
     assert ext is not None
 
@@ -66,11 +71,11 @@ def test_apply_creates_indexes(raw_conn: psycopg.Connection) -> None:
 
 
 def test_second_apply_is_a_noop(raw_conn: psycopg.Connection) -> None:
-    assert apply_migrations(raw_conn) == ["0001_init", "0002_genes_dossier", "0003_dossier_integrity", "0004_finding_kinds"]
+    assert apply_migrations(raw_conn) == SHIPPED_VERSIONS
     stamp = raw_conn.execute("SELECT applied_at FROM schema_migrations WHERE version = '0001_init'").fetchone()
     assert apply_migrations(raw_conn) == []
-    assert applied_versions(raw_conn) == ["0001_init", "0002_genes_dossier", "0003_dossier_integrity", "0004_finding_kinds"]
-    assert count(raw_conn, "schema_migrations") == 4
+    assert applied_versions(raw_conn) == SHIPPED_VERSIONS
+    assert count(raw_conn, "schema_migrations") == len(SHIPPED_VERSIONS)
     again = raw_conn.execute("SELECT applied_at FROM schema_migrations WHERE version = '0001_init'").fetchone()
     assert again == stamp
 
@@ -79,7 +84,7 @@ def test_apply_from_a_second_connection_is_a_noop(temp_db_dsn: str) -> None:
     first = connect(dsn=temp_db_dsn)
     second = connect(dsn=temp_db_dsn)
     try:
-        assert apply_migrations(first) == ["0001_init", "0002_genes_dossier", "0003_dossier_integrity", "0004_finding_kinds"]
+        assert apply_migrations(first) == SHIPPED_VERSIONS
         assert apply_migrations(second) == []
     finally:
         first.close()

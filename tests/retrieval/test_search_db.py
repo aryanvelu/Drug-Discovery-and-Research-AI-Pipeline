@@ -10,6 +10,7 @@ import math
 
 import pytest
 
+from bioagents.config import EMBEDDING_DIM
 from bioagents.retrieval.embedder import FakeEmbedder
 from bioagents.retrieval.search import hybrid_search, keyword_search, vector_search
 
@@ -17,14 +18,14 @@ pytestmark = pytest.mark.db
 
 
 def unit_vector(cosine: float) -> list[float]:
-    """A 1536-dim unit vector whose cosine similarity with e0 = [1, 0, 0, ...] is exactly `cosine`."""
-    vec = [0.0] * 1536
+    """A unit vector of the configured dimension whose cosine similarity with E0 is exactly `cosine`."""
+    vec = [0.0] * EMBEDDING_DIM
     vec[0] = cosine
     vec[1] = math.sqrt(max(0.0, 1.0 - cosine * cosine))
     return vec
 
 
-E0 = [1.0] + [0.0] * 1535
+E0 = [1.0] + [0.0] * (EMBEDDING_DIM - 1)
 
 
 def dot(a: list[float], b: list[float]) -> float:

@@ -12,6 +12,7 @@ from typing import Any
 import psycopg
 import pytest
 
+from bioagents.config import EMBEDDING_DIM
 from bioagents.llm.errors import LLMServerError
 from bioagents.retrieval.embedder import FakeEmbedder
 from bioagents.retrieval.guard import check_cited_ids
@@ -34,7 +35,7 @@ CTX = ToolContext(run_id="test-run")
 
 
 class RecordingEmbedder:
-    def __init__(self, error: Exception | None = None, dim: int = 1536) -> None:
+    def __init__(self, error: Exception | None = None, dim: int = EMBEDDING_DIM) -> None:
         self.dim = dim
         self.calls: list[list[str]] = []
         self._inner = FakeEmbedder(dim)
@@ -537,7 +538,7 @@ class TestConnectionHandling:
         registry = ToolRegistry()
         registry.register(make_vector_search_tool(factory, RecordingEmbedder(dim=8), session))
         result = registry.execute("vector_search", {"query": "x"}, CTX)
-        assert not result.ok and "1536" in result.content
+        assert not result.ok and str(EMBEDDING_DIM) in result.content
         assert factory.connections[0].executed == [] and factory.connections[0].closed
 
 

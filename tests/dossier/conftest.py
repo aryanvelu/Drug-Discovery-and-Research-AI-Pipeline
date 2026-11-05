@@ -20,5 +20,5 @@ from tests.db.conftest import (  # noqa: F401  (imported so pytest can resolve t
 
 @pytest.fixture
 def fake_embedder() -> FakeEmbedder:
-    """Deterministic 1536-dimension embedder; no network, no API key."""
+    """Deterministic embedder at the configured dimension (config.EMBEDDING_DIM); no network, no API key."""
     return FakeEmbedder()

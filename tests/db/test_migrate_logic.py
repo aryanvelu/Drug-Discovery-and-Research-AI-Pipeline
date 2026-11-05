@@ -27,11 +27,22 @@ def test_default_dir_is_absolute_and_exists() -> None:
     assert (DEFAULT_MIGRATIONS_DIR / "0001_init.sql").is_file()
 
 
+def shipped_versions() -> list[str]:
+    """Every migration that ships with the package, in the order the runner applies them."""
+    return sorted(path.stem for path in DEFAULT_MIGRATIONS_DIR.glob("*.sql"))
+
+
 def test_default_dir_does_not_depend_on_cwd(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # The list is read from the shipped directory, not hardcoded, so adding a migration does not fail here.
+    # The names of the first five are pinned so an empty or wrong directory still fails this test.
+    expected = shipped_versions()
+    assert expected[:5] == [
+        "0001_init", "0002_genes_dossier", "0003_dossier_integrity", "0004_finding_kinds", "0005_embedding_dim",
+    ]
     monkeypatch.chdir(tmp_path)
     conn = FakeConnection()
-    assert apply_migrations(conn) == ["0001_init", "0002_genes_dossier", "0003_dossier_integrity", "0004_finding_kinds"]
-    assert conn.committed_versions == ["0001_init", "0002_genes_dossier", "0003_dossier_integrity", "0004_finding_kinds"]
+    assert apply_migrations(conn) == expected
+    assert conn.committed_versions == expected
 
 
 def test_default_migration_files_follow_naming_convention() -> None:

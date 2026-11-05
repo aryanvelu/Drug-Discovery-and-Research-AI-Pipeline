@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 
+from bioagents.config import EMBEDDING_DIM
 from bioagents.ingest.tagger import GeneTerm
 from bioagents.literature.models import Article, Section
 from tests.literature.helpers import esearch_xml, jats_article, license_block, pubmed_article, pubmed_set
@@ -227,7 +228,7 @@ class FakeStore:
 class CountingEmbedder:
     """FakeEmbedder with a call and text tally, so a test can prove nothing was embedded twice."""
 
-    def __init__(self, dim: int = 1536) -> None:
+    def __init__(self, dim: int = EMBEDDING_DIM) -> None:
         from bioagents.retrieval.embedder import FakeEmbedder
 
         self._inner = FakeEmbedder(dim)
@@ -246,7 +247,7 @@ class CountingEmbedder:
 class BadLengthEmbedder:
     """Returns vectors of the wrong length (a model or config mismatch)."""
 
-    def __init__(self, length: int = 8, dim: int = 1536) -> None:
+    def __init__(self, length: int = 8, dim: int = EMBEDDING_DIM) -> None:
         self.dim = dim
         self.length = length
 
