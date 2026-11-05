@@ -1,9 +1,10 @@
 """Piece 5.2's two new tools, `summarise_evidence` and `link_variant_to_structure`, and `normalise.protein_site`.
 
 Pinned for link_variant_to_structure: it never measures (`measured` is false on every result); it hands a position
-over only when Ensembl's MANE refseq_match equals the variant's transcript AND the MANE protein equals UniProt
-canonical AND `check_residue_numbering` passes; a MAPT-like canonical/MANE difference stops with
-`numbering_mismatch` and candidate frames; a failed structure search is `structures_error`, never "no structures";
+over only when Ensembl's MANE refseq_match equals the variant's transcript AND the MANE position reaches UniProt
+canonical (identical sequence, or an exact unique +-15 window; owner-approved isoform-aware handoff) AND
+`check_residue_numbering` passes in every frame; an unmappable canonical/MANE difference stops with
+`numbering_mismatch` and candidate frames, while MAPT's real shape maps P693 -> P618; a failed structure search is `structures_error`, never "no structures";
 the guard step is logged on the run's own logger; predicted structures carry their own tier.
 
 Pinned for summarise_evidence: it refuses `disagree` without asking a source, never suggests PM2_supporting? on a
@@ -32,9 +33,13 @@ from .structure_fakes import (
     AFDB,
     APP_UNIPROT,
     MAPT_C,
+    MAPT_EXPECTED_ISOFORM_POSITIONS,
+    MAPT_G,
     MAPT_HGNC,
-    MAPT_P,
-    MAPT_REFSEQ,
+    MAPT_MANE_C,
+    MAPT_MANE_ENSP,
+    MAPT_MANE_P,
+    MAPT_MANE_REFSEQ,
     RCSB_FILES,
     RCSB_SEARCH,
     StructureVariantApi,
@@ -188,15 +193,33 @@ def test_link_refuses_when_ensembl_gives_no_mane_refseq_match(rig):
     assert rig.api.structure_requests() == []
 
 
-def test_link_refuses_when_mane_protein_differs_from_uniprot_canonical_even_if_the_residue_matches(rig):
-    """Same residue at 717 but a different sequence elsewhere: the numbering frame is not proven identical."""
+def test_link_refuses_when_mane_differs_from_canonical_and_the_window_is_not_unique_even_if_the_residue_matches(rig):
+    """Same residue at 717 but a different sequence elsewhere, and canonical holds the +-15 window around 717
+    twice (a second V at 100 in the same filler): the frames cannot be related uniquely, so nothing is handed
+    over. Before the isoform-aware handoff any MANE/canonical difference refused; now only an unmappable one does.
+    """
+    canonical = sh.sequence(770, {717: "V", 100: "V"})
+    different = sh.sequence(770, {717: "V", 100: "V", 5: "W"})
+    seed_app(rig.api, mane_sequence=different, uniprot_sequence=canonical).seed_app_structures()
+    result, out = rig.run("link_variant_to_structure", {"variant": p.V717I_C})
+    assert result.ok, out
+    assert out["status"] == "numbering_mismatch" and out["may_continue"] is False
+    assert "occurs 2 times" in out["message"]
+    assert "site" not in out
+    assert rig.api.structure_requests() == []
+    assert [g.output["ok"] for g in rig.guard_steps()] == [False]
+
+
+def test_link_maps_a_mane_protein_that_differs_from_canonical_by_a_unique_exact_window(rig):
+    """The old refusal fixture (MANE differs from canonical only at residue 5) now maps: the window around V717
+    occurs exactly once in canonical, so canonical 717 is handed over, labelled as a window mapping."""
     different = sh.sequence(770, {717: "V", 5: "W"})
     seed_app(rig.api, mane_sequence=different).seed_app_structures()
     result, out = rig.run("link_variant_to_structure", {"variant": p.V717I_C})
     assert result.ok, out
-    assert out["status"] == "numbering_mismatch" and out["may_continue"] is False
-    assert "site" not in out
-    assert rig.api.structure_requests() == []
+    assert out["status"] == "ok" and out["measured"] is False
+    assert out["site"]["mapping"]["method"] == "mane_flanking_window_exact"
+    assert out["handoff"]["check_residue_numbering"] == {"uniprot_id": APP_UNIPROT, "wild_type": "V", "position": 717}
 
 
 def test_link_refuses_when_the_canonical_residue_does_not_match(rig):
@@ -209,6 +232,8 @@ def test_link_refuses_when_the_canonical_residue_does_not_match(rig):
 
 
 def test_mapt_like_canonical_and_mane_difference_is_a_numbering_mismatch_with_frames(rig):
+    """`seed_mapt`: the MANE protein equals isoform P10636-8 (now served as FASTA), but this canonical holds no
+    P at all, so the 2N4R window around P301 is absent from it and the handoff must refuse with frames."""
     rig.api.seed_mapt()
     result, out = rig.run("link_variant_to_structure", {"variant": MAPT_C})
     assert result.ok, out
@@ -221,20 +246,62 @@ def test_mapt_like_canonical_and_mane_difference_is_a_numbering_mismatch_with_fr
     assert out.get("measured", False) is False
     guards = rig.guard_steps()
     assert len(guards) == 1 and guards[0].output == {"ok": False, "reason": "numbering_mismatch"}
+    assert "occurs 0 times" in out["message"]
 
 
-def test_protein_site_for_mapt_raises_with_the_2n4r_frame(env_mapt):
+def test_link_hands_mapt_p693_over_as_canonical_p618_through_the_mane_window(rig):
+    """MAPT's real shape (live 2026-11-04): the 833-aa MANE protein equals no isoform; P693 -> canonical P618."""
+    rig.api.seed_mapt_mane()
+    result, out = rig.run("link_variant_to_structure", {"variant": MAPT_C})
+    assert result.ok, out
+    assert_shape(out)
+    assert out["status"] == "ok" and out["measured"] is False
+    site = out["site"]
+    assert (site["uniprot_id"], site["position"], site["wild_type"]) == (sh.TAU_ID, 618, "P")
+    assert site["hgvs_p"] == MAPT_MANE_P
+    assert site["mane"]["position"] == 693 and site["mane"]["numbering_check"]["ok"] is True
+    assert site["isoform"] is None
+    assert site["mapping"]["method"] == "mane_flanking_window_exact"
+    assert {o["uniprot_id"]: o["position"] for o in site["other_isoform_positions"]} == MAPT_EXPECTED_ISOFORM_POSITIONS
+    assert out["handoff"]["check_residue_numbering"] == {"uniprot_id": sh.TAU_ID, "wild_type": "P", "position": 618}
+    assert out["handoff"]["find_structures"]["uniprot_id"] == sh.TAU_ID
+    guards = rig.guard_steps()
+    assert len(guards) == 1 and guards[0].output["ok"] is True
+    assert (guards[0].output["canonical_position"], guards[0].output["mane_position"]) == (618, 693)
+
+
+def test_protein_site_for_mapt_maps_mane_p693_to_canonical_p618_and_names_2n4r_p301(env_mapt):
     env, variant = env_mapt
+    site = protein_site(env.http, env.structure_http, variant)
+    assert (site.uniprot_id, site.position, site.wild_type) == (sh.TAU_ID, 618, "P")
+    assert site.mane_position == 693 and site.mane_protein == f"{MAPT_MANE_ENSP}.6"
+    assert site.mane_check is not None and site.mane_check.ok is True
+    assert site.check.ok is True and site.check.isoform_used == sh.TAU_ID
+    assert site.isoform_id is None and site.isoform_position is None and site.isoform_check is None
+    assert site.mapping == "mane_flanking_window_exact"
+    assert site.isoform_positions == MAPT_EXPECTED_ISOFORM_POSITIONS
+    assert site.isoform_positions[sh.TAU_ISOFORM_ID] == 301  # the 2N4R name of the same residue
+
+
+def test_protein_site_for_mapt_still_refuses_with_frames_when_canonical_holds_the_window_twice(make_env):
+    """The same real-shape MAPT, but canonical carries the window at two places: refused, never guessed."""
+    doubled = sh.sequence(758, {301: "F", 618: "P", 100: "P"})
+    env = make_env(StructureVariantApi().seed_mapt_mane(canonical=doubled))
+    variant = p.agreed_variant(hgvs_c=MAPT_MANE_C, hgvs_p=MAPT_MANE_P, transcript=MAPT_MANE_REFSEQ,
+                               gene_hgnc_id=MAPT_HGNC, hgvs_g=MAPT_G, clingen_ca_id="CA225444")
     with pytest.raises(NumberingMismatch) as info:
         protein_site(env.http, env.structure_http, variant)
+    assert "occurs 2 times" in info.value.message
+    assert any("P693" in f or "position 693" in f for f in info.value.candidate_frames), info.value.candidate_frames
     assert any(sh.TAU_ISOFORM_ID in f for f in info.value.candidate_frames)
+    assert env.api.structure_requests() == []
 
 
 @pytest.fixture
 def env_mapt(make_env):
-    env = make_env(StructureVariantApi().seed_mapt())
-    variant = p.agreed_variant(hgvs_c=MAPT_C, hgvs_p=MAPT_P, transcript=MAPT_REFSEQ, gene_hgnc_id=MAPT_HGNC,
-                               hgvs_g="NC_000017.11:g.46010389C>T", clingen_ca_id="CA000301")
+    env = make_env(StructureVariantApi().seed_mapt_mane())
+    variant = p.agreed_variant(hgvs_c=MAPT_MANE_C, hgvs_p=MAPT_MANE_P, transcript=MAPT_MANE_REFSEQ,
+                               gene_hgnc_id=MAPT_HGNC, hgvs_g=MAPT_G, clingen_ca_id="CA225444")
     return env, variant
 
 
