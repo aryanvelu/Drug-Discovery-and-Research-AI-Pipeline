@@ -202,7 +202,7 @@ def test_find_tool_reports_licence_per_row_and_unlisted_rows_not_loadable(tmp_pa
                           collection_id=UNLISTED_COLLECTION_ID, title="A unlisted")
     env = ScEnv(tmp_path, records=[unlisted, approved])
     try:
-        _, out = env.run_json("find_sc_datasets", {})
+        _, out = env.run_json("find_sc_datasets", {"max_results": 10})
     finally:
         env.close()
     rows = out["datasets"]

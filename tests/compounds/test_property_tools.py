@@ -50,6 +50,7 @@ from bioagents.tools import ToolContext
 from bioagents.tools.registry import MAX_CONTENT_CHARS, TRUNCATION_MARKER
 from tests.compounds.conftest import FROZEN_NOW, RecordingLoggers
 from tests.compounds.helpers import ASPIRIN_INCHIKEY, ASPIRIN_SMILES
+from tests.tools.strict_helpers import assert_strict_within_budget
 
 TOOL_NAMES = ["standardise_smiles", "compute_properties", "cns_mpo_approx"]
 SODIUM_ASPIRIN = "CC(=O)Oc1ccccc1C(=O)[O-].[Na+]"
@@ -88,9 +89,10 @@ def test_every_tool_registers_a_strict_schema_and_a_timeout(property_registry):
 
     assert [spec.name for spec in specs] == TOOL_NAMES
     for spec in specs:
-        assert spec.strict is True
         assert spec.input_schema["additionalProperties"] is False
         assert spec.description.strip()
+    # Contract 15.13: strict only within the API's limits (all strict when the whole registry fits).
+    assert_strict_within_budget(specs)
     for tool in make_property_tools():
         assert 0 < tool.timeout_s <= 60.0
         assert tool.input_model.model_config["extra"] == "forbid"

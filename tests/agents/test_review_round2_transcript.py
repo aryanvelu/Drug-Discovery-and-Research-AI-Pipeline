@@ -117,7 +117,9 @@ def run_claims(tmp_path: Path, *claims: dict[str, Any]) -> Run:
 
 def run_tool(tmp_path: Path, tool: str, *results: dict[str, Any]) -> Run:
     """search, list_transcripts, regions, one more gene-level tool call, then submit `results`."""
-    return Run(tmp_path, happy_script(turn(call(tool, hgnc_id=HGNC)), results=list(results)))
+    # Contract 15.13: isoform_usage_gtex's defaulted fields are now required; send the stated defaults.
+    extra = {"dataset_id": "gtex_v10", "max_isoforms": 30} if tool == "isoform_usage_gtex" else {}
+    return Run(tmp_path, happy_script(turn(call(tool, hgnc_id=HGNC, **extra)), results=list(results)))
 
 
 def accepted(run: Run) -> bool:
@@ -177,7 +179,7 @@ def _direct_submit(conn_factory: Any, claims: list[dict[str, Any]]) -> tuple[dic
     searched.set()
     sink: list[Any] = []
     tool = ta.make_submit_report_tool(session, ta.ToolOutputs(), searched, sink, conn_factory)
-    args = ta.SubmitReportInput(status="ok", message="Scope note.", claims=claims)
+    args = ta.SubmitReportInput(status="ok", message="Scope note.", results=[], claims=claims)
     return tool.fn(args, ToolContext(run_id="r")), sink
 
 
@@ -204,7 +206,8 @@ def test_a_submission_without_claims_needs_no_database():
     searched = threading.Event()
     searched.set()
     tool = ta.make_submit_report_tool(RetrievalSession(), outputs, searched, sink, None)
-    args = ta.SubmitReportInput(status="ok", results=[stmt("list_transcripts", "Ensembl lists 1 transcript.")])
+    args = ta.SubmitReportInput(status="ok", message="", claims=[],
+                                results=[stmt("list_transcripts", "Ensembl lists 1 transcript.")])
     out = tool.fn(args, ToolContext(run_id="r"))
     assert out["accepted"] is True, out
 
@@ -474,7 +477,7 @@ def test_a_mane_readme_with_a_banned_word_is_refused_with_details_withheld_and_n
 def test_a_gene_with_no_ensembl_id_is_refused_by_clip_interactions_before_encori(tmp_path):
     tools = _Tools(tmp_path, hgnc_doc=tst1_hgnc(ensembl_id=None))
     try:
-        out = tools.run("mirna_clip_interactions", {"hgnc_id": HGNC})
+        out = tools.run("mirna_clip_interactions", {"hgnc_id": HGNC, "clip_min_experiments": 1, "max_rows": 50})
     finally:
         tools.close()
     assert out["status"] == "refused", out

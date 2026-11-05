@@ -46,6 +46,7 @@ from tests.genomics.helpers import (
     json_response,
     text_response,
 )
+from tests.tools.strict_helpers import assert_strict_within_budget
 
 FROZEN_NOW = datetime(2026, 10, 31, 12, 0, 0, tzinfo=UTC)
 TOOL_NAMES = [
@@ -136,9 +137,10 @@ def test_every_tool_registers_and_advertises_a_strict_schema(registry_for):
     specs = registry.specs()
     assert [spec.name for spec in specs] == TOOL_NAMES
     for spec in specs:
-        assert spec.strict is True
         assert spec.description.strip()
         assert spec.input_schema["additionalProperties"] is False
+    # Contract 15.13: strict only within the API's limits (all strict when the whole registry fits).
+    assert_strict_within_budget(specs)
 
 
 def test_every_tool_has_a_timeout(make_http, cache_dir):

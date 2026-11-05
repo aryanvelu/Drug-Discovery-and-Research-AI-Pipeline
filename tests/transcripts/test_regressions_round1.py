@@ -187,7 +187,9 @@ ERROR_CASES = [
      {"rest.ensembl.org/lookup/id/": unavailable}, None, False),
     ("mane_fasta_503_stats", "transcript_sequence_stats", {"transcript_id": T1_ID},
      {MANE_DIR + RNA_FASTA_FILE: unavailable}, None, True),
-    ("mane_fasta_503_orfs", "find_orfs", {"transcript_id": T1_ID},
+    # find_orfs options are required since contract 15.13; the stated defaults are sent.
+    ("mane_fasta_503_orfs", "find_orfs",
+     {"transcript_id": T1_ID, "min_aa": 10, "start_codons": ["ATG"], "region": "all", "max_orfs": 50},
      {MANE_DIR + RNA_FASTA_FILE: unavailable}, None, True),
 ]
 

@@ -53,6 +53,11 @@ T1_ID = "ENST00000000001"
 GENE = "ENSG00000000001"
 GTEX_REF = "gtexportal.org/api/v2/reference/gene"
 GTEX_TX = "gtexportal.org/api/v2/expression/medianTranscriptExpression"
+# Contract 15.13 made these fields required; the values are the defaults each description states.
+FOLD = {"region": "utr5"}
+SEED = {"max_rows": 25}
+CLIP = {"clip_min_experiments": 1, "max_rows": 50}
+GTEX = {"dataset_id": "gtex_v10", "max_isoforms": 30}
 NEVER_WORDS = re.compile(r"\b(regulates|regulated by|targets|folds into|forms|not expressed|absent)\b", re.I)
 
 
@@ -133,38 +138,39 @@ def data_of(registry, name, arguments, ctx) -> dict[str, Any]:
 @pytest.mark.parametrize(
     "name, arguments",
     [
+        # Each case carries the 15.13 required fields, so it is rejected only for its one deliberate defect.
         ("fold_rna_region", {"transcript_id": T1_ID, "region": "intron"}),
-        ("fold_rna_region", {"transcript_id": T1_ID, "start": 1}),  # start without end
-        ("fold_rna_region", {"transcript_id": T1_ID, "end": 5}),
-        ("fold_rna_region", {"transcript_id": T1_ID, "start": 10, "end": 5}),
-        ("fold_rna_region", {"transcript_id": T1_ID, "start": 0, "end": 5}),
-        ("fold_rna_region", {"transcript_id": T1_ID, "start": "1", "end": "5"}),
-        ("fold_rna_region", {"transcript_id": T1_ID, "start": 1.0, "end": 5.0}),
-        ("fold_rna_region", {"transcript_id": T1_ID, "start": 1, "end": 200_001}),
-        ("fold_rna_region", {"transcript_id": T1_ID, "window_max": 100_000}),
-        ("fold_rna_region", {"transcript_id": T1_ID, "n_shuffles": 1}),
-        ("fold_rna_region", {"transcript_id": T1_ID, "seed": 42}),
-        ("fold_rna_region", {"transcript_id": T1_ID, "sequence": "ACGU" * 10}),
-        ("fold_rna_region", {"hgnc_id": "HGNC:1111", "transcript_id": T1_ID}),
+        ("fold_rna_region", {**FOLD, "transcript_id": T1_ID, "start": 1}),  # start without end
+        ("fold_rna_region", {**FOLD, "transcript_id": T1_ID, "end": 5}),
+        ("fold_rna_region", {**FOLD, "transcript_id": T1_ID, "start": 10, "end": 5}),
+        ("fold_rna_region", {**FOLD, "transcript_id": T1_ID, "start": 0, "end": 5}),
+        ("fold_rna_region", {**FOLD, "transcript_id": T1_ID, "start": "1", "end": "5"}),
+        ("fold_rna_region", {**FOLD, "transcript_id": T1_ID, "start": 1.0, "end": 5.0}),
+        ("fold_rna_region", {**FOLD, "transcript_id": T1_ID, "start": 1, "end": 200_001}),
+        ("fold_rna_region", {**FOLD, "transcript_id": T1_ID, "window_max": 100_000}),
+        ("fold_rna_region", {**FOLD, "transcript_id": T1_ID, "n_shuffles": 1}),
+        ("fold_rna_region", {**FOLD, "transcript_id": T1_ID, "seed": 42}),
+        ("fold_rna_region", {**FOLD, "transcript_id": T1_ID, "sequence": "ACGU" * 10}),
+        ("fold_rna_region", {**FOLD, "hgnc_id": "HGNC:1111", "transcript_id": T1_ID}),
         ("mirna_seed_enrichment", {"transcript_id": T1_ID, "max_rows": 0}),
         ("mirna_seed_enrichment", {"transcript_id": T1_ID, "max_rows": 101}),
-        ("mirna_seed_enrichment", {"transcript_id": T1_ID, "n_shuffles": 5}),
-        ("mirna_seed_enrichment", {"transcript_id": T1_ID, "fdr": 0.5}),
-        ("mirna_seed_enrichment", {"transcript_id": "https://mirbase.org/download/CURRENT/mature.fa"}),
-        ("mirna_seed_enrichment", {}),
-        ("mirna_clip_interactions", {"hgnc_id": "GBA1"}),
-        ("mirna_clip_interactions", {"hgnc_id": "HGNC:1111", "clip_min_experiments": 0}),
-        ("mirna_clip_interactions", {"hgnc_id": "HGNC:1111", "clip_min_experiments": 51}),
-        ("mirna_clip_interactions", {"hgnc_id": "HGNC:1111", "max_rows": 201}),
-        ("mirna_clip_interactions", {"hgnc_id": "HGNC:1111", "symbol": "GBA"}),
-        ("mirna_clip_interactions", {"hgnc_id": "HGNC:1111", "url": "https://rnasysu.com/encori/api/"}),
-        ("mirna_clip_interactions", {"transcript_id": T1_ID}),
-        ("isoform_usage_gtex", {"hgnc_id": "HGNC:1111", "dataset_id": "gtex_v9"}),
-        ("isoform_usage_gtex", {"hgnc_id": "HGNC:1111", "dataset_id": "GTEX_V10"}),
-        ("isoform_usage_gtex", {"hgnc_id": "HGNC:1111", "max_isoforms": 0}),
-        ("isoform_usage_gtex", {"hgnc_id": "HGNC:1111", "max_isoforms": 101}),
-        ("isoform_usage_gtex", {"hgnc_id": "HGNC:1111", "gencode_id": "ENSG00000000001"}),
-        ("isoform_usage_gtex", {"hgnc_id": "ENSG00000000001"}),
+        ("mirna_seed_enrichment", {**SEED, "transcript_id": T1_ID, "n_shuffles": 5}),
+        ("mirna_seed_enrichment", {**SEED, "transcript_id": T1_ID, "fdr": 0.5}),
+        ("mirna_seed_enrichment", {**SEED, "transcript_id": "https://mirbase.org/download/CURRENT/mature.fa"}),
+        ("mirna_seed_enrichment", {**SEED}),
+        ("mirna_clip_interactions", {**CLIP, "hgnc_id": "GBA1"}),
+        ("mirna_clip_interactions", {**CLIP, "hgnc_id": "HGNC:1111", "clip_min_experiments": 0}),
+        ("mirna_clip_interactions", {**CLIP, "hgnc_id": "HGNC:1111", "clip_min_experiments": 51}),
+        ("mirna_clip_interactions", {**CLIP, "hgnc_id": "HGNC:1111", "max_rows": 201}),
+        ("mirna_clip_interactions", {**CLIP, "hgnc_id": "HGNC:1111", "symbol": "GBA"}),
+        ("mirna_clip_interactions", {**CLIP, "hgnc_id": "HGNC:1111", "url": "https://rnasysu.com/encori/api/"}),
+        ("mirna_clip_interactions", {**CLIP, "transcript_id": T1_ID}),
+        ("isoform_usage_gtex", {**GTEX, "hgnc_id": "HGNC:1111", "dataset_id": "gtex_v9"}),
+        ("isoform_usage_gtex", {**GTEX, "hgnc_id": "HGNC:1111", "dataset_id": "GTEX_V10"}),
+        ("isoform_usage_gtex", {**GTEX, "hgnc_id": "HGNC:1111", "max_isoforms": 0}),
+        ("isoform_usage_gtex", {**GTEX, "hgnc_id": "HGNC:1111", "max_isoforms": 101}),
+        ("isoform_usage_gtex", {**GTEX, "hgnc_id": "HGNC:1111", "gencode_id": "ENSG00000000001"}),
+        ("isoform_usage_gtex", {**GTEX, "hgnc_id": "ENSG00000000001"}),
         ("isoform_usage_gtex", None),
     ],
 )
@@ -256,7 +262,7 @@ def test_fold_of_a_region_too_short_is_refused_not_an_exception(build, ctx):
 
 def test_fold_after_a_translation_mismatch_is_refused(build, ctx):
     registry, _ = build(t1(protein="MAKEV"))
-    data = data_of(registry, "fold_rna_region", {"transcript_id": T1_ID}, ctx)
+    data = data_of(registry, "fold_rna_region", {**FOLD, "transcript_id": T1_ID}, ctx)
     assert data["status"] == "refused" and data["refusal"] == "translation_mismatch"
     assert data["commercial_use_ok"] is False
 
@@ -282,7 +288,7 @@ def test_seed_enrichment_ok_carries_tier_licence_and_status_first(build, ctx):
 def test_seed_enrichment_uses_settings_mirna_shuffles(build, ctx):
     # Contract 15.11: the seed test's shuffles come from Settings.mirna_shuffles (here 7), not fold_shuffles (5).
     registry, _ = build()
-    data = data_of(registry, "mirna_seed_enrichment", {"transcript_id": T1_ID}, ctx)
+    data = data_of(registry, "mirna_seed_enrichment", {**SEED, "transcript_id": T1_ID}, ctx)
     assert data["n_shuffles"] == 7
     assert data["provenance"]["parameters"]["n_shuffles"] == 7
 
@@ -298,7 +304,7 @@ def test_a_present_targetscan_file_flips_commercial_use_to_false(build, ctx, bac
     _place_targetscan(background_dir, list(TARGETSCAN_REQUIRED),
                       [[f"{T1_ID}.3", "9606", MIR15A.name, "8mer", "-0.45"]])
     registry, _ = build()
-    data = data_of(registry, "mirna_seed_enrichment", {"transcript_id": T1_ID}, ctx)
+    data = data_of(registry, "mirna_seed_enrichment", {**SEED, "transcript_id": T1_ID}, ctx)
     assert data["status"] == "ok"
     assert data["targetscan"]["available"] is True
     assert data["commercial_use_ok"] is False
@@ -309,14 +315,14 @@ def test_a_targetscan_file_with_an_unexpected_header_is_unavailable_and_changes_
     _place_targetscan(background_dir, ["Transcript", "Tax", "miR", "Type", "score"],
                       [[f"{T1_ID}.3", "9606", MIR15A.name, "8mer", "-0.45"]])
     registry, _ = build()
-    data = data_of(registry, "mirna_seed_enrichment", {"transcript_id": T1_ID}, ctx)
+    data = data_of(registry, "mirna_seed_enrichment", {**SEED, "transcript_id": T1_ID}, ctx)
     assert data["targetscan"]["available"] is False and "header" in data["targetscan"]["reason"]
     assert data["commercial_use_ok"] is True
 
 
 def test_a_mirbase_that_is_not_23_1_is_an_error_result_not_an_exception(build, ctx):
     registry, _ = build(mirbase=mirbase_routes(release="24.0"))
-    data = data_of(registry, "mirna_seed_enrichment", {"transcript_id": T1_ID}, ctx)
+    data = data_of(registry, "mirna_seed_enrichment", {**SEED, "transcript_id": T1_ID}, ctx)
     assert data["status"] == "error"
     assert "24.0" in data["message"]
     assert data["evidence_tier"] == "computational_prediction"
@@ -325,14 +331,14 @@ def test_a_mirbase_that_is_not_23_1_is_an_error_result_not_an_exception(build, c
 
 def test_mirbase_unreachable_is_an_error_result(build, ctx):
     registry, _ = build(mirbase={"mirbase.org/download/CURRENT/": httpx.Response(503)})
-    data = data_of(registry, "mirna_seed_enrichment", {"transcript_id": T1_ID}, ctx)
+    data = data_of(registry, "mirna_seed_enrichment", {**SEED, "transcript_id": T1_ID}, ctx)
     assert data["status"] == "error"
     assert "Nothing can be concluded" in data["message"]
 
 
 def test_a_3_utr_too_short_for_a_seed_is_refused(build, ctx):
     registry, _ = build(t2())  # T2's 3' UTR is CCC
-    data = data_of(registry, "mirna_seed_enrichment", {"transcript_id": "ENST00000000002"}, ctx)
+    data = data_of(registry, "mirna_seed_enrichment", {**SEED, "transcript_id": "ENST00000000002"}, ctx)
     assert data["status"] == "refused"
 
 
@@ -341,7 +347,7 @@ def test_a_3_utr_too_short_for_a_seed_is_refused(build, ctx):
 
 def test_clip_interactions_are_database_with_the_clip_note_and_never_regulation_wording(build, ctx):
     registry, routers = build()
-    result = call(registry, "mirna_clip_interactions", {"hgnc_id": "HGNC:1111"}, ctx)
+    result = call(registry, "mirna_clip_interactions", {**CLIP, "hgnc_id": "HGNC:1111"}, ctx)
     data = result.data
     assert data["status"] == "ok"
     assert data["evidence_tier"] == "database" and "derived_from" not in data
@@ -363,14 +369,14 @@ def test_clip_interactions_are_database_with_the_clip_note_and_never_regulation_
 
 def test_clip_falls_back_to_a_previous_symbol(build, ctx):
     registry, routers = build(encori=encori_by_target({"OLD1": encori_tsv(encori_ok_rows())}))
-    data = data_of(registry, "mirna_clip_interactions", {"hgnc_id": "HGNC:1111"}, ctx)
+    data = data_of(registry, "mirna_clip_interactions", {**CLIP, "hgnc_id": "HGNC:1111"}, ctx)
     assert data["status"] == "ok" and data["symbol_queried"] == "OLD1"
     assert data["provenance"]["parameters"]["symbols_tried"] == ["TST1", "OLD1"]
 
 
 def test_clip_not_found_is_never_worded_as_absence(build, ctx):
     registry, _ = build(encori=encori_by_target({"TST1": encori_tsv()}))
-    result = call(registry, "mirna_clip_interactions", {"hgnc_id": "HGNC:1111"}, ctx)
+    result = call(registry, "mirna_clip_interactions", {**CLIP, "hgnc_id": "HGNC:1111"}, ctx)
     assert result.data["status"] == "not_found"
     assert "not found in this source" in result.data["message"].lower()
     assert not NEVER_WORDS.search(result.content)
@@ -388,7 +394,7 @@ def test_clip_not_found_is_never_worded_as_absence(build, ctx):
 )
 def test_clip_failures_are_error_results_never_exceptions(build, ctx, encori):
     registry, _ = build(encori=encori)
-    result = call(registry, "mirna_clip_interactions", {"hgnc_id": "HGNC:1111"}, ctx)
+    result = call(registry, "mirna_clip_interactions", {**CLIP, "hgnc_id": "HGNC:1111"}, ctx)
     data = result.data
     assert data["status"] == "error"
     assert data["evidence_tier"] == "database" and data["commercial_use_ok"] is False
@@ -400,7 +406,7 @@ def test_clip_with_hundreds_of_mirnas_stays_in_budget_with_status_first(build, c
     rows = [encori_row(f"MIMAT08{i:05d}", f"hsa-miR-x{i}-5p", gene_id=GENE, gene_name="TST1",
                        cell="HEK293," * 40) for i in range(400)]
     registry, _ = build(encori=encori_by_target({"TST1": encori_tsv(rows)}))
-    result = call(registry, "mirna_clip_interactions", {"hgnc_id": "HGNC:1111", "max_rows": 200}, ctx)
+    result = call(registry, "mirna_clip_interactions", {**CLIP, "hgnc_id": "HGNC:1111", "max_rows": 200}, ctx)
     assert len(result.content) <= MAX_CONTENT_CHARS and TRUNCATION_MARKER not in result.content
     parsed = json.loads(result.content)
     assert parsed["status"] == "ok"
@@ -414,7 +420,7 @@ def test_clip_with_hundreds_of_mirnas_stays_in_budget_with_status_first(build, c
 
 def test_isoform_usage_is_descriptive_healthy_donors_with_no_p_values(build, ctx):
     registry, _ = build()
-    result = call(registry, "isoform_usage_gtex", {"hgnc_id": "HGNC:1111"}, ctx)
+    result = call(registry, "isoform_usage_gtex", {**GTEX, "hgnc_id": "HGNC:1111"}, ctx)
     data = result.data
     assert data["status"] == "ok"
     assert "healthy post-mortem donors" in data["message"] and "no p-values" in data["message"]
@@ -432,7 +438,7 @@ def test_isoform_usage_is_descriptive_healthy_donors_with_no_p_values(build, ctx
 
 def test_isoform_usage_when_gtex_has_no_versioned_id_is_not_found(build, ctx):
     registry, routers = build(gtex=gtex_routes(gencode=None))
-    result = call(registry, "isoform_usage_gtex", {"hgnc_id": "HGNC:1111"}, ctx)
+    result = call(registry, "isoform_usage_gtex", {**GTEX, "hgnc_id": "HGNC:1111"}, ctx)
     assert result.data["status"] == "not_found"
     assert "not found in this source" in result.data["message"].lower()
     assert not any("medianTranscriptExpression" in t for t in routers["ens"].targets)
@@ -441,14 +447,14 @@ def test_isoform_usage_when_gtex_has_no_versioned_id_is_not_found(build, ctx):
 
 def test_isoform_usage_when_gtex_lists_no_transcripts_is_not_found(build, ctx):
     registry, _ = build(gtex=gtex_routes(rows=[]))
-    result = call(registry, "isoform_usage_gtex", {"hgnc_id": "HGNC:1111"}, ctx)
+    result = call(registry, "isoform_usage_gtex", {**GTEX, "hgnc_id": "HGNC:1111"}, ctx)
     assert result.data["status"] == "not_found"
     assert not NEVER_WORDS.search(result.content)
 
 
 def test_isoform_usage_gtex_down_is_an_error_result(build, ctx):
     registry, _ = build(gtex={GTEX_REF: httpx.Response(503), GTEX_TX: httpx.Response(503)})
-    data = data_of(registry, "isoform_usage_gtex", {"hgnc_id": "HGNC:1111"}, ctx)
+    data = data_of(registry, "isoform_usage_gtex", {**GTEX, "hgnc_id": "HGNC:1111"}, ctx)
     assert data["status"] == "error"
     assert data["evidence_tier"] == "database" and "licence" in data and "provenance" in data
 
@@ -459,12 +465,13 @@ def test_isoform_usage_gtex_down_is_an_error_result(build, ctx):
 def test_licence_flags_per_tool(build, ctx, background_dir):
     registry, _ = build()
     flags = {
-        "fold_rna_region": data_of(registry, "fold_rna_region", {"transcript_id": T1_ID}, ctx)["commercial_use_ok"],
-        "mirna_seed_enrichment": data_of(registry, "mirna_seed_enrichment", {"transcript_id": T1_ID},
+        "fold_rna_region": data_of(registry, "fold_rna_region", {**FOLD, "transcript_id": T1_ID},
+                                   ctx)["commercial_use_ok"],
+        "mirna_seed_enrichment": data_of(registry, "mirna_seed_enrichment", {**SEED, "transcript_id": T1_ID},
                                          ctx)["commercial_use_ok"],
-        "mirna_clip_interactions": data_of(registry, "mirna_clip_interactions", {"hgnc_id": "HGNC:1111"},
+        "mirna_clip_interactions": data_of(registry, "mirna_clip_interactions", {**CLIP, "hgnc_id": "HGNC:1111"},
                                            ctx)["commercial_use_ok"],
-        "isoform_usage_gtex": data_of(registry, "isoform_usage_gtex", {"hgnc_id": "HGNC:1111"},
+        "isoform_usage_gtex": data_of(registry, "isoform_usage_gtex", {**GTEX, "hgnc_id": "HGNC:1111"},
                                       ctx)["commercial_use_ok"],
     }
     assert flags == {"fold_rna_region": False, "mirna_seed_enrichment": True, "mirna_clip_interactions": False,

@@ -26,6 +26,7 @@ from bioagents.retrieval.session import RetrievalSession
 from bioagents.steplog import MemorySink, StepLogger
 from bioagents.tools import ToolContext, ToolRegistry
 from tests.retrieval.helpers import FakeConnectionFactory, make_chunk, make_row
+from tests.tools.strict_helpers import assert_strict_within_budget
 
 QUESTION = "Does TREM2 affect Alzheimer's risk?"
 CHUNK_1 = (
@@ -820,7 +821,9 @@ class TestAdvertisedSchema:
         }
 
     def test_every_tool_is_strict(self) -> None:
-        assert all(spec.strict is True for spec in self.specs().values())
+        # Contract 15.13: strict within the API's limits; submit_answer (critical) always strict; this small
+        # registry fits whole, so every tool is strict.
+        assert_strict_within_budget(list(self.specs().values()), critical=["submit_answer"])
 
     def test_no_free_form_objects(self) -> None:
         for name, spec in self.specs().items():

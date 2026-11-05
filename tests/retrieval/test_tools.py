@@ -25,6 +25,7 @@ from bioagents.retrieval.tools import (
 from bioagents.tools import ToolContext, ToolRegistry
 from bioagents.tools.registry import MAX_CONTENT_CHARS
 from tests.retrieval.helpers import FakeConnectionFactory, make_row, search_responder
+from tests.tools.strict_helpers import assert_strict_within_budget
 
 PASSWORD = "S3cr3tPassw0rd!xyz"
 CHUNK_KEYS = {"chunk_id", "title", "pmid", "doi", "pub_year", "section", "evidence_tier", "score", "text"}
@@ -92,8 +93,10 @@ class TestRegistration:
         specs = {s.name: s for s in registry.specs()}
         assert set(specs) == {"vector_search", "get_chunk", "get_document_metadata"}
         for spec in specs.values():
-            assert spec.strict is True and spec.input_schema["additionalProperties"] is False
+            assert spec.input_schema["additionalProperties"] is False
             assert spec.description.strip()
+        # Contract 15.13: strict only within the API's limits (all strict when the whole registry fits).
+        assert_strict_within_budget(list(specs.values()))
         assert set(specs["vector_search"].input_schema["properties"]) == {"query", "k", "gene_id", "year_from"}
         assert specs["vector_search"].input_schema["required"] == ["query"]
         assert set(specs["get_chunk"].input_schema["properties"]) == {"chunk_id"}
