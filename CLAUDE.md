@@ -6,7 +6,13 @@ Two tracks:
 - **Track A, the platform:** the agents, shared core, API and UI below.
 - **Track B, the model lab:** training our own models for the computation and discovery agents (6-19): tokenizers, supervised and unsupervised models, LSTM/Transformer SMILES generators, reinforcement learning, and a fine-tuned open-source LLM. Research first, training only after the approvals listed under "Track B".
 
-**Status (2026-11-03):** shared core and agents 1-6 built and tested (literature ingestion, Q&A, citation, gene dossier curator, genomic analysis with statistics, structure validation with AlphaMissense). Agents 5 and 6 have tools but no agentic layer yet. Wave 5 done (2026-11-04): agents 7-9 (variant interpretation, transcript analysis, single-cell) built with agentic layers, adversarially tested, reviewed twice and checked on live data (`docs/CONTRACT.md` section 15). Wave 6 (agents 10-12) in progress in a separate session. Then 1.5-1.6 (API, UI). The files in `.claude/` are helpers for *building* the project, not part of the app. `docs/CONTRACT.md` is the source of truth for interfaces and the DB schema.
+**Status (2026-11-05):** shared core plus **agents 1-4, 7-12 have a full agentic layer** (loop, tools, guards, mocked-LLM tests). **Agents 5 and 6 still have tools but no loop** — their agentic layers are specified as pieces 7.13 and 7.14 in `docs/CONTRACT.md` 18.13-18.14 and are the biggest remaining gap in the fleet. Wave 5 done 2026-11-04 (agents 7-9, contract 15). Wave 6 done (agents 10-12, contract 16). **Wave 7 in progress** (contract 18): agents 13 (Reactome + STRING) and 14 (ClinicalTrials.gov) data layers built and tested; agent 15 and agent 16 have their **guard layers only**, their data layers held on owner decisions (18.15). A second session is building wave 5b (contract 17, tissue and cell-type expression).
+
+**Run the agents:** `python -m bioagents doctor` checks keys, Postgres, migrations, embedder and Vina; then `ask`, `variant`, `transcripts`, `singlecell`, `dock`, `compound`, `targets` run agents 1-4 and 7-12, and `tools <GENE>` exercises the data layers with no database and no model call (contract 18.22).
+
+**Embeddings are local since 2026-11-05:** `BAAI/bge-large-en-v1.5`, **1024 dims** (migration 0005), selected by `Settings.embedder`. OpenAI is still supported but no longer the default. Its token window is **512**, a sixteenth of OpenAI's, so chunk sizes are derived by calling the embedder's tokenizer, never from a words-per-token constant (18.18), and any unbroken run the tokenizer discards as `[UNK]` is refused rather than silently embedded (18.20).
+
+Then 1.5-1.6 (API, UI). The files in `.claude/` are helpers for *building* the project, not part of the app. `docs/CONTRACT.md` is the source of truth for interfaces and the DB schema.
 
 ## Project rules (apply to every task)
 
