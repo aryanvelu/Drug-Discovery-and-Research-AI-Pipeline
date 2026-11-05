@@ -26,6 +26,8 @@ dependencies = [
     "ViennaRNA>=2.7",     # agent 8: RNA folding (custom licence: no redistribution for a fee; research use)
     # approved by owner 2026-11-03 (wave 6)
     "rdkit>=2026.9",      # agent 11: descriptors, rule sets; agent 10: ligand prep (BSD-3-Clause)
+    # approved by owner 2026-11-05 (wave 7): move embeddings off OpenAI to a local open-source model
+    "sentence-transformers>=3.3",  # BAAI/bge-large-en-v1.5 embeddings, 1024 dims (Apache-2.0; model MIT)
     # AutoDock Vina (Apache-2.0) is NOT a Python package here: the PyPI wheel needs Boost and fails to
     # build. The official mac_aarch64 binary is used via subprocess, path in Settings.vina_binary.
 ]
