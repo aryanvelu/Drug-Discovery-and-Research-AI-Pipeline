@@ -19,11 +19,16 @@ tool exception escapes. A failed step becomes a recorded gap; the profile is alw
 
 `summary_lines` are written by code templates from the gathered results. One short narrative loop
 (`settings.agent_model`, `NARRATIVE_MAX_STEPS`) may add statements, but only through `submit_report`, whose checks are
-code: every statement names a profile section and target, its numbers must match that one section (17.5 rounding
-rule, same sign, provenance excluded), statistics need the prediction tier and "predicted"/"computed" wording, banned
+code: every statement names a profile section and target whose status is ok, its numbers must match that one
+section (17.6 rounding rule, same sign; numeric fields only, provenance and free text excluded; in a row-shaped
+section every number comes from one row the statement names), statistics need the prediction tier and "predicted"/"computed" wording, banned
 words are refused (a ClinVar label returned in this run may be quoted), and literature claims pass agent 3's
 `verify_claim` and `metadata_only_reason` (15.12) or, when literature is not "searched", are not allowed at all.
 If the loop fails or is refused, the profile keeps its code-written summary and records `narrative_status`.
+
+Retrieval runs in code, before the narrative loop: `vector_search` (CLAUDE.md's vector_tool) and the read-only
+`dossier_lookup` are called by `_Gatherer` at the gathering steps, and the loop reads their results through
+`get_profile_section` instead of calling them itself. The dossier is prior work, read-only, never a source.
 
 Findings are database tier only (ClinVar, gnomAD and VEP-consequence template statements; GTEx median TPM per top
 tissue; CELLxGENE fraction expressing per top cell type), each with the gene's HGNC id and provenance. `curate` is
@@ -108,6 +113,11 @@ _MAX_TEXT_IN_VIEW = 1500
 _SECTION_BUDGET = MAX_CONTENT_CHARS - 1_000
 _DATABASE = "database"
 _PREDICTION = "computational_prediction"
+_LITERATURE = "literature"
+# What "expressed" means in each source (verified in singlecell/expression_atlas.py and singlecell/combine.py).
+ATLAS_DETECTION_RULE = "CELLxGENE Gene Expression: gene counts of 3 or less are set to missing (not expressing)"
+SEA_AD_DETECTION_RULE = "SEA-AD: a cell is expressing when its raw count for the gene is above 0"
+MAX_NOT_SELECTED_LISTED = 20
 
 DISCLAIMER = (
     "Research use only. Not for clinical or diagnostic use. Every value is read from a public source or computed "
@@ -151,8 +161,6 @@ _LEGACY_RE = re.compile(rf"^(?:p\.)?\(?{_AA}[1-9][0-9]{{0,4}}(?:{_AA}|Ter|\*)\)?
 # ordinal suffix allowed; "5'"/"3′" UTR ends are removed first.
 _NUMBER = re.compile(r"(?<![\w.])[-−]?\d+(?:[.,]\d+)*(?:[eE][-+]?\d+)?(?=(?:st|nd|rd|th)\b|(?![\w'′’]))")
 _UTR_END = re.compile(r"\b[35]\s*(?:'|′|’|-?\s*prime\b)", re.IGNORECASE)
-_DATA_NUMBER = re.compile(r"(?<![\w.])\d+(?:\.\d+)?(?:[eE][-+]?\d+)?(?!\w|\.\d)")
-_THOUSANDS = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
 _HGNC_ID = re.compile(r"\bHGNC:\d+\b", re.IGNORECASE)
 _PREDICTION_WORD = re.compile(r"\b(predicted|computed)\b", re.IGNORECASE)
 
@@ -200,7 +208,8 @@ class LiteratureSection(BaseModel):
     """Every literature search of the run and the chunks it returned (the session keeps their full text)."""
 
     searches: list[LiteratureSearch] = []
-    chunks: list[dict[str, Any]] = []
+    chunks: list[dict[str, Any]] = []  # evidence_tier "literature" only
+    other_tier_chunks: list[dict[str, Any]] = []  # retrieved chunks of another tier: never literature
 
 
 class ProfileSections(BaseModel):
@@ -378,7 +387,9 @@ class _Gatherer:
         self.gaps: list[str] = []
         self.evidence_sink: list[VariantEvidence] = []  # every summary agent 7's tool recorded
         self.matched_evidence: list[VariantEvidence] = []  # those matched to a profiled variant's output
-        self.search_errors: list[str] = []
+        # (search attempt id, LLMError type): tagged so a late error from a timed-out search is never read as
+        # the error of a later search.
+        self.search_errors: list[tuple[int | None, str]] = []
         self.registry = self._registry(conn_factory, embedder)
 
     def _registry(self, conn_factory: Callable[[], Any], embedder: Embedder) -> ToolRegistry:
@@ -414,27 +425,29 @@ class _Gatherer:
         return registry
 
     def _recording_search(self, tool: Tool) -> Tool:
-        """vector_search, recording the type of any LLMError (embedding provider down) before re-raising it."""
+        """vector_search, recording the type of any LLMError (embedding provider down), tagged with the search
+        attempt id from the call's context, before re-raising it."""
         inner = tool.fn
         lock = threading.Lock()
 
         def run(args: BaseModel, ctx: ToolContext) -> Any:
+            attempt = ctx.extra.get("search_attempt")
             try:
                 return inner(args, ctx)
             except LLMError as exc:
                 with lock:
-                    self.search_errors.append(type(exc).__name__)
+                    self.search_errors.append((attempt, type(exc).__name__))
                 raise
 
         return tool.model_copy(update={"fn": run})
 
-    def execute(self, name: str, args: dict[str, Any]) -> tuple[Any, str | None]:
+    def execute(self, name: str, args: dict[str, Any], ctx: ToolContext | None = None) -> tuple[Any, str | None]:
         """Run one registered tool in code, log it, and return (output, error text or None)."""
         if self.registry.get(name) is None:
             error = f"{name} is not available in this run"
             self.logger.log("tool", name, args, error=error)
             return None, error
-        result = self.registry.execute(name, args, self.ctx)
+        result = self.registry.execute(name, args, ctx or self.ctx)
         error = None if result.ok else f"{result.error_kind}: {_clip(result.content, 500)}"
         self.logger.log("tool", name, args, output=result.data if result.ok else None, error=error,
                         duration_ms=result.duration_ms)
@@ -541,7 +554,17 @@ class _Gatherer:
             "dataset_ids": [d.dataset_id for d in chosen], "genes": [identity.hgnc_id],
             "case_label": SEA_AD_CASE_LABEL, "control_label": SEA_AD_CONTROL_LABEL,
         })
-        return self._noted(_section_from_output("sea_ad", output, error), "SEA-AD")
+        section = _section_from_output("sea_ad", output, error)
+        # Files the profile left out are part of the section itself, not only a gap, so no reader of the section
+        # takes the covered cell types for the whole tissue.
+        left = _sea_ad_left_out(records, chosen)
+        cell_types = sorted({c for d in left for c in d.cell_types})
+        section.data = {**section.data, "detection_rule": SEA_AD_DETECTION_RULE, "profile_not_selected": {
+            "n_datasets": len(left), "dataset_ids": [d.dataset_id for d in left][:MAX_NOT_SELECTED_LISTED],
+            "cell_types": [_clip(c, 120) for c in cell_types[:MAX_NOT_SELECTED_LISTED]],
+            "n_cell_types": len(cell_types), "note": note,
+        }}
+        return self._noted(section, "SEA-AD")
 
     def literature(self, identity: GeneIdentity, variants: list[VariantProfile]) -> LiteratureSection:
         """vector_search for the gene and for each variant, run by code; failures are recorded per search."""
@@ -550,22 +573,24 @@ class _Gatherer:
             names = dict.fromkeys(n for n in (variant.query, variant.hgvs_p) if n)
             queries.append(f"{identity.symbol} {' '.join(names)}")
         section = LiteratureSection()
-        for query in queries:
-            before = len(self.search_errors)
+        for attempt, query in enumerate(queries):
+            ctx = ToolContext(run_id=self.ctx.run_id, settings=self.settings, extra={"search_attempt": attempt})
             output, error = self.execute("vector_search", {"query": query[:500], "k": LITERATURE_K,
-                                                           "gene_id": identity.hgnc_id})
+                                                           "gene_id": identity.hgnc_id}, ctx)
             if error is None and isinstance(output, list):
                 ids = [int(item["chunk_id"]) for item in output if isinstance(item, dict) and "chunk_id" in item]
                 section.searches.append(LiteratureSearch(query=query, gene_id=identity.hgnc_id, status="searched",
                                                          chunk_ids=ids))
                 continue
-            llm_error = self.search_errors[before:] or [None]
+            llm_error = [kind for tag, kind in list(self.search_errors) if tag == attempt] or [None]
             status = "unavailable" if llm_error[0] is not None else "failed"
             error_type = llm_error[0] or _error_type(error)
             section.searches.append(LiteratureSearch(query=query, gene_id=identity.hgnc_id, status=status,
                                                      error_type=error_type))
             self.gaps.append(f"literature search {query!r} {status} ({error_type})")
-        section.chunks = _chunk_views(self.session, section.searches)
+        views = _chunk_views(self.session, section.searches)
+        section.chunks = [v for v in views if v.get("evidence_tier") == _LITERATURE]
+        section.other_tier_chunks = [v for v in views if v.get("evidence_tier") != _LITERATURE]
         return section
 
     def _noted(self, section: SectionResult, label: str) -> SectionResult:
@@ -637,6 +662,14 @@ def _chunk_views(session: RetrievalSession, searches: list[LiteratureSearch]) ->
     return views
 
 
+def _sea_ad_left_out(records: Sequence[ScDataset], chosen: Sequence[Any]) -> list[ScDataset]:
+    """SEA-AD files of the chosen tissue that the profile did not select (above the cap or beyond the limit)."""
+    ids = {d.dataset_id for d in chosen}
+    tissues = {tuple(sorted(getattr(d, "tissues", None) or ())) for d in chosen}
+    return [r for r in records if r.collection_id == SEA_AD_COLLECTION_ID and r.dataset_id not in ids
+            and tuple(sorted(r.tissues)) in tissues]
+
+
 def select_sea_ad_datasets(records: Sequence[ScDataset], settings: Settings) -> tuple[list[ScDataset], str]:
     """Up to MAX_COMBINE_DATASETS SEA-AD per-cell-type files of one tissue that fit the file cap, smallest first.
 
@@ -697,7 +730,7 @@ def _atlas_lines(symbol: str, section: SectionResult | None) -> list[str]:
     lines = [
         f"{symbol} is expressed in {_pct(r.get('frac_expressing'))} of cells labelled '{r.get('cell_type_label')}' "
         f"in {r.get('tissue_label')} ({_count(r.get('n_expressing'))} of {_count(r.get('n_cells'))} cells; CELLxGENE Gene "
-        f"Expression snapshot {snapshot})."
+        f"Expression snapshot {snapshot}; {ATLAS_DETECTION_RULE})."
         for r in (data.get("top_cell_types") or [])[:SUMMARY_TOP] if isinstance(r, dict)
     ]
     tissues = [t for t in (data.get("top_tissues") or [])[:SUMMARY_TOP] if isinstance(t, dict)]
@@ -725,8 +758,10 @@ def _gtex_lines(symbol: str, section: SectionResult | None) -> list[str]:
             lines.append(f"The dominant {symbol} isoform in {top.get('tissue')} is {top.get('dominant_isoform')} "
                          f"(GTEx median transcript TPM, fraction {top.get('dominant_fraction')}).")
     brain = (data.get("ranking_statistics") or {}).get("brain_ranks") or {}
-    if isinstance(brain, dict) and brain:
-        tissue, rank = min(brain.items(), key=lambda kv: (kv[1], kv[0]))
+    ranked = ({t: r for t, r in brain.items() if isinstance(r, (int, float)) and not isinstance(r, bool)}
+              if isinstance(brain, dict) else {})  # a tissue with no rank is a missing value, skipped
+    if ranked:
+        tissue, rank = min(ranked.items(), key=lambda kv: (kv[1], kv[0]))
         lines.append(f"Best-ranked brain tissue for {symbol} in GTEx: {tissue}, computed rank {rank} of "
                      f"{data.get('n_tissues')}.")
     return lines
@@ -774,13 +809,23 @@ def _sea_ad_lines(symbol: str, section: SectionResult | None) -> list[str]:
         return [f"SEA-AD brain cell-type comparison not run ({_clip(reason, 200)})."]
     if section.status != "ok":
         return [f"SEA-AD brain cell-type comparison: {section.status} ({_clip(section.message, 200)})."]
+    data = section.data
     lines: list[str] = []
-    for gene in section.data.get("expression") or []:
+    for gene in data.get("expression") or []:
         for row in [r for r in gene.get("cell_types") or [] if r.get("rank") is not None][:SUMMARY_TOP]:
             overall = row.get("overall") or {}
             lines.append(f"SEA-AD (covered cell types only): {symbol} is expressed in a median "
                          f"{_pct(overall.get('median_frac_expressing'))} of cells labelled '{row.get('cell_type')}' "
-                         f"across {overall.get('n_donors')} donors.")
+                         f"across {overall.get('n_donors')} donors ({SEA_AD_DETECTION_RULE}).")
+    if data.get("expression_truncated"):
+        lines.append(f"SEA-AD expression rows were shortened to fit the tool output "
+                     f"({_count(data.get('expression_omitted'))} omitted); a cell type not listed was not shown, "
+                     "which never means not expressed.")
+    left = data.get("profile_not_selected") or {}
+    if _as_int(left.get("n_datasets")):
+        lines.append(f"{left.get('n_datasets')} SEA-AD file(s) covering {_count(left.get('n_cell_types'))} cell "
+                     "type(s) were not selected by this profile (size cap or file limit); those cell types are not "
+                     "covered (see the sea_ad section).")
     return lines
 
 
@@ -800,7 +845,12 @@ def summary_lines_for(profile: GeneProfile) -> list[str]:
     lines += _sea_ad_lines(symbol, sections.sea_ad)
     n_chunks = len(sections.literature.chunks)
     if profile.literature_status == "searched":
-        lines.append(f"Literature: {n_chunks} chunk(s) retrieved by {len(sections.literature.searches)} search(es).")
+        lines.append(f"Literature: {n_chunks} literature chunk(s) retrieved by {len(sections.literature.searches)} "
+                     "search(es).")
+        n_other = len(sections.literature.other_tier_chunks)
+        if n_other:
+            lines.append(f"{n_other} other retrieved chunk(s) are database or computational_prediction tier, not "
+                         "literature.")
     else:
         lines.append(f"Literature: {profile.literature_status}"
                      f"{f' ({profile.literature_unavailable_reason})' if profile.literature_unavailable_reason else ''};"
@@ -864,6 +914,7 @@ def _atlas_findings(identity: GeneIdentity, run_id: str, section: SectionResult 
                      f"{_pct(row.get('frac_expressing'))} of cells labelled '{row.get('cell_type_label')}' in "
                      f"{row.get('tissue_label')} ({_count(row.get('n_expressing'))} of {_count(row.get('n_cells'))} cells).")
         payload = {"subkind": "cellxgene_fraction_expressing", "snapshot_id": snapshot,
+                   "detection_rule": ATLAS_DETECTION_RULE,
                    **{k: row.get(k) for k in ("tissue_id", "tissue_label", "cell_type_id", "cell_type_label",
                                               "frac_expressing", "api_pc", "denominator_mismatch", "n_expressing",
                                               "n_cells")}}
@@ -899,57 +950,118 @@ def _numbers(text: str) -> list[tuple[str, bool]]:
     return found
 
 
+def _significant_digits(number: Decimal) -> int:
+    """Significant digits as written: leading zeros do not count, trailing ones do ("0.050" has two)."""
+    digits = list(number.as_tuple().digits)
+    while digits and digits[0] == 0:
+        digits.pop(0)
+    return len(digits)
+
+
 def number_matches(written: str, value: Decimal) -> bool:
-    """True when `value` equals the written number, or rounds to it (half-up or half-even) at the written number's
-    decimal places, with the same sign (contract 17.5). A number written with an exponent must be equal."""
+    """True when `value` equals the written number, or rounds to it at the written number's decimal places, with the
+    same sign (contract 17.6, the rule agents 8 and 9 use; copied, not imported).
+
+    A whole number ("95", no decimal point) matches only an equal value (95.0), so "1" never matches 1.25 and "0"
+    never 0.42. A decimal matches a value that rounds to it (half-up or half-even) only when it has at least two
+    significant digits: "0.29" matches 0.29358, "0.3" does not. A number written with an exponent must be equal.
+    """
     try:
         target = Decimal(written)
     except InvalidOperation:
+        return False
+    if not target.is_finite() or not value.is_finite():
         return False
     if (value < 0) != (target < 0):
         return False
     if value == target:
         return True
-    if "e" in written.lower():
+    if "e" in written.lower() or "." not in written or _significant_digits(target) < 2:
         return False
-    places = len(written.split(".", 1)[1]) if "." in written else 0
+    places = len(written.split(".", 1)[1])
     quantum = Decimal(1).scaleb(-places)
     try:
         return any(value.quantize(quantum, rounding=mode) == target for mode in (ROUND_HALF_UP, ROUND_HALF_EVEN))
-    except InvalidOperation:
+    except InvalidOperation:  # a value too large to quantize at that precision cannot be the written number
         return False
 
 
-def _string_numbers(text: str) -> list[Decimal]:
-    """Signed numeric tokens in a text value (a hyphen glued to a word or digit is a range, not a sign)."""
-    text = _THOUSANDS.sub("", text.replace("−", "-"))
-    values: list[Decimal] = []
-    for match in _DATA_NUMBER.finditer(text):
-        start = match.start()
-        signed = start > 0 and text[start - 1] == "-" and (start < 2 or re.match(r"[\w.)\]]", text[start - 2]) is None)
-        try:
-            values.append(-Decimal(match.group(0)) if signed else Decimal(match.group(0)))
-        except InvalidOperation:
-            continue
-    return values
+# Keys whose content is never a reported value: provenance (17.5) and free text written by a tool or by us.
+_NON_DATA_KEYS = frozenset({
+    "provenance", "note", "notes", "statement", "statements", "message", "reasons", "licence", "disclaimer",
+    "version_note", "warnings", "gene_notes",
+})
+# Row-shaped parts of a section: a list of rows at this key path, each named by its label field. A number in a
+# statement that comes from a row must come from ONE row whose label the statement names (contract 15.12).
+_ROW_LISTS: dict[str, dict[tuple[str, ...], str]] = {
+    "body_expression": {("top_cell_types",): "cell_type_label", ("top_tissues",): "tissue_label"},
+    "tissue_ranking": {("tissues",): "tissue"},
+    "sea_ad": {("expression", "cell_types"): "cell_type"},
+    "variant_isoforms": {("isoforms",): "transcript_id", ("tissue_usage",): "tissue"},
+}
+# Rows written as a mapping {label: value}, e.g. GTEx brain ranks {tissue: rank}.
+_ROW_MAPS: dict[str, frozenset[tuple[str, ...]]] = {
+    "tissue_ranking": frozenset({("ranking_statistics", "brain_ranks")}),
+}
+
+NumberAt = tuple[tuple[str, ...], Decimal]
 
 
-def section_numbers(value: Any, path: tuple[str, ...] = ()) -> list[tuple[tuple[str, ...], Decimal]]:
-    """Every number in a section's data with its key path; provenance is excluded (contract 17.5)."""
-    if isinstance(value, dict):
-        return [n for k, v in value.items() if k != "provenance" for n in section_numbers(v, (*path, str(k)))]
-    if isinstance(value, list):
-        return [n for v in value for n in section_numbers(v, path)]
-    if isinstance(value, bool) or value is None:
-        return []
-    if isinstance(value, (int, float)):
-        try:
-            return [(path, Decimal(str(value)))]
-        except InvalidOperation:
-            return []
-    if isinstance(value, str):
-        return [(path, number) for number in _string_numbers(value)]
-    return []
+def _numeric(value: Any) -> Decimal | None:
+    """A finite number from a numeric JSON field; strings, booleans and None are never values."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    return number if number.is_finite() else None
+
+
+def section_number_groups(section: str, data: Any) -> tuple[list[NumberAt], list[tuple[str, list[NumberAt]]]]:
+    """(numbers outside any row, [(row label, that row's numbers)]) from a section's numeric fields only.
+
+    Free-text values and the keys in `_NON_DATA_KEYS` are skipped, so a number inside a message, note, statement
+    or provenance can never back a statement. A row without a usable label contributes nothing.
+    """
+    lists = _ROW_LISTS.get(section, {})
+    maps = _ROW_MAPS.get(section, frozenset())
+    top: list[NumberAt] = []
+    rows: list[tuple[str, list[NumberAt]]] = []
+
+    def walk(node: Any, path: tuple[str, ...], sink: list[NumberAt], in_row: bool) -> None:
+        if isinstance(node, dict):
+            if not in_row and path in maps:
+                for label, value in node.items():
+                    own: list[NumberAt] = []
+                    walk(value, path, own, True)
+                    rows.append((str(label), own))
+                return
+            for key, value in node.items():
+                if str(key) not in _NON_DATA_KEYS:
+                    walk(value, (*path, str(key)), sink, in_row)
+        elif isinstance(node, list):
+            if not in_row and path in lists:
+                label_key = lists[path]
+                for item in node:
+                    label = item.get(label_key) if isinstance(item, dict) else None
+                    if isinstance(label, str) and label.strip():
+                        own = []
+                        walk(item, path, own, True)
+                        rows.append((label.strip(), own))
+                return
+            for item in node:
+                walk(item, path, sink, in_row)
+        elif (number := _numeric(node)) is not None:
+            sink.append((path, number))
+
+    walk(data, (), top, False)
+    return top, rows
+
+
+def _matching_paths(written: str, percent: bool, numbers: Sequence[NumberAt]) -> list[tuple[str, ...]]:
+    """Key paths of the values the written number matches; a percent matches value x 100 only, never the value."""
+    return [path for path, value in numbers if number_matches(written, value * 100 if percent else value)]
 
 
 class _ProfileIndex:
@@ -1029,21 +1141,40 @@ def statement_failures(item: ProfileStatement, index: _ProfileIndex, labels: dic
         return failures + [why or "section not found"]
     if not section.data:
         return failures + [f"the {item.section} section for {item.target} holds no result ({section.status})"]
+    if section.status != "ok":
+        # A refused or failed result (e.g. a variant the numbering guard refused) is reported as not available
+        # by the code-written summary and gaps, never as a source for a narrative statement.
+        return failures + [f"the {item.section} section for {item.target} has status {section.status!r}, not ok: "
+                           "a refused or failed result is not available and no statement may be made about it"]
     if item.evidence_tier not in SECTION_TIERS[item.section]:
         failures.append(f"{item.section} statements have tier {sorted(SECTION_TIERS[item.section])}")
-    numbers = section_numbers(section.data)
+    top, rows = section_number_groups(item.section, section.data)
+    text = item.statement.casefold()
+    named = [numbers for label, numbers in rows if label.casefold() in text]
+    written_numbers = _numbers(_strip_names(item.statement, names))
+    top_paths = [_matching_paths(written, percent, top) for written, percent in written_numbers]
+    needs_row = [n for n, paths in zip(written_numbers, top_paths) if not paths]
+    # Every number not found outside the rows must come from ONE row whose label the statement names.
+    row = next((numbers for numbers in named
+                if all(_matching_paths(written, percent, numbers) for written, percent in needs_row)), None)
     statistic_keys = STATISTIC_KEYS.get(item.section, frozenset())
     missing: list[str] = []
+    not_one_row: list[str] = []
     statistic_only: list[str] = []
-    for written, percent in _numbers(_strip_names(item.statement, names)):
-        paths = [path for path, value in numbers
-                 if number_matches(written, value) or (percent and number_matches(written, value * 100))]
+    for (written, percent), paths in zip(written_numbers, top_paths):
+        paths = paths + (_matching_paths(written, percent, row) if row is not None else [])
         if not paths:
-            missing.append(written)
+            if any(_matching_paths(written, percent, numbers) for _label, numbers in rows):
+                not_one_row.append(written)
+            else:
+                missing.append(written)
         elif all(any(key in statistic_keys for key in path) for path in paths):
             statistic_only.append(written)
     if missing:
         failures.append(f"number(s) {missing[:5]} do not appear in the {item.section} result for {item.target}")
+    if not_one_row:
+        failures.append(f"number(s) {not_one_row[:5]} are not all in one {item.section} row (cell type, tissue or "
+                        "transcript) that the statement names: name the row and take every number from it")
     if statistic_only and item.evidence_tier == _DATABASE:
         failures.append(f"number(s) {statistic_only[:5]} are computed values: use evidence_tier "
                         "computational_prediction and say 'predicted' or 'computed'")
@@ -1144,7 +1275,13 @@ def make_get_profile_section_tool(profile: GeneProfile) -> Tool:
                          "unavailable_reason": profile.literature_unavailable_reason,
                          "searches": [s.model_dump() for s in profile.sections.literature.searches],
                          "chunks": profile.sections.literature.chunks}
-            head = {"status": "ok", "section": "literature", "evidence_tier": "literature"}
+            other = profile.sections.literature.other_tier_chunks
+            if other:  # listed apart, without text: a database or prediction chunk is never literature
+                body["other_tier_chunks"] = [{k: c.get(k) for k in ("chunk_id", "evidence_tier", "title")}
+                                             for c in other]
+                body["other_tier_note"] = ("These retrieved chunks are not literature (their evidence_tier says "
+                                           "what they are); never cite them as literature.")
+            head = {"status": "ok", "section": "literature", "evidence_tier": _LITERATURE}
         elif args.section == "gaps":
             body, head = {"gaps": profile.gaps}, {"status": "ok", "section": "gaps"}
         elif args.section == "dossier":
@@ -1221,7 +1358,9 @@ def make_submit_report_tool(
 
 NARRATIVE_PROMPT = """\
 You write a short, checked narrative for a gene profile that code has already gathered (research use only). Your \
-only tools are get_profile_section (read a section) and submit_report. You have no other source of facts.
+only tools are get_profile_section (read a section) and submit_report. You have no other source of facts. Retrieval \
+already ran in code before this step: the literature search (vector search) and the read-only gene dossier lookup \
+were called by code, and their results are the literature and dossier sections.
 
 How to work:
 1. Read the sections you need with get_profile_section. Target: the gene's HGNC id for identity, dossier, \
@@ -1234,8 +1373,11 @@ types, which tissues and isoforms GTEx shows, what each variant's evidence and i
 literature chunks were retrieved, literature claims.
 
 Rules for submit_report:
-- Each statement names its section and target. Every number is checked in code against that one section, so copy \
-numbers exactly (rounding to fewer decimals is allowed, the sign never changes).
+- Each statement names its section and target, and the section's status must be ok. Every number is checked in \
+code against the numeric fields of that one section, so copy numbers exactly: a whole number must equal the value; \
+a decimal may be rounded only if it keeps at least two significant digits; the sign never changes. A number with % \
+is the fraction x 100 (0.8123 is 81.23%), never the raw fraction. For a cell type, tissue or transcript row, name \
+the row (its label) in the statement and take every number from that one row.
 - evidence_tier "database" for values read from CELLxGENE, GTEx medians, ClinVar, gnomAD, VEP consequences or HGNC; \
 "computational_prediction" for ranks, fraction_of_top, tau, hit_fraction sums, predictor scores (AlphaMissense, \
 CADD, SpliceAI), ACMG code suggestions and SEA-AD composition results. A computational_prediction statement must \
@@ -1437,15 +1579,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     from bioagents.config import load_settings
     from bioagents.db import connect
     from bioagents.llm import AnthropicClient, RetryingClient
-    from bioagents.retrieval import OpenAIEmbedder
+    from bioagents.retrieval import make_embedder
     from bioagents.steplog import JsonlSink, PostgresSink, create_run, finish_run
 
     args = _parser().parse_args(argv)
     settings = load_settings()
     api_key = settings.anthropic_api_key.get_secret_value() if settings.anthropic_api_key else None
     llm = RetryingClient(AnthropicClient(api_key=api_key)) if api_key else None
-    embedder_key = settings.openai_api_key.get_secret_value() if settings.openai_api_key else None
-    embedder = OpenAIEmbedder(api_key=embedder_key, model=settings.embedding_model, dim=settings.embedding_dim)
+    embedder = make_embedder(settings)  # Settings.embedder picks local or openai (contract 18.12 / 18.18)
     conn_factory = lambda: connect(settings)  # noqa: E731
     run_id: str | None = None
     sinks: list[Any] = []
