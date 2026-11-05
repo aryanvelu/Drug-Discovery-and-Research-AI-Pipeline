@@ -300,12 +300,12 @@ def test_0_2936_matches_0_29358():
     assert numbers_fail("APOE had counts in 0.2936 of microglial cells.", [gbc_record(frac=0.29358)]) == []
 
 
-@pytest.mark.parametrize("written", ["0.29", "0.3", "0.294", "0.2936", "0.29358"])
+@pytest.mark.parametrize("written", ["0.29", "0.294", "0.2936", "0.29358"])
 def test_every_rounding_of_the_value_matches(written):
     assert numbers_fail(f"APOE had counts in {written} of microglial cells.", [gbc_record(frac=0.29358)]) == []
 
 
-@pytest.mark.parametrize("written", ["0.30", "0.2935", "0.28", "0.293581", "29.358", "0.4"])
+@pytest.mark.parametrize("written", ["0.3", "0.30", "0.2935", "0.28", "0.293581", "29.358", "0.4"])  # "0.3": one significant digit (17.6)
 def test_a_number_that_is_not_a_rounding_of_the_value_is_rejected(written):
     found = numbers_fail(f"APOE had counts in {written} of microglial cells.", [gbc_record(frac=0.29358)])
     assert any(written in f and "do not appear" in f for f in found), found
