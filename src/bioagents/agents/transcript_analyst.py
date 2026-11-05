@@ -279,10 +279,9 @@ class SearchFailures:
         self._reasons: list[str] = []
 
     def record(self, exc: Exception) -> None:
-        """Keep the error type and a short message (the message is the provider's, never a key)."""
-        text = " ".join(str(exc).split())[:300]
+        """Keep the error type only: the provider's message text is never stored or reported (as agent 9 does)."""
         with self._lock:
-            self._reasons.append(f"{type(exc).__name__}: {text}" if text else type(exc).__name__)
+            self._reasons.append(type(exc).__name__)
 
     def reasons(self) -> list[str]:
         """Every recorded failure, oldest first."""

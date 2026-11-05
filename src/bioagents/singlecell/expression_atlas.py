@@ -317,8 +317,9 @@ def fetch_expression(http: AtlasHTTPClient, ensembl_id: str, *, refresh: bool = 
 
 def fetch_annotated_cell_types(http: AtlasHTTPClient, ensembl_id: str, tissue_id: str, snapshot_id: str) -> set[str]:
     """Cell type ids the datasets annotate in one tissue; asked again uncached if the snapshot differs."""
-    for use_cache in (True, False):
-        payload = http.post_json(WMG_FILTERS_URL, filters_body(ensembl_id, tissue_id), use_cache=use_cache)
+    # The retry bypasses the cached copy and writes the fresh answer over it, so a stale answer does not stay.
+    for refresh in (False, True):
+        payload = http.post_json(WMG_FILTERS_URL, filters_body(ensembl_id, tissue_id), refresh=refresh)
         if not isinstance(payload, dict):
             raise ValueError(f"{WMG_HOST} returned a filters answer that is not an object")
         if payload.get("snapshot_id") != snapshot_id:

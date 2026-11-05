@@ -1636,7 +1636,9 @@ TISSUE_USE_NOTE = (
     "p-values). A tissue 'mainly uses' the isoform that is dominant there (a GTEx fact). hit_fraction, "
     "not_hit_fraction and unmatched_fraction are our sums of those fractions (computational_prediction). GTEx "
     "isoforms are matched to Ensembl transcripts by stable id; unmatched ones have no transcript in the current "
-    "Ensembl release."
+    "Ensembl release. version_differs: GTEx measured another version (the exon model may differ). When the "
+    "dominant isoform's versions differ, dominant_hit is null (counted in n_tissues_dominant_unmatched and "
+    "n_tissues_dominant_version_differs)."
 )
 MAP_FIELD_TIERS = {
     "isoforms": DATABASE_TIER,
@@ -1648,6 +1650,7 @@ MAP_FIELD_TIERS = {
     "tissue_usage.unmatched_fraction": PREDICTION_TIER,
 }
 MAX_LISTED = 20
+MAX_TRANSCRIPTS_HIT = 60  # transcripts_hit is cut here, and transcripts_hit_truncated says so
 
 
 def _map_licence(args: MapVariantInput, services: list[str] | None = None) -> Licence:
@@ -1731,6 +1734,8 @@ def _isoform_row(hit: IsoformHit) -> dict[str, Any]:
         out["intron"] = hit.intron
     if hit.gtex_transcript_id:
         out["gtex_transcript_id"] = hit.gtex_transcript_id
+        if hit.version_differs:
+            out["version_differs"] = True
     return {k: v for k, v in out.items() if v is not None and v != []}
 
 
@@ -1740,12 +1745,17 @@ def _short_hgvs(hgvs: str | None) -> str | None:
 
 
 def _isoform_line(hit: IsoformHit) -> str:
-    """A transcript GTEx does not list, as one short line: id, location and, for a hit, exon and HGVS."""
+    """A transcript GTEx does not list, as one short line: id, location and, for a hit, exon and HGVS.
+
+    Rows GTEx lists normally go to `_isoform_row`; one that lands here past max_isoforms names a version change.
+    """
     parts = [hit.transcript_id, hit.location, hit.biotype]
     if hit.hit:
         parts += [f"exon {hit.exon}" if hit.exon else "", _short_hgvs(hit.hgvsc) or "", _short_hgvs(hit.hgvsp) or ""]
     elif hit.intron:
         parts.append(f"intron {hit.intron}")
+    if hit.version_differs:
+        parts.append(f"(GTEx version {hit.gtex_transcript_id} differs)")
     return " ".join(p for p in parts if p)
 
 
@@ -1755,24 +1765,55 @@ def _row_priority(hit: IsoformHit) -> tuple[bool, bool, bool, str]:
 
 
 def _tissue_row(use: Any) -> dict[str, Any]:
-    """One tissue of the join, compact (the brain flag is in the GTEx tissue id; a zero unmatched share is dropped)."""
+    """One tissue of the join, compact (the brain flag is in the GTEx tissue id; a zero unmatched share is dropped).
+
+    The version flags appear only when set; the per-tissue note is stated once as `tissue_version_note` instead,
+    so all 54 GTEx tissues still fit the budget.
+    """
     out = {"tissue": use.tissue, "dominant": use.dominant, "dominant_hit": use.dominant_hit,
            "dominant_fraction": use.dominant_fraction, "hit_fraction": use.hit_fraction,
            "not_hit_fraction": use.not_hit_fraction, "total_median_tpm": use.total_median_tpm}
     if use.unmatched_fraction:
         out["unmatched_fraction"] = use.unmatched_fraction
+    if use.dominant_version_differs:
+        out["dominant_version_differs"] = True
     return out
 
 
+def _tissue_version_note(mapping: VariantIsoformMap) -> str | None:
+    """One plain statement for every tissue whose dominant isoform's versions differ (or cannot be compared)."""
+    differ = [t for t in mapping.tissues if t.dominant_version_differs]
+    unknown = [t for t in mapping.tissues if t.note and not t.dominant_version_differs]
+    parts: list[str] = []
+    if differ:
+        measured = sorted({str(t.dominant) for t in differ})
+        listed = ", ".join(measured[:MAX_LISTED]) + (", ..." if len(measured) > MAX_LISTED else "")
+        parts.append(
+            f"The versions differ for the dominant isoform in {len(differ)} tissues: GTEx measured {listed}, a "
+            "different version from the one Ensembl serves now. The exon model may differ, so dominant_hit is null "
+            "there and whether the variant falls in the isoform GTEx measured is not stated."
+        )
+    if unknown:
+        parts.append(f"In {len(unknown)} tissues the dominant isoform's versions cannot be compared, so dominant_hit "
+                     "is null there.")
+    return " ".join(parts) or None
+
+
 def _tissue_summary(mapping: VariantIsoformMap) -> dict[str, Any]:
-    """Which tissues' dominant isoform the variant falls in, does not fall in, or cannot be matched."""
+    """Which tissues' dominant isoform the variant falls in, does not fall in, or cannot be matched.
+
+    The first four groups partition the tissues. `dominant_version_differs` is a subset of `dominant_unmatched`:
+    the dominant isoform has a current Ensembl transcript, but GTEx measured a different version of it.
+    """
     groups: dict[str, list[str]] = {"dominant_hit": [], "dominant_not_hit": [], "dominant_unmatched": [],
-                                    "no_dominant": []}
+                                    "no_dominant": [], "dominant_version_differs": []}
     for use in mapping.tissues:
         if use.dominant is None:
             groups["no_dominant"].append(use.tissue)
         elif use.dominant_hit is None:
             groups["dominant_unmatched"].append(use.tissue)
+            if use.dominant_version_differs:
+                groups["dominant_version_differs"].append(use.tissue)
         else:
             groups["dominant_hit" if use.dominant_hit else "dominant_not_hit"].append(use.tissue)
     counts = {f"n_tissues_{key}": len(names) for key, names in groups.items()}
@@ -1796,6 +1837,11 @@ def _map_message(identity: GeneIdentity, variant: NormalisedVariant, mapping: Va
             f"variant falls in for {summary['n_tissues_dominant_hit']} of {len(mapping.tissues)} tissues and one it "
             f"does not fall in for {summary['n_tissues_dominant_not_hit']}."
         )
+        if summary["n_tissues_dominant_version_differs"]:
+            message += (
+                f" For {summary['n_tissues_dominant_version_differs']} tissues the versions differ between the "
+                "dominant isoform GTEx measured and the one Ensembl serves now, so no hit is stated for them."
+            )
     return message
 
 
@@ -1837,7 +1883,8 @@ def _map_ok_output(
         variant=_normalised_view(variant),
         n_transcripts=len(mapping.isoforms), n_hit=len(hits),
         n_protein_changed=sum(1 for r in hits if r.protein_change == "changed"),
-        transcripts_hit=[r.transcript_id for r in hits][:60],
+        transcripts_hit=[r.transcript_id for r in hits][:MAX_TRANSCRIPTS_HIT],
+        transcripts_hit_truncated=len(hits) > MAX_TRANSCRIPTS_HIT,
         vep_most_severe=mapping.vep_most_severe, gene_model_version=version,
         hit_definition=HIT_DEFINITION, note=MAP_NOTE,
         tissue_summary=summary if gtex_ok else {},
@@ -1845,8 +1892,11 @@ def _map_ok_output(
               "unmatched_isoforms": mapping.gtex_unmatched_isoforms[:MAX_LISTED],
               "n_unmatched_isoforms": len(mapping.gtex_unmatched_isoforms)},
         tissue_usage_note=TISSUE_USE_NOTE,
+        tissue_version_note=_tissue_version_note(mapping) if gtex_ok else None,
         other_genes_at_position=mapping.other_genes[:MAX_LISTED],
+        n_other_genes_at_position=len(mapping.other_genes),
         vep_only_transcripts=mapping.vep_only_transcripts[:MAX_LISTED],
+        n_vep_only_transcripts=len(mapping.vep_only_transcripts),
         field_tiers=MAP_FIELD_TIERS,
     )
 
