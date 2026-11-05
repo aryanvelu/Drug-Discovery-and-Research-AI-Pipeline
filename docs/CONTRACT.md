@@ -1155,3 +1155,127 @@ New data source (owner approved): `POST https://api.cellxgene.cziscience.com/wmg
 
 ### 17.4 Piece 5.10 (D): gene profile run (`agents/gene_profile.py`)
 `build_gene_profile(gene, variants, ...)` chains, in code: 17.2 (cell types across the body), 17.3 (tissues and isoforms; each variant mapped to isoforms), agent 7 per variant (evidence summary), and agent 9 on SEA-AD brain cell types when requested. It assembles a `GeneProfile` in code from tool results (each item keeps its tier, licence and provenance), then one narrative step uses the existing guarded `submit_report` pattern: every sentence cites a tool result or a retrieved chunk, numbers checked against the named result, literature claims through `verify_claim`. Findings: only database-tier facts, via the curator, as before.
+
+## 18. Wave 7: agents 13, 14, 16, agent 15's guard layer, the local embedder, and the agent 5/6 agentic layers
+
+Sources: `research/04-targets-pathways-trials-patents.md` (agents 13, 14, 16), `research/03-chemistry-docking-safety.md` (agent 15).
+
+**Owner approvals, 2026-11-05.** Reactome, STRING and ClinicalTrials.gov API v2, **API-only**. KEGG excluded entirely (its REST terms restrict the API to academic users, and our commercial status is undecided). No AACT download. No g:Profiler (terms unread). WHO ICTRP and the EU registers are never fetched automatically (ICTRP forbids commercial use). Local open-source embedder approved: **BAAI/bge-large-en-v1.5** (MIT, 1024 dims), replacing OpenAI `text-embedding-3-large`.
+
+**Verified live 2026-11-05 from this machine:**
+- Reactome ContentService `/data/database/version` → `98`; `/data/mapping/UniProt/P05067/pathways?species=9606` → pathway list with `stId` and `stIdVersion` (e.g. `R-HSA-114608.5`).
+- STRING `/api/json/version` → `{"string_version": "12.5", "stable_address": "https://version-12-5.string-db.org"}`. A version-pinned `/network` call for LRRK2 + SNCA returned `score 0.986` with `escore 0.802`, `tscore 0.93`, and `nscore`/`fscore`/`pscore`/`dscore` all `0`.
+- ClinicalTrials.gov `/api/v2/version` → `apiVersion 2.0.5`, `dataTimestamp 2026-11-04T10:00:04`. `query.cond=Alzheimer Disease` → `totalCount 4336`, with a `nextPageToken`.
+- AutoDock Vina **1.2.7** installed at `~/bin/vina-1.2.7/vina` (official forlilab `vina_1.2.7_mac_aarch64`, Mach-O arm64, sha256 `823c2bba…23f1`); `vina --version` prints `AutoDock Vina v1.2.7`. `VINA_BINARY` is set in `.env`. **The release repo moved from `ccsb-scripps/AutoDock-Vina` to `forlilab/AutoDock-Vina`** — update any doc that still says otherwise.
+- torch 2.15.0 and sentence-transformers 6.2.0 installed in `.venv`.
+
+Rounds: **Round 1** = pieces 7.1, 7.2, 7.6, 7.10, 7.11, 7.12 (data layers, guards, embedder; independent). **Round 2** = 7.3, 7.4, 7.7, 7.8 (enrichment, registries). **Round 3** = 7.5, 7.9, 7.13, 7.14 (agentic layers).
+
+### 18.0 Shared rules for all of wave 7 (binding)
+
+- **A pathway membership is not a mechanism.** "Reactome v98 lists APP in `R-HSA-114608` (Platelet degranulation)" is allowed. "APP drives platelet degranulation", "acts through", "is responsible for" are not. Membership is tier `database`; enrichment output is `computational_prediction`.
+- **A STRING combined score is not a probability of physical binding**, and it is not evidence of a direct interaction. Every edge is reported with its channel scores (`nscore` neighbourhood, `fscore` fusion, `pscore` co-occurrence, `ascore` co-expression, `escore` experiments, `dscore` databases, `tscore` text mining). An edge whose score is carried mainly by `tscore` is labelled **text-mining driven**, because text mining measures co-mention in papers, not biology — the same failure the wave 6 Open Targets breakdown rule exists to stop. Default `required_score` is 700. Tier `database` for the edge record.
+- **A registry record is not a result.** ClinicalTrials.gov holds what sponsors entered. Never "the drug failed", "was ineffective", "was safe", or "the trial succeeded". A terminated or withdrawn trial is reported as "registry status TERMINATED; `whyStopped` text as recorded". Uninformative `whyStopped` (e.g. "Sponsor Decision") classifies as `unclear` and never as a failure. Tier `database` for fields, `computational_prediction` for any class we assign.
+- **Coverage is stated, always.** Every trials answer carries `dataTimestamp` and the fact that not all trials are registered and results are often missing. Every pathway answer carries the Reactome release and STRING version. Every patent answer carries the 18-month publication lag and "not exhaustive".
+- **Never mix STRING versions.** Open Targets release 26.09 is built on STRING 12.0; live STRING is 12.5. Edges from the two are never combined in one network, and every edge records the version it came from. All STRING calls use the **version-pinned host** `https://version-12-5.string-db.org`, not `string-db.org`, so a silent upstream version bump cannot change results under us.
+- **Identifier resolution comes first.** Gene symbols go through `genomics.ids.resolve_gene_identity`; STRING ids via `/get_string_ids`. If more than 10% of a submitted list fails to map, the tool refuses and names the unmapped items rather than analysing a silently shrunken list.
+- **Rate limits are obeyed in code, not by convention.** STRING: one request per second, `caller_identity=bioagents_research` on every call, API used for occasional access only (no bulk loops). Reactome: no published limit, so one request per second and cached. ClinicalTrials.gov: one request per second with backoff; the official limit is unconfirmed, so we stay far below the third-party figure of ~50/min.
+- Licences: Reactome data **CC0** (`commercial_use_ok=True`); STRING data **CC BY 4.0** (True, attribution required); ClinicalTrials.gov **US government data** (True); SureChEMBL **CC BY 4.0** (True); bge-large-en-v1.5 **MIT** (True).
+- Every tool result carries `evidence_tier`, `licence`, `commercial_use_ok`, source version and retrieval timestamp, as in 15.0 and 16.0.
+
+### 18.1 Piece 7.1: `pathways/reactome.py` (agent 13 data layer)
+
+`reactome_version(http) -> str` (cached per run). `pathways_for_uniprot(http, accession, *, species=9606) -> list[Pathway]` where `Pathway` carries `st_id`, `st_id_version`, `display_name`, `is_in_disease`, `is_inferred`, `release_date`, `species_name`. Drop nothing silently: `is_inferred` pathways are kept and **flagged**, because an electronically inferred event is weaker evidence than a curated one. `pathway_detail(http, st_id)` for the event hierarchy. All results tier `database`, licence CC0, carrying `reactome_release`.
+
+Guards: accession validated against the UniProt accession pattern; `species` fixed to 9606 (human only, CLAUDE.md scope); an empty list is **`not_found`, never an error** — "Reactome v98 lists no pathway for this protein" is a real answer, and the absence/failure inversion of wave 6 must not reappear. An HTTP failure is an error and says so.
+
+### 18.2 Piece 7.2: `pathways/string.py` (agent 13 data layer)
+
+`string_version(http) -> StringVersion` (`string_version`, `stable_address`). `resolve_string_ids(http, symbols) -> IdMapping` via `/get_string_ids`, recording every input that did not map. `interaction_partners(http, string_ids, *, required_score=700, limit=20) -> list[Edge]`. `network(http, string_ids, *, required_score=700) -> list[Edge]`.
+
+`Edge` carries both `preferredName`s, both `stringId`s, `score`, every channel score, `string_version`, and a computed `dominant_channel` plus `text_mining_driven: bool` (true when `tscore` is the largest channel, or when `tscore >= 0.7` and `escore + dscore < 0.4`). A caller cannot get an edge without the channels: there is no accessor that returns `score` alone.
+
+Guards: `required_score` validated to 0–1000; `limit` ≤ 50; one request per second enforced in the client; `caller_identity` always sent; the version-pinned host always used. `experiments_only(edges)` returns the subset with `escore > 0`, for the owner's "experiments-only view".
+
+### 18.3 Piece 7.3: `pathways/enrich.py` (agent 13, after 7.1/7.2)
+
+`reactome_overrepresentation(http, symbols, *, background=None) -> Enrichment` via `POST https://reactome.org/AnalysisService/identifiers/projection` with a `text/plain` newline-separated list. Keeps the returned `token` in provenance (it is how a human re-opens the analysis on Reactome's site). Reports per pathway: name, `stId`, `pValue`, `fdr`, `entities.found`, `entities.total`.
+
+`string_enrichment(http, string_ids, *, background=None)` via STRING `/enrichment`, with a **source allow-list** so KEGG can never arrive: permitted categories are `Process`, `Function`, `Component`, `RCTM` (Reactome), `WikiPathways`; anything else is dropped and named in a caveat. A test asserts no code path requests or returns a `KEGG` category.
+
+Guards, all tested: minimum list size 3; lists under 10 genes carry a "too small to be reliable" caveat; **FDR is always reported next to p**, and a pathway is never called enriched on a raw p-value; when a caller supplies a gene list derived from agent 5's statistics, a `background` is **required** (analysing a differential-expression list against the whole genome inflates everything); results sorted by FDR ascending, truncated to the budget. Tier `computational_prediction`. Wording: "enriched in this gene list (FDR 0.003)", never "drives" or "is dysregulated in".
+
+### 18.4 Piece 7.4: `pathways/tools.py`
+
+Registers, with validated pydantic input models and `additionalProperties: false`: `reactome_pathways_for_gene`, `string_resolve`, `string_neighbours`, `reactome_overrepresentation`, `string_enrichment`, `network_metrics`. `network_metrics(edges)` computes degree, weighted degree and local clustering **in our own code over the edge list** — no new dependency — and labels the result `computational_prediction` with the caveat that STRING has hub and literature bias, so a high degree may reflect how well studied a gene is rather than its biology.
+
+Each tool's output stays inside the per-tool budget of 15.13 and the registry's strict-tool limits.
+
+### 18.5 Piece 7.5: `agents/pathway_analyst.py` (agent 13 agentic layer)
+
+Same shape as agents 7–12: `claude-haiku-5-5` loop, max steps, per-call timeout, retries, `submit_report` as the single critical strict tool, `vector_search` + `get_chunk` + `dossier_lookup` for RAG, step logging of every call. RAG before (known roles of the gene) and after (papers supporting or contradicting the top pathways). The report separates, in distinct sentences, what a database lists from what papers report. Findings written back: **only `database`-tier pathway memberships**, through the curator; enrichment results are returned but never written to the dossier. Every claim's numbers are checked against a recorded tool result; the double-quote exemption follows the wave 6 fix — a quoted span is exempt only if it is verbatim in a recorded tool result or a verified quote.
+
+### 18.6 Piece 7.6: `trials/ctgov.py` (agent 14 data layer)
+
+`ct_data_version(http) -> CtVersion` (`api_version`, `data_timestamp`). `search_studies(http, *, condition, intervention=None, status=None, phase=None, max_studies=1000) -> StudyPage` using `fields=` to keep payloads small and `pageToken` to page. `get_study(http, nct_id) -> Study`.
+
+Guards, all tested: `nct_id` matches `NCT\d{8}`; **abbreviations are refused as condition input** — `ALS`, `PD`, `HD`, `AD`, `MS` and friends are rejected with a message naming the full term to use, because `query.cond=ALS` is ambiguous and silently returns the wrong disease; `status` and `phase` are validated against the live `/studies/enums` values, never a hand-written list; `phase` is read only from the structured field, never parsed from the title; `max_studies` ≤ 1000; one request per second with backoff; the query actually sent and the `totalCount` are both recorded in provenance so a human can see what was asked.
+
+### 18.7 Piece 7.7: `trials/landscape.py` (agent 14, after 7.6)
+
+`landscape_counts(studies) -> Landscape`: counts by phase, by status, by sponsor class, plus `n_with_results`, `percent_with_results`, `n_unknown_status`, and de-duplication by secondary IDs. `stop_reasons(studies) -> list[StopReason]`: the raw `whyStopped` text (tier `database`) with a class of `unclear` | `administrative` | `recruitment` | `safety_signal_recorded` | `efficacy_readout_recorded` assigned by rule, not by the model, in v1; tier `computational_prediction`, and `unclear` is the default. A class is never rendered as "the trial failed".
+
+Caveats attached to every `Landscape`: `dataTimestamp`; enrolment may be estimated rather than actual; roughly 9.4% of records carried "unknown" status in the 2018 analysis; results are often absent; not all trials are registered. `percent_with_results` is computed over completed trials only, with the denominator stated — the wave 6 denominator bug (a count reported before its list was trimmed) must not recur.
+
+### 18.8 Piece 7.8: `trials/tools.py`
+
+Registers `ct_data_version`, `ct_search_studies`, `ct_get_study`, `ct_landscape_counts`, `ct_stop_reasons`, `ct_primary_endpoints`. `ct_primary_endpoints` extracts the structured outcome-measure fields only; it does not summarise them with the model in v1.
+
+### 18.9 Piece 7.9: `agents/trials_analyst.py` (agent 14 agentic layer)
+
+As 18.5. RAG before (dossier and papers for drug synonyms and codes — the API does not know them) and after (publications explaining a stop or a readout). The report cites NCT IDs and the `dataTimestamp`. No finding is written to the dossier from registry text in v1: trial records are not gene facts. A wording guard rejects any generated sentence containing "failed", "ineffective", "proved", "was safe", "worked" about a trial.
+
+### 18.10 Piece 7.10: `safety/guards.py` (agent 15's guard layer **only**)
+
+Agent 15's predictive tools are **not built in this wave** (see 18.15). What is built now is the defensive layer, because it has to exist before any safety-adjacent code does, and because Track B's reward design depends on it:
+
+- `assert_no_safety_reassurance(text)`: rejects any generated sentence asserting a compound is safe, non-toxic, harmless, well tolerated or "no safety concerns". Mirrors `docking.models.assert_no_overclaim`.
+- `SAFETY_FOOTER`: the fixed string "The absence of a flag is not evidence of safety. These are triage signals for a toxicologist, not a safety assessment." Code refuses to emit a safety summary without it.
+- `TOX_ENDPOINT_ALLOWLIST`: the permitted endpoint ids. Any endpoint outside it is refused at the validation layer, so the model cannot request one. **No acute-lethality (LD50-type) endpoint is in the list, and no code path may add one.**
+- `check_reward_signs(config)`: fails if any toxicity or off-target term in a Track B reward configuration carries a positive (rewarding) sign. A unit test asserts this fails on a config that rewards toxicity — the Urbina 2022 inversion, made impossible rather than discouraged.
+- `assert_no_descending_toxicity_sort(...)`: a sort helper that refuses a descending order on any toxicity field; `safety_summary`-shaped output sorts risk ascending and truncates.
+
+No network calls, no model calls, pure functions, fully tested.
+
+### 18.11 Piece 7.11: `patents/disclaimer.py` (agent 16's guard layer **only**)
+
+- `IP_DISCLAIMER`: the fixed text from `research/04`, emitted by code on every patent answer, never written by the model.
+- `assert_no_legal_advice(text)`: rejects "free to operate", "freedom to operate", "does not infringe", "infringes", "is invalid", "is patentable", "clear of", and any claim about claim scope or validity. Allowed wording is "topical overlap".
+- `coverage_statement(retrieved_at, sources)`: states the 18-month publication lag (verified for the US at MPEP 1120), that unpublished applications are missing, and that the search is not exhaustive.
+
+Agent 16's **data layer is blocked on the owner** (18.15).
+
+### 18.12 Piece 7.12: `retrieval/local_embedder.py` + `db/migrations/0005_embedding_dim.sql`
+
+`LocalEmbedder` implements the existing `Embedder` protocol: `dim = 1024`, `embed(texts) -> list[list[float]]`, backed by `sentence_transformers.SentenceTransformer("BAAI/bge-large-en-v1.5")` loaded **once** per process and reused. Vectors are L2-normalised (`normalize_embeddings=True`) so cosine and inner product agree. The same `_check_texts` validation as `OpenAIEmbedder` (no empty list, no non-string, no blank string). Batched with a configurable batch size; CPU device explicit; no network access once the model is cached, and the model is **never downloaded inside a tool call** — absence raises a clear error telling the owner to warm the cache.
+
+**bge asymmetry matters:** bge retrieval models expect a query instruction prefix on the *query* side and none on the document side. `embed_documents(texts)` and `embed_query(text)` are therefore distinct, with the query prefix `"Represent this sentence for searching relevant passages: "` applied only to queries. Mixing them silently degrades retrieval, so a test asserts the two paths produce different vectors for the same text.
+
+**The context window shrinks by 16x, and this is the dangerous part.** `text-embedding-3-large` accepts 8,191 tokens; bge-large-en-v1.5 has `max_seq_length` **512** (verified on the installed model, 2026-11-05). A chunk sized for OpenAI is **silently truncated** by sentence-transformers — no error, no warning, just a vector for the first 512 tokens while the rest of the chunk is stored and cited as if it were embedded. That would make retrieval quietly wrong in a way no test of ours currently catches. Therefore: `LocalEmbedder` counts tokens with the model's own tokenizer and **refuses** any text that would be truncated, naming the chunk and its token count, rather than embedding a prefix. The chunker's maximum chunk size is re-derived from `embedder.max_tokens` instead of being a constant, and a test asserts that a chunk over the limit raises rather than returning a vector. Chunking strategy is still an open item in CLAUDE.md; this piece makes the limit explicit rather than settling it.
+
+`EMBEDDING_DIM` becomes configurable, defaulting to 1024. Migration `0005` changes `chunks.embedding` to `vector(1024)` and rebuilds the index. Because a stored vector cannot be re-projected, the migration **refuses to run if any row already holds an embedding** and tells the owner to re-embed instead; the re-embed path is a documented command, not a silent truncation. `Settings.embedder` selects `local` (default) or `openai`.
+
+### 18.13 Piece 7.13: `agents/genomic_analyst.py` (agent 5's agentic layer)
+
+Agent 5 has had tools and no loop since wave 4. Same shape as 18.5, on `claude-haiku-5-5` with `claude-opus-5-5` for the statistics-method choice (CLAUDE.md model routing). It must honour the existing guards rather than re-implement them: gene identity through `genomics.ids`, the case/control group proposal confirmed before statistics run (the owner's standing proposal: the LLM may propose groups from messy GEO metadata **with a confirmation step**), the dataset-count denominator fix of wave 6, and `entrez_id` now available from HGNC for GEO lookups. Findings: expression results through the curator, tier `database` for the source data and `computational_prediction` for our statistics — our own statistics are returned but, per CLAUDE.md, not written back for agents 8/9; agent 5's expression results **are** a listed dossier finding type, so they are written with their tier.
+
+### 18.14 Piece 7.14: `agents/structure_validator.py` (agent 6's agentic layer)
+
+Agent 6 likewise. The loop must not be able to route around the residue-numbering guard: `check_residue_numbering` runs in code before any distance is measured, and a mismatch **stops the run** (this is the guard that caught MAPT P301, GBA1 N370 and APOE C112 against live UniProt on 2026-11-05). Every measured distance is reported next to its confidence (pLDDT/PAE/ipTM). Wording is "consistent with" or "inconsistent with" the paper, never "proves" or "validated". Structure source priority: experimental PDB, then AlphaFold DB, then prediction. Results tier `computational_prediction`. A predicted wild-type vs mutant difference is **never** used as evidence of a mutation's effect (CLAUDE.md).
+
+### 18.15 Held pending the owner (not built in wave 7)
+
+1. **Agent 15's predictive tools.** `predict_herg`, `predict_tox_panel`, `antitarget_similarity` need (a) an anti-target panel approved by a medicinal chemist or pharmacologist — `research/03` Q-S5, which is not mine to decide, (b) the owner's decision on who curates the controlled-chemical screen list and the agreement that it stays out of the public repo (Q-S4), and (c) a decision on a human sign-off gate for generative runs (Q-S2). ADMET-AI would also be a new dependency. The guard layer in 7.10 lands now so these cannot be added later without it.
+2. **Agent 16's data layer.** EPO OPS needs an OAuth consumer key registered by the owner personally, accepting the EPO terms; USPTO ODP needs a USPTO.gov account with ID.me identity verification. **I cannot create either account** — they require the owner's identity. SureChEMBL bulk Parquet is CC BY 4.0 and open, but its size is unverified, so the download needs approval. Until then agent 16 has guards and no data.
+3. **Repository licence** (Q-S3), which decides whether CC BY-SA data and any GPL tool are usable at all, and whether `commercial_use_ok` gating is theoretical or real.
+4. **Stale worktrees.** `.claude/worktrees/` holds ~70 finished agent checkouts. Removing them is a destructive action, so it waits for the owner's word (CLAUDE.md rule 9).
