@@ -294,7 +294,10 @@ def test_the_tools_build_the_background_once_under_concurrent_first_calls(
     def call(index: int) -> None:
         try:
             tool = stats_tool if index % 2 else orfs_tool
-            args = tool.input_model.model_validate({"transcript_id": "ENST00000000001"}, strict=True)
+            raw = {"transcript_id": "ENST00000000001"}
+            if tool is orfs_tool:  # contract 15.13: find_orfs options are required; send the stated defaults
+                raw.update(min_aa=10, start_codons=["ATG"], region="all", max_orfs=50)
+            args = tool.input_model.model_validate(raw, strict=True)
             results.append(tool.fn(args, ToolContext(run_id=f"run-{index}")))
         except BaseException as exc:  # noqa: BLE001 - reported below
             errors.append(exc)

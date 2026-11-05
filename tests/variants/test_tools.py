@@ -14,6 +14,7 @@ import pytest
 from bioagents.tools.registry import MAX_CONTENT_CHARS, TRUNCATION_MARKER
 from bioagents.variants import DISCLAIMER
 from tests.structure import helpers as sh
+from tests.tools.strict_helpers import assert_strict_within_budget
 
 from . import payloads as p
 from .conftest import CLINGEN, ENSEMBL, EUTILS, FIXED_NOW, GNOMAD, VV, VariantApi, status
@@ -48,8 +49,9 @@ def test_exactly_five_tools_with_strict_closed_schemas(env):
     specs = env.registry.specs()
     assert sorted(s.name for s in specs) == TOOL_NAMES
     for spec in specs:
-        assert spec.strict is True
         assert spec.input_schema["additionalProperties"] is False
+    # Contract 15.13: strict only within the API's limits (all strict when the whole registry fits).
+    assert_strict_within_budget(specs)
     numbering = next(s for s in specs if s.name == "normalise_variant").input_schema["properties"]["numbering"]
     assert set(numbering["enum"]) == {"hgvs", "legacy_protein", "rsid", "genomic"}
 

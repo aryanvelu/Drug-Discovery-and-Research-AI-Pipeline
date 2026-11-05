@@ -35,6 +35,7 @@ from tests.transcripts.helpers import (
     t1,
     tst1_hgnc,
 )
+from tests.tools.strict_helpers import assert_strict_within_budget
 
 FROZEN_NOW = datetime(2026, 11, 3, 12, 0, 0, tzinfo=UTC)
 TOOL_NAMES = [
@@ -43,6 +44,13 @@ TOOL_NAMES = [
     "fold_rna_region", "mirna_seed_enrichment", "mirna_clip_interactions", "isoform_usage_gtex",
 ]
 T1_ID = "ENST00000000001"
+# Contract 15.13 made every find_orfs option required; these are the defaults its descriptions state.
+ORF_DEFAULTS = {"min_aa": 10, "start_codons": ["ATG"], "region": "all", "max_orfs": 50}
+
+
+def orf(**arguments: Any) -> dict[str, Any]:
+    """find_orfs arguments: the stated defaults, overridden by what the test sets deliberately."""
+    return {**ORF_DEFAULTS, **arguments}
 
 
 def big_transcript() -> FakeTranscript:
@@ -107,8 +115,9 @@ def test_the_eight_tools_register_with_strict_schemas_and_timeouts(build):
     assert [spec.name for spec in specs] == TOOL_NAMES
     assert len(specs) == 8
     for spec in specs:
-        assert spec.strict is True
         assert spec.input_schema["additionalProperties"] is False
+    # Contract 15.13: strict only within the API's limits (all strict when the whole registry fits).
+    assert_strict_within_budget(specs)
     for name in TOOL_NAMES:
         tool = registry.get(name)
         assert tool.input_model.model_config["extra"] == "forbid"
@@ -124,10 +133,10 @@ def test_the_eight_tools_register_with_strict_schemas_and_timeouts(build):
         # both ids / neither id
         ("get_transcript_regions", {"hgnc_id": "HGNC:1111", "transcript_id": T1_ID}),
         ("transcript_sequence_stats", {"hgnc_id": "HGNC:1111", "transcript_id": T1_ID}),
-        ("find_orfs", {"hgnc_id": "HGNC:1111", "transcript_id": T1_ID}),
+        ("find_orfs", orf(hgnc_id="HGNC:1111", transcript_id=T1_ID)),
         ("get_transcript_regions", {}),
         ("transcript_sequence_stats", {}),
-        ("find_orfs", {"min_aa": 5}),
+        ("find_orfs", orf(min_aa=5)),
         ("get_transcript_regions", {"hgnc_id": None, "transcript_id": None}),
         # URLs, symbols, paths
         ("get_transcript_regions", {"transcript_id": "https://rest.ensembl.org/sequence/id/ENST00000000001"}),
@@ -149,22 +158,22 @@ def test_the_eight_tools_register_with_strict_schemas_and_timeouts(build):
         ("get_transcript_regions", {"transcript_id": 1}),
         ("get_transcript_regions", {"transcript_id": ["ENST00000000001"]}),
         # disallowed start codons
-        ("find_orfs", {"transcript_id": T1_ID, "start_codons": ["AAA"]}),
-        ("find_orfs", {"transcript_id": T1_ID, "start_codons": ["atg"]}),
-        ("find_orfs", {"transcript_id": T1_ID, "start_codons": ["ATG|CTG"]}),
-        ("find_orfs", {"transcript_id": T1_ID, "start_codons": []}),
-        ("find_orfs", {"transcript_id": T1_ID, "start_codons": "ATG"}),
-        ("find_orfs", {"transcript_id": T1_ID, "start_codons": ["ATG"] * 6}),
+        ("find_orfs", orf(transcript_id=T1_ID, start_codons=["AAA"])),
+        ("find_orfs", orf(transcript_id=T1_ID, start_codons=["atg"])),
+        ("find_orfs", orf(transcript_id=T1_ID, start_codons=["ATG|CTG"])),
+        ("find_orfs", orf(transcript_id=T1_ID, start_codons=[])),
+        ("find_orfs", orf(transcript_id=T1_ID, start_codons="ATG")),
+        ("find_orfs", orf(transcript_id=T1_ID, start_codons=["ATG"] * 6)),
         # out-of-range or wrongly typed numbers
-        ("find_orfs", {"transcript_id": T1_ID, "min_aa": 0}),
-        ("find_orfs", {"transcript_id": T1_ID, "min_aa": -3}),
-        ("find_orfs", {"transcript_id": T1_ID, "min_aa": 5001}),
-        ("find_orfs", {"transcript_id": T1_ID, "min_aa": "10"}),
-        ("find_orfs", {"transcript_id": T1_ID, "min_aa": 10.0}),
-        ("find_orfs", {"transcript_id": T1_ID, "min_aa": True}),
-        ("find_orfs", {"transcript_id": T1_ID, "max_orfs": 0}),
-        ("find_orfs", {"transcript_id": T1_ID, "max_orfs": 201}),
-        ("find_orfs", {"transcript_id": T1_ID, "region": "intron"}),
+        ("find_orfs", orf(transcript_id=T1_ID, min_aa=0)),
+        ("find_orfs", orf(transcript_id=T1_ID, min_aa=-3)),
+        ("find_orfs", orf(transcript_id=T1_ID, min_aa=5001)),
+        ("find_orfs", orf(transcript_id=T1_ID, min_aa="10")),
+        ("find_orfs", orf(transcript_id=T1_ID, min_aa=10.0)),
+        ("find_orfs", orf(transcript_id=T1_ID, min_aa=True)),
+        ("find_orfs", orf(transcript_id=T1_ID, max_orfs=0)),
+        ("find_orfs", orf(transcript_id=T1_ID, max_orfs=201)),
+        ("find_orfs", orf(transcript_id=T1_ID, region="intron")),
         # unknown fields and non-objects
         ("get_transcript_regions", {"transcript_id": T1_ID, "url": "https://evil.example.com"}),
         ("list_transcripts", {"hgnc_id": "HGNC:1111", "transcript_id": T1_ID}),
@@ -191,10 +200,10 @@ def test_bad_arguments_are_rejected_before_the_tool_runs(build, ctx, monkeypatch
 @pytest.mark.parametrize(
     "arguments",
     [
-        {"transcript_id": T1_ID, "min_aa": 1, "max_orfs": 1},
-        {"transcript_id": T1_ID, "min_aa": 5000, "max_orfs": 200},
-        {"transcript_id": f"{T1_ID}.3", "start_codons": ["ATG", "CTG", "GTG", "TTG", "ACG"]},
-        {"transcript_id": T1_ID, "region": "overlapping"},
+        orf(transcript_id=T1_ID, min_aa=1, max_orfs=1),
+        orf(transcript_id=T1_ID, min_aa=5000, max_orfs=200),
+        orf(transcript_id=f"{T1_ID}.3", start_codons=["ATG", "CTG", "GTG", "TTG", "ACG"]),
+        orf(transcript_id=T1_ID, region="overlapping"),
     ],
 )
 def test_arguments_at_the_edges_are_accepted(build, ctx, arguments):
@@ -255,7 +264,8 @@ def test_a_translation_mismatch_is_refused_first_and_logged_as_a_guard(build, ct
     sink = MemorySink()
     registry, _, _ = build(t1(protein="MAKEV"), logger_factory=lambda run_id: StepLogger(run_id, [sink]))
     for name in ("get_transcript_regions", "transcript_sequence_stats", "find_orfs"):
-        result = run(registry, name, {"transcript_id": T1_ID}, ctx)
+        args = orf(transcript_id=T1_ID) if name == "find_orfs" else {"transcript_id": T1_ID}
+        result = run(registry, name, args, ctx)
         assert result.ok is True
         data = result.data
         assert list(data)[:2] == ["status", "message"]
@@ -280,7 +290,8 @@ def test_a_refusal_never_triggers_the_background_build(build, ctx, monkeypatch):
     monkeypatch.setattr(tools_module, "build_background", must_not_run)
     registry, _, _ = build(t1(protein="MAKEV"))
     for name in ("transcript_sequence_stats", "find_orfs"):
-        assert run(registry, name, {"transcript_id": T1_ID}, ctx).data["status"] == "refused"
+        args = orf(transcript_id=T1_ID) if name == "find_orfs" else {"transcript_id": T1_ID}
+        assert run(registry, name, args, ctx).data["status"] == "refused"
 
 
 def test_a_selenoprotein_is_accepted_by_the_tools_only_where_the_protein_has_u(build, ctx):
@@ -308,7 +319,8 @@ def test_a_selenoprotein_is_accepted_by_the_tools_only_where_the_protein_has_u(b
 def test_an_ensembl_400_is_not_found_in_this_source_never_absent(build, ctx):
     registry, _, _ = build()
     for name in ("get_transcript_regions", "transcript_sequence_stats", "find_orfs"):
-        result = run(registry, name, {"transcript_id": "ENST00000000077"}, ctx)
+        target = {"transcript_id": "ENST00000000077"}
+        result = run(registry, name, orf(**target) if name == "find_orfs" else target, ctx)
         data = result.data
         assert data["status"] == "not_found"
         assert "not found in this source" in data["message"].lower()
@@ -328,7 +340,8 @@ def test_a_non_coding_transcript_is_refused(build, ctx):
                    utr5="ACGTACGT", cds="", utr3="")
     registry, _, _ = build(noncoding)
     for name in ("get_transcript_regions", "transcript_sequence_stats", "find_orfs"):
-        data = run(registry, name, {"transcript_id": "ENST00000000012"}, ctx).data
+        target = {"transcript_id": "ENST00000000012"}
+        data = run(registry, name, orf(**target) if name == "find_orfs" else target, ctx).data
         assert data["status"] == "refused"
         assert "no annotated CDS" in data["message"]
 
@@ -448,7 +461,7 @@ def test_flag_percentiles_come_from_the_run_settings(build, background):
 
 def test_find_orfs_returns_candidate_orfs_labelled_by_region(build, ctx):
     registry, _, _ = build()
-    data = ok_data(registry, "find_orfs", {"transcript_id": T1_ID, "min_aa": 1}, ctx)
+    data = ok_data(registry, "find_orfs", orf(transcript_id=T1_ID, min_aa=1), ctx)
     assert data["evidence_tier"] == "computational_prediction"
     assert data["derived_from"] == "database"
     assert "candidate" in data["message"].lower() and "candidate" in data["note"].lower()
@@ -465,7 +478,7 @@ def test_find_orfs_returns_candidate_orfs_labelled_by_region(build, ctx):
 
 def test_the_annotated_orf_kozak_score_matches_the_stats_one(build, ctx):
     registry, _, _ = build()
-    orfs = ok_data(registry, "find_orfs", {"transcript_id": T1_ID, "min_aa": 5}, ctx)["orfs"]
+    orfs = ok_data(registry, "find_orfs", orf(transcript_id=T1_ID, min_aa=5), ctx)["orfs"]
     stats = ok_data(registry, "transcript_sequence_stats", {"transcript_id": T1_ID}, ctx)
     assert len(orfs) == 1
     assert orfs[0]["kozak_score"] == pytest.approx(stats["translation_start"]["kozak_score"])
@@ -473,23 +486,24 @@ def test_the_annotated_orf_kozak_score_matches_the_stats_one(build, ctx):
 
 def test_find_orfs_region_filter_and_default_minimum(build, ctx):
     registry, _, _ = build()
-    data = ok_data(registry, "find_orfs", {"transcript_id": T1_ID, "min_aa": 1, "region": "utr5"}, ctx)
+    data = ok_data(registry, "find_orfs", orf(transcript_id=T1_ID, min_aa=1, region="utr5"), ctx)
     assert data["n_candidate_orfs"] == 2 and data["n_in_requested_region"] == 1
-    assert [orf["region"] for orf in data["orfs"]] == ["utr5"]
-    default = ok_data(registry, "find_orfs", {"transcript_id": T1_ID}, ctx)  # min_aa 10
+    assert [item["region"] for item in data["orfs"]] == ["utr5"]
+    # 15.13: min_aa is required now; the stated default (10) is sent explicitly.
+    default = ok_data(registry, "find_orfs", orf(transcript_id=T1_ID), ctx)  # min_aa 10
     assert default["n_candidate_orfs"] == 0 and default["orfs"] == []
 
 
 def test_alternative_start_codons_only_when_asked(build, ctx):
     registry, _, _ = build()
-    data = ok_data(registry, "find_orfs", {"transcript_id": T1_ID, "min_aa": 1, "start_codons": ["CTG"]}, ctx)
+    data = ok_data(registry, "find_orfs", orf(transcript_id=T1_ID, min_aa=1, start_codons=["CTG"]), ctx)
     # only the CTG (Leu codon) at cDNA 29: CTG TAA, frame 1, inside the CDS
     assert [(o["start"], o["end"], o["start_codon"], o["region"]) for o in data["orfs"]] == [(29, 34, "CTG", "cds")]
 
 
 def test_max_orfs_caps_the_list_and_counts_the_rest(build, ctx):
     registry, _, _ = build()
-    data = ok_data(registry, "find_orfs", {"transcript_id": T1_ID, "min_aa": 1, "max_orfs": 1}, ctx)
+    data = ok_data(registry, "find_orfs", orf(transcript_id=T1_ID, min_aa=1, max_orfs=1), ctx)
     assert len(data["orfs"]) == 1
     assert data["orfs_beyond_max_orfs"] == 1
 
@@ -526,7 +540,7 @@ def test_list_transcripts_for_a_gene_ensembl_does_not_list(build, ctx):
     [
         ("get_transcript_regions", {"transcript_id": "ENST00000000099"}),
         ("transcript_sequence_stats", {"transcript_id": "ENST00000000099"}),
-        ("find_orfs", {"transcript_id": "ENST00000000099", "min_aa": 1, "max_orfs": 200}),
+        ("find_orfs", orf(transcript_id="ENST00000000099", min_aa=1, max_orfs=200)),
     ],
 )
 def test_a_100_kb_transcript_is_never_dumped_and_stays_in_budget(build, ctx, name, arguments):
@@ -564,7 +578,7 @@ def test_a_100_kb_transcript_is_never_dumped_and_stays_in_budget(build, ctx, nam
         ("get_transcript_regions", {"transcript_id": T1_ID}, "database"),
         ("get_transcript_regions", {"hgnc_id": "HGNC:1111"}, "database"),
         ("transcript_sequence_stats", {"transcript_id": T1_ID}, "computational_prediction"),
-        ("find_orfs", {"transcript_id": T1_ID, "min_aa": 1}, "computational_prediction"),
+        ("find_orfs", orf(transcript_id=T1_ID, min_aa=1), "computational_prediction"),
     ],
 )
 def test_ok_results_carry_tier_licence_gene_models_and_provenance(build, ctx, name, arguments, tier):
@@ -588,7 +602,7 @@ def test_ok_results_carry_tier_licence_gene_models_and_provenance(build, ctx, na
 REFUSALS = [
     ("translation_mismatch", "get_transcript_regions", {"transcript_id": T1_ID}),
     ("ensembl_not_found", "transcript_sequence_stats", {"transcript_id": "ENST00000000077"}),
-    ("version_mismatch", "find_orfs", {"transcript_id": "ENST00000000001.2"}),
+    ("version_mismatch", "find_orfs", orf(transcript_id="ENST00000000001.2")),
 ]
 
 
@@ -644,12 +658,12 @@ def test_no_tool_output_uses_a_banned_word_or_calls_anything_absent(build, ctx):
         run(registry, "get_transcript_regions", {"transcript_id": T1_ID}, ctx).content,
         run(registry, "transcript_sequence_stats", {"transcript_id": T1_ID},
             ToolContext(run_id="r", settings=Settings(background_flag_percentiles=(30.0, 70.0)))).content,
-        run(registry, "find_orfs", {"transcript_id": T1_ID, "min_aa": 1}, ctx).content,
+        run(registry, "find_orfs", orf(transcript_id=T1_ID, min_aa=1), ctx).content,
         run(registry, "get_transcript_regions", {"transcript_id": "ENST00000000077"}, ctx).content,
         run(registry, "get_transcript_regions", {"transcript_id": "ENST00000000001.2"}, ctx).content,
     ]
     refused_registry, _, _ = build(t1(protein="MAKEV"))
-    contents.append(run(refused_registry, "find_orfs", {"transcript_id": T1_ID}, ctx).content)
+    contents.append(run(refused_registry, "find_orfs", orf(transcript_id=T1_ID), ctx).content)
     for content in contents:
         match = BANNED_WORDS.search(content)
         assert match is None, f"banned word {match.group(0)!r} in {content[:200]}"
@@ -664,8 +678,8 @@ def test_every_internal_step_is_logged_against_the_run(build, ctx):
     sink = MemorySink()
     registry, _, _ = build(logger_factory=lambda run_id: StepLogger(run_id, [sink]))
     ok_data(registry, "transcript_sequence_stats", {"transcript_id": T1_ID}, ctx)
-    ok_data(registry, "find_orfs", {"transcript_id": T1_ID, "min_aa": 1}, ctx)
-    names = [record.name for record in sink.records]
+    ok_data(registry, "find_orfs", orf(transcript_id=T1_ID, min_aa=1), ctx)
+    names =[record.name for record in sink.records]
     assert names.count("transcript_regions") == 2
     assert "sequence_stats" in names and "find_orfs" in names
     assert "build_background" in names

@@ -182,7 +182,7 @@ GTEX_OK = {
 }
 
 
-@pytest.mark.parametrize("tool, args", [("find_sc_datasets", {}), ("load_sc_dataset", LOAD_ARGS)])
+@pytest.mark.parametrize("tool, args", [("find_sc_datasets", {"max_results": 10}), ("load_sc_dataset", LOAD_ARGS)])
 @pytest.mark.parametrize(
     "index_answer",
     [unavailable, lambda r: json_response({"datasets": []})],

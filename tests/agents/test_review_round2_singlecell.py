@@ -265,12 +265,14 @@ def test_the_submit_tool_uses_its_conn_factory():
     ledger = ResultLedger()
     sink: list[Any] = []
     tool = sa.make_submit_report_tool(_session(), ledger, sink, search_ran=lambda: True, conn_factory=None)
-    out = tool.fn(sa.SubmitReportInput(status="ok", claims=[lit("A paper reports APOE in astrocytes.")]),
+    out = tool.fn(sa.SubmitReportInput(status="ok", message="", cell_type_claims=[],
+                                       claims=[lit("A paper reports APOE in astrocytes.")]),
                   ToolContext(run_id="r"))
     assert out["accepted"] is False and sink == []
     factory = doc_factory()
     tool = sa.make_submit_report_tool(_session(), ledger, sink, search_ran=lambda: True, conn_factory=factory)
-    out = tool.fn(sa.SubmitReportInput(status="ok", claims=[lit("The paper was published in 2023.", meta("2023"))]),
+    out = tool.fn(sa.SubmitReportInput(status="ok", message="", cell_type_claims=[],
+                                       claims=[lit("The paper was published in 2023.", meta("2023"))]),
                   ToolContext(run_id="r"))
     assert out["accepted"] is True, out
     assert factory.connections and all(c.closed for c in factory.connections)

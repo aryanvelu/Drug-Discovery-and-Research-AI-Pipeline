@@ -202,7 +202,8 @@ def test_the_tool_reports_blank_age_stages_in_pseudobulk_notes(tmp_path):
         _, loaded = env.run_json("load_sc_dataset", {"dataset_id": DATASET_ID, "genes": ["APOE"]})
         assert loaded["status"] == "ok", loaded
         _, out = env.run_json("sc_pseudobulk_de", {"handle_id": loaded["handle_id"], "cell_type": MG,
-                                                   "case_label": "dementia"})
+                                                   "case_label": "dementia", "control_label": "normal",
+                                                   "genes": []})
     finally:
         env.close()
     assert out["status"] == "ok", out.get("reasons")

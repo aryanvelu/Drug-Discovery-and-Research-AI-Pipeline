@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from bioagents.dossier.tools import DossierLookupInput, make_dossier_lookup_tool
 from bioagents.tools import ToolContext, ToolRegistry
 from tests.retrieval.helpers import FakeConnectionFactory
+from tests.tools.strict_helpers import assert_strict_within_budget
 
 APOE = "HGNC:613"
 SECRET_DSN = "postgresql://postgres:sup3rsecret@127.0.0.1:5432/bioagents"
@@ -70,6 +71,8 @@ def test_the_tool_registers_and_describes_the_evidence_tiers() -> None:
     registry.register(make_dossier_lookup_tool(FakeConnectionFactory(responder())))
     (spec,) = registry.specs()
     assert spec.name == "dossier_lookup"
+    # Contract 15.13: alone it fits the strict-tool limits, so it is sent strict.
+    assert_strict_within_budget([spec])
     assert spec.strict is True
     assert spec.input_schema["additionalProperties"] is False
     for word in ("literature", "database", "computational_prediction", "empty list"):

@@ -39,6 +39,7 @@ from bioagents.tools import ToolContext, ToolRegistry
 from tests.ingest.helpers import CountingEmbedder, FakeNCBI, FakeStore, paper
 from tests.literature.helpers import pubmed_set
 from tests.retrieval.helpers import FakeConnectionFactory, make_row
+from tests.tools.strict_helpers import assert_strict_within_budget
 
 import httpx
 
@@ -221,7 +222,9 @@ def test_the_request_uses_the_configured_model_prompt_and_timeout() -> None:
     assert sorted(spec.name for spec in request.tools) == [
         "dossier_lookup", "finish", "ingest_pubmed", "preview_pubmed", "vector_search",
     ]
-    assert all(spec.strict is True for spec in request.tools)
+    # Contract 15.13: strict within the API's limits, the critical finish tool always strict (this registry
+    # fits whole, so every tool is strict).
+    assert_strict_within_budget(request.tools, critical=["finish"])
 
 
 def test_the_subject_is_handed_over_as_data_with_the_budget() -> None:

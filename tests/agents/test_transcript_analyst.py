@@ -113,6 +113,11 @@ def submit(status: str = "ok", *, results=None, claims=None, message: str = "Sco
     return call("submit_report", status=status, message=message, results=results or [], claims=claims or [])
 
 
+def orf_args(**overrides: Any) -> dict[str, Any]:
+    """find_orfs arguments: contract 15.13 made every field required, so send the stated defaults plus overrides."""
+    return {"hgnc_id": HGNC, "min_aa": 10, "start_codons": ["ATG"], "region": "all", "max_orfs": 50, **overrides}
+
+
 LIST = call("list_transcripts", hgnc_id=HGNC)
 LIST_STATEMENT = stmt("list_transcripts", "Ensembl lists 1 transcript for TST1; MANE Select is ENST00000000001.3.")
 REGIONS_STATEMENT = stmt("get_transcript_regions",
@@ -379,13 +384,13 @@ def test_a_statement_about_a_tool_that_only_refused_is_rejected(tmp_path):
     ],
 )
 def test_a_statement_with_the_wrong_tier_is_rejected(tmp_path, item, expected):
-    script = happy_script(turn(call("find_orfs", hgnc_id=HGNC, min_aa=1)), results=[item])
+    script = happy_script(turn(call("find_orfs", **orf_args(min_aa=1))), results=[item])
     failures = expect_rejected(tmp_path, script)
     assert any(expected in f for f in failures), failures
 
 
 def test_a_prediction_worded_as_fact_is_rejected_and_the_same_with_predicted_passes(tmp_path):
-    orfs = turn(call("find_orfs", hgnc_id=HGNC, min_aa=1))
+    orfs = turn(call("find_orfs", **orf_args(min_aa=1)))
     failures = expect_rejected(tmp_path / "a", happy_script(orfs, results=[
         stmt("find_orfs", "The cDNA has 2 ORFs, one in the 5' UTR.", "computational_prediction")]))
     assert any("'predicted' or 'computed'" in f for f in failures)
@@ -556,11 +561,11 @@ def test_findings_never_come_from_folding_mirna_stats_or_tau(tmp_path):
         turn(search()),
         turn(call("list_transcripts", hgnc_id=HGNC)),
         turn(call("fold_rna_region", hgnc_id=HGNC, region="utr5")),
-        turn(call("mirna_seed_enrichment", hgnc_id=HGNC)),
-        turn(call("mirna_clip_interactions", hgnc_id=HGNC)),
+        turn(call("mirna_seed_enrichment", hgnc_id=HGNC, max_rows=25)),
+        turn(call("mirna_clip_interactions", hgnc_id=HGNC, clip_min_experiments=1, max_rows=50)),
         turn(call("transcript_sequence_stats", hgnc_id=HGNC)),
-        turn(call("find_orfs", hgnc_id=HGNC, min_aa=1)),
-        turn(call("isoform_usage_gtex", hgnc_id=HGNC)),
+        turn(call("find_orfs", **orf_args(min_aa=1))),
+        turn(call("isoform_usage_gtex", hgnc_id=HGNC, dataset_id="gtex_v10", max_isoforms=30)),
         turn(submit(results=[LIST_STATEMENT])),
         done(),
     ]

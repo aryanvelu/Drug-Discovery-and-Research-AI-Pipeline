@@ -31,6 +31,7 @@ from bioagents.docking.models import (
 from bioagents.llm.fake import text_response, tool_call_response
 from bioagents.llm.types import LLMRequest, LLMResponse, ToolCall
 from bioagents.targets.opentargets import opentargets_http_client
+from bioagents.tools.registry import strict_budget
 
 # ----------------------------------------------------------------------------- scripted model turns
 
@@ -130,7 +131,10 @@ def assert_claude5_rules(requests: Sequence[LLMRequest]) -> None:
             assert field not in dumped, f"{field} must never be sent to Claude 5.x"
         assert request.timeout_s > 0, "every call needs a timeout (rule 3)"
         assert request.max_tokens >= 1
-        assert all(spec.strict for spec in request.tools), "tools go with strict=True and tool_choice auto"
+        # Contract 15.13: tools are sent strict only while the API's strict-tool limits allow; the strict
+        # ones must fit the budget. Wave 6 has not marked submit_report critical yet, so this shared fake
+        # does NOT require submit_report to be strict (tighten once wave 6 sets Tool.critical=True).
+        assert strict_budget(list(request.tools)).fits, "strict tools must stay within the API's limits"
         assert request.messages[0].role == "user"
         # An assistant prefill would be the last message; the loop always ends on a user message.
         assert request.messages[-1].role == "user", "no assistant prefill may be sent"

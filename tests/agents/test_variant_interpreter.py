@@ -37,6 +37,7 @@ from bioagents.retrieval.embedder import FakeEmbedder
 from bioagents.retrieval.session import RetrievalSession
 from bioagents.steplog import MemorySink, StepLogger
 from bioagents.structure.sources import StructureHttp
+from bioagents.tools.registry import strict_budget
 from bioagents.variants import gnomad_http_client, variant_http_client
 from bioagents.variants.evidence import DOSSIER_SOURCES, summarise_evidence
 from bioagents.variants.models import VepAnnotation, banned_words
@@ -627,4 +628,6 @@ def test_every_request_uses_the_settings_model_and_no_sampling_or_forced_tool_ch
         dumped = request.model_dump()
         for forbidden in ("temperature", "top_p", "top_k", "tool_choice", "budget_tokens"):
             assert forbidden not in dumped
-        assert all(spec.strict for spec in request.tools)
+        # Contract 15.13: strict only within the API's limits; the critical submit tool is always strict.
+        assert strict_budget(list(request.tools)).fits
+        assert {spec.name: spec.strict for spec in request.tools}["submit_report"] is True

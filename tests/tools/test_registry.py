@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, create_model, field_validator
 
 from bioagents.llm.types import ToolSpec
 from bioagents.tools import Tool, ToolContext, ToolRegistry, ToolResult
-from bioagents.tools.registry import MAX_CONTENT_CHARS, TRUNCATION_MARKER
+from bioagents.tools.registry import MAX_CONTENT_CHARS, TRUNCATION_MARKER, strict_budget
 
 from .conftest import EchoArgs, Recorder, SequenceClock
 
@@ -270,6 +270,8 @@ class TestSpecs:
         assert isinstance(spec, ToolSpec)
         assert spec.name == "search"
         assert spec.description == "Search things."
+        # Contract 15.13: one small tool fits the strict-tool limits, so it is sent strict.
+        assert strict_budget([spec]).fits
         assert spec.strict is True
         assert spec.input_schema["type"] == "object"
         assert set(spec.input_schema["properties"]) == set(SearchArgs.model_fields)

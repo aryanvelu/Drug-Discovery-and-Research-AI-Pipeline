@@ -25,6 +25,7 @@ from bioagents.variants.models import NumberingMismatch, VariantDisagreement, ba
 from bioagents.variants.normalise import protein_site
 from bioagents.variants.tools import make_variant_interpreter_tools
 from tests.structure import helpers as sh
+from tests.tools.strict_helpers import assert_strict_within_budget
 
 from . import payloads as p
 from .conftest import ENSEMBL, EUTILS, FIXED_NOW, GNOMAD, HGNC, UNIPROT, status
@@ -95,8 +96,11 @@ def test_the_interpreter_registry_has_exactly_the_seven_variant_tools(rig):
     assert names == sorted(["normalise_variant", "get_clinvar_record", "get_population_frequency",
                             "get_vep_annotation", "get_dbsnp_history", "summarise_evidence",
                             "link_variant_to_structure"])
-    for spec in rig.registry.specs():
-        assert spec.strict is True and spec.input_schema["additionalProperties"] is False
+    specs = rig.registry.specs()
+    for spec in specs:
+        assert spec.input_schema["additionalProperties"] is False
+    # Contract 15.13: strict only within the API's limits (all strict when the whole registry fits).
+    assert_strict_within_budget(specs)
 
 
 @pytest.mark.parametrize(

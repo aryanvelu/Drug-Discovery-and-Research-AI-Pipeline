@@ -439,8 +439,9 @@ def test_findings_come_only_from_gene_by_celltype_never_from_de_or_composition(t
         turn(search()),
         turn(load_call(("APOE", "TREM2"))),
         turn(call("gene_by_celltype", handle_id=handle, gene="APOE")),
-        turn(call("sc_pseudobulk_de", handle_id=handle, cell_type=MG, case_label="dementia")),
-        turn(call("sc_composition", handle_ids=[handle], case_label="dementia")),
+        turn(call("sc_pseudobulk_de", handle_id=handle, cell_type=MG, case_label="dementia", control_label="normal",
+                  genes=[])),
+        turn(call("sc_composition", handle_ids=[handle], case_label="dementia", control_label="normal")),
         turn(submit(cell_type_claims=[ct_claim(handle=handle)])),
         done(),
     ]
@@ -465,7 +466,8 @@ def test_a_de_backed_cell_type_claim_is_accepted_but_still_writes_no_de_finding(
     script = [
         turn(search()),
         turn(load_call(("APOE", "TREM2"))),
-        turn(call("sc_pseudobulk_de", handle_id=handle, cell_type=MG, case_label="dementia")),
+        turn(call("sc_pseudobulk_de", handle_id=handle, cell_type=MG, case_label="dementia", control_label="normal",
+                  genes=[])),
         turn(submit(cell_type_claims=[ct_claim(handle=handle, source_tool="sc_pseudobulk_de",
                                                # 15.12: a pseudobulk DE claim must be worded as our statistic
                                                statement="APOE was tested at the donor level in microglia; the "

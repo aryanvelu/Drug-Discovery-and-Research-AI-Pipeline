@@ -17,6 +17,7 @@ from bioagents.structure import StructureHttp, make_structure_tools
 from bioagents.structure.numbering import STOP_MESSAGE
 from bioagents.tools import ToolContext, ToolRegistry
 from bioagents.tools.registry import MAX_CONTENT_CHARS, TRUNCATION_MARKER
+from tests.tools.strict_helpers import assert_strict_within_budget
 
 from . import helpers as h
 from .conftest import AFDB_GBA_ENTRY, Api, content_of
@@ -62,10 +63,12 @@ def test_no_tool_offers_to_run_a_prediction_or_judge_a_mutation(registry):
 
 
 def test_every_schema_is_strict_and_closed(registry):
-    for spec in registry.specs():
-        assert spec.strict is True
+    specs = registry.specs()
+    for spec in specs:
         assert spec.input_schema["additionalProperties"] is False, spec.name
         assert spec.input_schema["type"] == "object"
+    # Contract 15.13: strict only within the API's limits (all strict when the whole registry fits).
+    assert_strict_within_budget(specs)
 
 
 def test_every_description_tells_the_model_what_an_empty_result_means(registry):

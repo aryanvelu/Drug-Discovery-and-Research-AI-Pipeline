@@ -62,6 +62,7 @@ from tests.compounds.helpers import (
     status_payload,
 )
 from tests.genomics.helpers import Router, json_response
+from tests.tools.strict_helpers import assert_strict_within_budget
 
 TOOL_NAMES = ["resolve_compound", "find_chembl_targets", "target_bioactivity"]
 
@@ -90,9 +91,10 @@ def test_every_tool_registers_a_strict_schema_a_timeout_and_forbids_extra_fields
 
     assert [spec.name for spec in specs] == TOOL_NAMES
     for spec in specs:
-        assert spec.strict is True
         assert spec.input_schema["additionalProperties"] is False
         assert spec.description.strip()
+    # Contract 15.13: strict only within the API's limits (all strict when the whole registry fits).
+    assert_strict_within_budget(specs)
 
 
 def test_every_tool_has_a_timeout_and_a_forbidding_input_model(make_http):
