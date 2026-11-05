@@ -362,7 +362,7 @@ def test_e2e_no_literature_claims_under_unavailable(monkeypatch, tmp_path):
         ("0.13", "0.1347", True),
         ("510.8", "510.81", True),
         ("511.9", "510.81", False),
-        ("511", "510.81", True),  # rounds to the statement's own zero decimal places
+        ("511", "510.81", False),  # contract 17.6: a whole number must equal the value
         ("95", "95.0", True),
         ("95.0", "95", True),
         ("0.2936", "0.29358", True),
