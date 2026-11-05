@@ -68,7 +68,7 @@ Subagents in `.claude/agents/`, skills in `.claude/skills/`, guard hook in `.cla
 - loops and bulk steps: `claude-haiku-5-5` ($0.10 / $0.50 per M tokens)
 - hard reasoning (stats method choice, conflicting evidence, critic): `claude-opus-5-5` ($4 / $20)
 - `claude-fable-5-1` ($10 / $50) only if I ask for it.
-Claude 5.x rules the code must respect: no `temperature`/`top_p`/`top_k`, no assistant prefill, no forced `tool_choice` (use `auto` + `strict: true`), thinking left on/adaptive (never `budget_tokens`), always append the full assistant content back unchanged in tool loops, handle `stop_reason == "refusal"`.
+Claude 5.x rules the code must respect: no `temperature`/`top_p`/`top_k`, no assistant prefill, no forced `tool_choice` (use `auto` + `strict: true` on tools within the API's strict limits, with every argument always validated in code; see CONTRACT 15.13), thinking left on/adaptive (never `budget_tokens`), always append the full assistant content back unchanged in tool loops, handle `stop_reason == "refusal"`.
 
 **Compounding gene knowledge ("gene dossier"):** one record per gene (stable IDs such as HGNC / Ensembl, never just the symbol). Any agent that learns something about a gene writes it back as chunks with provenance, embedded into the same RAG index. Agents never write to the dossier directly; they emit structured findings and the dossier curator (agent 4) validates the evidence tier and appends them (append-only).
 
