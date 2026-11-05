@@ -26,6 +26,9 @@ from bioagents.llm.retry import RetryPolicy, retry_wait
 
 logger = logging.getLogger(__name__)
 
+# 429 error codes that mean the account is out of credit, not rate-limited: retrying cannot help.
+_QUOTA_CODES = {"insufficient_quota", "credit_balance_exhausted"}
+
 
 class Embedder(Protocol):
     """Turns texts into vectors of a fixed length `dim`."""
@@ -63,6 +66,11 @@ def _translate_error(exc: Exception) -> LLMError | None:
         return LLMTimeoutError(msg)
     if isinstance(exc, (openai.APIConnectionError, ConnectionError)):
         return LLMConnectionError(msg)
+    if isinstance(exc, openai.RateLimitError) and (
+        getattr(exc, "code", None) in _QUOTA_CODES or getattr(exc, "type", None) in _QUOTA_CODES
+    ):
+        # Out of credit is a 429 too, but waiting never fixes it: fail now, with fixed text (no provider message).
+        return LLMAuthError("OpenAI credits are exhausted (insufficient_quota); add credit before retrying")
     if isinstance(exc, openai.RateLimitError):
         return LLMRateLimitError(msg, retry_after_s=_retry_after(exc))
     if isinstance(exc, (openai.AuthenticationError, openai.PermissionDeniedError)):
