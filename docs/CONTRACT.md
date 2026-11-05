@@ -8,7 +8,7 @@ Source of truth for file paths, names, signatures, errors and the DB schema. Bui
 - `from __future__ import annotations` in every module. Type hints everywhere. pydantic v2 for data models. Standard `logging` for diagnostics (never `print`).
 - **Synchronous code**, not async. Tradeoff: simpler to test and reason about; FastAPI runs sync endpoints in a thread pool; revisit only if throughput demands it.
 - Time, sleep and randomness are injectable parameters with defaults (`sleep=time.sleep`, `clock=time.monotonic`, `rng=random.random`).
-- No network or DB access at import time. No secrets in code or logs. Settings come from `bioagents.config.load_settings()` (already written: `Settings`, `EMBEDDING_DIM = 1536`, `MIN_PUB_YEAR = 2020`).
+- No network or DB access at import time. No secrets in code or logs. Settings come from `bioagents.config.load_settings()` (already written: `Settings`, `EMBEDDING_DIM` (1536 originally, **1024 since 18.12**), `MIN_PUB_YEAR = 2020`).
 - Each piece owns exactly one directory (section 3). No piece edits another's files.
 - Dependencies are fixed by `pyproject.toml`. HTTP client for our own calls is `httpx` (tests use `httpx.MockTransport`).
 - DB tests are marked `@pytest.mark.db` and skipped unless `RUN_DB_TESTS=1` (set only in the main checkout, which has `.env`). Everything else must run with no DB, no network and no API keys.
@@ -19,7 +19,7 @@ Source of truth for file paths, names, signatures, errors and the DB schema. Bui
 |---|---|---|
 | Agent loops, bulk steps | `claude-haiku-5-5` | `Settings.agent_model` |
 | Hard reasoning | `claude-opus-5-5` | `Settings.reasoning_model` |
-| Embeddings | OpenAI `text-embedding-3-large`, `dimensions=1536` | `Settings.embedding_model`, behind the `Embedder` interface |
+| Embeddings | **BAAI/bge-large-en-v1.5 locally, 1024 dims, since 18.12** (was OpenAI `text-embedding-3-large` at 1536) | `Settings.embedder` selects `local` or `openai`, behind the `Embedder` interface |
 
 ## 3. Layout and ownership
 
@@ -236,7 +236,7 @@ CREATE TABLE chunks (
   text          TEXT NOT NULL,
   evidence_tier TEXT NOT NULL CHECK (evidence_tier IN ('literature','database','computational_prediction')),
   gene_ids      TEXT[] NOT NULL DEFAULT '{}',
-  embedding     vector(1536),
+  embedding     vector(1536),   -- changed to vector(1024) by migration 0005 (contract 18.12)
   token_count   INT,
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
   UNIQUE (document_id, chunk_index)
@@ -304,12 +304,12 @@ Files: `embedder.py`, `search.py`, `session.py`, `guard.py`, `tools.py`, `__init
 class Embedder(Protocol):
     dim: int
     def embed(self, texts: list[str]) -> list[list[float]]: ...      # same order as input; every vector has len == dim
-class OpenAIEmbedder:        # model from Settings.embedding_model, dimensions=Settings.embedding_dim (1536)
+class OpenAIEmbedder:        # model from Settings.embedding_model, dimensions=Settings.embedding_dim (1024 since 18.12)
     def __init__(self, api_key: str | None = None, client: Any | None = None, model: str = "text-embedding-3-large",
-                 dim: int = 1536, batch_size: int = 64, timeout_s: float = 60.0,
+                 dim: int = EMBEDDING_DIM, batch_size: int = 64, timeout_s: float = 60.0,
                  retry: RetryPolicy = RetryPolicy(), sleep=time.sleep, rng=random.random): ...
 class FakeEmbedder:          # deterministic: same text -> same unit vector; different texts -> different vectors; no network
-    def __init__(self, dim: int = 1536): ...
+    def __init__(self, dim: int = EMBEDDING_DIM): ...
 ```
 `OpenAIEmbedder`: the installed `openai` package is 3.x, whose API you do not know: READ its installed source/docs before writing (rule 10). Same retry rules as the LLM client (exponential backoff on timeouts, 429, 5xx; none on 400/401), timeout on every call, `max_retries=0` on the SDK client, reject empty input lists and empty strings (raise `ValueError`), never log the key. Reuse `bioagents.llm.retry.retry_wait(policy, retry_number, rng_value, retry_after_s)`: when it returns `None` (a finite `Retry-After` above `policy.max_delay_s`) the error is re-raised at once, without sleeping; non-finite or negative `Retry-After` values are ignored (as `compute_delay` already does). Map failures onto `bioagents.llm.errors` types.
 
@@ -327,7 +327,7 @@ def hybrid_search(conn, embedder: Embedder, query: str, *, k: int = 5, (same fil
 ```
 `min_score` is a relevance floor (project rule 5: "nothing relevant found" must be possible). In `vector_search` it drops hits whose similarity is below it. In `hybrid_search` it applies to the vector leg only, before fusion; keyword hits are not affected (ts_rank is not a similarity). `None` means no floor; otherwise it must be a number in `[-1, 1]` (else `ValueError`). `Settings.retrieval_min_score` (default `0.25`) is the value the tools use; it is UNCALIBRATED and must be tuned on the evaluation set in piece 1.3.
 
-Validate: `1 <= k <= 20`, `len(query_embedding) == 1536`, tiers subset of the three allowed values, `min_year >= 2020`. Parameterised SQL only. Because pgvector's HNSW index filters after the index scan, `vector_search` must first run `SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true)` (transaction-local; pgvector >= 0.8) so filtered queries still return up to `k` hits. Hybrid = reciprocal rank fusion (constant 60) of the top `3*k` of each, then top `k`. Similarity = `1 - (embedding <=> q)`. Chunks with a NULL embedding are never returned by vector search.
+Validate: `1 <= k <= 20`, `len(query_embedding) == EMBEDDING_DIM` (1024 since 18.12, read from the embedder rather than hardcoded), tiers subset of the three allowed values, `min_year >= 2020`. Parameterised SQL only. Because pgvector's HNSW index filters after the index scan, `vector_search` must first run `SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true)` (transaction-local; pgvector >= 0.8) so filtered queries still return up to `k` hits. Hybrid = reciprocal rank fusion (constant 60) of the top `3*k` of each, then top `k`. Similarity = `1 - (embedding <=> q)`. Chunks with a NULL embedding are never returned by vector search.
 
 ```python
 # session.py
@@ -1302,3 +1302,7 @@ Target: **PDB 1EVE**, *Torpedo californica* acetylcholinesterase with donepezil 
 - The wording guard produced the contract's language unprompted: "Scores -10.6 kcal/mol … with no ranking yet because it is the only compound scored in this box … not an affinity, not a prediction of biological activity …".
 
 Two honest limits: the redock control was run at exhaustiveness 16 on one target, so it calibrates nothing about other receptors, and `Settings.redock_rmsd_max_a` (2.0 Å) remains an uncalibrated threshold — it is the conventional figure, not one measured on our setup. A thousand-compound screen has still never been run.
+
+### 17.6 Rounded numbers, tightened (coordinator, after the 5.7/5.8 tests, 2026-11-05; amends 17.5)
+
+Under 17.5 a whole number matched any value within +-0.5, so "detected in 0 cells" passed against a fraction of 0.42 and "1" matched 1.25. New rule for agents 8 and 9 (and anything reusing their check): a whole number in a statement matches only a result value equal to it (95 == 95.0); a decimal number matches a value that rounds to it at the statement's own decimal places only when the statement number has at least two significant digits ("0.29" matches 0.29358, "0.3" does not; "510.8" matches 510.81; "0.13" matches 0.1347). Sign, whole-token matching, per-target / per-record scope and provenance exclusion are unchanged.
