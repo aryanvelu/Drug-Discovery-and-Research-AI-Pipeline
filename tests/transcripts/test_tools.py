@@ -42,6 +42,8 @@ TOOL_NAMES = [
     "list_transcripts", "get_transcript_regions", "transcript_sequence_stats", "find_orfs",
     # piece 5.4 (contract 15.4)
     "fold_rna_region", "mirna_seed_enrichment", "mirna_clip_interactions", "isoform_usage_gtex",
+    # piece 5.9 (contract 17.3)
+    "tissue_expression_ranking", "map_variant_to_isoforms",
 ]
 T1_ID = "ENST00000000001"
 # Contract 15.13 made every find_orfs option required; these are the defaults its descriptions state.
@@ -109,11 +111,11 @@ def ok_data(registry, name, arguments, ctx) -> dict[str, Any]:
 # ------------------------------------------------------------------------------------ registration
 
 
-def test_the_eight_tools_register_with_strict_schemas_and_timeouts(build):
+def test_the_ten_tools_register_with_strict_schemas_and_timeouts(build):
     registry, _, _ = build()
     specs = registry.specs()
     assert [spec.name for spec in specs] == TOOL_NAMES
-    assert len(specs) == 8
+    assert len(specs) == 10
     for spec in specs:
         assert spec.input_schema["additionalProperties"] is False
     # Contract 15.13: strict only within the API's limits (all strict when the whole registry fits).
@@ -122,6 +124,10 @@ def test_the_eight_tools_register_with_strict_schemas_and_timeouts(build):
         tool = registry.get(name)
         assert tool.input_model.model_config["extra"] == "forbid"
         assert tool.timeout_s >= 300.0
+    # Contract 15.13: the two piece-5.9 tools have no optional parameter (every field is required).
+    for name in ("tissue_expression_ranking", "map_variant_to_isoforms"):
+        schema = registry.get(name).input_model.model_json_schema()
+        assert set(schema.get("required", [])) == set(schema["properties"]), name
 
 
 # ------------------------------------------------------------------- validation before the body runs
