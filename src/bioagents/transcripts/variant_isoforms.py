@@ -24,11 +24,17 @@ Definitions (stated in every result):
   define the mature RNA). Intronic, upstream and downstream positions are not hits.
 * GTEx isoforms are matched to Ensembl transcripts by stable id (GTEx v10 is GENCODE v39, older than the live
   Ensembl release, so versions often differ and newer transcripts are not in GTEx). A GTEx isoform with no
-  current Ensembl transcript is "unmatched", never counted as hit or not hit.
+  current Ensembl transcript is "unmatched", never counted as hit or not hit. Each matched row carries
+  `version_differs` (GTEx version vs current Ensembl version; None when either has no version): a different
+  version can be a different exon model, so the hit computed on the current model may not hold for the structure
+  GTEx measured.
 * Per tissue, `hit_fraction` = the summed GTEx isoform fractions (ratios of medians) of isoforms the variant hits;
   `not_hit_fraction` likewise for isoforms it does not hit; `unmatched_fraction` for unmatched ones. These sums are
   our computation (tier computational_prediction). "Mainly uses" a set of isoforms is decided by the tissue's
   dominant isoform (a GTEx fact), so no threshold is involved.
+* `dominant_hit` is stated only when the dominant isoform's GTEx version equals the current Ensembl version.
+  When the versions differ (or cannot be compared) it is None, `dominant_version_differs` says so and `note`
+  states it plainly: no hit is ever claimed across a version change.
 """
 from __future__ import annotations
 
@@ -83,6 +89,7 @@ class IsoformHit(BaseModel):
     cds_position: int | None = None
     protein_position: int | None = None
     gtex_transcript_id: str | None = None  # the GTEx isoform with the same stable id, when GTEx lists one
+    version_differs: bool | None = None  # GTEx version != current Ensembl version; None: no GTEx id or no version
 
 
 class TissueUse(BaseModel):
@@ -93,10 +100,12 @@ class TissueUse(BaseModel):
     total_median_tpm: float
     dominant: str | None
     dominant_fraction: float | None
-    dominant_hit: bool | None  # None: no dominant isoform, or it has no current Ensembl transcript
+    dominant_hit: bool | None  # None: no dominant isoform, no current Ensembl transcript, or a version change
     hit_fraction: float | None
     not_hit_fraction: float | None
     unmatched_fraction: float | None
+    dominant_version_differs: bool | None = None  # None: no matched dominant isoform, or a version is missing
+    note: str | None = None
 
 
 class VariantIsoformMap(BaseModel):
@@ -172,6 +181,21 @@ def _versioned_id(consequence: dict[str, Any]) -> str:
     return str(consequence.get("transcript_id") or "")
 
 
+def _version(transcript_id: str | None) -> str | None:
+    """The version part of a versioned transcript id, else None."""
+    if not transcript_id or "." not in transcript_id:
+        return None
+    return transcript_id.split(".", 1)[1] or None
+
+
+def versions_differ(current_id: str, gtex_id: str | None) -> bool | None:
+    """Whether GTEx's version of a transcript differs from the current Ensembl one; None when either is unknown."""
+    current, gtex = _version(current_id), _version(gtex_id)
+    if gtex_id is None or current is None or gtex is None:
+        return None
+    return current != gtex
+
+
 def _gtex_by_stable(usage: IsoformUsage | None) -> dict[str, str]:
     """GTEx isoform ids keyed by stable id."""
     if usage is None or not usage.found:
@@ -200,6 +224,7 @@ def _hit_from_consequence(
         hgvsp=hgvsp.replace("%3D", "=") if hgvsp else None, protein_change=_protein_change(hgvsp),
         cdna_position=_int(consequence.get("cdna_start")), cds_position=_int(consequence.get("cds_start")),
         protein_position=_int(consequence.get("protein_start")), gtex_transcript_id=gtex.get(stable),
+        version_differs=versions_differ(versioned, gtex.get(stable)),
     )
 
 
@@ -223,10 +248,12 @@ def isoform_hits(
         if consequence is not None:
             rows.append(_hit_from_consequence(consequence, transcript, gtex))
             continue
+        versioned = f"{transcript.transcript_id}.{transcript.version}"
         rows.append(IsoformHit(
-            transcript_id=f"{transcript.transcript_id}.{transcript.version}", biotype=transcript.biotype,
+            transcript_id=versioned, biotype=transcript.biotype,
             is_mane_select=transcript.is_mane_select, is_canonical=transcript.is_canonical, reported_by_vep=False,
             hit=False, location="outside", gtex_transcript_id=gtex.get(transcript.transcript_id),
+            version_differs=versions_differ(versioned, gtex.get(transcript.transcript_id)),
         ))
     vep_only = [stable for stable in mine if stable not in listed]
     rows.extend(_hit_from_consequence(mine[stable], None, gtex) for stable in vep_only)
@@ -234,16 +261,34 @@ def isoform_hits(
     return rows, other_genes, vep_only
 
 
-def _tissue_use(view: Any, hit_stable: set[str], known_stable: set[str]) -> TissueUse:
-    """One tissue of 15.4's isoform usage split by hit / not hit / unmatched."""
+def _tissue_use(view: Any, hit_stable: set[str], current_by_stable: dict[str, str]) -> TissueUse:
+    """One tissue of 15.4's isoform usage split by hit / not hit / unmatched (`current_by_stable`: stable id ->
+    the versioned id Ensembl serves now)."""
     fractions: dict[str, float] = view.fractions or {}
     sums = {"hit": 0.0, "not_hit": 0.0, "unmatched": 0.0}
     for transcript, fraction in fractions.items():
         stable = transcript.split(".", 1)[0]
-        key = "hit" if stable in hit_stable else ("not_hit" if stable in known_stable else "unmatched")
+        key = "hit" if stable in hit_stable else ("not_hit" if stable in current_by_stable else "unmatched")
         sums[key] += fraction
     dominant_stable = view.dominant.split(".", 1)[0] if view.dominant else None
-    dominant_hit = None if dominant_stable is None or dominant_stable not in known_stable else dominant_stable in hit_stable
+    dominant_differs: bool | None = None
+    note: str | None = None
+    if dominant_stable is None or dominant_stable not in current_by_stable:
+        dominant_hit = None
+    else:
+        current = current_by_stable[dominant_stable]
+        dominant_differs = versions_differ(current, view.dominant)
+        if dominant_differs is False:
+            dominant_hit = dominant_stable in hit_stable
+        else:
+            dominant_hit = None  # never claim a hit across a version change
+            note = (
+                f"The versions differ: GTEx measured {view.dominant}, Ensembl now serves {current}. The exon "
+                "model may differ, so whether the variant falls in the isoform GTEx measured is not stated."
+                if dominant_differs else
+                f"The versions of {view.dominant} (GTEx) and {current} (Ensembl now) cannot be compared, so whether "
+                "the variant falls in the isoform GTEx measured is not stated."
+            )
     has = bool(fractions)
     return TissueUse(
         tissue=view.tissue, brain=view.brain, total_median_tpm=view.total_median_tpm, dominant=view.dominant,
@@ -251,6 +296,7 @@ def _tissue_use(view: Any, hit_stable: set[str], known_stable: set[str]) -> Tiss
         hit_fraction=round(sums["hit"], 4) if has else None,
         not_hit_fraction=round(sums["not_hit"], 4) if has else None,
         unmatched_fraction=round(sums["unmatched"], 4) if has else None,
+        dominant_version_differs=dominant_differs, note=note,
     )
 
 
@@ -260,12 +306,12 @@ def map_variant(
     """Per-isoform hits and, when GTEx isoform usage is given, the per-tissue split. Pure."""
     rows, other_genes, vep_only = isoform_hits(vep, transcripts, ensembl_gene_id, usage)
     hit_stable = {r.transcript_id.split(".", 1)[0] for r in rows if r.hit}
-    known_stable = {r.transcript_id.split(".", 1)[0] for r in rows}
+    current_by_stable = {r.transcript_id.split(".", 1)[0]: r.transcript_id for r in rows}
     tissues: list[TissueUse] = []
     unmatched: list[str] = []
     if usage is not None and usage.found:
-        tissues = [_tissue_use(view, hit_stable, known_stable) for view in usage.per_tissue]
-        unmatched = [t for t in usage.transcripts if t.split(".", 1)[0] not in known_stable]
+        tissues = [_tissue_use(view, hit_stable, current_by_stable) for view in usage.per_tissue]
+        unmatched = [t for t in usage.transcripts if t.split(".", 1)[0] not in current_by_stable]
     return VariantIsoformMap(
         vep_assembly=vep.get("assembly_name") if isinstance(vep.get("assembly_name"), str) else None,
         vep_most_severe=vep.get("most_severe_consequence") if isinstance(vep.get("most_severe_consequence"), str) else None,

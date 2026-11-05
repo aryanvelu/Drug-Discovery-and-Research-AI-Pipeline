@@ -1464,11 +1464,15 @@ def make_compare_cell_types_tool(support: SingleCellSupport) -> Tool:
             return _refused("refused", ["None of the genes resolved to an Ensembl id.", *gene_notes], datasets[0],
                             provenance)
 
+        # Each file's hash is taken right after its download: a later file can evict it from the cache manifest.
+        hashes: dict[str, str | None] = {}
+
         def fetch(dataset: ScDataset) -> Path:
             with support.timed(ctx, "download_h5ad", {"dataset_version_id": dataset.dataset_version_id,
                                                       "bytes": dataset.h5ad_bytes}) as step:
                 path = download_h5ad(dataset, support.cache_dir, settings=support.settings, **support.download_kwargs)
-                _record(step, {"sha256": cached_sha256(support.cache_dir, dataset.dataset_version_id)})
+                hashes[dataset.dataset_version_id] = cached_sha256(support.cache_dir, dataset.dataset_version_id)
+                _record(step, {"sha256": hashes[dataset.dataset_version_id]})
             return path
 
         try:
@@ -1486,8 +1490,7 @@ def make_compare_cell_types_tool(support: SingleCellSupport) -> Tool:
         except (OSError, ValueError) as exc:  # corrupt or unreadable file; the path is never echoed
             return _refused("error", [f"An H5AD file could not be read or processed ({type(exc).__name__}).",
                                       *gene_notes], datasets[0], provenance)
-        provenance["sha256"] = {d.dataset_version_id: cached_sha256(support.cache_dir, d.dataset_version_id)
-                                for d in plan.covered}
+        provenance["sha256"] = {d.dataset_version_id: hashes.get(d.dataset_version_id) for d in plan.covered}
         output = _base("ok", reasons=list(result.reasons), tier="database", licence=result.licence,
                        commercial_use_ok=result.commercial_use_ok, provenance=provenance)
         output.update({
