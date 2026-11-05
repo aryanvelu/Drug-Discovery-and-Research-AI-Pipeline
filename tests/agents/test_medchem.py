@@ -60,6 +60,43 @@ TARGET_ID = "CHEMBL4361"
 RELEASE = "ChEMBL 35"
 GENE = "HGNC:620"
 UNIPROT = "P05067"
+
+
+class FakeIdentityHttp:
+    """HGNC and UniProt, both agreeing that HGNC:620 is APP and that APP's protein is P05067.
+
+    The pair check reads both services and only passes when they agree, so a test that wants findings
+    has to supply both readings. GENE/UNIPROT below are a genuinely correct pair, verified live.
+    """
+
+    def __init__(self, *, hgnc_id: str = GENE, symbol: str = "APP", accession: str = UNIPROT) -> None:
+        self.hgnc_id, self.symbol, self.accession = hgnc_id, symbol, accession
+        self.urls: list[str] = []
+
+    def get_json(self, url: str, params: Any = None, **kwargs: Any) -> dict[str, Any]:
+        self.urls.append(url)
+        if "genenames" in url:
+            return {
+                "response": {
+                    "docs": [
+                        {
+                            "hgnc_id": self.hgnc_id,
+                            "symbol": self.symbol,
+                            "ensembl_gene_id": "ENSG00000142192",
+                            "uniprot_ids": [self.accession],
+                            "entrez_id": "351",
+                        }
+                    ]
+                }
+            }
+        return {
+            "primaryAccession": self.accession,
+            "uniProtkbId": "A4_HUMAN",
+            "organism": {"scientificName": "Homo sapiens"},
+            "genes": [{"geneName": {"value": self.symbol}}],
+            "uniProtKBCrossReferences": [{"database": "HGNC", "id": self.hgnc_id}],
+        }
+
 CHUNK_TEXT = (
     "Aspirin acetylates cyclooxygenase in human platelets, and the reported IC50 against the enzyme was "
     "42 nM in that assay."
@@ -317,6 +354,7 @@ class Run:
             session=self.session,
             gene_hgnc_id=gene,
             gene_uniprot_id=uniprot,
+            identity_http=FakeIdentityHttp(),
             logger=logger,
         )
 
@@ -510,7 +548,11 @@ class TestLoopRules:
         assert {record.run_id for record in sink.records} == {logger.run_id}
         assert [record.step_index for record in sink.records] == list(range(len(sink.records)))
         tools = [record for record in sink.records if record.kind == "tool"]
-        assert {record.name for record in tools} == {"vector_search", "submit_report"}
+        # The pair check is a real step and rule 6 wants it logged: a finding filed under a gene
+        # rests on it, so a reader of the log must be able to see that it ran.
+        assert {record.name for record in tools} == {
+            "verify_gene_protein_pair", "vector_search", "submit_report"
+        }
         for record in tools:
             assert isinstance(record.inputs, dict) and record.inputs
             assert record.duration_ms >= 0
