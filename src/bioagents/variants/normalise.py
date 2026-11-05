@@ -965,6 +965,7 @@ def _documented_refusal(
     else:
         frames = [f for f in check.candidate_frames if not f.startswith(("isoform ", "canonical "))]
         frames += _isoform_frame_lines(fetched, wild_type, position)
+    why = why[:1].upper() + why[1:]  # `why` may open with the frame label ("the documented ...")
     return NumberingMismatch(
         f"{_guard_head(canonical, check, name)} {why} The documented frame is not applied.{_GUARD_TAIL}",
         candidate_frames=[documented_line, *frames],
