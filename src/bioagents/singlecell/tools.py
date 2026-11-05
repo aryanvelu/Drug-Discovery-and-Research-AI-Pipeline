@@ -1,5 +1,7 @@
 """Model-callable single-cell tools: find_sc_datasets, load_sc_dataset, sc_qc_report, gene_by_celltype,
-gtex_single_nucleus (contract 15.5), and the donor-level statistics sc_pseudobulk_de and sc_composition (15.6).
+gtex_single_nucleus (contract 15.5), the donor-level statistics sc_pseudobulk_de and sc_composition (15.6),
+compare_cell_types (combined SEA-AD per-cell-type files, 17.1) and expression_across_body (CELLxGENE Gene
+Expression, 17.2).
 
 Non-primary cells (contract 15.9): a dataset with no primary cells may be analysed on its own. Every result
 computed from it carries `primary_data: false` and the note "cells are a subset of a larger primary dataset; not
@@ -63,6 +65,24 @@ from bioagents.singlecell.composition import (
     CompositionResult,
     composition_from_file,
 )
+from bioagents.singlecell.combine import (
+    MAX_COMBINE_DATASETS,
+    MAX_COMBINE_GENES,
+    CombineRefused,
+    combine_datasets,
+    plan_combination,
+)
+from bioagents.singlecell.expression_atlas import (
+    ATLAS_COMMERCIAL_USE_OK,
+    ATLAS_LICENCE,
+    ATLAS_MAX_TOP_N,
+    ATLAS_SOURCE,
+    WMG_QUERY_URL,
+    AtlasHTTPClient,
+    AtlasRefused,
+    expression_across_body,
+    make_atlas_client,
+)
 from bioagents.singlecell.load import NON_PRIMARY_NOTE, LoadRefused, combination_refusal, load_slice, primary_note
 from bioagents.singlecell.pseudobulk import (
     PSEUDOBULK_METHOD,
@@ -94,6 +114,9 @@ DEADLINE_MARGIN_S = 2.0
 GENE_BY_CELLTYPE_TIMEOUT_S = 120.0
 PSEUDOBULK_TIMEOUT_S = 3_600.0  # two passes over a file of up to 1.5 GB plus a DESeq2 fit over all genes
 COMPOSITION_TIMEOUT_S = 600.0
+COMPARE_CELL_TYPES_TIMEOUT_S = 7_200.0  # up to 8 files of up to 1.5 GB, downloaded and read one at a time
+ATLAS_TIMEOUT_S = 300.0  # one query plus up to ATLAS_MAX_FILTER_CALLS annotation checks
+ATLAS_CACHE_SUBDIR = "wmg_http_cache"  # beside the H5AD files; not an .h5ad, so never counted or evicted
 
 GENE_TERM_RE = r"^[A-Za-z0-9][A-Za-z0-9:._@\-]{0,63}$"
 CELL_TYPE_LABEL_RE = r"^[A-Za-z0-9][A-Za-z0-9 ,+/()'.\-]{0,99}$"
@@ -282,6 +305,49 @@ class GtexSingleNucleusInput(BaseModel):
 
     gene: str = Field(pattern=GENE_TERM_RE, description="Gene symbol, HGNC id or Ensembl id.")
     tissue: GtexTissue | None = Field(default=None, description="One pilot tissue; omit for all 8.")
+
+
+class CompareCellTypesInput(BaseModel):
+    """Arguments the model may pass to compare_cell_types (all required: contract 15.13 strict budget)."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    dataset_ids: list[str] = Field(
+        min_length=2, max_length=MAX_COMBINE_DATASETS,
+        description="2 to 8 dataset_ids from find_sc_datasets: per-cell-type files of ONE collection (e.g. SEA-AD) "
+                    "and one tissue.",
+    )
+    genes: list[str] = Field(
+        min_length=1, max_length=MAX_COMBINE_GENES,
+        description="1 to 5 genes (symbol, HGNC id or Ensembl id); resolved through HGNC.",
+    )
+    case_label: str = Field(pattern=DISEASE_LABEL_RE, description='Disease label of case donors, verbatim (e.g. "dementia").')
+    control_label: str = Field(pattern=DISEASE_LABEL_RE, description='Control label, verbatim; use "normal" by default.')
+
+    @field_validator("dataset_ids")
+    @classmethod
+    def _dataset_ids(cls, values: list[str]) -> list[str]:
+        for value in values:
+            if not re.fullmatch(DATASET_ID_RE, value):
+                raise ValueError(f"{value[:40]!r} is not a dataset id")
+        return values
+
+    @field_validator("genes")
+    @classmethod
+    def _gene_terms(cls, values: list[str]) -> list[str]:
+        for gene in values:
+            if not re.fullmatch(GENE_TERM_RE, gene):
+                raise ValueError(f"{gene[:40]!r} is not a gene symbol or id")
+        return values
+
+
+class ExpressionAcrossBodyInput(BaseModel):
+    """Arguments the model may pass to expression_across_body (all required: contract 15.13 strict budget)."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    gene: str = Field(pattern=GENE_TERM_RE, description="Gene symbol, HGNC id or Ensembl id (human).")
+    top_n: int = Field(ge=1, le=ATLAS_MAX_TOP_N, description="How many tissues and cell types to list; use 10.")
 
 
 # ------------------------------------------------------------------------------------------ handles
@@ -497,6 +563,7 @@ class SingleCellSupport:
         now: Clock = utcnow,
         ledger: ResultLedger | None = None,
         monotonic: Callable[[], float] = time.monotonic,
+        atlas_http: AtlasHTTPClient | None = None,
     ) -> None:
         self.http = http
         self.cxg_http = cxg_http
@@ -513,6 +580,15 @@ class SingleCellSupport:
         self._loggers_lock = threading.Lock()
         self._pseudobulk: OrderedDict[tuple[str, str, str], PseudobulkCounts] = OrderedDict()
         self._pseudobulk_lock = threading.Lock()
+        self._atlas_http = atlas_http
+        self._atlas_lock = threading.Lock()
+
+    def atlas_client(self) -> AtlasHTTPClient:
+        """The Gene Expression API client: the one given, else built once under the cache directory."""
+        with self._atlas_lock:
+            if self._atlas_http is None:
+                self._atlas_http = make_atlas_client(self.cache_dir / ATLAS_CACHE_SUBDIR)
+            return self._atlas_http
 
     def cached_pseudobulk(self, key: tuple[str, str, str]) -> PseudobulkCounts | None:
         """A pseudobulk matrix built earlier for (dataset version, sha256, cell type), or None."""
@@ -1276,8 +1352,8 @@ def make_sc_composition_tool(support: SingleCellSupport) -> Tool:
         datasets = [(h.dataset.dataset_version_id, h.primary_data) for h in handles]
         if len({d for d, _ in datasets}) > 1:
             reason = combination_refusal(datasets) or (
-                "Refused: a composition test needs every cell of each donor from ONE file; v1 never combines "
-                "datasets for it, even when every cell is primary."
+                "Refused: sc_composition reads ONE file. To combine per-cell-type files of one collection (such as "
+                "SEA-AD), use compare_cell_types, which checks them first (contract 17.1)."
             )
             out = _stats_base("refused", [reason], handle, provenance)
             out["primary_data"] = all(p for _, p in datasets)
@@ -1339,8 +1415,170 @@ def make_sc_composition_tool(support: SingleCellSupport) -> Tool:
     )
 
 
+# ------------------------------------------------------------------------------------------ 17.1 and 17.2
+
+
+def _gene_view(identity: GeneIdentity) -> dict[str, Any]:
+    """A resolved gene as every result names it."""
+    return {"symbol": identity.symbol, "hgnc_id": identity.hgnc_id, "ensembl_id": identity.ensembl_id}
+
+
+def make_compare_cell_types_tool(support: SingleCellSupport) -> Tool:
+    """Build `compare_cell_types`: genes across combined per-cell-type files of one collection (contract 17.1)."""
+
+    def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
+        assert isinstance(args, CompareCellTypesInput)
+        params = args.model_dump()
+        provenance = _provenance(CXG_SOURCE, params, support.now)
+        datasets: list[ScDataset] = []
+        try:
+            for dataset_id in dict.fromkeys(args.dataset_ids):
+                found = get_dataset(support.cxg_http, dataset_id)
+                if found is None:
+                    return _refused("not_found", [f"Dataset {dataset_id} is not in the public CELLxGENE index."],
+                                    None, provenance)
+                datasets.append(found)
+        except (LLMError, ValueError) as exc:  # network failure after retries, or a malformed index
+            return _refused("error", [f"The CELLxGENE dataset index could not be read ({type(exc).__name__})."],
+                            None, provenance)
+        provenance["datasets"] = [{"dataset_id": d.dataset_id, "dataset_version_id": d.dataset_version_id,
+                                   "schema_version": d.schema_version} for d in datasets]
+        try:
+            plan = plan_combination(datasets, support.settings)
+        except CombineRefused as exc:
+            return _refused("refused", [str(exc)], datasets[0] if datasets else None, provenance)
+        try:
+            identities, gene_notes = _resolve_genes(support, args.genes)
+        except (LLMError, ValueError) as exc:
+            return _refused("error", [f"Gene lookup through HGNC failed ({type(exc).__name__})."], datasets[0],
+                            provenance)
+        if not identities:
+            return _refused("refused", ["None of the genes resolved to an Ensembl id.", *gene_notes], datasets[0],
+                            provenance)
+
+        def fetch(dataset: ScDataset) -> Path:
+            with support.timed(ctx, "download_h5ad", {"dataset_version_id": dataset.dataset_version_id,
+                                                      "bytes": dataset.h5ad_bytes}) as step:
+                path = download_h5ad(dataset, support.cache_dir, settings=support.settings, **support.download_kwargs)
+                _record(step, {"sha256": cached_sha256(support.cache_dir, dataset.dataset_version_id)})
+            return path
+
+        try:
+            with support.timed(ctx, "combine_datasets", {"datasets": [d.dataset_id for d in plan.covered],
+                                                         "genes": [i.ensembl_id for i in identities]}) as step:
+                result = combine_datasets(plan, identities, case_label=args.case_label,
+                                          control_label=args.control_label, settings=support.settings,
+                                          fetch_path=fetch)
+                _record(step, {"n_donors": result.n_donors, "covered": len(result.covered),
+                               "composition": result.composition.get("status")})
+        except (CombineRefused, DownloadRefused, LoadRefused, PermissionError) as exc:
+            return _refused("refused", [str(exc), *gene_notes], datasets[0], provenance)
+        except LLMError as exc:
+            return _refused("error", [f"Download failed: {exc}", *gene_notes], datasets[0], provenance)
+        except (OSError, ValueError) as exc:  # corrupt or unreadable file; the path is never echoed
+            return _refused("error", [f"An H5AD file could not be read or processed ({type(exc).__name__}).",
+                                      *gene_notes], datasets[0], provenance)
+        provenance["sha256"] = {d.dataset_version_id: cached_sha256(support.cache_dir, d.dataset_version_id)
+                                for d in plan.covered}
+        output = _base("ok", reasons=list(result.reasons), tier="database", licence=result.licence,
+                       commercial_use_ok=result.commercial_use_ok, provenance=provenance)
+        output.update({
+            "primary_data": False,
+            "primary_note": result.primary_note,
+            "fractions_are": "of the covered cell types",
+            "checks_passed": result.checks,
+            "not_covered": [n.model_dump() for n in result.not_covered],
+            "partially_covered_cell_types": result.partially_covered_cell_types,
+            "n_donors": result.n_donors,
+            "genes": [_gene_view(i) for i in identities],
+            "gene_notes": [*gene_notes, *(f"{g}: {NOT_FOUND_NOTE}" for g in result.genes_not_found_in_this_source)],
+            "expression_tier": "database",
+            "expression_method": result.expression_method,
+            "notes": [*result.notes, LABEL_NOTE],
+            "covered": result.covered,
+            "expression": [e.model_dump() for e in result.expression],
+            # The per-donor fraction table is long (donors x cell types); its size is stated instead.
+            "composition": {**{k: v for k, v in result.composition.items() if k != "per_donor"},
+                            "per_donor_rows_omitted": len(result.composition.get("per_donor", []))},
+        })
+        return _fit_output(output, ("covered", "notes", "composition", "expression"))
+
+    return Tool(
+        name="compare_cell_types",
+        description=(
+            "Combine 2-8 per-cell-type datasets of ONE collection (e.g. SEA-AD files, dataset_ids from "
+            "find_sc_datasets) after code checks (same collection, approved licence, every file non-primary, cell "
+            "ids disjoint, one donor namespace, same tissue) and, for 1-5 genes, rank the covered cell types by the "
+            "median across donors of the fraction of cells expressing (n donors shown), plus the donor-level "
+            "composition test (case vs control labels verbatim). Files above the size cap are listed as not "
+            "covered; every fraction is of the covered cell types. Slow: files are downloaded one at a time."
+        ),
+        input_model=CompareCellTypesInput,
+        fn=run,
+        timeout_s=COMPARE_CELL_TYPES_TIMEOUT_S,
+    )
+
+
+def make_expression_across_body_tool(support: SingleCellSupport) -> Tool:
+    """Build `expression_across_body`: CELLxGENE Gene Expression, top tissues and cell types (contract 17.2)."""
+
+    def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
+        assert isinstance(args, ExpressionAcrossBodyInput)
+        provenance = _provenance(ATLAS_SOURCE, args.model_dump(), support.now, endpoint=WMG_QUERY_URL)
+
+        def result(status: str, reasons: list[str]) -> dict[str, Any]:
+            return _base(status, reasons=reasons, tier="database", licence=ATLAS_LICENCE,
+                         commercial_use_ok=ATLAS_COMMERCIAL_USE_OK, provenance=provenance)
+
+        try:
+            identity = support.resolve(args.gene)
+        except (LLMError, ValueError) as exc:
+            return result("error", [f"Gene lookup through HGNC failed ({type(exc).__name__})."])
+        if identity is None or not identity.ensembl_id:
+            return result("not_found_in_source", [f"{args.gene}: not resolved to an Ensembl id. {NOT_FOUND_NOTE}"])
+        try:
+            with support.timed(ctx, "cellxgene_gene_expression", {"ensembl_id": identity.ensembl_id,
+                                                                  "top_n": args.top_n}) as step:
+                atlas = expression_across_body(support.atlas_client(), identity, top_n=args.top_n)
+                _record(step, {"status": atlas.status, "snapshot_id": atlas.snapshot_id, **atlas.counts})
+        except AtlasRefused as exc:
+            out = result("refused", [str(exc)])
+            out["gene"] = _gene_view(identity)
+            return out
+        except (LLMError, ValueError) as exc:
+            out = result("error", [f"CELLxGENE Gene Expression could not be read ({type(exc).__name__})."])
+            out["gene"] = _gene_view(identity)
+            return out
+        provenance["snapshot_id"] = atlas.snapshot_id
+        out = result(atlas.status, atlas.reasons)
+        out.update({
+            "gene": {**_gene_view(identity), "cellxgene_symbol": atlas.source_symbol},
+            "snapshot_id": atlas.snapshot_id,
+            "min_expressing_cells": atlas.min_expressing_cells,
+            "counts": atlas.counts,
+            "notes": atlas.notes,
+            "top_cell_types": [r.model_dump() for r in atlas.top_cell_types],
+            "top_tissues": [t.model_dump() for t in atlas.top_tissues],
+            "statements": atlas.statements,
+        })
+        return _fit_output(out, ("statements", "top_tissues", "top_cell_types", "notes"))
+
+    return Tool(
+        name="expression_across_body",
+        description=(
+            "Where in the human body a gene is detected, from CELLxGENE Gene Expression (aggregated public "
+            "single-cell data, primary cells only): top (tissue, cell type) rows and top tissues ranked by fraction "
+            "of cells expressing, with a floor on expressing cells; ontology parent duplicates removed; snapshot id "
+            "recorded. Descriptive only ('detected in X% of cells labelled ...'), never what the gene does there."
+        ),
+        input_model=ExpressionAcrossBodyInput,
+        fn=run,
+        timeout_s=ATLAS_TIMEOUT_S,
+    )
+
+
 def make_singlecell_tools(support: SingleCellSupport) -> list[Tool]:
-    """All single-cell tools (pieces 5.5 and 5.6), in the order an agent would normally use them."""
+    """All single-cell tools (pieces 5.5-5.8), in the order an agent would normally use them."""
     return [
         make_find_sc_datasets_tool(support),
         make_load_sc_dataset_tool(support),
@@ -1349,4 +1587,6 @@ def make_singlecell_tools(support: SingleCellSupport) -> list[Tool]:
         make_sc_pseudobulk_de_tool(support),
         make_sc_composition_tool(support),
         make_gtex_single_nucleus_tool(support),
+        make_compare_cell_types_tool(support),
+        make_expression_across_body_tool(support),
     ]

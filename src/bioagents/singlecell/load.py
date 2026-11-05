@@ -140,7 +140,9 @@ def combination_refusal(datasets: Sequence[tuple[str, bool]]) -> str | None:
     """Why an analysis combining these (dataset id, primary_data) pairs is refused; None when it may proceed.
 
     Contract 15.9: combining two or more datasets is refused unless every cell used is primary, because a
-    non-primary cell is a copy of a cell published elsewhere and could be counted twice.
+    non-primary cell is a copy of a cell published elsewhere and could be counted twice. Contract 17.1 adds one
+    exception, checked only in `combine.py` (tool `compare_cell_types`): non-primary per-cell-type files of ONE
+    approved collection with disjoint cell identifiers and one donor namespace. Handles never take that path.
     """
     distinct = {dataset_id for dataset_id, _ in datasets}
     if len(distinct) < 2:
@@ -150,7 +152,8 @@ def combination_refusal(datasets: Sequence[tuple[str, bool]]) -> str | None:
         return (
             f"Refused: this analysis would combine {len(distinct)} datasets, and {len(non_primary)} of them "
             f"({_clip_list(non_primary, 4)}) hold no primary cells: their {NON_PRIMARY_NOTE}. A combined "
-            "analysis needs every cell to be primary."
+            "analysis needs every cell to be primary; the one exception is non-primary per-cell-type files of a "
+            "single approved collection, combined by compare_cell_types after its own checks (contract 17.1)."
         )
     return None
 
