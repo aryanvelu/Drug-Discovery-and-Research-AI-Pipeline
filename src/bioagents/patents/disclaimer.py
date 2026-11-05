@@ -78,7 +78,14 @@ LEGAL_ADVICE_RE = re.compile(
     r"\b("
     # "free to operate", "freedom to operate", "freedom-to-operate", and the abbreviation
     r"free(?:dom)?[\s\-]+to[\s\-]+operate"
-    r"|FTO"
+    # "FTO" is NOT banned on its own: FTO is also a human gene (HGNC:24678, the obesity-associated
+    # alpha-ketoglutarate-dependent dioxygenase), squarely inside this project's chronic-disease scope.
+    # Banning the bare token refused honest output such as "two records show topical overlap with FTO",
+    # and patent titles containing the symbol. The abbreviation is banned only where it is being used as
+    # a legal conclusion, which is the thing the guard is for.
+    r"|FTO[\s\-]+(?:analys\w+|opinion\w*|search\w*|review\w*|stud(?:y|ies)|clearance|risk|assessment"
+    r"|position|conclusion|advice|call)"
+    r"|\b(?:an|the|our|its|their|a)[\s\-]+FTO\b"
     # "does not infringe", "infringes", "non-infringing", "infringement"
     r"|(?:non[\s\-]*)?infring(?:e|es|ed|ing|ement|ements)"
     # validity
@@ -105,10 +112,17 @@ LEGAL_ADVICE_RE = re.compile(
 
 
 def _without_allowed_phrases(text: str) -> str:
-    """The text with each fixed disclaimer removed by whole-string match, so only our own words remain."""
-    stripped = text
+    """The text with each fixed disclaimer removed by whole-string match, so only our own words remain.
+
+    Both sides are whitespace-collapsed first, so the exemption survives a formatter re-wrapping the
+    disclaimer. Without that, a re-wrapped disclaimer passed `assert_has_disclaimer` (which collapses)
+    and then failed `assert_no_legal_advice` on the disclaimer's *own* words ("freedom-to-operate",
+    "validity", "infringement") -- the two guards disagreeing about the same compliant answer.
+    The match stays a whole-string one, so a fragment or paraphrase earns no exemption.
+    """
+    stripped = _collapsed(text)
     for phrase in _ALLOWED_PHRASES:
-        stripped = stripped.replace(phrase, " ")
+        stripped = stripped.replace(_collapsed(phrase), " ")
     return stripped
 
 
@@ -157,8 +171,10 @@ class PatentSource(BaseModel):
     # A source may not be listed without a version: "EPO OPS 3.2" and "SureChEMBL 2.0 (2026-10 release)"
     # are coverage, "EPO OPS" alone is not reproducible. Where a version is genuinely unavailable the
     # caller says so in words, e.g. "version not reported by the API (checked 2026-11-05)".
-    name: str = Field(min_length=1, max_length=120)
-    version: str = Field(min_length=1, max_length=120)
+    # Whitespace is stripped before the length check, so " " cannot satisfy `min_length=1` and be
+    # rendered into the coverage line as a source with no name.
+    name: str = Field(min_length=1, max_length=120, pattern=r"\S")
+    version: str = Field(min_length=1, max_length=120, pattern=r"\S")
 
 
 def coverage_statement(retrieved_at: datetime, sources: Sequence[PatentSource]) -> str:
