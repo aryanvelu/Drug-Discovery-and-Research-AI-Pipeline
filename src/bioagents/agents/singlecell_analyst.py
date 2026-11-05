@@ -361,10 +361,20 @@ def _result_numbers(haystack: str) -> list[Decimal]:
     return out
 
 
-def _rounds_to(number: str, values: list[Decimal]) -> bool:
-    """True when a result value, rounded to the statement number's own decimal places, equals it, sign included.
+def _significant_digits(number: Decimal) -> int:
+    """Significant digits as written: leading zeros do not count, trailing ones do ("0.050" has two)."""
+    digits = list(number.as_tuple().digits)
+    while digits and digits[0] == 0:
+        digits.pop(0)
+    return len(digits)
 
-    "95" matches 95.0 and "0.2936" matches 0.29358; "-1.3" never matches 1.25, and "1.3" never matches -1.25.
+
+def _rounds_to(number: str, values: list[Decimal]) -> bool:
+    """True when a result value equals the statement number, or rounds to it at its decimal places, sign included.
+
+    Coordinator's stricter rule (2026-11-05): a whole number ("95", no decimal point) matches only an equal value
+    (95.0), so "1" never matches 1.25 and "0" never 0.42. A decimal matches a value that rounds to it only when it
+    has at least two significant digits: "0.29" matches 0.29358, "0.3" does not. "-1.3" never matches 1.25.
     """
     try:
         wanted = Decimal(number)
@@ -374,10 +384,14 @@ def _rounds_to(number: str, values: list[Decimal]) -> bool:
     if not wanted.is_finite() or not isinstance(exponent, int):
         return False
     quantum = Decimal(1).scaleb(min(exponent, 0))  # the statement's own decimal places
+    may_round = "." in number and _significant_digits(wanted) >= 2
     for value in values:
         if value.is_signed() != wanted.is_signed():
             continue
-        if any(value.quantize(quantum, rounding=mode) == wanted for mode in (ROUND_HALF_UP, ROUND_HALF_EVEN)):
+        if value == wanted:
+            return True
+        if may_round and any(value.quantize(quantum, rounding=mode) == wanted
+                             for mode in (ROUND_HALF_UP, ROUND_HALF_EVEN)):
             return True
     return False
 
