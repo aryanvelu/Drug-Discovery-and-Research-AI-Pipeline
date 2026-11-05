@@ -100,11 +100,15 @@ MAX_RANKED_SHOWN = 25         # rows of the ranking a tool result shows; the ful
 MAX_SETUP_WARNINGS = 8        # of the setup's own warnings, copied into every screen's caveats
 
 # One screen has to fit inside three limits, and they have to agree or the screen is thrown away after
-# running: the registry's timeout on this tool, the agent loop's wall clock (agent 10 sets `max_wall_s`
-# from `SCREEN_TOOL_TIMEOUT_S`), and `Settings.screen_total_budget_s`. The configured budget is therefore
-# clamped to what the tool timeout allows, with room left for the ChEMBL read and the bookkeeping, so a
-# screen can never be killed mid-run with its results unvalidated.
-SCREEN_TOOL_TIMEOUT_S = 3_600.0
+# running. The ordering, from smallest to largest, is:
+#   screen budget (clamped, 35,880 s) < this tool's timeout (36,000 s) < agent 10's `max_wall_s` (39,600 s)
+# so the screen stops on its own budget, inside the tool timeout, inside the loop's wall clock. The owner
+# raised the timeout to `Settings.screen_total_budget_s` (36,000 s) on 2026-11-04 so a screen of the
+# approved size can finish instead of being discarded (contract 16.14, decision 2); agent 10 derives its
+# wall clock from this constant. The configured budget is still clamped to the timeout minus
+# `SCREEN_BUDGET_MARGIN_S`, with room left for the ChEMBL read and the bookkeeping, so a screen can never
+# be killed mid-run with its results unvalidated.
+SCREEN_TOOL_TIMEOUT_S = 36_000.0
 SCREEN_BUDGET_MARGIN_S = 120.0
 MAX_SCREEN_BUDGET_S = SCREEN_TOOL_TIMEOUT_S - SCREEN_BUDGET_MARGIN_S
 MAX_OUTPUT_CHARS = MAX_CONTENT_CHARS - 1_000

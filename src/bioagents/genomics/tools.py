@@ -266,6 +266,10 @@ def _identity_view(identity: GeneIdentity) -> dict[str, Any]:
         "hgnc_id": identity.hgnc_id,
         "symbol": identity.symbol,
         "ensembl_id": identity.ensembl_id,
+        # HGNC's own accessions and GeneID, from the same fetch: the GeneID is what GEO's uniform counts
+        # matrices are keyed by (contract 13.5), and None means HGNC gives none, never "no such gene".
+        "uniprot_ids": identity.uniprot_ids,
+        "entrez_id": identity.entrez_id,
         "prev_symbols": identity.prev_symbols,
         "aliases": identity.aliases,
         "source_symbols": {
