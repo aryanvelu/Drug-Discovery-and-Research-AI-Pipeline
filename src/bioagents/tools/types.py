@@ -29,6 +29,8 @@ class Tool(BaseModel):
     input_model: type[BaseModel]  # must set extra="forbid" (checked by ToolRegistry.register)
     fn: Callable[[BaseModel, ToolContext], Any]
     timeout_s: float = 30.0
+    # Kept strict first when the API's strict-tool limits force some tools to be sent non-strict (contract 15.13).
+    critical: bool = False
 
 
 class ToolResult(BaseModel):

@@ -176,7 +176,8 @@ class FindScDatasetsInput(BaseModel):
         default=None, description="Disease label as CELLxGENE states it ('normal' for controls)."
     )
     cell_type: CellTypeLabel | None = Field(default=None, description="Cell type label listed by the dataset.")
-    max_results: int = Field(default=10, ge=1, le=MAX_FIND_RESULTS, description="How many datasets to return.")
+    # Required (contract 15.13: fewer optional parameters for strict tools); the usual value is in the description.
+    max_results: int = Field(ge=1, le=MAX_FIND_RESULTS, description="How many datasets to return; use 10 by default.")
 
 
 class LoadScDatasetInput(BaseModel):
@@ -186,8 +187,8 @@ class LoadScDatasetInput(BaseModel):
 
     dataset_id: str = Field(pattern=DATASET_ID_RE, description="dataset_id from find_sc_datasets.")
     genes: list[str] = Field(
-        default=[], max_length=MAX_GENES_PER_LOAD,
-        description="Genes to keep (symbol, HGNC id or Ensembl id); resolved through HGNC to Ensembl ids.",
+        max_length=MAX_GENES_PER_LOAD,
+        description="Genes to keep (symbol, HGNC id or Ensembl id); resolved through HGNC to Ensembl ids. [] for none.",
     )
     cell_types: list[str] | None = Field(
         default=None, max_length=MAX_CELL_TYPES_PER_LOAD,
@@ -237,11 +238,11 @@ class PseudobulkDEInput(HandleInput):
         pattern=DISEASE_LABEL_RE, description="Disease label of the case donors, exactly as the dataset states it."
     )
     control_label: str = Field(
-        default="normal", pattern=DISEASE_LABEL_RE, description="Disease label of the control donors (verbatim)."
+        pattern=DISEASE_LABEL_RE, description='Disease label of the control donors (verbatim); use "normal" by default.'
     )
     genes: list[str] = Field(
-        default=[], max_length=MAX_GENES_PER_LOAD,
-        description="Loaded genes to report (symbol, HGNC id or Ensembl id); empty reports every loaded gene.",
+        max_length=MAX_GENES_PER_LOAD,
+        description="Loaded genes to report (symbol, HGNC id or Ensembl id); [] reports every loaded gene.",
     )
 
     @field_validator("genes")
@@ -263,7 +264,7 @@ class CompositionInput(BaseModel):
         description="handle_id of one loaded dataset. Several datasets cannot be combined (refused).",
     )
     case_label: str = Field(pattern=DISEASE_LABEL_RE, description="Disease label of the case donors (verbatim).")
-    control_label: str = Field(default="normal", pattern=DISEASE_LABEL_RE, description="Control label (verbatim).")
+    control_label: str = Field(pattern=DISEASE_LABEL_RE, description='Control label (verbatim); use "normal" by default.')
 
     @field_validator("handle_ids")
     @classmethod

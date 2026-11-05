@@ -8,6 +8,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
@@ -77,6 +78,87 @@ def _strict_schema(node: Any) -> Any:
     return out
 
 
+# --- strict-tool limits per request (contract 15.13): the API allows 20 tools / 24 optional / 16 union parameters,
+# combined across every strict tool; these margins leave room for the unpublished grammar-size limit.
+STRICT_MAX_TOOLS = 20
+STRICT_MAX_OPTIONAL = 22
+STRICT_MAX_UNION = 14
+
+
+@dataclass(frozen=True)
+class ToolCost:
+    """One advertised tool's share of the strict-tool limits."""
+
+    name: str
+    optional: int  # properties not in `required`, every object level, $refs expanded
+    union: int  # nodes using anyOf or a type array (e.g. a pydantic `X | None` field)
+    strict: bool
+
+
+@dataclass(frozen=True)
+class StrictBudget:
+    """Per-tool costs and the totals over the tools sent strict, against the margins above."""
+
+    tools: list[ToolCost]
+    strict_tools: int
+    optional: int
+    union: int
+
+    @property
+    def fits(self) -> bool:
+        return (
+            self.strict_tools <= STRICT_MAX_TOOLS
+            and self.optional <= STRICT_MAX_OPTIONAL
+            and self.union <= STRICT_MAX_UNION
+        )
+
+    @property
+    def non_strict(self) -> list[str]:
+        return [cost.name for cost in self.tools if not cost.strict]
+
+
+def schema_cost(schema: dict[str, Any]) -> tuple[int, int]:
+    """(optional, union) parameter counts of one input schema, counted the documented way: $refs expanded per use."""
+    defs = schema.get("$defs") if isinstance(schema.get("$defs"), dict) else {}
+    counts = [0, 0]
+
+    def walk(node: Any, stack: tuple[str, ...]) -> None:
+        if not isinstance(node, dict):
+            return
+        ref = node.get("$ref")
+        if isinstance(ref, str):
+            name = ref.rsplit("/", 1)[-1]
+            if name not in stack:  # a recursive model is counted once along each path
+                walk(defs.get(name), (*stack, name))
+            return
+        if "anyOf" in node or isinstance(node.get("type"), list):
+            counts[1] += 1
+        props = node.get("properties")
+        if isinstance(props, dict):
+            required = set(node.get("required") or [])
+            counts[0] += sum(1 for key in props if key not in required)
+            for sub in props.values():
+                walk(sub, stack)
+        walk(node.get("items"), stack)
+        for sub in node.get("anyOf") or []:
+            walk(sub, stack)
+
+    walk({key: value for key, value in schema.items() if key != "$defs"}, ())
+    return counts[0], counts[1]
+
+
+def strict_budget(specs: list[ToolSpec]) -> StrictBudget:
+    """Report each spec's cost and the totals over the specs marked strict (pure; no side effects)."""
+    costs = [ToolCost(spec.name, *schema_cost(spec.input_schema), strict=spec.strict) for spec in specs]
+    strict = [cost for cost in costs if cost.strict]
+    return StrictBudget(
+        tools=costs,
+        strict_tools=len(strict),
+        optional=sum(cost.optional for cost in strict),
+        union=sum(cost.union for cost in strict),
+    )
+
+
 def _truncate(text: str, limit: int) -> str:
     """Cut text to at most `limit` characters, ending in a visible marker when cut."""
     if len(text) <= limit:
@@ -144,13 +226,35 @@ class ToolRegistry:
             return None
 
     def specs(self) -> list[ToolSpec]:
-        """Advertise all tools as strict ToolSpecs (unsupported schema keywords removed)."""
+        """Advertise all tools (unsupported schema keywords removed), strict while the API's limits allow.
+
+        Critical tools are considered first, then the rest in registration order; a tool that would push the
+        strict totals past the margins is sent non-strict (contract 15.13). Arguments are validated in
+        `execute` either way (rule 4). Specs come back in registration order.
+        """
+        order = sorted(self._tools, key=lambda name: not self._tools[name].critical)  # stable: keeps registration order
+        strict: set[str] = set()
+        tools = optional = union = 0
+        for name in order:
+            cost_optional, cost_union = schema_cost(self._schemas[name])
+            if (
+                tools + 1 <= STRICT_MAX_TOOLS
+                and optional + cost_optional <= STRICT_MAX_OPTIONAL
+                and union + cost_union <= STRICT_MAX_UNION
+            ):
+                strict.add(name)
+                tools, optional, union = tools + 1, optional + cost_optional, union + cost_union
+            elif self._tools[name].critical:
+                logger.warning("critical tool %s does not fit the strict-tool limits; sent non-strict", name)
+        left_out = [name for name in self._tools if name not in strict]
+        if left_out:
+            logger.info("tools sent non-strict to stay within the strict-tool limits: %s", ", ".join(left_out))
         return [
             ToolSpec(
                 name=name,
                 description=tool.description,
                 input_schema=copy.deepcopy(self._schemas[name]),
-                strict=True,
+                strict=name in strict,
             )
             for name, tool in self._tools.items()
         ]

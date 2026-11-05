@@ -263,6 +263,7 @@ def _make_finish_tool(budget: IngestBudget) -> Tool:
         ),
         input_model=_FinishInput,
         fn=run,
+        critical=True,  # kept strict first (contract 15.13)
     )
 
 

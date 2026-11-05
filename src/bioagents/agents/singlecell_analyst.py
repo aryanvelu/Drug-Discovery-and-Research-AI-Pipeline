@@ -192,10 +192,11 @@ class SubmitReportInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     status: Literal["ok", "not_found"] = Field(description="ok when the claims answer the request; else not_found.")
-    message: str = Field(default="", max_length=_MAX_MESSAGE_CHARS, description="Short scope note. Not verified.")
-    claims: list[Claim] = Field(default=[], max_length=_MAX_CLAIMS, description="Literature claims with citations.")
+    # Required (contract 15.13: fewer optional parameters for strict tools); send "" or [] when there is nothing.
+    message: str = Field(max_length=_MAX_MESSAGE_CHARS, description='Short scope note. Not verified. "" if none.')
+    claims: list[Claim] = Field(max_length=_MAX_CLAIMS, description="Literature claims with citations; [] if none.")
     cell_type_claims: list[CellTypeClaim] = Field(
-        default=[], max_length=_MAX_CELL_TYPE_CLAIMS, description="Gene-in-cell-type claims (tool result + citation)."
+        max_length=_MAX_CELL_TYPE_CLAIMS, description="Gene-in-cell-type claims (tool result + citation); [] if none."
     )
 
 
@@ -488,6 +489,7 @@ def make_submit_report_tool(
         ),
         input_model=SubmitReportInput,
         fn=run,
+        critical=True,  # kept strict first (contract 15.13)
     )
 
 
