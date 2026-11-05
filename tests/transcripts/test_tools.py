@@ -115,7 +115,7 @@ def test_the_ten_tools_register_with_strict_schemas_and_timeouts(build):
     registry, _, _ = build()
     specs = registry.specs()
     assert [spec.name for spec in specs] == TOOL_NAMES
-    assert len(specs) == len(TOOL_NAMES)
+    assert len(specs) == len(TOOL_NAMES) == 10
     for spec in specs:
         assert spec.input_schema["additionalProperties"] is False
     # Contract 15.13: strict only within the API's limits (all strict when the whole registry fits).
@@ -124,6 +124,10 @@ def test_the_ten_tools_register_with_strict_schemas_and_timeouts(build):
         tool = registry.get(name)
         assert tool.input_model.model_config["extra"] == "forbid"
         assert tool.timeout_s >= 300.0
+    # Contract 15.13: the two piece-5.9 tools have no optional parameter (every field is required).
+    for name in ("tissue_expression_ranking", "map_variant_to_isoforms"):
+        schema = registry.get(name).input_model.model_json_schema()
+        assert set(schema.get("required", [])) == set(schema["properties"]), name
 
 
 # ------------------------------------------------------------------- validation before the body runs
