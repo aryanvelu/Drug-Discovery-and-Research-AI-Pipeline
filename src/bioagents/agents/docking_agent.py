@@ -698,6 +698,7 @@ def make_submit_report_tool(
         ),
         input_model=SubmitReportInput,
         fn=run,
+        critical=True,  # kept strict first (contract 15.13)
     )
 
 

@@ -132,9 +132,18 @@ def assert_claude5_rules(requests: Sequence[LLMRequest]) -> None:
         assert request.timeout_s > 0, "every call needs a timeout (rule 3)"
         assert request.max_tokens >= 1
         # Contract 15.13: tools are sent strict only while the API's strict-tool limits allow; the strict
-        # ones must fit the budget. Wave 6 has not marked submit_report critical yet, so this shared fake
-        # does NOT require submit_report to be strict (tighten once wave 6 sets Tool.critical=True).
+        # ones must fit the budget.
         assert strict_budget(list(request.tools)).fits, "strict tools must stay within the API's limits"
+        # submit_report is the critical tool and is always sent strict. Until agents 10-12 marked it
+        # `critical=True`, it lost the budget race and was the ONE tool downgraded in all three agents --
+        # the tool that runs the citation guard and decides what may be reported was the only one whose
+        # schema the API did not enforce. Asserting only that the budget `fits` could not catch that.
+        strict_by_name = {spec.name: spec.strict for spec in request.tools}
+        if "submit_report" in strict_by_name:
+            assert strict_by_name["submit_report"] is True, (
+                "submit_report must be sent strict: mark the Tool critical=True so specs() keeps it "
+                "first when the strict-tool limits force a downgrade"
+            )
         assert request.messages[0].role == "user"
         # An assistant prefill would be the last message; the loop always ends on a user message.
         assert request.messages[-1].role == "user", "no assistant prefill may be sent"

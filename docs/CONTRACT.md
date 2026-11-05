@@ -1328,3 +1328,13 @@ Two gaps round 1 left open, both of which make the local embedder useless or dan
 - **The chunker still produces chunks bge would refuse.** `ingest/chunker.py` defaults to `target_words=300, max_words=400` with `_TOKENS_PER_WORD = 1.3`. Measured with the real tokenizer on real biomedical prose: **300 words is 512 tokens (exactly the limit) and 400 words is 682**. The true ratio for this vocabulary is about **1.7**, not 1.3. So after 18.12 an ingest run starts raising on ordinary chunks. The maximum must be derived by **calling `embedder.count_tokens`**, not from a words-per-token constant, and the chunker must split to fit rather than emit a chunk the embedder will refuse. A words-per-token estimate may be used to choose a first split, never to decide the result.
 
 Neither is a behaviour change to the embedder: 18.12's refusal stays, and this piece makes the producer respect it.
+
+### 18.19 Agents 10-12 were sending `submit_report` non-strict (found by the other session, 2026-11-05)
+
+Reported by the peer session from contract 15.13 and confirmed here by probing the actual requests: in **all three** of agents 10, 11 and 12, `submit_report` was the *only* non-strict tool in the request.
+
+The mechanism: `ToolRegistry.specs()` considers `critical` tools first and downgrades whatever no longer fits the strict-tool limits. Agents 1, 2, 7, 8 and 9 mark their submit tool `critical=True`; agents 10-12 never did, so the submit tool lost the budget race every time. The result was that the one tool that runs the citation guard, checks that cited ids were retrieved, verifies quotes and decides what may be reported was the one tool whose schema the API did not enforce.
+
+Measured before the fix: agent 10, 12 tools, `submit_report strict=False`; agent 11, 10 tools, same; agent 12, 9 tools, same. After adding `critical=True` to each factory: `submit_report strict=True` in all three, with `dossier_lookup` plus one other non-critical tool downgraded instead, which is what 15.13 intends — arguments are validated in `execute` either way (rule 4).
+
+**Why the tests missed it:** `tests/agents/wave6_fakes.py` asserted only `strict_budget(list(request.tools)).fits`, which is true whether or not the critical tool is the one downgraded. The shared fake now asserts `submit_report` is strict by name. A budget assertion cannot catch a priority bug, and that is the general lesson: assert the property you care about, not an aggregate that happens to hold.
