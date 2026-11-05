@@ -11,7 +11,11 @@ The model plans and words the report; code decides everything that must hold:
   removed: every number must appear there as a whole token, every ENST/HGNC id written must be in it, a
   statement quoting a statistic block must be tier `computational_prediction`, that tier must say "predicted"
   or "computed", and the banned words are refused.
-* An "ok" report needs at least one completed literature search (RAG at the decision points, CLAUDE.md).
+* An "ok" report needs at least one completed literature search (RAG at the decision points, CLAUDE.md). The one
+  exception (coordinator, 2026-11-05): a search that was attempted and failed with an LLMError (embedding
+  provider down or out of credits) allows `literature_status="unavailable"` with tool-backed statements only, and
+  the recorded failure is returned as `literature_unavailable_reason`.
+* Statement numbers match a result value exactly or at the precision the statement writes (16.14's rule).
 * Requests outside v1 (disease differential transcript usage, long-read isoform discovery, poly(A) site
   calling, translation efficiency) are refused in code before the loop runs.
 * Findings for the dossier are built in code from tool outputs, tier `database` only (MANE transcript, UTR
@@ -28,6 +32,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from decimal import ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
 
@@ -75,10 +80,15 @@ TOOL_TIERS: dict[str, frozenset[str]] = {
     "fold_rna_region": frozenset({_PREDICTION}),
     "mirna_seed_enrichment": frozenset({_PREDICTION}),
     "isoform_usage_gtex": frozenset({_DATABASE, _PREDICTION}),
+    # Contract 17.3: GTEx medians, dominant isoforms and VEP consequences are database; ranks, fraction of the top
+    # tissue, tau and the per-tissue hit/not-hit sums are our computation (see `_is_statistic`).
+    "tissue_expression_ranking": frozenset({_DATABASE, _PREDICTION}),
+    "map_variant_to_isoforms": frozenset({_DATABASE, _PREDICTION}),
 }
 ToolName = Literal[
     "list_transcripts", "get_transcript_regions", "mirna_clip_interactions", "transcript_sequence_stats",
-    "find_orfs", "fold_rna_region", "mirna_seed_enrichment", "isoform_usage_gtex",
+    "find_orfs", "fold_rna_region", "mirna_seed_enrichment", "isoform_usage_gtex", "tissue_expression_ranking",
+    "map_variant_to_isoforms",
 ]
 
 # Contract 15.4: out of v1 and refused if asked. Matched on the question in code, case-insensitive.
@@ -110,12 +120,17 @@ _STATISTIC_WORDS = re.compile(
     re.I,
 )
 _ENTITY_ID = re.compile(r"\b(ENST\d{11}(?:\.\d+)?|HGNC:\d+)\b", re.I)
-_TARGET_PATTERN = r"^(HGNC:\d{1,7}|ENST\d{11}(\.\d+)?|[ACGU]{7}|hsa-[A-Za-z0-9][A-Za-z0-9.\-]{0,40})$"
+# A GRCh38 genomic HGVS (the hgvs_g map_variant_to_isoforms returns) is a target too (contract 17.3).
+_HGVS_G_TARGET = r"NC_0000\d{2}\.\d{1,2}:g\.\d+(_\d+)?[A-Za-z0-9>]{0,80}"
+_TARGET_PATTERN = (
+    r"^(HGNC:\d{1,7}|ENST\d{11}(\.\d+)?|[ACGU]{7}|hsa-[A-Za-z0-9][A-Za-z0-9.\-]{0,40}|" + _HGVS_G_TARGET + r")$"
+)
 
 SYSTEM_PROMPT = """\
 You are a transcript analyst for human genes (agent 8). You answer questions about a gene's transcripts: MANE \
 Select and other isoforms, 5' UTR / CDS / 3' UTR, sequence statistics, candidate ORFs, predicted RNA \
-structure, miRNA sites and isoform usage across GTEx tissues. You have no source of facts other than the tools.
+structure, miRNA sites, isoform usage and gene expression ranked across GTEx tissues, and which isoforms a variant \
+falls in. You have no source of facts other than the tools.
 
 How to work:
 1. Look first. Call dossier_lookup for the gene and vector_search for what the literature reports about its \
@@ -131,10 +146,12 @@ anything out of scope (below). Never fill a gap from memory.
 - results: one item per statement about a tool result in this run. Name the tool and the target the statement \
 is about: the HGNC id or ENST id the tool ran on (gene-level figures), the ENST id of one listed transcript or \
 GTEx isoform (that isoform's figures), or a seed family by its 7-nt seed or a member miRNA name (that family's or \
-miRNA's figures). Numbers are checked only in that target's part of one tool result. Copy every number exactly as \
+miRNA's figures). For tissue_expression_ranking the target is the HGNC id; for map_variant_to_isoforms it is the \
+variant's hgvs_g (variant and tissue figures) or the ENST id of one mapped transcript (that row). Numbers are checked only in that target's part of one tool result. Copy every number exactly as \
 the tool returned it, and give the evidence_tier: "database" for facts read from Ensembl, MANE, GTEx or ENCORI; \
 "computational_prediction" for anything we computed (folding, shuffle tests, seed matches, ORFs, CAI, ENC, \
-percentiles, tau, entropy). A computational_prediction statement must say "predicted" or "computed" and is \
+percentiles, tau, entropy, tissue ranks, fraction of the top tissue, hit_fraction sums). A \
+computational_prediction statement must say "predicted" or "computed" and is \
 never worded as fact.
 - claims: literature only. Each claim cites a chunk_id with a verbatim quote of at most 40 words (no ellipsis), \
 or a document_id with a metadata field and value. A dossier_lookup finding is prior work, never a citation.
@@ -142,6 +159,9 @@ or a document_id with a metadata field and value. A dossier_lookup finding is pr
 "benign" or "damaging". A CLIP-supported interaction is "not shown to regulate". "Not found in this source" never \
 means absent or not expressed.
 - GTEx is healthy post-mortem donors and descriptive (no p-values); it says nothing about disease.
+- For a variant say it "falls in" an isoform and "is predicted to change" the protein; never "causes".
+- literature_status: "searched" after a completed vector_search. Only if vector_search failed with an error, send \
+"unavailable" and no claims (tool-backed results are still allowed).
 - If submit_report returns accepted false, fix the failures and call it again; if accepted true, end your turn.
 
 Out of scope (status "unsupported"): differential transcript usage in disease, long-read isoform discovery, \
@@ -159,11 +179,13 @@ class ToolStatement(BaseModel):
 
     tool: ToolName = Field(description="The transcript tool whose result this statement reports.")
     target: str = Field(
-        pattern=_TARGET_PATTERN, max_length=60,
+        pattern=_TARGET_PATTERN, max_length=120,
         description=(
             "The entity the statement is about: an HGNC id or ENST id the tool ran on, the ENST id of one listed "
-            "transcript or GTEx isoform, or a seed family (7-nt seed such as AGCAGCA, or a member miRNA name "
-            "such as hsa-miR-15a-5p). Numbers are checked only in that entity's part of one tool result."
+            "transcript or GTEx isoform, a seed family (7-nt seed such as AGCAGCA, or a member miRNA name "
+            "such as hsa-miR-15a-5p), or for map_variant_to_isoforms the variant's hgvs_g (variant and tissue "
+            "figures) or the ENST id of one mapped transcript (that row). Numbers are checked only in that "
+            "entity's part of one tool result."
         ),
     )
     statement: str = Field(min_length=1, max_length=600, description="The statement; numbers copied exactly.")
@@ -180,6 +202,16 @@ class SubmitReportInput(BaseModel):
     message: str = Field(max_length=_MAX_MESSAGE_CHARS, description='Short scope note; not verified. "" if none.')
     results: list[ToolStatement] = Field(max_length=_MAX_RESULTS, description="Tool-result statements; [] if none.")
     claims: list[Claim] = Field(max_length=_MAX_CLAIMS, description="Literature claims with citations; [] if none.")
+    # No union (contract 15.13); defaults to "searched" so earlier callers stay valid (one optional parameter).
+    # "unavailable" is accepted only after vector_search was attempted and failed with an infrastructure error,
+    # and then carries no literature claims (coordinator, 2026-11-05).
+    literature_status: Literal["searched", "unavailable"] = Field(
+        default="searched",
+        description=(
+            '"searched" normally. "unavailable" only if vector_search failed with an error (not an empty result); '
+            "then send no claims."
+        ),
+    )
 
 
 class TranscriptReport(BaseModel):
@@ -191,6 +223,8 @@ class TranscriptReport(BaseModel):
     results: list[ToolStatement] = []
     claims: list[Claim] = []
     findings: list[Finding] = []
+    literature_status: Literal["searched", "unavailable", "not_applicable"] = "not_applicable"
+    literature_unavailable_reason: str | None = None  # recorded by code from the failed search, never by the model
 
 
 def unsupported_reason(question: str) -> str | None:
@@ -237,12 +271,40 @@ def _capturing(tool: Tool, outputs: ToolOutputs, monotonic: Callable[[], float])
     return tool.model_copy(update={"fn": run})
 
 
-def _marking_search(tool: Tool, searched: threading.Event) -> Tool:
-    """The vector_search tool, marking each search that completes (an empty result is still a search)."""
+class SearchFailures:
+    """Infrastructure failures of attempted vector searches in this run (e.g. embedding credits exhausted)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._reasons: list[str] = []
+
+    def record(self, exc: Exception) -> None:
+        """Keep the error type and a short message (the message is the provider's, never a key)."""
+        text = " ".join(str(exc).split())[:300]
+        with self._lock:
+            self._reasons.append(f"{type(exc).__name__}: {text}" if text else type(exc).__name__)
+
+    def reasons(self) -> list[str]:
+        """Every recorded failure, oldest first."""
+        with self._lock:
+            return list(self._reasons)
+
+
+def _marking_search(tool: Tool, searched: threading.Event, failures: SearchFailures | None = None) -> Tool:
+    """The vector_search tool, marking each search that completes (an empty result is still a search).
+
+    An LLMError (the embedding provider failing: auth, credits, rate limit, timeout) is recorded in `failures`
+    and re-raised, so the registry still reports the error to the model.
+    """
     inner = tool.fn
 
     def run(args: BaseModel, ctx: ToolContext) -> Any:
-        result = inner(args, ctx)
+        try:
+            result = inner(args, ctx)
+        except LLMError as exc:
+            if failures is not None:
+                failures.record(exc)
+            raise
         searched.set()  # only after it returned: a failed search does not count
         return result
 
@@ -298,20 +360,53 @@ def _numbers(text: str) -> list[str]:
     return [n.replace("−", "-").replace(",", "") for n in _NUMBER.findall(_UTR_END.sub(" ", text))]
 
 
-def _number_in(number: str, haystack: str) -> bool:
-    """True when the number occurs in the output text as a whole token with the same sign.
+# A numeric token in tool output text: whole token, optional exponent (JSON may write 1e-05).
+_OUTPUT_NUMBER = re.compile(r"(?<![\w.])\d+(?:\.\d+)?(?:[eE][-+]?\d+)?(?!\w|\.\d)")
 
-    "-1.25" matches only a negative -1.25 and "1.25" only a non-negative one, so a fold change cannot be quoted
+
+def _same_at_precision(written: str, value: Decimal) -> bool:
+    """True when `value` equals the written number, or rounds to it at the written number's decimal places.
+
+    "95" matches 95.0, "0.2936" matches 0.29358 and a fully written float matches itself (coordinator's rule,
+    2026-11-05, as 16.14's precision-aware matching). A number written with an exponent must be equal.
+    """
+    try:
+        target = Decimal(written)
+    except InvalidOperation:
+        return False
+    if value == target:
+        return True
+    if "e" in written.lower():
+        return False
+    places = len(written.split(".", 1)[1]) if "." in written else 0
+    quantum = Decimal(1).scaleb(-places)
+    try:
+        return any(value.quantize(quantum, rounding=mode) == target for mode in (ROUND_HALF_UP, ROUND_HALF_EVEN))
+    except InvalidOperation:  # a value too large to quantize at that precision cannot be the written number
+        return False
+
+
+def _number_in(number: str, haystack: str) -> bool:
+    """True when the number matches a whole numeric token of the output text with the same sign, exactly or at the
+    statement's own precision (`_same_at_precision`).
+
+    "-1.25" matches only a negative value and "1.25" only a non-negative one, so a fold change cannot be quoted
     with its direction flipped or its minus dropped. A hyphen glued to a preceding word or digit ("60-69",
     "chr1:100-200") is a range, not a sign. The Unicode minus (raw or JSON-escaped) counts as a minus.
     """
     haystack = haystack.replace("\\u2212", "-").replace("−", "-")
     negative = number.startswith("-")
-    pattern = r"(?<![\w.])" + re.escape(number.lstrip("-")) + r"(?!\w|\.\d)"
-    for match in re.finditer(pattern, haystack):
+    written = number.lstrip("-")
+    for match in _OUTPUT_NUMBER.finditer(haystack):
         start = match.start()
         signed = start > 0 and haystack[start - 1] == "-" and (start < 2 or re.match(r"[\w.]", haystack[start - 2]) is None)
-        if signed == negative:
+        if signed != negative:
+            continue
+        try:
+            value = Decimal(match.group(0))
+        except InvalidOperation:
+            continue
+        if _same_at_precision(written, value):
             return True
     return False
 
@@ -321,11 +416,14 @@ def _number_in(number: str, haystack: str) -> bool:
 # attached to another (contract 15.12). Lists with no row id (find_orfs' `orfs`) are kept whole.
 _ROW_IDS: dict[str, Callable[[dict[str, Any]], list[Any]]] = {
     "transcripts": lambda row: [f"{row.get('transcript_id')}.{row.get('version')}"],
-    "isoforms": lambda row: [row.get("transcript_id")],
-    "dominant_by_tissue": lambda row: [row.get("dominant"), *(row.get("tied") or [])],
+    # A GTEx isoform row also answers to its current Ensembl id (GTEx versions are older, coordinator 2026-11-05).
+    "isoforms": lambda row: [row.get("transcript_id"), row.get("ensembl_current_id"), row.get("gtex_transcript_id")],
+    "dominant_by_tissue": lambda row: [row.get("dominant"), row.get("dominant_ensembl_current_id"),
+                                       *(row.get("tied") or [])],
     "enriched": lambda row: [row.get("seed"), *(row.get("members") or [])],
     "lowest_p": lambda row: [row.get("seed"), *(row.get("members") or [])],
     "mirnas": lambda row: [row.get("encori_name"), row.get("mirbase_name")],
+    "other_transcripts": lambda row: [],  # one-line rows; see `_row_ids`
 }
 # Output keys that are labels, not results: never a statistic, whatever the tool.
 _NEUTRAL_KEYS = frozenset({
@@ -337,6 +435,11 @@ _NEUTRAL_KEYS = frozenset({
 # is GTEx medians except the tau and entropy fields; the remaining tools are database only.
 _ALL_STATISTIC = frozenset({"find_orfs", "fold_rna_region", "mirna_seed_enrichment"})
 _ISOFORM_STATISTIC_FIELDS = frozenset({"tau", "entropy_bits", "entropy_normalised", "statistics_note"})
+# Contract 17.3: the computed fields of the two piece-5.9 tools; everything else in them is a database value.
+_STATISTIC_FIELDS_BY_TOOL: dict[str, frozenset[str]] = {
+    "tissue_expression_ranking": frozenset({"rank", "fraction_of_top", "ranking_statistics", "tau", "brain_ranks"}),
+    "map_variant_to_isoforms": frozenset({"hit_fraction", "not_hit_fraction", "unmatched_fraction"}),
+}
 
 
 def _is_statistic(tool: str, path: tuple[str, ...]) -> bool:
@@ -349,6 +452,8 @@ def _is_statistic(tool: str, path: tuple[str, ...]) -> bool:
         return path[0] != "sequence_facts"
     if tool == "isoform_usage_gtex":
         return any(key in _ISOFORM_STATISTIC_FIELDS for key in path)
+    if tool in _STATISTIC_FIELDS_BY_TOOL:
+        return any(key in _STATISTIC_FIELDS_BY_TOOL[tool] for key in path)
     return False
 
 
@@ -368,16 +473,41 @@ def _target_view(target: str, args: dict[str, Any], output: dict[str, Any]) -> d
 
     Provenance (timestamp, file SHA-256s, parameters) is dropped: it is not a result a statement may quote.
     """
-    named = any(_same_id(target, source.get(key)) for source in (args, output) for key in ("hgnc_id", "transcript_id"))
+    named = any(_same_id(target, source.get(key)) for source in (args, output)
+                for key in ("hgnc_id", "transcript_id", "hgvs_g"))
     view = {k: v for k, v in output.items() if k != "provenance"}
-    for key, ids in _ROW_IDS.items():
+    for key in _ROW_IDS:
         rows = view.get(key)
         if not isinstance(rows, list):
             continue
-        kept = [row for row in rows if isinstance(row, dict) and any(_same_id(target, i) for i in ids(row))]
+        kept = [row for row in rows if any(_same_id(target, i) for i in _row_ids(key, row))]
         named = named or bool(kept)
         view[key] = kept
     return view if named else None
+
+
+# map_variant_to_isoforms lists transcripts GTEx does not have as one line each, "ENST... location ..."; the
+# line answers to its first token.
+_LINE_ROW_KEYS = frozenset({"other_transcripts"})
+
+
+def _row_ids(key: str, row: Any) -> list[Any]:
+    """The ids naming one row of a per-entity list (a dict row, or a one-line row of `_LINE_ROW_KEYS`)."""
+    if isinstance(row, dict):
+        return _ROW_IDS[key](row)
+    if isinstance(row, str) and key in _LINE_ROW_KEYS:
+        return row.split(" ", 1)[:1]
+    return []
+
+
+def _view_row_ids(view: dict[str, Any]) -> list[str]:
+    """The composed row ids of a view (list_transcripts rows name "ENST...<version>" only as two fields)."""
+    found: list[str] = []
+    for key in _ROW_IDS:
+        rows = view.get(key)
+        if isinstance(rows, list):
+            found += [i for row in rows for i in _row_ids(key, row) if isinstance(i, str) and i]
+    return found
 
 
 def _leaves(value: Any, path: tuple[str, ...] = ()) -> list[tuple[tuple[str, ...], str]]:
@@ -407,8 +537,8 @@ def _view_failures(item: ToolStatement, args: dict[str, Any], view: dict[str, An
             statistic_numbers.append(number)
     if missing:
         failures.append(f"number(s) {missing[:5]} do not appear in the {item.tool} result for {item.target}")
-    ids = [m for m in _ENTITY_ID.findall(item.statement)
-           if not any(_same_id(m, found) for found in _ENTITY_ID.findall(text))]
+    known = _ENTITY_ID.findall(text) + _view_row_ids(view)
+    ids = [m for m in _ENTITY_ID.findall(item.statement) if not any(_same_id(m, found) for found in known)]
     if ids:
         failures.append(f"id(s) {ids[:5]} are not in the {item.tool} result for {item.target}")
     if item.evidence_tier == _DATABASE and _PREDICTION in TOOL_TIERS[item.tool]:
@@ -448,9 +578,35 @@ def _result_failures(results: list[ToolStatement], outputs: ToolOutputs) -> list
     return failures
 
 
+def _literature_failures(
+    args: SubmitReportInput, searched: threading.Event, search_failures: SearchFailures | None
+) -> list[str]:
+    """The literature gate (CLAUDE.md: RAG at the decision points; coordinator's amendment 2026-11-05).
+
+    A completed vector_search satisfies it. Without one, "unavailable" is accepted only when a search was
+    attempted and failed with an infrastructure error, and then no literature claim may be sent. A search that
+    was never attempted still fails the gate.
+    """
+    failed = bool(search_failures is not None and search_failures.reasons())
+    if args.literature_status == "unavailable":
+        if searched.is_set():
+            return ['literature_status "unavailable" but a vector_search completed in this run: use "searched"']
+        if not failed:
+            return ['literature_status "unavailable" needs a vector_search that was attempted and failed with an '
+                    "error; call vector_search first"]
+        return ["literature is unavailable, so claims must be []"] if args.claims else []
+    if searched.is_set():
+        return []
+    if failed:
+        return ['vector_search failed with an error, so send literature_status "unavailable" and no claims']
+    need = "not_found needs a completed vector_search first" if args.status == "not_found" else (
+        "ok needs at least one completed vector_search (literature before and after the analysis)")
+    return [need]
+
+
 def _submission_failures(
     args: SubmitReportInput, session: RetrievalSession, outputs: ToolOutputs, searched: threading.Event,
-    conn_factory: Callable[[], Any],
+    conn_factory: Callable[[], Any], search_failures: SearchFailures | None = None,
 ) -> list[str]:
     """All the reasons a submission cannot be stored; empty means it passes."""
     failures: list[str] = []
@@ -458,28 +614,25 @@ def _submission_failures(
         failures.append(f"message: banned word {match.group(0)!r}")
     if args.status == "unsupported":
         return failures + (["unsupported must not carry results or claims"] if args.results or args.claims else [])
+    failures += _literature_failures(args, searched, search_failures)
     if args.status == "not_found":
-        if not searched.is_set():
-            failures.append("not_found needs a completed vector_search first")
         if args.results or args.claims:
             failures.append("not_found must not carry results or claims")
         return failures
     if not args.results and not args.claims:
         failures.append("ok needs at least one result or claim")
-    if not searched.is_set():
-        failures.append("ok needs at least one completed vector_search (literature before and after the analysis)")
     return failures + _result_failures(args.results, outputs) + _claim_failures(args.claims, session, conn_factory)
 
 
 def make_submit_report_tool(
     session: RetrievalSession, outputs: ToolOutputs, searched: threading.Event, sink: list[SubmitReportInput],
-    conn_factory: Callable[[], Any],
+    conn_factory: Callable[[], Any], search_failures: SearchFailures | None = None,
 ) -> Tool:
     """Build `submit_report`: run the checks, store a passing submission (last one wins), return the failures."""
 
     def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
         assert isinstance(args, SubmitReportInput)
-        failures = _submission_failures(args, session, outputs, searched, conn_factory)
+        failures = _submission_failures(args, session, outputs, searched, conn_factory, search_failures)
         if failures:
             return {"accepted": False, "failures": failures[:40], "n_failures": len(failures),
                     "note": "Nothing was stored. Fix these and submit again."}
@@ -596,7 +749,7 @@ def findings_from_outputs(identity: GeneIdentity, run_id: str, outputs: ToolOutp
 
 
 def _final(result: AgentResult, sink: list[SubmitReportInput], identity: GeneIdentity, run_id: str,
-           outputs: ToolOutputs) -> TranscriptReport:
+           outputs: ToolOutputs, search_failures: SearchFailures | None = None) -> TranscriptReport:
     """Turn the loop's outcome into the report; free text from the model never becomes one."""
     if result.status == "refused":
         return TranscriptReport(status="refused", message=result.error or "the model refused", hgnc_id=identity.hgnc_id)
@@ -605,8 +758,14 @@ def _final(result: AgentResult, sink: list[SubmitReportInput], identity: GeneIde
             _log.warning("loop ended with %s after a stored submission: %s", result.status, result.error)
         last = sink[-1]
         findings = findings_from_outputs(identity, run_id, outputs) if last.status == "ok" else []
-        return TranscriptReport(status=last.status, message=last.message, hgnc_id=identity.hgnc_id,
-                                results=last.results, claims=last.claims, findings=findings)
+        unavailable = last.literature_status == "unavailable" and last.status != "unsupported"
+        reasons = search_failures.reasons() if search_failures is not None else []
+        return TranscriptReport(
+            status=last.status, message=last.message, hgnc_id=identity.hgnc_id, results=last.results,
+            claims=last.claims, findings=findings,
+            literature_status="not_applicable" if last.status == "unsupported" else last.literature_status,
+            literature_unavailable_reason="; ".join(reasons)[:600] if unavailable and reasons else None,
+        )
     if result.status == "max_steps":
         return TranscriptReport(status="max_steps", hgnc_id=identity.hgnc_id,
                                 message=f"no verified report was submitted within {MAX_STEPS} steps")
@@ -617,17 +776,18 @@ def _final(result: AgentResult, sink: list[SubmitReportInput], identity: GeneIde
 def _registry(
     llm_tools: list[Tool], conn_factory: Callable[[], Any], embedder: Embedder, session: RetrievalSession,
     settings: Settings, outputs: ToolOutputs, searched: threading.Event, sink: list[SubmitReportInput],
-    monotonic: Callable[[], float],
+    monotonic: Callable[[], float], search_failures: SearchFailures | None = None,
 ) -> ToolRegistry:
     """Transcript tools (recorded) + vector_search + get_chunk + get_document_metadata + dossier + submit_report."""
     registry = ToolRegistry()
     for tool in llm_tools:
         registry.register(_capturing(tool, outputs, monotonic))
-    registry.register(_marking_search(make_vector_search_tool(conn_factory, embedder, session, settings=settings), searched))
+    registry.register(_marking_search(
+        make_vector_search_tool(conn_factory, embedder, session, settings=settings), searched, search_failures))
     registry.register(make_get_chunk_tool(conn_factory, session))
     registry.register(make_document_metadata_tool(conn_factory, session))
     registry.register(make_dossier_lookup_tool(conn_factory))  # read-only prior work (contract 12.9)
-    registry.register(make_submit_report_tool(session, outputs, searched, sink, conn_factory))
+    registry.register(make_submit_report_tool(session, outputs, searched, sink, conn_factory, search_failures))
     return registry
 
 
@@ -644,13 +804,16 @@ def analyse_transcripts(
     session: RetrievalSession,
     cache_dir: Path,
     mirna_http: GenomicsHTTPClient | None = None,
+    variant_http: GenomicsHTTPClient | None = None,
+    structure_http: Any | None = None,
     logger: StepLogger | None = None,
     monotonic: Callable[[], float] = time.monotonic,
 ) -> TranscriptReport:
     """Run agent 8 for one gene and question. `llm` should already include retries; failures come back as a status.
 
     `http` is the transcripts client (`transcripts.make_transcripts_client`), `identity_http` reaches HGNC,
-    `mirna_http` reaches ENCORI and miRBase. One StepLogger serves the whole run (a MemorySink one is made if
+    `mirna_http` reaches ENCORI and miRBase. `variant_http` (agent 7's normaliser client) and `structure_http`
+    (agent 6's UniProt client, for legacy protein names) serve map_variant_to_isoforms. One StepLogger serves the whole run (a MemorySink one is made if
     none is given) and is handed to the tools through `logger_factory`.
     """
     if not isinstance(question, str) or not question.strip():
@@ -666,11 +829,13 @@ def analyse_transcripts(
         return TranscriptReport(status="not_found", message=f"HGNC does not list {gene!r}; not found in this source.")
     run_logger = logger if logger is not None else StepLogger(str(uuid.uuid4()), [MemorySink()])
     outputs, searched, sink = ToolOutputs(), threading.Event(), []  # type: ignore[var-annotated]
+    search_failures = SearchFailures()
     transcript_tools = make_transcript_tools(
         http, identity_http, cache_dir, settings=settings, logger_factory=lambda run_id: run_logger,
-        mirna_http=mirna_http,
+        mirna_http=mirna_http, variant_http=variant_http, structure_http=structure_http,
     )
-    registry = _registry(transcript_tools, conn_factory, embedder, session, settings, outputs, searched, sink, monotonic)
+    registry = _registry(transcript_tools, conn_factory, embedder, session, settings, outputs, searched, sink, monotonic,
+                         search_failures)
     config = LoopConfig(model=settings.agent_model, system=SYSTEM_PROMPT, max_steps=MAX_STEPS,
                         llm_timeout_s=settings.llm_timeout_s)
     ctx = ToolContext(run_id=run_logger.run_id, settings=settings)
@@ -679,4 +844,4 @@ def analyse_transcripts(
         f"Question: {question}"
     )
     result = run_agent(llm, registry, task, config, ctx, logger=run_logger)
-    return _final(result, sink, identity, run_logger.run_id, outputs)
+    return _final(result, sink, identity, run_logger.run_id, outputs, search_failures)

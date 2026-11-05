@@ -7,6 +7,10 @@ near-cognate starts accepted only where Ensembl's protein says so, contract 15.9
 
 Round 2 (contract 15.4): predicted RNA structure with a shuffle test (`fold`), ENCORI CLIP-supported miRNA
 sites and a seed-match enrichment test (`mirna`), and GTEx isoform usage across tissues (`isoforms`).
+
+Piece 5.9 (contract 17.3): GTEx tissues ranked by median gene TPM with each tissue's dominant isoform
+(`tissues`), and a variant mapped onto every Ensembl transcript of its gene with VEP, joined with GTEx isoform
+usage (`variant_isoforms`).
 """
 from __future__ import annotations
 
@@ -50,7 +54,9 @@ from bioagents.transcripts.seqstats import (
     sequence_stats,
     translate,
 )
+from bioagents.transcripts.tissues import TissueRanking, rank_tissues
 from bioagents.transcripts.tools import make_transcript_tools
+from bioagents.transcripts.variant_isoforms import VariantIsoformMap, map_variant, vep_all_transcripts
 
 __all__ = [
     "MANE_VERSION",
@@ -94,4 +100,9 @@ __all__ = [
     "sequence_stats",
     "transcript_regions",
     "translate",
+    "TissueRanking",
+    "VariantIsoformMap",
+    "map_variant",
+    "rank_tissues",
+    "vep_all_transcripts",
 ]

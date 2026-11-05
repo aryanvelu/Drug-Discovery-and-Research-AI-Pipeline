@@ -1,10 +1,13 @@
 """Model-callable transcript tools. Contract 15.3: `list_transcripts`, `get_transcript_regions`,
 `transcript_sequence_stats`, `find_orfs`. Contract 15.4 (piece 5.4): `fold_rna_region`, `mirna_seed_enrichment`,
-`mirna_clip_interactions`, `isoform_usage_gtex`.
+`mirna_clip_interactions`, `isoform_usage_gtex`. Contract 17.3 (piece 5.9): `tissue_expression_ranking`,
+`map_variant_to_isoforms`.
 
 Licences (owner's decision 2026-11-03, every output carries `licence` and `commercial_use_ok`): ViennaRNA
 "custom licence, research use; no redistribution for a fee" -> False; ENCORI and TargetScan terms not verified
 -> False; miRBase public domain -> True; GTEx open access with attribution -> True; Ensembl/MANE -> True.
+`map_variant_to_isoforms` adds the normalisers' licences from agent 7's table (`variants.models.LICENCES`:
+ClinGen, VariantValidator and Mutalyzer terms not verified -> False), so its results are not commercial-use ok.
 
 The model passes an HGNC id (`HGNC:4177`) or an Ensembl transcript id (`ENST00000368373` or `.8`) and
 enumerated options, never a URL, a path or code. An HGNC id is resolved through `genomics.ids` (HGNC first)
@@ -37,7 +40,9 @@ from pydantic_core import to_json
 
 from bioagents.config import Settings
 from bioagents.genomics.cache import GenomicsHTTPClient
-from bioagents.genomics.ids import GeneIdentity, gtex_gencode_id, resolve_gene_identity
+from bioagents.genomics.gtex import DONOR_NOTE as GTEX_DONOR_NOTE
+from bioagents.genomics.gtex import median_gene_expression
+from bioagents.genomics.ids import GeneIdentity, gtex_dataset_gencode_version, gtex_gencode_id, resolve_gene_identity
 from bioagents.llm.errors import LLMError
 from bioagents.steplog.logger import StepLogger
 from bioagents.steplog.record import utcnow
@@ -60,11 +65,13 @@ from bioagents.transcripts.models import (
     COMBINED_LICENCE,
     COMMERCIAL_USE_OK,
     DATABASE_TIER,
+    ENSEMBL_LICENCE,
     DERIVED_FROM,
     ENST_PATTERN,
     HGNC_ID_PATTERN,
     PREDICTION_TIER,
     Background,
+    Transcript,
     TranscriptError,
     TranscriptNotFoundError,
     TranscriptRegions,
@@ -103,6 +110,29 @@ from bioagents.transcripts.mirna import (
 )
 from bioagents.transcripts.regions import gene_model_version, list_transcripts, transcript_regions
 from bioagents.transcripts.seqstats import MAD_CONSISTENCY, find_orfs, flag_features, sequence_stats
+from bioagents.transcripts.tissues import RANKING_METHOD, TissueRanking, rank_tissues
+from bioagents.transcripts.variant_isoforms import (
+    VEP_ALL_TRANSCRIPTS_OPTIONS,
+    IsoformHit,
+    VariantIsoformMap,
+    map_variant,
+    vep_all_transcripts,
+)
+from bioagents.variants.models import (
+    Licence,
+    NormalisedVariant,
+    VariantQuery,
+    VariantRefusal,
+    combined_licence,
+    require_agreement,
+)
+from bioagents.variants.normalise import (
+    SERVICE_CLINGEN,
+    SERVICE_MUTALYZER,
+    SERVICE_VV,
+    normalise_variant,
+    variant_http_client,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -180,7 +210,11 @@ class TranscriptTarget(BaseModel):
     transcript_id: str | None = Field(
         default=None,
         pattern=ENST_PATTERN,
-        description="Ensembl transcript id, e.g. ENST00000368373 or ENST00000368373.8.",
+        description=(
+            "Ensembl transcript id, e.g. ENST00000368373 or ENST00000368373.8. Give the current Ensembl version "
+            "(list_transcripts, or ensembl_current_id in GTEx results) or the unversioned id; an older version, such "
+            "as a GTEx one, is refused."
+        ),
     )
 
     @model_validator(mode="after")
@@ -296,10 +330,17 @@ class _Context:
         logger_factory: LoggerFactory | None,
         now: Clock,
         mirna_http: GenomicsHTTPClient | None = None,
+        variant_http: GenomicsHTTPClient | None = None,
+        structure_http: Any | None = None,
     ) -> None:
         self.http = http
         self.identity_http = identity_http
         self.mirna_http = mirna_http
+        self._variant_http = variant_http
+        self._variant_http_lock = threading.Lock()
+        # agent 6's StructureHttp (UniProt), needed only for legacy protein names; typed Any because this piece
+        # may not import bioagents.structure (contract 17.3 import list).
+        self.structure_http = structure_http
         self.background_dir = Path(background_dir)
         self.settings = settings
         self.logger_factory = logger_factory
@@ -385,6 +426,13 @@ class _Context:
     def mane_rows(self) -> list[ManeRecord]:
         """The MANE v1.5 summary rows (cached by the HTTP client)."""
         return fetch_summary(self.http)
+
+    def variant_http(self) -> GenomicsHTTPClient:
+        """Agent 7's normaliser client (its own host allow-list), built on first use when none was given."""
+        with self._variant_http_lock:
+            if self._variant_http is None:
+                self._variant_http = variant_http_client(self.settings or Settings())
+            return self._variant_http
 
 
 def _mane_view(rows: list[ManeRecord], transcript_id: str) -> dict[str, Any]:
@@ -660,7 +708,9 @@ def make_get_transcript_regions_tool(context: _Context) -> Tool:
         description=(
             "Split one transcript (an HGNC id gives its MANE Select transcript, or pass an Ensembl transcript "
             "id) into 5' UTR, CDS and 3' UTR: lengths, CDS position and short previews, never whole sequences. "
-            "The CDS is translated in code and must equal Ensembl's protein, otherwise the request is refused."
+            "The CDS is translated in code and must equal Ensembl's protein, otherwise the request is refused. A "
+            "transcript version other than the one Ensembl serves now (e.g. a GTEx version) is refused: pass the "
+            "current version or the unversioned id."
         ),
         input_model=TranscriptTarget,
         fn=run,
@@ -1258,6 +1308,33 @@ def _isoform_message(identity: GeneIdentity, usage: IsoformUsage) -> str:
     return message
 
 
+VERSION_NOTE = (
+    "GTEx annotates isoforms with the GENCODE release of its dataset, so its transcript versions are often older "
+    "than the live Ensembl release; ensembl_current_id is the same stable id at the version Ensembl serves now "
+    "(null when the current release no longer lists it). Sequences may differ between versions. Pass "
+    "ensembl_current_id, or the unversioned id, to the other transcript tools; an older version is refused there."
+)
+
+
+def _current_ensembl_ids(context: _Context, ctx: ToolContext, identity: GeneIdentity) -> tuple[dict[str, str] | None, str]:
+    """Stable id -> current versioned Ensembl id of the gene's transcripts, or (None, why it is unavailable)."""
+    try:
+        version = _gene_model_version(context)  # points the release-keyed cache at the live release first
+        with context.timed(ctx, "tool", "ensembl_lookup_gene", {"ensembl_id": identity.ensembl_id}):
+            transcripts = list_transcripts(context.http, identity)
+    except (TranscriptError, LLMError, ValueError) as exc:
+        logger.warning("current Ensembl transcript ids unavailable (%s)", type(exc).__name__)
+        return None, f"current Ensembl ids unavailable ({type(exc).__name__}); GTEx ids are shown as GTEx gives them"
+    return {t.transcript_id: f"{t.transcript_id}.{t.version}" for t in transcripts}, version
+
+
+def _current_id(current: dict[str, str] | None, gtex_id: str | None) -> str | None:
+    """The current Ensembl id for a GTEx isoform id (None when unknown or no longer listed)."""
+    if current is None or not gtex_id:
+        return None
+    return current.get(gtex_id.split(".", 1)[0])
+
+
 def make_isoform_usage_tool(context: _Context) -> Tool:
     """Build `isoform_usage_gtex`: isoform fractions, dominant isoform per tissue, tau, entropy, brain switch."""
 
@@ -1285,6 +1362,7 @@ def make_isoform_usage_tool(context: _Context) -> Tool:
             )
             return _common_tail(output, DATABASE_TIER, provenance, **tail)
         provenance["parameters"]["gencode_id"] = usage.gencode_id
+        current, current_status = _current_ensembl_ids(context, ctx, identity)
         output = _status_output(
             "ok", _isoform_message(identity, usage),
             hgnc_id=identity.hgnc_id, symbol=identity.symbol, gtex_symbol=usage.gtex_symbol,
@@ -1293,14 +1371,19 @@ def make_isoform_usage_tool(context: _Context) -> Tool:
             mane=_mane_in_gtex(context, identity, usage),
             brain_switch=usage.brain_switch.model_dump() if usage.brain_switch else None,
             donors=usage.donors, note=ISOFORM_NOTE, statistics_note=ISOFORM_STATS_NOTE,
+            version_note=VERSION_NOTE,
+            ensembl_ids=({"status": "ok", "gene_model_version": current_status} if current is not None
+                         else {"status": "error", "message": current_status}),
             attribution=usage.attribution,
         )
         _common_tail(output, DATABASE_TIER, provenance, **tail)
         dominant = [{"tissue": v.tissue, "brain": v.brain, "dominant": v.dominant,
+                     "dominant_ensembl_current_id": _current_id(current, v.dominant),
                      "dominant_fraction": v.dominant_fraction, "total_median_tpm": v.total_median_tpm,
                      **({"tied": v.tied} if v.tied else {})} for v in usage.per_tissue]
         _fit(output, "dominant_by_tissue", dominant)
-        isoforms = [{**item.model_dump(), "statistics_tier": PREDICTION_TIER} for item in usage.per_isoform]
+        isoforms = [{**item.model_dump(), "ensembl_current_id": _current_id(current, item.transcript_id),
+                     "statistics_tier": PREDICTION_TIER} for item in usage.per_isoform]
         return _fit(output, "isoforms", isoforms[: args.max_isoforms])
 
     return Tool(
@@ -1308,11 +1391,537 @@ def make_isoform_usage_tool(context: _Context) -> Tool:
         description=(
             "Isoform usage of a gene (by HGNC id) across GTEx tissues from median transcript TPM: the dominant "
             "isoform per tissue with its fraction, tau and Shannon entropy per isoform, and whether the dominant "
-            "isoform differs between brain and other tissues. Healthy post-mortem donors; descriptive, no p-values."
+            "isoform differs between brain and other tissues. Healthy post-mortem donors; descriptive, no p-values. "
+            "GTEx isoform versions are older than Ensembl's: each isoform also carries ensembl_current_id, the id "
+            "to pass to the other transcript tools."
         ),
         input_model=IsoformUsageInput,
         fn=run,
         timeout_s=300.0,
+    )
+
+
+# ---------------------------------------------------------------- piece 5.9 (contract 17.3): inputs
+
+GtexDataset = Literal["gtex_v8", "gtex_v10", "gtex_v11"]
+# Same allowed characters as agent 7's VariantInput (variants/tools.py, not importable here); the normaliser
+# re-checks the text itself.
+_VARIANT_TEXT_PATTERN = r"^[\w .:()\[\]>*+\-=/?;,ε]+$"
+_URL_SCHEME_RE = re.compile(r"(?i)^(?:https?|s?ftp|file|data|javascript|mailto|gopher|ldap|smb|ssh)\s*:")
+
+
+class TissueRankingInput(BaseModel):
+    """Arguments the model may pass to tissue_expression_ranking (all required: contract 15.13)."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    hgnc_id: str = Field(pattern=HGNC_ID_PATTERN, description="HGNC gene id, e.g. HGNC:620.")
+    dataset_id: GtexDataset = Field(description='GTEx release; use "gtex_v10" by default.')
+
+
+class MapVariantInput(BaseModel):
+    """Arguments the model may pass to map_variant_to_isoforms (all required: contract 15.13)."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    variant: str = Field(
+        min_length=1, max_length=200, pattern=_VARIANT_TEXT_PATTERN,
+        description=(
+            "The variant: versioned HGVS (NM_005910.6:c.902C>T, NC_000021.9:g.25891784C>T), an rsID, a GRCh38 "
+            "position (21-25891784-C-T) or a legacy protein name (P301L, with numbering legacy_protein)."
+        ),
+    )
+    hgnc_id: str = Field(
+        pattern=HGNC_ID_PATTERN,
+        description="HGNC id of the gene whose isoforms are mapped, e.g. HGNC:6893; the variant must lie in it.",
+    )
+    numbering: Literal["hgvs", "legacy_protein", "rsid", "genomic"] = Field(
+        description=(
+            'How the variant is written; use "hgvs" by default. "legacy_protein" names (P301L, N370S) are checked '
+            "against UniProt canonical numbering first and stop on a mismatch."
+        ),
+    )
+    dataset_id: GtexDataset = Field(description='GTEx release for isoform usage; use "gtex_v10" by default.')
+    max_isoforms: int = Field(ge=1, le=200, description="At most this many transcripts are listed; use 100 by default.")
+
+    @model_validator(mode="after")
+    def _consistent(self) -> MapVariantInput:
+        if not self.variant.strip():
+            raise ValueError("variant must not be blank")
+        if "//" in self.variant or _URL_SCHEME_RE.match(self.variant.strip()):
+            raise ValueError("variant must be a variant description, never a URL or a path")
+        if self.numbering == "rsid" and not self.variant.strip().lower().startswith("rs"):
+            raise ValueError("numbering='rsid' needs an rsID such as rs63750264")
+        return self
+
+
+# ---------------------------------------------------------------- tissue_expression_ranking
+
+RANKING_NOTE = (
+    "Descriptive only: GTEx publishes medians from healthy post-mortem donors, so no p-value is computed and "
+    "nothing here is evidence about a disease. A median of 0 TPM is what GTEx reports for that tissue, not a "
+    "statement that the gene is absent there."
+)
+RANKING_FIELD_TIERS = {
+    "median_tpm": DATABASE_TIER,
+    "dominant_isoform": DATABASE_TIER,
+    "dominant_fraction": DATABASE_TIER,
+    "rank": PREDICTION_TIER,
+    "fraction_of_top": PREDICTION_TIER,
+    "ranking_statistics": PREDICTION_TIER,
+}
+
+
+def _symbol_note(identity: GeneIdentity, gtex_symbol: str) -> str | None:
+    """A note when GTEx names the gene differently from HGNC (the GBA vs GBA1 trap)."""
+    if gtex_symbol and gtex_symbol.upper() != identity.symbol.upper():
+        return (
+            f"GTEx calls this gene {_ext(gtex_symbol)}; the HGNC approved symbol is {_ext(identity.symbol)}. The "
+            "lookup used the Ensembl gene id, so the name difference does not affect the values."
+        )
+    return None
+
+
+def _gtex_isoforms_or_status(
+    context: _Context, ctx: ToolContext, gencode_id: str, dataset_id: str
+) -> tuple[IsoformUsage | None, dict[str, Any]]:
+    """15.4's isoform usage, or None with a status block; a failure here never hides the gene-level result."""
+    try:
+        with context.timed(ctx, "tool", "gtex_isoform_usage", {"gencode_id": gencode_id, "dataset_id": dataset_id}):
+            usage = isoform_usage(context.http, gencode_id, dataset_id)
+    except (LLMError, ValueError) as exc:  # GTEx unreachable or an unreadable answer
+        logger.warning("GTEx isoform usage failed (%s)", type(exc).__name__)
+        detail = " ".join(str(exc).split())[:MAX_ERROR_DETAIL]
+        return None, {"status": "error", "message": f"GTEx isoform lookup failed ({type(exc).__name__}: "
+                                                    f"{_ext(detail)}); nothing is concluded about isoforms."}
+    if not usage.found:
+        return usage, {"status": "not_found", "message": f"GTEx {dataset_id} lists no transcript medians for "
+                                                         f"{gencode_id}. {NOT_FOUND_NOTE}"}
+    return usage, {"status": "ok", "n_isoforms": len(usage.transcripts), "n_tissues": len(usage.tissues)}
+
+
+def _gtex_gene(
+    context: _Context, ctx: ToolContext, identity: GeneIdentity, dataset_id: str
+) -> tuple[str | None, dict[str, Any] | None]:
+    """The dataset's versioned GENCODE id of the gene, or (None, a not_found/error output)."""
+    try:
+        with context.timed(ctx, "tool", "gtex_gencode_id", {"ensembl_id": identity.ensembl_id, "dataset_id": dataset_id}):
+            gencode_id = gtex_gencode_id(context.http, identity.ensembl_id, dataset_id)
+    except (LLMError, ValueError) as exc:
+        return None, _error_output(exc)
+    if gencode_id is None:
+        return None, _status_output(
+            "not_found",
+            f"GTEx {dataset_id} (GENCODE {gtex_dataset_gencode_version(dataset_id)}) does not list "
+            f"{_ext(identity.ensembl_id)} ({_ext(identity.symbol)}). {NOT_FOUND_NOTE}",
+        )
+    return gencode_id, None
+
+
+def _ranking_message(identity: GeneIdentity, ranking: TissueRanking) -> str:
+    """The summary sentence: the highest tissue and the best-ranked brain tissue."""
+    top = ranking.tissues[0]
+    message = (
+        f"GTEx {_ext(ranking.dataset_id)} lists a median expression of {_ext(identity.symbol)} for "
+        f"{len(ranking.tissues)} tissues (healthy post-mortem donors; descriptive, no p-values). Highest median: "
+        f"{_ext(top.tissue)} ({top.median_tpm:g} TPM)."
+    )
+    if ranking.brain_ranks:
+        tissue, rank = min(ranking.brain_ranks.items(), key=lambda kv: (kv[1], kv[0]))
+        message += (
+            f" Best-ranked brain tissue: {_ext(tissue)}, computed rank {rank} of {len(ranking.tissues)}; "
+            f"{len(ranking.brain_ranks)} brain tissues listed."
+        )
+    return message
+
+
+def _ranked_row(row: Any, current: dict[str, str] | None) -> dict[str, Any]:
+    """One ranked tissue as output, with the dominant isoform's current Ensembl id (no empty tie list)."""
+    out = row.model_dump()
+    out["dominant_ensembl_current_id"] = _current_id(current, row.dominant_isoform)
+    if not out.get("dominant_tied"):
+        out.pop("dominant_tied", None)
+    return out
+
+
+def make_tissue_ranking_tool(context: _Context) -> Tool:
+    """Build `tissue_expression_ranking`: GTEx tissues ranked by median gene TPM, with each dominant isoform."""
+
+    def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
+        assert isinstance(args, TissueRankingInput)
+        params: dict[str, Any] = {"hgnc_id": args.hgnc_id, "dataset_id": args.dataset_id}
+        tail = {"licence": GTEX_LICENCE, "commercial_use_ok": GTEX_COMMERCIAL_USE_OK}
+        identity, refusal = _gene_or_output(context, args.hgnc_id)
+        if identity is None:
+            return _common_tail(refusal or {}, DATABASE_TIER, context.provenance("HGNC", params, None), **tail)
+        provenance = context.provenance(f"GTEx Portal API v2 ({args.dataset_id})", params, args.dataset_id)
+        if not identity.ensembl_id:
+            output = _status_output("refused", f"HGNC lists no Ensembl gene id for {_ext(identity.hgnc_id)}")
+            return _common_tail(output, DATABASE_TIER, provenance, **tail)
+        gencode_id, refusal = _gtex_gene(context, ctx, identity, args.dataset_id)
+        if gencode_id is None:
+            return _common_tail(refusal or {}, DATABASE_TIER, provenance, **tail)
+        provenance["parameters"]["gencode_id"] = gencode_id
+        try:
+            with context.timed(ctx, "tool", "gtex_median_gene_expression", {"gencode_id": gencode_id}):
+                expression = median_gene_expression(context.http, gencode_id, dataset_id=args.dataset_id)
+        except (LLMError, ValueError) as exc:
+            return _common_tail(_error_output(exc), DATABASE_TIER, provenance, **tail)
+        if not expression.found:
+            output = _status_output(
+                "not_found", f"GTEx {args.dataset_id} lists no median for {_ext(gencode_id)}. {NOT_FOUND_NOTE}"
+            )
+            return _common_tail(output, DATABASE_TIER, provenance, **tail)
+        usage, isoform_status = _gtex_isoforms_or_status(context, ctx, gencode_id, args.dataset_id)
+        ranking = rank_tissues(expression, usage)
+        current, current_status = (_current_ensembl_ids(context, ctx, identity) if ranking.isoforms_found
+                                   else (None, "no GTEx isoform data, so no ids to map"))
+        note = _symbol_note(identity, ranking.gtex_symbol)
+        output = _status_output(
+            "ok", _ranking_message(identity, ranking),
+            hgnc_id=identity.hgnc_id, symbol=identity.symbol, gtex_symbol=ranking.gtex_symbol,
+            **({"symbol_note": note} if note else {}),
+            dataset_id=ranking.dataset_id, gencode_version=ranking.gencode_version, gencode_id=ranking.gencode_id,
+            n_tissues=len(ranking.tissues), unit="TPM (GTEx median per tissue)",
+            donors=GTEX_DONOR_NOTE, note=RANKING_NOTE, field_tiers=RANKING_FIELD_TIERS,
+            ranking_statistics={
+                "tau": ranking.tau, "brain_ranks": ranking.brain_ranks, "method": RANKING_METHOD,
+                "tier": PREDICTION_TIER, "derived_from": DERIVED_FROM,
+            },
+            dominant_isoforms={**isoform_status, "source": "GTEx median transcript TPM (contract 15.4)",
+                               "tissues_without_isoform_data": ranking.tissues_without_isoform_data[:20],
+                               "ensembl_ids": ({"status": "ok", "gene_model_version": current_status}
+                                               if current is not None else {"status": "unavailable",
+                                                                            "message": current_status}),
+                               "version_note": VERSION_NOTE},
+            attribution=expression.attribution,
+        )
+        _common_tail(output, DATABASE_TIER, provenance, **tail)
+        return _fit(output, "tissues", [_ranked_row(row, current) for row in ranking.tissues])
+
+    return Tool(
+        name="tissue_expression_ranking",
+        description=(
+            "Rank GTEx tissues by a gene's median expression (gene-level median TPM, by HGNC id), highest first, "
+            "with the dominant isoform per tissue from GTEx transcript medians. Medians are database facts; ranks, "
+            "fraction of the top tissue and tau are computed. Healthy post-mortem donors; descriptive, no p-values."
+        ),
+        input_model=TissueRankingInput,
+        fn=run,
+        timeout_s=300.0,
+    )
+
+
+# ---------------------------------------------------------------- map_variant_to_isoforms
+
+_SERVICE_LICENCE_KEYS = {SERVICE_CLINGEN: "clingen", SERVICE_VV: "variantvalidator", SERVICE_MUTALYZER: "mutalyzer"}
+# Round 1's Ensembl licence (models.ENSEMBL_LICENCE), which also covers VEP on the same REST server.
+ENSEMBL_VEP_LICENCE = f"{ENSEMBL_LICENCE}, including VEP REST"
+MAP_SOURCE = (
+    f"{SERVICE_CLINGEN} + {SERVICE_VV} (tie-break {SERVICE_MUTALYZER}); Ensembl VEP REST, all transcripts; "
+    f"{ENSEMBL_SOURCE} gene lookup; GTEx Portal API v2"
+)
+HIT_DEFINITION = (
+    "hit = the variant falls in an exon of the transcript (VEP gives an exon number) or at its canonical splice "
+    "donor/acceptor site; intron, upstream, downstream and 'outside' (not reported by VEP: the variant does not "
+    "fall in that transcript) are not hits."
+)
+MAP_NOTE = (
+    "Consequences are Ensembl VEP's reading of the gene model: 'falls in' says where the variant lies and 'is "
+    "predicted to change' what VEP predicts for the protein; neither is a statement about disease. Predictor "
+    "scores (AlphaMissense, CADD, SpliceAI) are not requested here; use agent 7's tools."
+)
+TISSUE_USE_NOTE = (
+    "GTEx isoform fractions are ratios of tissue medians from healthy post-mortem donors (descriptive, no "
+    "p-values). A tissue 'mainly uses' the isoform that is dominant there (a GTEx fact). hit_fraction, "
+    "not_hit_fraction and unmatched_fraction are our sums of those fractions (computational_prediction). GTEx "
+    "isoforms are matched to Ensembl transcripts by stable id; unmatched ones have no transcript in the current "
+    "Ensembl release."
+)
+MAP_FIELD_TIERS = {
+    "isoforms": DATABASE_TIER,
+    "tissue_summary": DATABASE_TIER,
+    "tissue_usage.dominant": DATABASE_TIER,
+    "tissue_usage.dominant_fraction": DATABASE_TIER,
+    "tissue_usage.hit_fraction": PREDICTION_TIER,
+    "tissue_usage.not_hit_fraction": PREDICTION_TIER,
+    "tissue_usage.unmatched_fraction": PREDICTION_TIER,
+}
+MAX_LISTED = 20
+
+
+def _map_licence(args: MapVariantInput, services: list[str] | None = None) -> Licence:
+    """Normalisers (agent 7's licence table) + Ensembl/VEP (round 1's) + GTEx; commercial only if all allow."""
+    keys = [_SERVICE_LICENCE_KEYS[s] for s in services or [SERVICE_CLINGEN, SERVICE_VV] if s in _SERVICE_LICENCE_KEYS]
+    if args.numbering == "rsid":
+        keys.append("dbsnp")
+    if args.numbering == "legacy_protein":
+        keys.append("uniprot")
+    normalisers = combined_licence(*dict.fromkeys(keys))
+    return Licence(
+        licence=f"{normalisers.licence}; {ENSEMBL_VEP_LICENCE}; {GTEX_LICENCE}",
+        commercial_use_ok=normalisers.commercial_use_ok and COMMERCIAL_USE_OK and GTEX_COMMERCIAL_USE_OK,
+    )
+
+
+def _clip_text(value: Any, limit: int = 300) -> str:
+    """External text shortened before it is echoed."""
+    text = " ".join(str(value).split())
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _variant_refusal_output(exc: VariantRefusal) -> dict[str, Any]:
+    """A normaliser refusal as this tool's result: the reason first, candidate frames when the guard stopped it."""
+    status = "refused" if exc.status in {"disagree", "not_queryable"} else exc.status
+    output = _status_output(status, detail=_clip_text(exc.message, 1_200), refusal_kind=exc.status)
+    if exc.candidate_frames:
+        output["candidate_frames"] = [_clip_text(f) for f in exc.candidate_frames[:12]]
+    return output
+
+
+def _normalised_view(variant: NormalisedVariant) -> dict[str, Any]:
+    """What the model sees of the normalised variant."""
+    return {
+        "hgvs_g": variant.hgvs_g, "hgvs_c": variant.hgvs_c, "hgvs_p": variant.hgvs_p, "transcript": variant.transcript,
+        "build": "GRCh38", "agreement": variant.agreement, "services": variant.services,
+        "clingen_ca_id": variant.clingen_ca_id, "gene_hgnc_id": variant.gene_hgnc_id,
+        "warnings": [_clip_text(w) for w in variant.warnings[:10]],
+    }
+
+
+def _normalise_for_map(
+    context: _Context, ctx: ToolContext, args: MapVariantInput
+) -> tuple[NormalisedVariant | None, dict[str, Any] | None]:
+    """Agent 7's two-service normaliser; (None, a refusal/not_found/error output) when it cannot be used."""
+    try:
+        query = VariantQuery(text=args.variant.strip(), gene=args.hgnc_id, numbering=args.numbering)
+        with context.timed(ctx, "tool", "normalise_variant", {"variant": args.variant, "numbering": args.numbering}):
+            variant = normalise_variant(context.variant_http(), query, structure_http=context.structure_http)
+        if variant is not None:
+            require_agreement(variant)  # a disagreement is refused with both readings
+    except VariantRefusal as exc:
+        return None, _variant_refusal_output(exc)
+    except (LLMError, ValueError) as exc:
+        return None, _error_output(exc)
+    if variant is None:
+        return None, _status_output(
+            "not_found",
+            "The variant could not be resolved (not in dbSNP, gene not in HGNC, or no registered allele for that "
+            "protein change). Not found here says nothing about the variant itself.",
+        )
+    return variant, None
+
+
+def _isoform_row(hit: IsoformHit) -> dict[str, Any]:
+    """One transcript row as output, compact so a 50-transcript gene fits the budget.
+
+    False flags, empty lists and the transcript/protein prefix of the HGVS (the row already names the transcript)
+    are dropped; rows the variant does not fall in keep only id, biotype, location and the GTEx id.
+    """
+    out: dict[str, Any] = {"transcript_id": hit.transcript_id, "hit": hit.hit, "location": hit.location,
+                           "biotype": hit.biotype}
+    if hit.is_mane_select:
+        out["mane_select"] = True
+    if hit.hit:
+        # Positions are inside hgvsc/hgvsp; "changed" is implied by an hgvsp that does not end in "=".
+        out.update(consequence_terms=hit.consequence_terms, exon=hit.exon, intron=hit.intron,
+                   hgvsc=_short_hgvs(hit.hgvsc), hgvsp=_short_hgvs(hit.hgvsp),
+                   protein_change="unchanged" if hit.protein_change == "unchanged" else None)
+    elif hit.intron:
+        out["intron"] = hit.intron
+    if hit.gtex_transcript_id:
+        out["gtex_transcript_id"] = hit.gtex_transcript_id
+    return {k: v for k, v in out.items() if v is not None and v != []}
+
+
+def _short_hgvs(hgvs: str | None) -> str | None:
+    """`ENST...:c.902C>T` -> `c.902C>T` (the row already names the transcript and its protein)."""
+    return hgvs.split(":", 1)[-1] if hgvs else None
+
+
+def _isoform_line(hit: IsoformHit) -> str:
+    """A transcript GTEx does not list, as one short line: id, location and, for a hit, exon and HGVS."""
+    parts = [hit.transcript_id, hit.location, hit.biotype]
+    if hit.hit:
+        parts += [f"exon {hit.exon}" if hit.exon else "", _short_hgvs(hit.hgvsc) or "", _short_hgvs(hit.hgvsp) or ""]
+    elif hit.intron:
+        parts.append(f"intron {hit.intron}")
+    return " ".join(p for p in parts if p)
+
+
+def _row_priority(hit: IsoformHit) -> tuple[bool, bool, bool, str]:
+    """MANE Select first, then hits, then the rest (applied within GTEx-listed rows and within the other lines)."""
+    return (not hit.is_mane_select, not hit.hit, hit.location == "outside", hit.transcript_id)
+
+
+def _tissue_row(use: Any) -> dict[str, Any]:
+    """One tissue of the join, compact (the brain flag is in the GTEx tissue id; a zero unmatched share is dropped)."""
+    out = {"tissue": use.tissue, "dominant": use.dominant, "dominant_hit": use.dominant_hit,
+           "dominant_fraction": use.dominant_fraction, "hit_fraction": use.hit_fraction,
+           "not_hit_fraction": use.not_hit_fraction, "total_median_tpm": use.total_median_tpm}
+    if use.unmatched_fraction:
+        out["unmatched_fraction"] = use.unmatched_fraction
+    return out
+
+
+def _tissue_summary(mapping: VariantIsoformMap) -> dict[str, Any]:
+    """Which tissues' dominant isoform the variant falls in, does not fall in, or cannot be matched."""
+    groups: dict[str, list[str]] = {"dominant_hit": [], "dominant_not_hit": [], "dominant_unmatched": [],
+                                    "no_dominant": []}
+    for use in mapping.tissues:
+        if use.dominant is None:
+            groups["no_dominant"].append(use.tissue)
+        elif use.dominant_hit is None:
+            groups["dominant_unmatched"].append(use.tissue)
+        else:
+            groups["dominant_hit" if use.dominant_hit else "dominant_not_hit"].append(use.tissue)
+    counts = {f"n_tissues_{key}": len(names) for key, names in groups.items()}
+    # Names are listed for the smaller groups; a group of more than MAX_LISTED is counted (tissue_usage has each).
+    return counts | {f"tissues_{key}": names for key, names in groups.items() if len(names) <= MAX_LISTED}
+
+
+def _map_message(identity: GeneIdentity, variant: NormalisedVariant, mapping: VariantIsoformMap,
+                 summary: dict[str, Any], dataset_id: str, gtex_ok: bool) -> str:
+    """The summary sentence of a mapping result."""
+    hits = [r for r in mapping.isoforms if r.hit]
+    changed = [r for r in hits if r.protein_change == "changed"]
+    message = (
+        f"{_ext(variant.hgvs_g)} falls in {len(hits)} of {len(mapping.isoforms)} Ensembl transcripts of "
+        f"{_ext(identity.symbol)} (exon or canonical splice site); VEP predicts a protein change in "
+        f"{len(changed)} of them."
+    )
+    if gtex_ok and mapping.tissues:
+        message += (
+            f" In GTEx {_ext(dataset_id)} (healthy post-mortem donors, descriptive), the dominant isoform is one the "
+            f"variant falls in for {summary['n_tissues_dominant_hit']} of {len(mapping.tissues)} tissues and one it "
+            f"does not fall in for {summary['n_tissues_dominant_not_hit']}."
+        )
+    return message
+
+
+def _gtex_usage_for_map(
+    context: _Context, ctx: ToolContext, identity: GeneIdentity, dataset_id: str
+) -> tuple[IsoformUsage | None, dict[str, Any]]:
+    """GTEx isoform usage of the gene, or None with a status block (the isoform mapping still stands)."""
+    gencode_id, refusal = _gtex_gene(context, ctx, identity, dataset_id)
+    if gencode_id is None:
+        block = refusal or {}
+        return None, {"status": block.get("status", "error"), "message": block.get("message", "")}
+    usage, status = _gtex_isoforms_or_status(context, ctx, gencode_id, dataset_id)
+    return usage, {**status, "gencode_id": gencode_id}
+
+
+def _ensembl_reads(
+    context: _Context, ctx: ToolContext, identity: GeneIdentity, variant: NormalisedVariant
+) -> tuple[str, dict[str, Any] | None, list[Transcript]]:
+    """(gene model version, VEP's all-transcript answer, the gene's Ensembl transcripts); raises on failure."""
+    version = _gene_model_version(context)  # also points the release-keyed cache at the live release
+    with context.timed(ctx, "tool", "vep_all_transcripts", {"hgvs_g": variant.hgvs_g}):
+        vep = vep_all_transcripts(context.http, variant.hgvs_g)
+    with context.timed(ctx, "tool", "ensembl_lookup_gene", {"ensembl_id": identity.ensembl_id}):
+        transcripts = list_transcripts(context.http, identity)
+    return version, vep, transcripts
+
+
+def _map_ok_output(
+    identity: GeneIdentity, variant: NormalisedVariant, mapping: VariantIsoformMap, gtex_status: dict[str, Any],
+    args: MapVariantInput, version: str,
+) -> dict[str, Any]:
+    """The status-first body of a successful mapping (rows are fitted afterwards)."""
+    summary = _tissue_summary(mapping)
+    gtex_ok = gtex_status.get("status") == "ok"
+    hits = [r for r in mapping.isoforms if r.hit]
+    return _status_output(
+        "ok", _map_message(identity, variant, mapping, summary, args.dataset_id, gtex_ok),
+        hgnc_id=identity.hgnc_id, symbol=identity.symbol, hgvs_g=variant.hgvs_g,
+        variant=_normalised_view(variant),
+        n_transcripts=len(mapping.isoforms), n_hit=len(hits),
+        n_protein_changed=sum(1 for r in hits if r.protein_change == "changed"),
+        transcripts_hit=[r.transcript_id for r in hits][:60],
+        vep_most_severe=mapping.vep_most_severe, gene_model_version=version,
+        hit_definition=HIT_DEFINITION, note=MAP_NOTE,
+        tissue_summary=summary if gtex_ok else {},
+        gtex={**gtex_status, "dataset_id": args.dataset_id, "donors": GTEX_DONOR_NOTE,
+              "unmatched_isoforms": mapping.gtex_unmatched_isoforms[:MAX_LISTED],
+              "n_unmatched_isoforms": len(mapping.gtex_unmatched_isoforms)},
+        tissue_usage_note=TISSUE_USE_NOTE,
+        other_genes_at_position=mapping.other_genes[:MAX_LISTED],
+        vep_only_transcripts=mapping.vep_only_transcripts[:MAX_LISTED],
+        field_tiers=MAP_FIELD_TIERS,
+    )
+
+
+def make_map_variant_tool(context: _Context) -> Tool:
+    """Build `map_variant_to_isoforms`: where a variant falls in every transcript of its gene, joined with GTEx."""
+
+    def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
+        assert isinstance(args, MapVariantInput)
+        params: dict[str, Any] = {"variant": _clip_text(args.variant, 200), "hgnc_id": args.hgnc_id,
+                                  "numbering": args.numbering, "dataset_id": args.dataset_id,
+                                  "max_isoforms": args.max_isoforms, "vep_options": VEP_ALL_TRANSCRIPTS_OPTIONS}
+        licence = _map_licence(args)
+
+        def finish(output: dict[str, Any], version: str | None) -> dict[str, Any]:
+            return _common_tail(output, DATABASE_TIER, context.provenance(MAP_SOURCE, params, version),
+                                licence=licence.licence, commercial_use_ok=licence.commercial_use_ok)
+
+        identity, refusal = _gene_or_output(context, args.hgnc_id)
+        if identity is None:
+            return finish(refusal or {}, None)
+        if not identity.ensembl_id:
+            return finish(_status_output("refused", f"HGNC lists no Ensembl gene id for {_ext(identity.hgnc_id)}"), None)
+        variant, refusal = _normalise_for_map(context, ctx, args)
+        if variant is None:
+            return finish(refusal or {}, None)
+        licence = _map_licence(args, variant.services)
+        view = _normalised_view(variant)
+        if variant.gene_hgnc_id is not None and variant.gene_hgnc_id != identity.hgnc_id:
+            return finish(_status_output(
+                "refused",
+                f"The normalised allele {_ext(variant.hgvs_g)} lies in {_ext(variant.gene_hgnc_id)}, not in "
+                f"{_ext(identity.symbol)} ({_ext(identity.hgnc_id)}); its isoforms are not mapped.", variant=view,
+            ), None)
+        try:
+            version, vep, transcripts = _ensembl_reads(context, ctx, identity, variant)
+        except (TranscriptError, LLMError, ValueError) as exc:  # Ensembl unreachable, HTML instead of JSON, ...
+            return finish(_error_output(exc, variant=view), None)
+        if vep is None or not transcripts:
+            what = f"VEP returned no result for {_ext(variant.hgvs_g)}" if vep is None else (
+                f"Ensembl lists no transcripts for {_ext(identity.ensembl_id)}")
+            return finish(_status_output("not_found", f"{what}. {NOT_FOUND_NOTE}", variant=view), version)
+        if vep.get("assembly_name") not in (None, "GRCh38"):
+            return finish(_status_output(
+                "refused", f"VEP answered on assembly {_ext(vep.get('assembly_name'))}, not GRCh38.", variant=view,
+            ), version)
+        usage, gtex_status = _gtex_usage_for_map(context, ctx, identity, args.dataset_id)
+        params["gencode_id"] = gtex_status.get("gencode_id")
+        mapping = map_variant(vep, transcripts, identity.ensembl_id, usage)
+        output = finish(_map_ok_output(identity, variant, mapping, gtex_status, args, version), version)
+        # Budget order: the tissue join first, then full rows for the MANE Select and every GTEx-listed transcript
+        # (the rows the join rests on, hit or not), then every other transcript as one short line.
+        usage_rows = sorted((_tissue_row(t) for t in mapping.tissues),
+                            key=lambda t: (-(t["hit_fraction"] or 0.0), t["tissue"]))
+        _fit(output, "tissue_usage", usage_rows)
+        ordered = sorted(mapping.isoforms, key=_row_priority)
+        main = [r for r in ordered if r.gtex_transcript_id or r.is_mane_select][: args.max_isoforms]
+        rest = [r for r in ordered if r not in main]
+        if len(rest) + len(main) > args.max_isoforms:
+            output["isoforms_beyond_max_isoforms"] = max(0, len(rest) + len(main) - args.max_isoforms)
+        _fit(output, "isoforms", [_isoform_row(r) for r in main])
+        return _fit(output, "other_transcripts", [_isoform_line(r) for r in rest[: max(0, args.max_isoforms - len(main))]])
+
+    return Tool(
+        name="map_variant_to_isoforms",
+        description=(
+            "Map one variant (normalised by agent 7's two-service normaliser; disagreements refused) onto every "
+            "Ensembl transcript of its gene with VEP: per isoform whether the variant falls in it, the consequence "
+            "terms, exon/intron/UTR position and any predicted protein change; joined with GTEx isoform usage to "
+            "show which tissues mainly use the isoforms it falls in and which mainly use isoforms it does not. "
+            "No predictor scores (agent 7's job)."
+        ),
+        input_model=MapVariantInput,
+        fn=run,
+        timeout_s=480.0,  # normalisation (up to three services), VEP, a ~30 s gene lookup and two GTEx reads
     )
 
 
@@ -1328,6 +1937,8 @@ def make_transcript_tools(
     logger_factory: LoggerFactory | None = None,
     now: Clock = utcnow,
     mirna_http: GenomicsHTTPClient | None = None,
+    variant_http: GenomicsHTTPClient | None = None,
+    structure_http: Any | None = None,
 ) -> list[Tool]:
     """All transcript tools (round 1 and round 2), sharing one context and one lazily built background.
 
@@ -1337,6 +1948,10 @@ def make_transcript_tools(
     (`mirna.make_mirna_client`, built here when not given; no request is made until a miRNA tool runs).
     miRBase and an owner-placed TargetScan file are cached under `background_dir`.
 
+    `variant_http` is agent 7's normaliser client (`variants.normalise.variant_http_client`, built on first use of
+    `map_variant_to_isoforms` when not given); `structure_http` is agent 6's UniProt client, needed only for legacy
+    protein names (without it the normaliser refuses them, never guesses).
+
     `logger_factory(run_id)` MUST return that run's existing StepLogger (the one the agent loop logs to),
     never a new one: a second logger for the same run restarts step_index at 0, collides on
     (run_id, step_index) in PostgresSink and its steps are dropped. It is called at most once per run id.
@@ -1344,6 +1959,7 @@ def make_transcript_tools(
     context = _Context(
         http, identity_http, background_dir, settings=settings, logger_factory=logger_factory, now=now,
         mirna_http=mirna_http if mirna_http is not None else make_mirna_client(),
+        variant_http=variant_http, structure_http=structure_http,
     )
     return [
         make_list_transcripts_tool(context),
@@ -1354,4 +1970,6 @@ def make_transcript_tools(
         make_seed_enrichment_tool(context),
         make_clip_interactions_tool(context),
         make_isoform_usage_tool(context),
+        make_tissue_ranking_tool(context),
+        make_map_variant_tool(context),
     ]
