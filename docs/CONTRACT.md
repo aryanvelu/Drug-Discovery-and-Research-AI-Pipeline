@@ -1306,3 +1306,25 @@ Two honest limits: the redock control was run at exhaustiveness 16 on one target
 ### 17.6 Rounded numbers, tightened (coordinator, after the 5.7/5.8 tests, 2026-11-05; amends 17.5)
 
 Under 17.5 a whole number matched any value within +-0.5, so "detected in 0 cells" passed against a fraction of 0.42 and "1" matched 1.25. New rule for agents 8 and 9 (and anything reusing their check): a whole number in a statement matches only a result value equal to it (95 == 95.0); a decimal number matches a value that rounds to it at the statement's own decimal places only when the statement number has at least two significant digits ("0.29" matches 0.29358, "0.3" does not; "510.8" matches 510.81; "0.13" matches 0.1347). Sign, whole-token matching, per-target / per-record scope and provenance exclusion are unchanged.
+
+### 18.17 Amendments from round 1, and piece 7.15
+
+**Amendments.** All found by building, and all recorded so a reader is not misled by the spec above:
+
+1. **18.2's file is `pathways/string_db.py`, not `pathways/string.py`** — `string.py` shadows the standard library.
+2. **Reactome signals absence with HTTP 404**, carrying its own `{"reason": "NOT_FOUND", "messages": [...]}` body, not with an empty 200 array. The shared HTTP client maps every 4xx to an error, so a literal reading of 18.1 would have shipped exactly the absence/failure inversion 18.1 warns about. The client distinguishes Reactome's NOT_FOUND from a genuine failure, and a wrong path (which answers Spring's error body) still raises.
+3. **`FTO` is not a banned token in 18.11's linter.** FTO is a human gene (HGNC:24678, the obesity-associated alpha-ketoglutarate-dependent dioxygenase), inside this project's chronic-disease scope, and agent 16's answers are *about* genes: banning the bare token refused correct output such as "two records show topical overlap with FTO". Only its legal uses are banned (`FTO analysis`, `an FTO`, `FTO opinion`, …). Tests cover both sides.
+4. **`coverage_statement` raises on an empty source list, and requires a timezone-aware `retrieved_at`.** Both follow from 18.0 ("coverage is stated, always"; "retrieval timestamp"): a coverage paragraph naming no source states coverage that does not exist, and a naive timestamp in an output read months later is ambiguous.
+5. **`get_study` returns `Study | None`** and `search_studies` returns rows plus provenance as one object, so "the exact query sent and the `totalCount`" cannot be separated from the rows. `/studies/{nct}` is not used: it answers HTTP 404 with a plain-text body for an unknown id, indistinguishable from a failure, so `filter.ids` is used instead, which answers 200 with `totalCount` 0.
+6. **A STRING `network` call needs at least two resolved ids.** Verified live: given one identifier STRING adds ten interactors of its own (27 edges over 11 nodes for LRRK2), so a single-id "network" is a different question from the one asked. `interaction_partners` is the single-protein path.
+7. **Open, deliberately not changed:** 18.11's linter also bans bare `validity` and `(is|are|was|were) valid`, which will refuse innocent prose ("the external validity of the dataset", "the accession is valid"). The phrases are named in 18.11, so narrowing them is the owner's call, not a build-time one. Same for `reads on`, `within the scope`, `is claimed`, `anticipated by` and `clear of`.
+8. **Agent 15's Tox21 ids**: `research/03` names only `tox21_nr_ar` and `tox21_sr_are` before an ellipsis, so the allow-list holds exactly those two and refuses the other standard assays by name. The full set needs the owner, with agent 15's other held items (18.15).
+
+### 18.18 Piece 7.15: make the chunker respect the embedder's limit, and wire the selector
+
+Two gaps round 1 left open, both of which make the local embedder useless or dangerous until closed:
+
+- **`Settings.embedder` is inert.** No call site reads it: `ingest/__main__.py` and `agents/pipeline.py` still construct `OpenAIEmbedder` directly, so the default `local` means nothing. Both must select the embedder from `Settings`.
+- **The chunker still produces chunks bge would refuse.** `ingest/chunker.py` defaults to `target_words=300, max_words=400` with `_TOKENS_PER_WORD = 1.3`. Measured with the real tokenizer on real biomedical prose: **300 words is 512 tokens (exactly the limit) and 400 words is 682**. The true ratio for this vocabulary is about **1.7**, not 1.3. So after 18.12 an ingest run starts raising on ordinary chunks. The maximum must be derived by **calling `embedder.count_tokens`**, not from a words-per-token constant, and the chunker must split to fit rather than emit a chunk the embedder will refuse. A words-per-token estimate may be used to choose a first split, never to decide the result.
+
+Neither is a behaviour change to the embedder: 18.12's refusal stays, and this piece makes the producer respect it.
