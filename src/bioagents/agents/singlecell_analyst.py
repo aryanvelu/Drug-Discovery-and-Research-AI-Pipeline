@@ -20,6 +20,16 @@ composition test, and searches the literature before (which cell types matter, k
   ledger in code. Findings (kind `expression_result`, tier `database`) are written from fixed templates and only
   for per-cell-type expression read against the authors' labels. Pseudobulk DE and composition results are our
   statistics and are NOT turned into findings (owner's decision). Findings are returned; `curate` is not called.
+* Literature gate (coordinator, 2026-11-05): when vector_search was ATTEMPTED and every attempt failed with an
+  infrastructure error (the LLMError family, for example exhausted embedding credits), a submission may set
+  `literature_status: "unavailable"`: status "ok" with tool-backed cell-type claims only (no literature claims, no
+  required quote naming the gene; every other check still runs) or "not_found". The reason is recorded from the
+  failures in code and stated in the report. If vector_search was never attempted, the old rule holds.
+* Numbers in a cell-type claim match a value of the named result when they equal it rounded to the statement's own
+  decimal places (95 matches 95.0; 0.2936 matches 0.29358), still whole-token and sign-aware, against that one
+  record's summary only (provenance excluded).
+* compare_cell_types (17.1) and expression_across_body (17.2) come with `make_singlecell_tools`. Here they are
+  informational: a cell_type_claim may not cite them (source_tool is unchanged) and they are not in the ledger.
 * ONE StepLogger per run, passed to `run_agent` and to the tools through `logger_factory=lambda run_id: logger`
   (contract 15.10), so every step lands in one numbered sequence.
 """
@@ -31,6 +41,7 @@ import re
 import threading
 import uuid
 from collections.abc import Callable
+from decimal import ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
 
@@ -42,6 +53,7 @@ from bioagents.agents.claims import Citation, Claim, Edge, Entity, Finding, Prov
 from bioagents.config import Settings
 from bioagents.dossier.tools import make_dossier_lookup_tool
 from bioagents.genomics.cache import GenomicsHTTPClient
+from bioagents.llm.errors import LLMError
 from bioagents.retrieval import (
     Embedder,
     RetrievalSession,
@@ -141,6 +153,9 @@ pathogenic, benign or damaging about our results. A gene missing from a dataset 
 absent or not expressed.
 - If a result has primary_data false, its cells are a subset of a larger primary dataset and are not combinable with \
 other datasets; say so.
+- If every vector_search you tried failed with an infrastructure error (for example the embedding service \
+refused), set literature_status "unavailable": then status "ok" may carry cell_type_claims only (no literature claims; \
+citations may be []), or use status "not_found". Otherwise leave literature_status "available".
 - Keep message to a short note on scope; it is not verified, so put no findings in it.
 - If submit_report returns accepted false, fix the listed failures and call it again. If accepted true, end your turn.
 
@@ -163,7 +178,9 @@ class CellTypeClaim(BaseModel):
         description="The tool whose result in this run supports the statement."
     )
     citations: list[Citation] = Field(
-        min_length=1, max_length=5, description="At least one verbatim quote from a retrieved chunk naming the gene."
+        max_length=5,
+        description="At least one verbatim quote from a retrieved chunk naming the gene; [] only when "
+                    "literature_status is unavailable.",
     )
 
     @field_validator("statement")
@@ -184,6 +201,8 @@ class SingleCellReport(BaseModel):
     results: list[dict[str, Any]] = []
     findings: list[Finding] = []
     run_id: str = ""
+    literature_status: Literal["available", "unavailable"] = "available"
+    literature_note: str = ""
 
 
 class SubmitReportInput(BaseModel):
@@ -197,6 +216,10 @@ class SubmitReportInput(BaseModel):
     claims: list[Claim] = Field(max_length=_MAX_CLAIMS, description="Literature claims with citations; [] if none.")
     cell_type_claims: list[CellTypeClaim] = Field(
         max_length=_MAX_CELL_TYPE_CLAIMS, description="Gene-in-cell-type claims (tool result + citation); [] if none."
+    )
+    literature_status: Literal["available", "unavailable"] = Field(
+        default="available",
+        description='"unavailable" only when every vector_search attempt failed with an infrastructure error.',
     )
 
 
@@ -322,6 +345,43 @@ def _number_in(number: str, haystack: str) -> bool:
     return False
 
 
+# A whole-token number in a result's JSON; a hyphen glued to a word or digit before it (the band "60-69") is a range.
+_RESULT_NUMBER = re.compile(r"(?<![\w.])-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?(?!\w|\.\d)")
+
+
+def _result_numbers(haystack: str) -> list[Decimal]:
+    """Every whole-token number in a result's JSON, with its sign (the Unicode minus counts as a minus)."""
+    text = haystack.replace("\\u2212", "-").replace("−", "-")
+    out: list[Decimal] = []
+    for token in _RESULT_NUMBER.findall(text):
+        try:
+            out.append(Decimal(token))
+        except InvalidOperation:
+            continue
+    return out
+
+
+def _rounds_to(number: str, values: list[Decimal]) -> bool:
+    """True when a result value, rounded to the statement number's own decimal places, equals it, sign included.
+
+    "95" matches 95.0 and "0.2936" matches 0.29358; "-1.3" never matches 1.25, and "1.3" never matches -1.25.
+    """
+    try:
+        wanted = Decimal(number)
+    except InvalidOperation:
+        return False
+    exponent = wanted.as_tuple().exponent
+    if not wanted.is_finite() or not isinstance(exponent, int):
+        return False
+    quantum = Decimal(1).scaleb(min(exponent, 0))  # the statement's own decimal places
+    for value in values:
+        if value.is_signed() != wanted.is_signed():
+            continue
+        if any(value.quantize(quantum, rounding=mode) == wanted for mode in (ROUND_HALF_UP, ROUND_HALF_EVEN)):
+            return True
+    return False
+
+
 def _de_gene_row(record: ResultRecord, hgnc_id: str, ensembl_id: str | None) -> dict[str, Any] | None:
     """The matched gene's row in a sc_pseudobulk_de result, or None."""
     ensembl = (ensembl_id or "").split(".", 1)[0]
@@ -343,10 +403,11 @@ def _result_text_failures(prefix: str, claim: CellTypeClaim, record: ResultRecor
     for name in sorted((n for n in names if n), key=len, reverse=True):
         text = text.replace(name, " ")
     haystack = json.dumps(record.summary, default=str)  # the summary only; provenance is not evidence
-    missing = [n for n in dict.fromkeys(_numbers(text)) if not _number_in(n, haystack)]
+    values = _result_numbers(haystack)
+    missing = [n for n in dict.fromkeys(_numbers(text)) if not (_number_in(n, haystack) or _rounds_to(n, values))]
     if missing:
         out.append(f"{prefix}: the number(s) {', '.join(missing[:5])} do not appear in the {claim.source_tool} "
-                   "result it names; use numbers exactly as the tool returned them")
+                   "result it names; use numbers as the tool returned them (rounding to fewer decimals is fine)")
     if claim.source_tool == "gene_by_celltype":
         compared = COMPARISON_RE.search(claim.statement)
         if compared:
@@ -388,7 +449,8 @@ def _matching_record(claim: CellTypeClaim, records: list[ResultRecord]) -> tuple
 
 
 def _cell_type_claim_failures(
-    index: int, claim: CellTypeClaim, session: RetrievalSession, records: list[ResultRecord], db: _Database
+    index: int, claim: CellTypeClaim, session: RetrievalSession, records: list[ResultRecord], db: _Database,
+    literature: bool = True,
 ) -> list[str]:
     """Everything wrong with one cell-type claim: tool result, statement vs result, citations, gene quote, wording."""
     prefix = f"cell_type_claims[{index}]"
@@ -400,7 +462,9 @@ def _cell_type_claim_failures(
     assert identity is not None
     names = [identity.symbol, *identity.prev_symbols, *identity.aliases]
     quoted = [c for c in claim.citations if c.kind == "quote" and _citation_failure(c, session, db) is None]
-    if not quoted:
+    if not literature:
+        pass  # literature unavailable (infrastructure failure): no quote is required; every other check runs
+    elif not quoted:
         failures.append(f"{prefix}: needs at least one verified quote from a retrieved chunk")
     elif not any(_names_gene(session.get(c.chunk_id).text, names) for c in quoted if session.get(c.chunk_id)):  # type: ignore[arg-type]
         failures.append(f"{prefix}: no cited chunk names {identity.symbol}; cite a passage about this gene")
@@ -431,12 +495,22 @@ def _submission_failures(
     records: list[ResultRecord],
     search_ran: Callable[[], bool],
     conn_factory: Callable[[], Any] | None = None,
+    literature_unavailable: Callable[[], str | None] | None = None,
 ) -> list[str]:
     """All reasons a submission cannot be stored; an empty list means it passes."""
+    unavailable_reason = literature_unavailable() if literature_unavailable is not None else None
+    no_literature = args.literature_status == "unavailable"
+    if no_literature:
+        if unavailable_reason is None:
+            return ['literature_status "unavailable" is allowed only after vector_search was attempted and every '
+                    'attempt failed with an infrastructure error; run vector_search, or set it to "available"']
+        if args.claims:
+            return ['literature_status "unavailable" must not carry literature claims']
     if args.status == "not_found":
         failures: list[str] = []
-        if not search_ran():
-            failures.append("not_found needs a completed vector_search first; none has been run")
+        if not no_literature and not search_ran():
+            hint = ' (every attempt failed: set literature_status "unavailable")' if unavailable_reason else ""
+            failures.append(f"not_found needs a completed vector_search first; none has completed{hint}")
         if args.claims or args.cell_type_claims:
             failures.append("not_found must not carry claims")
         return failures
@@ -448,7 +522,12 @@ def _submission_failures(
         for index, claim in enumerate(args.claims):
             failures.extend(_literature_claim_failures(index, claim, session, db))
         for index, claim in enumerate(args.cell_type_claims):
-            failures.extend(_cell_type_claim_failures(index, claim, session, records, db))
+            if not no_literature and not claim.citations:
+                hint = ' (literature failed: set literature_status "unavailable")' if unavailable_reason else ""
+                failures.append(f"cell_type_claims[{index}]: needs at least one citation of a retrieved chunk "
+                                f"naming the gene{hint}")
+                continue
+            failures.extend(_cell_type_claim_failures(index, claim, session, records, db, not no_literature))
     finally:
         db.close()
     run_labels = tuple(dict.fromkeys(label for record in records for label in record.disease_labels))
@@ -463,6 +542,7 @@ def make_submit_report_tool(
     *,
     search_ran: Callable[[], bool] | None = None,
     conn_factory: Callable[[], Any] | None = None,
+    literature_unavailable: Callable[[], str | None] | None = None,
 ) -> Tool:
     """Build `submit_report`: run the guard, store a passing submission (last one wins), return any failures.
 
@@ -473,7 +553,8 @@ def make_submit_report_tool(
 
     def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
         assert isinstance(args, SubmitReportInput)
-        failures = _submission_failures(args, session, ledger.for_run(ctx.run_id), has_searched, conn_factory)
+        failures = _submission_failures(args, session, ledger.for_run(ctx.run_id), has_searched, conn_factory,
+                                        literature_unavailable)
         if failures:
             return {"accepted": False, "failures": failures[:40], "n_failures": len(failures),
                     "note": "Nothing was stored. Fix these and submit again."}
@@ -604,20 +685,56 @@ def findings_from_results(records: list[ResultRecord], *, run_id: str) -> list[F
 # ------------------------------------------------------------------------------------------ the run
 
 
-def _marking_search_tool(tool: Tool, searched: threading.Event) -> Tool:
-    """vector_search, marking each search that completes (a failed search must not justify "not found")."""
+class _LiteratureState:
+    """Whether vector_search completed, and the infrastructure failures of the attempts that did not."""
+
+    def __init__(self) -> None:
+        self.searched = threading.Event()
+        self._failures: list[str] = []
+        self._lock = threading.Lock()
+
+    def failed(self, exc: LLMError) -> None:
+        """Record one failed attempt by error type only (a provider message could carry account details)."""
+        with self._lock:
+            self._failures.append(type(exc).__name__)
+
+    def unavailable_reason(self) -> str | None:
+        """Why the literature is unavailable; None when a search completed or none was attempted."""
+        with self._lock:
+            if self.searched.is_set() or not self._failures:
+                return None
+            kinds = ", ".join(dict.fromkeys(self._failures))
+            return (f"vector_search was attempted {len(self._failures)} time(s) and failed each time with an "
+                    f"infrastructure error ({kinds}), so the literature was not consulted")
+
+
+def _marking_search_tool(tool: Tool, searched: threading.Event, state: _LiteratureState | None = None) -> Tool:
+    """vector_search, marking each search that completes (a failed search must not justify "not found"), and
+    recording infrastructure failures, which may justify literature_status "unavailable"."""
     inner = tool.fn
 
     def run(args: BaseModel, ctx: ToolContext) -> Any:
-        result = inner(args, ctx)
+        try:
+            result = inner(args, ctx)
+        except LLMError as exc:
+            if state is not None:
+                state.failed(exc)
+            raise  # the model still sees the failure, as before
         searched.set()
         return result
 
     return tool.model_copy(update={"fn": run})
 
 
+_NO_LITERATURE_NOTE = (
+    "Literature unavailable: {reason}. Cell-type claims rest on tool results only and carry no literature citation "
+    "(the usual requirement of a quote naming the gene was dropped); every other check was applied."
+)
+
+
 def _final_report(
-    result: AgentResult, sink: list[SubmitReportInput], records: list[ResultRecord], run_id: str
+    result: AgentResult, sink: list[SubmitReportInput], records: list[ResultRecord], run_id: str,
+    unavailable_reason: str | None = None,
 ) -> SingleCellReport:
     """Turn the loop's outcome into the report; free text from the model never becomes one."""
     views = [_result_view(r) for r in records]
@@ -629,9 +746,12 @@ def _final_report(
             _log.warning("loop ended with %s after a stored submission: %s", result.status, result.error)
         final = sink[-1]
         findings = findings_from_results(records, run_id=run_id) if final.status == "ok" else []
+        note = ""
+        if final.literature_status == "unavailable":
+            note = _NO_LITERATURE_NOTE.format(reason=unavailable_reason or "vector_search failed")
         return SingleCellReport(status=final.status, message=final.message, claims=final.claims,
                                 cell_type_claims=final.cell_type_claims, results=views, findings=findings,
-                                run_id=run_id)
+                                run_id=run_id, literature_status=final.literature_status, literature_note=note)
     if result.status == "max_steps":
         return SingleCellReport(status="max_steps", results=views, run_id=run_id,
                                 message=f"no verified report was submitted within {_MAX_STEPS} steps")
@@ -670,20 +790,22 @@ def analyse_single_cell(
         logger_factory=lambda _run_id: run_logger, download_kwargs=download_kwargs, ledger=ledger,
     )
     sink: list[SubmitReportInput] = []
-    searched = threading.Event()
+    literature = _LiteratureState()
+    searched = literature.searched
     registry = ToolRegistry()
     for tool in make_singlecell_tools(support):
         registry.register(tool)
     registry.register(_marking_search_tool(make_vector_search_tool(conn_factory, embedder, session,
-                                                                   settings=settings), searched))
+                                                                   settings=settings), searched, literature))
     registry.register(make_get_chunk_tool(conn_factory, session))
     registry.register(make_document_metadata_tool(conn_factory, session))
     registry.register(make_dossier_lookup_tool(conn_factory))  # read-only prior work (12.9), never citable
     registry.register(make_submit_report_tool(session, ledger, sink, search_ran=searched.is_set,
-                                              conn_factory=conn_factory))
+                                              conn_factory=conn_factory,
+                                              literature_unavailable=literature.unavailable_reason))
 
     config = LoopConfig(model=settings.agent_model, system=SYSTEM_PROMPT, max_steps=_MAX_STEPS,
                         llm_timeout_s=settings.llm_timeout_s)
     ctx = ToolContext(run_id=run_id, settings=settings)
     result = run_agent(llm, registry, f"Request: {query}", config, ctx, logger=run_logger)
-    return _final_report(result, sink, ledger.for_run(run_id), run_id)
+    return _final_report(result, sink, ledger.for_run(run_id), run_id, literature.unavailable_reason())

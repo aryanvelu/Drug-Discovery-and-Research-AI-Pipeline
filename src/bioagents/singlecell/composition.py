@@ -14,9 +14,9 @@ What is computed, and why it is done this way:
   donors in a group makes the result "exploratory": medians are shown, no p-value is reported. Below
   `Settings.sc_min_donors_per_group` donors nothing is computed.
 * A file holding a single author cell type cannot support any composition test (every fraction is 1). Each
-  SEA-AD per-cell-type file is such a file, or close to one; combining several per-cell-type files of the same
-  donors would be combining datasets, which contract 15.9 refuses unless every cell is primary, and which v1
-  does not do at all because only one file can hold every cell of a donor.
+  SEA-AD per-cell-type file is such a file, or close to one. Several per-cell-type files of the same donors may
+  be combined only through `combine.py` (contract 17.1: one approved collection, every file non-primary, cell
+  identifiers disjoint, one donor namespace), which calls `composition_test` on the combined counts.
 """
 from __future__ import annotations
 
@@ -170,10 +170,9 @@ def composition_test(
         only = ", ".join(str(c) for c in counts.columns) or "(none)"
         raise CompositionRefused(
             f"Refused: this file holds one author cell type ({only}), so every donor's fraction is 1 and no "
-            "composition test is possible. A composition test needs one file that holds several cell types for "
-            "the same donors. Combining several per-cell-type files is combining datasets, which is refused "
-            "unless every cell is primary (contract 15.9), and v1 never does it because only a single file can "
-            "hold every cell of a donor."
+            "composition test is possible. A composition test needs several cell types for the same donors: for "
+            "per-cell-type files of one collection (such as SEA-AD), use compare_cell_types, which combines them "
+            "after its own checks (contract 17.1)."
         )
     min_cells = settings.sc_min_cells_per_pseudobulk
     totals = counts.sum(axis=1)

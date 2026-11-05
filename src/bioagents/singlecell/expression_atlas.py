@@ -1,0 +1,565 @@
+"""CELLxGENE Gene Expression across the body: where a gene is detected, by tissue and cell type (contract 17.2).
+
+Verified live on 2026-11-05 (not from memory), against the API, its source code and its documentation:
+
+* `POST https://api.cellxgene.cziscience.com/wmg/v2/query` with
+  `{"filter": {"gene_ontology_term_ids": ["ENSG..."], "organism_ontology_term_id": "NCBITaxon:9606"},
+  "is_rollup": true}` answers 200 with `snapshot_id`, `expression_summary[gene][tissue][cell_type]["aggregated"]`
+  = `{me, n, pc, tpc}`, a per-tissue `expression_summary[gene][tissue]["tissue_stats"]["aggregated"]` =
+  `{me, n, tpc}`, and `term_id_labels` = `{"genes": [{ensembl: symbol}], "cell_types": {tissue: {cell_type:
+  {"aggregated": {name, total_count, order, ...}}, "tissue_stats": {"aggregated": {name, total_count}}}}}`.
+  Tissue labels therefore come from `term_id_labels.cell_types[tissue].tissue_stats.aggregated.name`.
+* `"is_rollup": false` answers HTTP 500 every time (4 tries). The service's source
+  (single-cell-data-portal `backend/wmg/api/v2.py`, main branch, read 2026-11-05) assigns the rolled-up frame only
+  inside `if is_rollup:` and uses it unconditionally, so the non-rollup query cannot work. Omitting the field gives
+  the same body as `true`. So rollup duplication is removed here, in code, in two steps:
+  1. The expression is rolled up WITHOUT the redundant-node filter but `term_id_labels.cell_types` WITH it, so a
+     cell type in a linear chain with identical numbers (TREM2 in brain: 'CL:1001603' beside 'alveolar macrophage')
+     has no label. Unlabelled rows are dropped.
+  2. Ancestor terms that exist only because of the rollup (TREM2 in brain: 'hematopoietic cell', 'mononuclear
+     phagocyte', 'professional antigen presenting cell') are dropped by asking `POST /wmg/v2/filters` with the gene
+     and ONE tissue: its `cell_type_terms` are the cell types the datasets actually annotate in that tissue (the
+     filter dimensions come from the un-rolled cell-count cube). Only annotated cell types are listed.
+  A broad term that some dataset annotates directly (for example 'leukocyte' in brain) is still listed, and its
+  numbers include cells labelled with its more specific descendants: every result says so.
+* Meaning of the numbers, from the source (`fill_out_structured_dict_aggregated`) and the live documentation page
+  "Gene Expression Data Processing" (cellxgene.cziscience.com/docs, fetched 2026-11-05):
+  `n` = number of cells with a non-zero value (cells expressing the gene, `nnz`), NOT the total;
+  `pc` = n / cells of that cell type in that tissue ("percentage of cells of the cell type expressing the gene");
+  BUT for many rolled-up parent terms the API divides by the cells of only those descendants that appear in its
+  expression table (the source's own comment: cell types "do not express a particular gene and are thus missing
+  from the gene expression dataframe"), so `pc` is inflated: TREM2 in skin, 'neuron' pc 0.5016 = 624/1,244 while
+  `total_count` says 1,897 cells. Live, 1,163 of 2,501 labelled TREM2 rows had pc above n / total_count, none
+  below. So `frac_expressing` here is n / total_count (cells of the type from `term_id_labels`), `api_pc` is shown
+  beside it with `denominator_mismatch`, and ranking uses the lower of the two;
+  `tpc` = n / all cells of that tissue; `me` = sum / n, the mean of ln(CPTT+1)-normalised values among expressing
+  cells only ("log transformation of pseudocounts per 10,000 reads, ln(CPTT+1)"); `total_count` in
+  `term_id_labels` = cells of that cell type (or tissue). The documentation also states: only primary cells are
+  used, cells with fewer than 500 genes expressed are removed, and gene/cell values with counts of 3 or less are set
+  to missing before these numbers are computed.
+* Licence: the CELLxGENE Terms of Use (effective 2026-01-01, read 2026-11-05) state no licence for the aggregated
+  Gene Expression values; each underlying dataset keeps its own terms. Recorded as found, `commercial_use_ok=False`.
+
+Ranking is by fraction expressing, never by mean alone (single-cell means are noisy), with a floor on `n`, the number
+of expressing cells (`ATLAS_MIN_CELLS`). Everything here is `database` tier and worded descriptively ("detected in
+X% of cells labelled ..."), never as function or regulation.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import math
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import httpx
+from pydantic import BaseModel, Field
+
+from bioagents.genomics.cache import MAX_BODY_BYTES, GenomicsHTTPClient, HttpCache, cache_key, sha256_hex
+from bioagents.genomics.ids import GeneIdentity
+from bioagents.llm.errors import (
+    LLMAuthError,
+    LLMBadRequestError,
+    LLMConnectionError,
+    LLMRateLimitError,
+    LLMServerError,
+    LLMTimeoutError,
+    RetryableLLMError,
+)
+from bioagents.llm.retry import RetryPolicy
+
+logger = logging.getLogger(__name__)
+
+WMG_HOST = "api.cellxgene.cziscience.com"
+WMG_HOSTS: frozenset[str] = frozenset({WMG_HOST})
+WMG_QUERY_URL = f"https://{WMG_HOST}/wmg/v2/query"
+WMG_FILTERS_URL = f"https://{WMG_HOST}/wmg/v2/filters"
+HUMAN_TAXON = "NCBITaxon:9606"
+TISSUE_STATS_KEY = "tissue_stats"
+
+# Thresholds (module constants for the coordinator to move into Settings; contract 17.2 names atlas_min_cells).
+ATLAS_MIN_CELLS = 200  # floor on n, the number of cells EXPRESSING the gene (not the total) in a row
+ATLAS_MAX_TOP_N = 25
+ATLAS_MAX_FILTER_CALLS = 15  # tissues whose annotated cell types are checked, in rank order
+MISMATCH_REL_TOL = 0.01  # api_pc vs n / n_cells, relative
+ATLAS_CACHE_TTL_S = 7 * 24 * 3600.0  # a snapshot changes rarely; the snapshot id is checked on every answer
+
+ATLAS_SOURCE = "CZ CELLxGENE Discover Gene Expression (api.cellxgene.cziscience.com/wmg/v2)"
+ATLAS_LICENCE = (
+    "CZ CELLxGENE Discover Gene Expression: values aggregated by CZI from public datasets, each under its own "
+    "terms; the CELLxGENE Terms of Use (effective 2026-01-01, read 2026-11-05) state no licence for the aggregated "
+    "values. Commercial use not verified."
+)
+ATLAS_COMMERCIAL_USE_OK = False
+UNITS_NOTE = (
+    "frac_expressing = n_expressing / n_cells, computed here from the API's counts; n_expressing (API 'n') counts "
+    "cells with a non-zero value, not all cells; n_cells is the number of cells of that type (or tissue) from "
+    "term_id_labels. api_pc is the API's own fraction, which for rolled-up terms can divide by fewer cells "
+    "(denominator_mismatch true); ranking uses the lower of the two. Tissue frac_expressing is the API's 'tpc' "
+    "(expressing cells / all cells of the tissue). mean_ln_cptt_expressing (API 'me') is the mean of ln(CPTT+1) (counts per ten thousand) among "
+    "expressing cells only. Per CELLxGENE's documentation, only primary cells are used, cells with fewer than 500 "
+    "genes expressed are removed, and gene/cell values with counts of 3 or less are set to missing first."
+)
+ROLLUP_NOTE = (
+    "CELLxGENE sums each cell type with its Cell Ontology descendants. Rows that duplicate a more specific term, "
+    "and ancestor terms no dataset annotates in that tissue, were removed in code; a broad term that a dataset "
+    "annotates directly (for example 'leukocyte') still includes cells labelled with more specific terms."
+)
+RANKING_NOTE = (
+    "Ranked by fraction of cells expressing, never by mean alone; rows with fewer than {floor} expressing cells "
+    "(n_expressing) are left out of the ranking and counted. Tissue fractions depend on which cells the datasets "
+    "sampled, so they are not tissue-level expression."
+)
+WORDING_NOTE = (
+    "Descriptive only: 'detected in X% of cells labelled ...'. This says where transcripts were detected, not what "
+    "the gene does there. A tissue or cell type that is not listed is not found in this source, never 'not expressed'."
+)
+
+
+class AtlasRefused(ValueError):
+    """The Gene Expression answer cannot be used as asked (wrong gene, snapshot mismatch, malformed body)."""
+
+
+class AtlasTissue(BaseModel):
+    """One tissue, from CELLxGENE's un-rolled tissue statistics."""
+
+    tissue_id: str
+    tissue_label: str
+    label_resolved: bool
+    frac_expressing: float  # API 'tpc': expressing cells / all cells of the tissue
+    n_expressing: int  # API 'n'
+    n_cells: int | None  # tissue total_count from term_id_labels
+    mean_ln_cptt_expressing: float  # API 'me'
+
+
+class AtlasCellType(BaseModel):
+    """One cell type in one tissue (rolled up over its Cell Ontology descendants by CELLxGENE)."""
+
+    tissue_id: str
+    tissue_label: str
+    cell_type_id: str
+    cell_type_label: str
+    label_resolved: bool  # False when CELLxGENE returned the ontology id as its own label
+    frac_expressing: float  # n_expressing / n_cells, computed here
+    api_pc: float  # the API's 'pc' (can divide by fewer cells for rolled-up terms)
+    denominator_mismatch: bool  # api_pc and frac_expressing differ by more than 1% (relative)
+    n_expressing: int  # API 'n'
+    n_cells: int  # total_count from term_id_labels
+    mean_ln_cptt_expressing: float  # API 'me'
+    frac_of_tissue_cells: float  # API 'tpc'
+
+    @property
+    def rank_fraction(self) -> float:
+        """The lower of our fraction and the API's, so an inflated denominator never lifts a row."""
+        return min(self.frac_expressing, self.api_pc)
+
+
+class AtlasResult(BaseModel):
+    """Where one gene is detected across the body, ranked; database tier, aggregated public data."""
+
+    status: str = "ok"
+    reasons: list[str] = Field(default_factory=list)
+    evidence_tier: str = "database"
+    licence: str = ATLAS_LICENCE
+    commercial_use_ok: bool = ATLAS_COMMERCIAL_USE_OK
+    snapshot_id: str = ""
+    gene_ensembl_id: str
+    gene_symbol: str
+    source_symbol: str = ""
+    min_expressing_cells: int = ATLAS_MIN_CELLS
+    top_tissues: list[AtlasTissue] = Field(default_factory=list)
+    top_cell_types: list[AtlasCellType] = Field(default_factory=list)
+    statements: list[str] = Field(default_factory=list)
+    counts: dict[str, int] = Field(default_factory=dict)
+    tissues_checked_for_annotation: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+
+
+# ------------------------------------------------------------------------------------------ HTTP
+
+
+def _retry_after_seconds(response: httpx.Response) -> float | None:
+    """A numeric Retry-After in seconds, or None (same rule as the GET client)."""
+    raw = response.headers.get("retry-after")
+    try:
+        value = float(raw) if raw is not None else None
+    except ValueError:
+        return None
+    return value if value is not None and value >= 0 else None
+
+
+class AtlasHTTPClient(GenomicsHTTPClient):
+    """The shared genomics client plus one JSON POST, for CELLxGENE's Gene Expression API only.
+
+    `genomics/cache.py` belongs to another piece, so this follows `variants/gnomad.py`: the POST reuses the parent's
+    host allow-list, per-host spacing and lock, retry policy with Retry-After, error mapping, body cap and disk cache.
+    """
+
+    def post_json(self, url: str, payload: Any, *, use_cache: bool = True) -> Any:
+        """POST a JSON body to an allow-listed URL and parse the JSON answer (cached by URL + body hash)."""
+        host = self._check_url(url)
+        body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        key = cache_key(url, {"post_body_sha256": sha256_hex(body)})
+        if use_cache and self._cache is not None:
+            cached = self._cache.read(key)
+            if cached is not None:
+                try:
+                    return json.loads(cached)
+                except ValueError:
+                    logger.warning("cached body for %s is not valid JSON; fetching again", host)
+        attempt = 1
+        while True:
+            try:
+                raw = self._post_once(host, url, body)
+                break
+            except RetryableLLMError as exc:
+                attempt = self._sleep_before_retry(host, exc, attempt)
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            raise ValueError(f"{host} returned a body that is not valid JSON") from None
+        # Only an answer that names its snapshot is cached; anything else is asked again next time.
+        if use_cache and self._cache is not None and isinstance(parsed, dict) and parsed.get("snapshot_id"):
+            self._cache.write(key, raw)
+        return parsed
+
+    def _post_once(self, host: str, url: str, body: bytes) -> bytes:
+        """One spaced POST; failures mapped exactly as the parent maps a GET."""
+        self._wait_for_slot(host)
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        try:
+            response = self._http.post(url, content=body, headers=headers)
+        except httpx.TimeoutException as exc:
+            raise LLMTimeoutError(f"{host} request timed out ({type(exc).__name__})") from None
+        except httpx.TransportError as exc:
+            raise LLMConnectionError(f"{host} connection failed ({type(exc).__name__})") from None
+        status = response.status_code
+        logger.debug("POST %s -> %d", host, status)
+        if status == 429:
+            raise LLMRateLimitError(f"{host} rate limit (HTTP 429)", retry_after_s=_retry_after_seconds(response))
+        if status >= 500:
+            raise LLMServerError(f"{host} server error (HTTP {status})", retry_after_s=_retry_after_seconds(response))
+        if status in (401, 403):
+            raise LLMAuthError(f"{host} refused the request (HTTP {status})")
+        if status >= 400:
+            raise LLMBadRequestError(f"{host} rejected the request (HTTP {status})")
+        if len(response.content) > MAX_BODY_BYTES:
+            raise LLMBadRequestError(f"{host} returned {len(response.content)} bytes, more than this client accepts")
+        return response.content
+
+
+def make_atlas_client(
+    cache_dir: Path,
+    *,
+    transport: httpx.BaseTransport | None = None,
+    timeout_s: float = 120.0,
+    retry: RetryPolicy = RetryPolicy(),
+    ttl_s: float | None = ATLAS_CACHE_TTL_S,
+    sleep: Callable[[float], None] = time.sleep,
+) -> AtlasHTTPClient:
+    """A cached, retrying client that can reach the CELLxGENE Gene Expression API host and nothing else."""
+    return AtlasHTTPClient(
+        HttpCache(Path(cache_dir), ttl_s=ttl_s),
+        transport=transport,
+        timeout_s=timeout_s,
+        retry=retry,
+        allowed_hosts=WMG_HOSTS,
+        sleep=sleep,
+    )
+
+
+def query_body(ensembl_id: str) -> dict[str, Any]:
+    """The /wmg/v2/query body for one human gene (rollup is the only working mode; see the module docstring)."""
+    return {
+        "filter": {"gene_ontology_term_ids": [ensembl_id], "organism_ontology_term_id": HUMAN_TAXON},
+        "is_rollup": True,
+    }
+
+
+def filters_body(ensembl_id: str, tissue_id: str) -> dict[str, Any]:
+    """The /wmg/v2/filters body asking which cell types the datasets annotate in one tissue for one gene."""
+    return {
+        "filter": {
+            "gene_ontology_term_ids": [ensembl_id],
+            "organism_ontology_term_id": HUMAN_TAXON,
+            "tissue_ontology_term_ids": [tissue_id],
+        }
+    }
+
+
+def _unversioned(ensembl_id: str) -> str:
+    """An Ensembl gene id without its version; raises AtlasRefused for anything that is not one."""
+    value = (ensembl_id or "").strip().split(".", 1)[0]
+    if not (value.startswith("ENSG") and value[4:].isdigit() and len(value) == 15):
+        raise AtlasRefused("Refused: the gene has no human Ensembl gene id (ENSG + 11 digits)")
+    return value
+
+
+def fetch_expression(http: AtlasHTTPClient, ensembl_id: str) -> dict[str, Any]:
+    """The raw /wmg/v2/query answer for one gene; raises ValueError when it is not the documented shape."""
+    payload = http.post_json(WMG_QUERY_URL, query_body(ensembl_id))
+    if not isinstance(payload, dict) or not isinstance(payload.get("snapshot_id"), str):
+        raise ValueError(f"{WMG_HOST} returned a Gene Expression answer without a snapshot_id")
+    return payload
+
+
+def fetch_annotated_cell_types(http: AtlasHTTPClient, ensembl_id: str, tissue_id: str, snapshot_id: str) -> set[str]:
+    """Cell type ids the datasets annotate in one tissue; asked again uncached if the snapshot differs."""
+    for use_cache in (True, False):
+        payload = http.post_json(WMG_FILTERS_URL, filters_body(ensembl_id, tissue_id), use_cache=use_cache)
+        if not isinstance(payload, dict):
+            raise ValueError(f"{WMG_HOST} returned a filters answer that is not an object")
+        if payload.get("snapshot_id") != snapshot_id:
+            continue
+        dims = payload.get("filter_dims")
+        terms = dims.get("cell_type_terms") if isinstance(dims, dict) else None
+        if not isinstance(terms, list):
+            raise ValueError(f"{WMG_HOST} returned a filters answer without cell_type_terms")
+        return {key for item in terms if isinstance(item, dict) for key in item if isinstance(key, str)}
+    raise AtlasRefused(
+        "Refused: the cell-type annotation check came from a different CELLxGENE snapshot than the expression "
+        "values, so rows cannot be matched safely. Try again later."
+    )
+
+
+# ------------------------------------------------------------------------------------------ parsing
+
+
+def _number(value: Any) -> float | None:
+    """A finite JSON number as float, or None (booleans are not numbers here)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _count(value: Any) -> int | None:
+    """A non-negative JSON integer, or None."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _aggregated(node: Any) -> dict[str, Any] | None:
+    """The `aggregated` object of a node, or None."""
+    if not isinstance(node, dict):
+        return None
+    agg = node.get("aggregated")
+    return agg if isinstance(agg, dict) else None
+
+
+def gene_section(payload: dict[str, Any], ensembl_id: str) -> tuple[dict[str, Any], str]:
+    """(tissue -> cell type map, the API's own symbol) for the gene; ({}, '') when the source lists nothing."""
+    summary = payload.get("expression_summary")
+    if not isinstance(summary, dict) or not summary:
+        return {}, ""
+    unknown = [key for key in summary if key != ensembl_id]
+    if unknown:
+        raise AtlasRefused(f"Refused: the answer is about {', '.join(unknown[:3])}, not the gene asked for")
+    section = summary.get(ensembl_id)
+    labels = payload.get("term_id_labels")
+    symbol = ""
+    genes = labels.get("genes") if isinstance(labels, dict) else None
+    for item in genes if isinstance(genes, list) else []:
+        if isinstance(item, dict) and isinstance(item.get(ensembl_id), str):
+            symbol = item[ensembl_id]
+    return (section if isinstance(section, dict) else {}), symbol
+
+
+def _cell_type_labels(payload: dict[str, Any]) -> dict[str, Any]:
+    """term_id_labels.cell_types (tissue -> cell type -> label node), or {}."""
+    labels = payload.get("term_id_labels")
+    cell_types = labels.get("cell_types") if isinstance(labels, dict) else None
+    return cell_types if isinstance(cell_types, dict) else {}
+
+
+def tissue_label(labels: dict[str, Any], tissue_id: str) -> tuple[str, bool, int | None]:
+    """(label, resolved, total cells) for a tissue from term_id_labels; the id itself when unresolved."""
+    node = labels.get(tissue_id)
+    agg = _aggregated(node.get(TISSUE_STATS_KEY)) if isinstance(node, dict) else None
+    name = agg.get("name") if agg else None
+    total = _count(agg.get("total_count")) if agg else None
+    if isinstance(name, str) and name.strip():
+        return name.strip(), True, total
+    return tissue_id, False, total
+
+
+def parse_tissues(section: dict[str, Any], labels: dict[str, Any]) -> list[AtlasTissue]:
+    """Every tissue with un-rolled tissue statistics (rows with a missing number are skipped, never filled in)."""
+    out: list[AtlasTissue] = []
+    for tissue_id, node in section.items():
+        agg = _aggregated(node.get(TISSUE_STATS_KEY)) if isinstance(node, dict) else None
+        if agg is None:
+            continue
+        n, tpc, me = _count(agg.get("n")), _number(agg.get("tpc")), _number(agg.get("me"))
+        if n is None or tpc is None or me is None:
+            continue
+        label, resolved, total = tissue_label(labels, tissue_id)
+        out.append(AtlasTissue(tissue_id=tissue_id, tissue_label=label, label_resolved=resolved, frac_expressing=tpc,
+                               n_expressing=n, n_cells=total, mean_ln_cptt_expressing=me))
+    return out
+
+
+def parse_cell_types(section: dict[str, Any], labels: dict[str, Any]) -> tuple[list[AtlasCellType], int]:
+    """Labelled (tissue, cell type) rows, and how many unlabelled redundant-chain rows were dropped."""
+    rows: list[AtlasCellType] = []
+    unlabelled = 0
+    for tissue_id, node in section.items():
+        if not isinstance(node, dict):
+            continue
+        tissue_name, _, _ = tissue_label(labels, tissue_id)
+        tissue_labels = labels.get(tissue_id) if isinstance(labels.get(tissue_id), dict) else {}
+        for cell_type_id, cell_node in node.items():
+            if cell_type_id == TISSUE_STATS_KEY:
+                continue
+            agg = _aggregated(cell_node)
+            label_agg = _aggregated(tissue_labels.get(cell_type_id))
+            name = label_agg.get("name") if label_agg else None
+            total = _count(label_agg.get("total_count")) if label_agg else None
+            if not isinstance(name, str) or not name.strip() or not total:
+                unlabelled += 1  # removed by CELLxGENE's own redundant-node filter on the labels
+                continue
+            if agg is None:
+                continue
+            n, pc, me, tpc = _count(agg.get("n")), _number(agg.get("pc")), _number(agg.get("me")), _number(agg.get("tpc"))
+            if n is None or pc is None or me is None or tpc is None:
+                continue
+            if n > total:
+                continue  # more expressing cells than cells: an inconsistent row is never ranked
+            frac = n / total
+            rows.append(AtlasCellType(
+                tissue_id=tissue_id, tissue_label=tissue_name, cell_type_id=cell_type_id,
+                cell_type_label=name.strip(), label_resolved=name.strip() != cell_type_id, frac_expressing=frac,
+                api_pc=pc, denominator_mismatch=abs(pc - frac) > MISMATCH_REL_TOL * max(pc, frac), n_expressing=n,
+                n_cells=total, mean_ln_cptt_expressing=me, frac_of_tissue_cells=tpc,
+            ))
+    return rows, unlabelled
+
+
+def rank_key(frac: float, n: int, label: str) -> tuple[float, int, str]:
+    """Fraction expressing first, then expressing cells, then label: never the mean."""
+    return (-frac, -n, label)
+
+
+def rank_tissues(tissues: list[AtlasTissue], min_cells: int) -> tuple[list[AtlasTissue], int]:
+    """Tissues at or above the expressing-cell floor, ranked; and how many fell below it."""
+    kept = [t for t in tissues if t.n_expressing >= min_cells]
+    kept.sort(key=lambda t: rank_key(t.frac_expressing, t.n_expressing, t.tissue_label))
+    return kept, len(tissues) - len(kept)
+
+
+def rank_cell_types(rows: list[AtlasCellType], min_cells: int) -> tuple[list[AtlasCellType], int]:
+    """(tissue, cell type) rows at or above the expressing-cell floor, ranked; and how many fell below it."""
+    kept = [r for r in rows if r.n_expressing >= min_cells]
+    kept.sort(key=lambda r: rank_key(r.rank_fraction, r.n_expressing, f"{r.tissue_label}|{r.cell_type_label}"))
+    return kept, len(rows) - len(kept)
+
+
+def keep_annotated(
+    ranked: list[AtlasCellType],
+    top_n: int,
+    annotated_in: Callable[[str], set[str]],
+    max_tissues: int,
+) -> tuple[list[AtlasCellType], list[str], int, bool]:
+    """Walk the ranking, keeping rows whose cell type is annotated in their tissue, until top_n are kept.
+
+    Returns (kept rows, tissues checked, rollup-only rows dropped, stopped early because the check budget ran out).
+    A row whose tissue cannot be checked is never listed (fail closed).
+    """
+    kept: list[AtlasCellType] = []
+    checked: dict[str, set[str]] = {}
+    dropped = 0
+    for row in ranked:
+        if len(kept) >= top_n:
+            return kept, list(checked), dropped, False
+        if row.tissue_id not in checked:
+            if len(checked) >= max_tissues:
+                return kept, list(checked), dropped, True
+            checked[row.tissue_id] = annotated_in(row.tissue_id)
+        if row.cell_type_id in checked[row.tissue_id]:
+            kept.append(row)
+        else:
+            dropped += 1
+    return kept, list(checked), dropped, False
+
+
+def _pct(fraction: float) -> str:
+    """A fraction as a percentage with one decimal."""
+    return f"{100.0 * fraction:.1f}%"
+
+
+def statements_for(symbol: str, tissues: list[AtlasTissue], cell_types: list[AtlasCellType], snapshot: str) -> list[str]:
+    """Fixed descriptive sentences built from the numbers (never 'functions in' or 'regulates')."""
+    out = [
+        f"{symbol} is detected in {_pct(r.frac_expressing)} of cells labelled '{r.cell_type_label}'"
+        f"{'' if r.label_resolved else ' (an ontology id; CELLxGENE gave no name)'} in {r.tissue_label} "
+        f"({r.n_expressing:,} of {r.n_cells:,} cells; CELLxGENE Gene Expression snapshot {snapshot})."
+        for r in cell_types
+    ]
+    out.extend(
+        f"{symbol} is detected in {_pct(t.frac_expressing)} of all sampled cells in {t.tissue_label} "
+        f"({t.n_expressing:,} expressing cells; CELLxGENE Gene Expression snapshot {snapshot})."
+        for t in tissues
+    )
+    return out
+
+
+def expression_across_body(
+    http: AtlasHTTPClient,
+    gene: GeneIdentity,
+    *,
+    top_n: int = 10,
+    min_cells: int = ATLAS_MIN_CELLS,
+    max_filter_calls: int = ATLAS_MAX_FILTER_CALLS,
+) -> AtlasResult:
+    """Top tissues and top (tissue, cell type) rows where a human gene is detected, by fraction of cells expressing.
+
+    Raises LLMError subclasses for network failures (after retries), ValueError / AtlasRefused for unusable answers.
+    An empty answer is status "not_found_in_source", which says nothing about expression.
+    """
+    if isinstance(top_n, bool) or not isinstance(top_n, int) or not 1 <= top_n <= ATLAS_MAX_TOP_N:
+        raise ValueError(f"top_n must be an integer from 1 to {ATLAS_MAX_TOP_N}")
+    if isinstance(min_cells, bool) or not isinstance(min_cells, int) or min_cells < 1:
+        raise ValueError("min_cells must be a positive integer")
+    ensembl_id = _unversioned(gene.ensembl_id)
+    payload = fetch_expression(http, ensembl_id)
+    snapshot = payload["snapshot_id"]
+    section, source_symbol = gene_section(payload, ensembl_id)
+    notes = [UNITS_NOTE, ROLLUP_NOTE, RANKING_NOTE.format(floor=min_cells), WORDING_NOTE]
+    result = AtlasResult(snapshot_id=snapshot, gene_ensembl_id=ensembl_id, gene_symbol=gene.symbol,
+                         source_symbol=source_symbol, min_expressing_cells=min_cells, notes=notes)
+    if not section:
+        result.status = "not_found_in_source"
+        result.reasons = [f"CELLxGENE Gene Expression lists no human data for {gene.symbol} ({ensembl_id}). This "
+                          "source does not list it; that says nothing about whether the gene is expressed."]
+        return result
+    labels = _cell_type_labels(payload)
+    tissues, tissues_below = rank_tissues(parse_tissues(section, labels), min_cells)
+    rows, unlabelled = parse_cell_types(section, labels)
+    ranked, rows_below = rank_cell_types(rows, min_cells)
+    kept, checked, rollup_only, stopped = keep_annotated(
+        ranked, top_n, lambda tissue: fetch_annotated_cell_types(http, ensembl_id, tissue, snapshot), max_filter_calls
+    )
+    result.top_tissues = tissues[:top_n]
+    result.top_cell_types = kept
+    result.tissues_checked_for_annotation = checked
+    result.counts = {
+        "tissues_listed": len(section),
+        "tissues_ranked": len(tissues),
+        "tissues_below_floor": tissues_below,
+        "cell_type_rows_labelled": len(rows),
+        "cell_type_rows_unlabelled_duplicates_dropped": unlabelled,
+        "cell_type_rows_below_floor": rows_below,
+        "cell_type_rows_rollup_only_dropped": rollup_only,
+    }
+    if stopped:
+        result.reasons.append(f"The cell-type list stops at {len(kept)} rows: the annotation check is limited to "
+                              f"{max_filter_calls} tissues per call and unchecked rows are never listed.")
+    if source_symbol and source_symbol != gene.symbol:
+        result.notes.append(f"CELLxGENE names this gene '{source_symbol}'; HGNC's approved symbol is '{gene.symbol}'.")
+    result.statements = statements_for(gene.symbol, result.top_tissues, kept, snapshot)
+    logger.info("Gene Expression for %s: %d tissues ranked, %d cell-type rows kept (snapshot %s)",
+                gene.symbol, len(tissues), len(kept), snapshot)
+    return result

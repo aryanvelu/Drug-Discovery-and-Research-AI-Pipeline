@@ -1,5 +1,6 @@
-"""Agent 9: single-cell discovery, licence gate, download, QC and cell-type expression (contract 15.5), and the
-donor-level statistics: pseudobulk differential expression and cell-type composition (contract 15.6).
+"""Agent 9: single-cell discovery, licence gate, download, QC and cell-type expression (contract 15.5), the
+donor-level statistics: pseudobulk differential expression and cell-type composition (contract 15.6), combined
+SEA-AD per-cell-type datasets (17.1) and CELLxGENE Gene Expression across the body (17.2).
 
 Data comes from CELLxGENE Discover per-dataset H5AD files (the Census cannot be installed on Python 3.14) and
 the GTEx snRNA-seq pilot. Nothing is loaded unless its collection's licence is on the owner's allow-list.
@@ -19,6 +20,23 @@ from bioagents.singlecell.celltype import (
     GtexNucleusCellType,
     gene_by_celltype,
     gtex_single_nucleus_expression,
+)
+from bioagents.singlecell.combine import (
+    CombinedResult,
+    CombinePlan,
+    CombineRefused,
+    catalogue_refusal,
+    combine_datasets,
+    plan_combination,
+)
+from bioagents.singlecell.expression_atlas import (
+    AtlasCellType,
+    AtlasHTTPClient,
+    AtlasRefused,
+    AtlasResult,
+    AtlasTissue,
+    expression_across_body,
+    make_atlas_client,
 )
 from bioagents.singlecell.composition import (
     CompositionRefused,
@@ -66,6 +84,19 @@ from bioagents.singlecell.tools import (
 
 __all__ = [
     "APPROVED_COLLECTIONS",
+    "AtlasCellType",
+    "AtlasHTTPClient",
+    "AtlasRefused",
+    "AtlasResult",
+    "AtlasTissue",
+    "CombinePlan",
+    "CombineRefused",
+    "CombinedResult",
+    "catalogue_refusal",
+    "combine_datasets",
+    "expression_across_body",
+    "make_atlas_client",
+    "plan_combination",
     "CellTypeExpression",
     "CompositionRefused",
     "CompositionResult",
