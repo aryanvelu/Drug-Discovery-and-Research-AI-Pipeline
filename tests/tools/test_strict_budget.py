@@ -495,3 +495,47 @@ def test_a_submission_missing_a_newly_required_field_is_rejected(submit_tools, a
 @pytest.mark.parametrize("agent", ["agent8", "agent9"])
 def test_the_submit_tools_are_marked_critical(submit_tools, agent):
     assert submit_tools[agent].critical is True
+
+
+# ------------------------------------------------------------------ agents 10, 11 and 12 (contract 18.19)
+# These were missing from this file when wave 6 landed, and that is exactly why the bug survived:
+# `submit_report` was the ONLY non-strict tool in all three agents, because none of their factories set
+# `critical=True`, so specs() let the submit tool lose the budget race. The wave 6 shared fake asserted
+# only `strict_budget(...).fits`, which stays true whichever tool is downgraded -- an aggregate assertion
+# cannot see a priority bug. Keep every agent listed here as new ones are built.
+
+def _agent10_requests(monkeypatch: Any, tmp_path: Path) -> list[Any]:
+    from tests.agents.test_docking_agent import screened_run
+
+    return screened_run(monkeypatch, tmp_path).requests
+
+
+def _agent11_requests(monkeypatch: Any, tmp_path: Path) -> list[Any]:
+    from tests.agents.test_medchem import full_run
+
+    return full_run(monkeypatch).requests
+
+
+def _agent12_requests(monkeypatch: Any, tmp_path: Path) -> list[Any]:
+    from tests.agents.test_target_prioritiser import ranked_run
+
+    return ranked_run(monkeypatch).requests
+
+
+@pytest.mark.parametrize(
+    "requests_of, at_least",
+    [(_agent10_requests, 9), (_agent11_requests, 8), (_agent12_requests, 7)],
+    ids=["agent10_docking", "agent11_medchem", "agent12_targets"],
+)
+def test_wave6_agents_send_submit_report_strict(monkeypatch, tmp_path, requests_of, at_least):
+    """submit_report runs the citation guard, so it is the one tool whose schema must be enforced."""
+    requests = requests_of(monkeypatch, tmp_path)
+    assert requests, "the agent made no LLM call"
+    for request in requests:
+        specs = list(request.tools)
+        assert len(specs) >= at_least, [s.name for s in specs]
+        budget = strict_budget(specs)
+        assert budget.fits, (budget.strict_tools, budget.optional, budget.union, budget.non_strict)
+        assert strict_map(specs)["submit_report"] is True, (
+            "submit_report must be strict: mark its Tool critical=True so specs() keeps it first"
+        )
