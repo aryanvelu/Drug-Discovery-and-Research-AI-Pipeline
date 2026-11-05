@@ -176,9 +176,10 @@ class SubmitReportInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     status: Literal["ok", "not_found", "unsupported"] = Field(description="ok, not_found or unsupported.")
-    message: str = Field(default="", max_length=_MAX_MESSAGE_CHARS, description="Short scope note; not verified.")
-    results: list[ToolStatement] = Field(default=[], max_length=_MAX_RESULTS, description="Tool-result statements.")
-    claims: list[Claim] = Field(default=[], max_length=_MAX_CLAIMS, description="Literature claims with citations.")
+    # Required (contract 15.13: fewer optional parameters for strict tools); send "" or [] when there is nothing.
+    message: str = Field(max_length=_MAX_MESSAGE_CHARS, description='Short scope note; not verified. "" if none.')
+    results: list[ToolStatement] = Field(max_length=_MAX_RESULTS, description="Tool-result statements; [] if none.")
+    claims: list[Claim] = Field(max_length=_MAX_CLAIMS, description="Literature claims with citations; [] if none.")
 
 
 class TranscriptReport(BaseModel):
@@ -495,6 +496,7 @@ def make_submit_report_tool(
         ),
         input_model=SubmitReportInput,
         fn=run,
+        critical=True,  # kept strict first (contract 15.13)
     )
 
 

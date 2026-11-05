@@ -150,6 +150,7 @@ def make_submit_answer_tool(
         ),
         input_model=SubmitAnswerInput,
         fn=run,
+        critical=True,  # kept strict first (contract 15.13)
     )
 
 

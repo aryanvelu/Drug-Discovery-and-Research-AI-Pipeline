@@ -193,14 +193,15 @@ class TranscriptTarget(BaseModel):
 class FindOrfsInput(TranscriptTarget):
     """Arguments the model may pass to find_orfs."""
 
-    min_aa: int = Field(default=DEFAULT_MIN_AA, ge=1, le=5_000, description="Minimum ORF length in codons.")
+    # Required (contract 15.13: fewer optional parameters for strict tools); the usual value is in each description.
+    min_aa: int = Field(ge=1, le=5_000, description=f"Minimum ORF length in codons; use {DEFAULT_MIN_AA} by default.")
     start_codons: list[Literal["ATG", "CTG", "GTG", "TTG", "ACG"]] = Field(
-        default_factory=lambda: ["ATG"], min_length=1, max_length=5, description="Start codons to scan for."
+        min_length=1, max_length=5, description='Start codons to scan for; use ["ATG"] by default.'
     )
     region: Literal["all", "utr5", "cds", "utr3", "overlapping"] = Field(
-        default="all", description="Only return ORFs in this region."
+        description='Only return ORFs in this region; use "all" by default.'
     )
-    max_orfs: int = Field(default=50, ge=1, le=MAX_ORFS_SHOWN, description="At most this many ORFs are listed.")
+    max_orfs: int = Field(ge=1, le=MAX_ORFS_SHOWN, description="At most this many ORFs are listed; use 50 by default.")
 
 
 # ---------------------------------------------------------------- shared helpers
@@ -854,7 +855,9 @@ def make_find_orfs_tool(context: _Context) -> Tool:
 class FoldInput(TranscriptTarget):
     """Arguments the model may pass to fold_rna_region."""
 
-    region: Literal["utr5", "cds", "utr3", "cdna"] = Field(default="utr5", description="Region of the transcript to fold.")
+    region: Literal["utr5", "cds", "utr3", "cdna"] = Field(
+        description='Region of the transcript to fold; use "utr5" by default.'
+    )
     start: int | None = Field(default=None, ge=1, le=200_000, description="Window start, 1-based within the region.")
     end: int | None = Field(default=None, ge=1, le=200_000, description="Window end, 1-based inclusive within the region.")
 
@@ -870,7 +873,7 @@ class FoldInput(TranscriptTarget):
 class SeedEnrichmentInput(TranscriptTarget):
     """Arguments the model may pass to mirna_seed_enrichment."""
 
-    max_rows: int = Field(default=25, ge=1, le=100, description="How many of the lowest-p seed families to list.")
+    max_rows: int = Field(ge=1, le=100, description="How many of the lowest-p seed families to list; use 25 by default.")
 
 
 class ClipInteractionsInput(BaseModel):
@@ -879,8 +882,8 @@ class ClipInteractionsInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     hgnc_id: str = Field(pattern=HGNC_ID_PATTERN, description="HGNC gene id, e.g. HGNC:620.")
-    clip_min_experiments: int = Field(default=1, ge=1, le=50, description="Minimum CLIP experiments per site.")
-    max_rows: int = Field(default=50, ge=1, le=200, description="How many miRNAs to list.")
+    clip_min_experiments: int = Field(ge=1, le=50, description="Minimum CLIP experiments per site; use 1 by default.")
+    max_rows: int = Field(ge=1, le=200, description="How many miRNAs to list; use 50 by default.")
 
 
 class IsoformUsageInput(BaseModel):
@@ -889,8 +892,10 @@ class IsoformUsageInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     hgnc_id: str = Field(pattern=HGNC_ID_PATTERN, description="HGNC gene id, e.g. HGNC:620.")
-    dataset_id: Literal["gtex_v8", "gtex_v10", "gtex_v11"] = Field(default="gtex_v10", description="GTEx release.")
-    max_isoforms: int = Field(default=30, ge=1, le=100, description="How many isoforms to list.")
+    dataset_id: Literal["gtex_v8", "gtex_v10", "gtex_v11"] = Field(
+        description='GTEx release; use "gtex_v10" by default.'
+    )
+    max_isoforms: int = Field(ge=1, le=100, description="How many isoforms to list; use 30 by default.")
 
 
 FOLD_LICENCE = f"{VIENNA_LICENCE}; {COMBINED_LICENCE}"
