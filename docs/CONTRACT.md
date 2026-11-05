@@ -1287,3 +1287,18 @@ Agent 6 likewise. The loop must not be able to route around the residue-numberin
 - **Literature unavailable (agents 8 and 9).** When `vector_search` was attempted and every attempt raised an `LLMError` (an infrastructure failure, e.g. exhausted embedding credits), `submit_report` may carry status `ok` or `not_found` with `literature_status: "unavailable"`, the error type recorded, and no literature claims; all other checks still apply. If `vector_search` was never attempted, the original rule holds.
 - **Rounded numbers.** A number in a statement matches a result value when it equals that value rounded (half-up or half-even) to the statement's own decimal places, with the same sign, within the one named result (provenance excluded). "95" matches 95.0; "0.2936" matches 0.29358; "1.3" does not match -1.25.
 - Module constants to move into `Settings` later: `ATLAS_MIN_CELLS`, `ATLAS_MAX_TOP_N`, `ATLAS_MAX_FILTER_CALLS`, `MAX_COMBINE_DATASETS`, `MAX_COMBINE_GENES`, `DONOR_NAMESPACE_MIN_SHARED`.
+
+### 18.16 Agent 10 proved against the real Vina binary (2026-11-05)
+
+The first time AutoDock Vina has run in this project. Nothing below is a fixture.
+
+Target: **PDB 1EVE**, *Torpedo californica* acetylcholinesterase with donepezil (residue `E20`) bound — chosen because the crystal pose is known, so the run is a control rather than a smoke test.
+
+- `candidate_ligands` read the mmCIF and found `E20` with 28 heavy atoms, plus four `NAG` glycans, so the real ligand is distinguished from sugars without being told which to pick.
+- `prepare_receptor_detailed` wrote 4,254 receptor atoms and raised, unprompted, the right caveat: *"This receptor file carries no hydrogens, so hydroxyl and amide groups are typed as acceptors only and the hydrogen-bond term of the scoring function is incomplete. Scores from this receptor may be compared with each other and with nothing else."*
+- `box_from_ligand` built the box on the ligand actually in the file: centre (2.02, 63.30, 67.06), size (14.91, 19.30, 19.73), `reference` naming chain A residue 2001 and the number of copies — never a guessed centre.
+- **`redock_control` returned a heavy-atom RMSD of 0.73 Å to the crystal pose** against a threshold of 2.0 Å: **PASS**. The receptor preparation, the PDBQT writer, the box and the search can jointly reproduce a pose known to be right, which is the precondition for any score in this box meaning anything.
+- Docking donepezil **from SMILES** (not from the crystal coordinates) gave InChIKey `ADEBPBSSDYVVLD-UHFFFAOYSA-N` and a best score of **-10.591 kcal/mol** over 9 poses, at exhaustiveness 16, seed 42.
+- The wording guard produced the contract's language unprompted: "Scores -10.6 kcal/mol … with no ranking yet because it is the only compound scored in this box … not an affinity, not a prediction of biological activity …".
+
+Two honest limits: the redock control was run at exhaustiveness 16 on one target, so it calibrates nothing about other receptors, and `Settings.redock_rmsd_max_a` (2.0 Å) remains an uncalibrated threshold — it is the conventional figure, not one measured on our setup. A thousand-compound screen has still never been run.
