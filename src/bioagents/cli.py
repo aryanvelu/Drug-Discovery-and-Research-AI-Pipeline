@@ -108,9 +108,20 @@ def _genomics_http(deps: Deps, name: str = "genomics") -> Any:
 
 
 def _structure_http(deps: Deps) -> Any:
+    """The UniProt/PDBe/AlphaFold/RCSB client.
+
+    It takes `structure.cache.ResponseCache`, NOT `genomics.cache.HttpCache` -- two different cache
+    types with different interfaces. Passing the genomics one does not fail at construction: it fails
+    later inside `fetch_protein` with `'HttpCache' object has no attribute 'get'`, which agent 6
+    reports as `guard_unavailable`. The run still refuses rather than measuring unchecked, so the
+    failure is safe, but the refusal blames UniProt for a wiring mistake. Found by running the CLI.
+    """
+    from bioagents.structure.cache import ResponseCache
     from bioagents.structure.sources import StructureHttp
 
-    return StructureHttp(deps.settings.ncbi_email, cache=_http_cache(deps, "structure"))
+    path = deps.cache_dir / "structure"
+    path.mkdir(parents=True, exist_ok=True)
+    return StructureHttp(deps.settings.ncbi_email, cache=ResponseCache(path))
 
 
 def _session() -> Any:
@@ -249,6 +260,86 @@ def cmd_singlecell(args: argparse.Namespace, deps: Deps) -> int:
         logger=_build_logger(_utcnow_id(), args.log_file, args.quiet),
     )
     _print_result(result, args.json)
+    return 0
+
+
+def cmd_genomics(args: argparse.Namespace, deps: Deps) -> int:
+    """Agent 5: differential expression on public data, with the case/control split confirmed first."""
+    from bioagents.agents.genomic_analyst import analyse_genomics
+
+    def confirm(proposal: Any) -> str | None:
+        """The human confirmation step (contract 13.1, 18.13). Statistics cannot run without it.
+
+        `--confirm-as NAME` names the person taking responsibility for the split. Without it the agent
+        refuses and returns the proposals for a human to look at, which is the correct default: the
+        model guessed case and control from messy GEO metadata and nobody has checked it.
+        """
+        if not args.confirm_as:
+            return None
+        print(f"\n  confirming group split {getattr(proposal, 'proposal_id', '?')} as {args.confirm_as!r}")
+        return str(args.confirm_as)
+
+    result = analyse_genomics(
+        _llm(deps.settings),
+        _conn_factory(deps.settings),
+        _embedder(deps.settings),
+        _genomics_http(deps),
+        args.question,
+        gene=args.gene,
+        settings=deps.settings,
+        session=_session(),
+        cache_dir=deps.cache_dir / "genomics",
+        confirm=confirm,
+        logger=_build_logger(_utcnow_id(), args.log_file, args.quiet),
+    )
+    _print_result(result, args.json)
+    proposals = getattr(result, "proposals", None)
+    if proposals and not args.confirm_as:
+        print("\n  group splits proposed but NOT confirmed, so no statistics ran:")
+        for proposal in proposals:
+            print(f"    {getattr(proposal, 'proposal_id', proposal)}")
+        print("  re-run with --confirm-as 'Your Name' to take responsibility for a split.")
+    return 0
+
+
+def cmd_structure(args: argparse.Namespace, deps: Deps) -> int:
+    """Agent 6: check a paper's structural claim. The numbering guard runs before any measurement."""
+    from bioagents.agents.structure_validator import ClaimSite, validate_structural_claim
+
+    sites: list[Any] = []
+    for raw in args.site or ():
+        # "P04062:N409" or "P04062:N409:mature protein, signal peptide 1-39 removed"
+        parts = raw.split(":", 2)
+        if len(parts) < 2 or len(parts[1]) < 2:
+            print(f"bad --site {raw!r}: expected ACCESSION:W123 or ACCESSION:W123:frame", file=sys.stderr)
+            return 2
+        accession, residue = parts[0], parts[1]
+        try:
+            position = int(residue[1:])
+        except ValueError:
+            print(f"bad --site {raw!r}: {residue[1:]!r} is not a position", file=sys.stderr)
+            return 2
+        kwargs: dict[str, Any] = {"uniprot_id": accession, "wild_type": residue[0], "position": position}
+        if len(parts) == 3 and parts[2]:
+            kwargs["numbering_frame"] = parts[2]
+        sites.append(ClaimSite(**kwargs))
+
+    result = validate_structural_claim(
+        _llm(deps.settings),
+        _conn_factory(deps.settings),
+        _embedder(deps.settings),
+        _structure_http(deps),
+        args.question,
+        settings=deps.settings,
+        session=_session(),
+        cache_dir=deps.cache_dir / "structure",
+        sites=tuple(sites),
+        hgnc_id=args.hgnc_id,
+        logger=_build_logger(_utcnow_id(), args.log_file, args.quiet),
+    )
+    _print_result(result, args.json)
+    for record in getattr(result, "numbering_checks", ()) or ():
+        print(f"  numbering: {record}")
     return 0
 
 
@@ -455,9 +546,10 @@ def cmd_doctor(args: argparse.Namespace, deps: Deps) -> int:
     except Exception as exc:  # noqa: BLE001
         line("embed", False, f"{type(exc).__name__}: {str(exc)[:90]}")
 
-    print("\nagents with an agentic layer: 1-4 (ask), 7 (variant), 8 (transcripts), 9 (singlecell),")
-    print("  10 (dock), 11 (compound), 12 (targets).  Agents 5 and 6 have tools but no loop yet;")
-    print("  reach their tool layers with `tools`.")
+    print("\nagents with an agentic layer: 1-4 (ask), 5 (genomics), 6 (structure), 7 (variant),")
+    print("  8 (transcripts), 9 (singlecell), 10 (dock), 11 (compound), 12 (targets).")
+    print("  Agents 13 and 14 have data layers only; 15 and 16 have guard layers only (contract 18.15).")
+    print("  `tools <GENE>` reaches the data layers with no database and no model call.")
     return 0 if ok else 1
 
 
@@ -508,6 +600,23 @@ def build_parser() -> argparse.ArgumentParser:
     singlecell = subs.add_parser("singlecell", help="agent 9: per-cell-type expression and composition")
     singlecell.add_argument("query")
     singlecell.set_defaults(func=cmd_singlecell)
+
+    genomics = subs.add_parser("genomics", help="agent 5: differential expression on public data")
+    genomics.add_argument("gene")
+    genomics.add_argument("question")
+    genomics.add_argument("--confirm-as", default=None, metavar="NAME",
+                          help="confirm the proposed case/control split as this person; without it no "
+                               "statistics run and the proposals come back for a human to check")
+    genomics.set_defaults(func=cmd_genomics)
+
+    structure = subs.add_parser("structure", help="agent 6: check a paper's structural claim")
+    structure.add_argument("question")
+    structure.add_argument("--site", action="append", metavar="ACC:W123[:frame]",
+                           help="a residue the claim is about, in CANONICAL numbering, e.g. P04062:N409 "
+                                "(repeatable). Add the frame the paper's own name used as a third part. "
+                                "A legacy position is refused by the numbering guard, not silently read.")
+    structure.add_argument("--hgnc-id", default=None, help="needed only to write dossier findings")
+    structure.set_defaults(func=cmd_structure)
 
     dock = subs.add_parser("dock", help="agent 10: dock a library into a box on a real structure")
     dock.add_argument("query")

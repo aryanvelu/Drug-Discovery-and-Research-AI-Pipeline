@@ -1408,3 +1408,36 @@ Fixed:
 Verified against the live database (52 literature documents at the time): APOE 26, MAPT 20, APP 14, TREM2 5 all not thin; SNCA 4, LRRK2 0, GBA1 0, MYH7 0 all thin. 1,728 tests across `tests/agents` and `tests/ingest` pass.
 
 The general lesson, and the second time tonight: **an existence probe is not a coverage test**, and a guard that logs only its verdict hides its own inputs. Log the number and the threshold beside the decision.
+
+### 18.24 The compiled-grammar limit: agent 6 could not run at all (found 2026-11-05)
+
+Agent 6's agentic layer passed every check in `strict_budget` and was still refused by the API:
+
+```
+HTTP 400 invalid_request_error: "The compiled grammar is too large, which would cause
+performance issues. Simplify your tool schemas or reduce the number of strict tools."
+```
+
+`fits` was `True`, so nothing in the repo could see this coming. Agent 6 advertises 14 tools, 11 strict, and **could not make a single successful call**. Section 15.13's margins were written to "leave room for the unpublished grammar-size limit" by bounding tool count, optional parameters and union parameters — but none of those is grammar size.
+
+**Measured on 2026-11-05.** Serialized strict-schema bytes, from real agents and from synthetic probes against the live API:
+
+| what | strict tools | strict schema bytes | result |
+|---|---|---|---|
+| agent 12 | 7 | 6,616 | accepted |
+| probe | 10 | 5,240 | accepted |
+| agent 7 | 9 | 9,151 | accepted |
+| probe | 14 | 9,436 | **refused** |
+| agent 6 | 11 | 15,969 | **refused** |
+| probe | 18 | 14,832 | **refused** |
+| probe | 20 | 19,560 | **refused** |
+
+**The limit is therefore not a byte count.** Agent 7 is accepted at 9,151 bytes across 9 tools while a probe is refused at 9,436 bytes across 14, so tool count and schema shape both feed the compiled grammar and no metric we can compute from the schemas predicts the boundary. Anything we write here is a bound, not a model.
+
+What is in place now: `STRICT_MAX_SCHEMA_CHARS = 10_000`, counted by `grammar_cost` (serialized bytes of each strict schema) and enforced in `ToolRegistry.specs()` alongside the existing counts, so a registry over the ceiling downgrades non-critical tools until it fits. Agent 6 then runs: verified live, `status: ok`, with `interface_contacts`, `get_confidence`, `evaluate_claim`, `vector_search`, `get_document_metadata` and `dossier_lookup` sent non-strict and `submit_report` kept strict. Arguments are still validated in `execute` either way (rule 4).
+
+Two consequences to be honest about:
+1. **The ceiling is a guess bounded by seven data points, and it costs real strictness.** Agent 9's `compare_cell_types` is now sent non-strict, which `tests/agents/test_singlecell_literature_unavailable.py` asserts should be strict. That test encodes an intent this change overrides, and the agent 9 owner should decide whether to accept the downgrade or restructure the schema.
+2. **The proper fix is a runtime fallback, not a static ceiling.** Since no computable metric predicts the limit, the loop should catch an `LLMBadRequestError` naming the grammar, downgrade the largest non-critical strict tools and retry once, logging what it dropped. That makes the static ceiling advisory and cannot be wrong in the dangerous direction. **Open item**, not built: it is a shared-core change affecting every agent and needs its own piece.
+
+The general lesson, the third of the night: **a budget that passes is not a request that works.** `strict_budget(...).fits` asserted the limits we knew about and was silent about the one that actually refused us.

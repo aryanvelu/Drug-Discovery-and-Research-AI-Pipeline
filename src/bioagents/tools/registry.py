@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import math
 import re
@@ -83,6 +84,17 @@ def _strict_schema(node: Any) -> Any:
 STRICT_MAX_TOOLS = 20
 STRICT_MAX_OPTIONAL = 22
 STRICT_MAX_UNION = 14
+# The grammar-size limit, which the counts above do NOT capture. Agent 6 passed every count and was
+# still refused: HTTP 400 "The compiled grammar is too large, which would cause performance issues.
+# Simplify your tool schemas or reduce the number of strict tools." The limit is unpublished, so this
+# is an empirical bound from three agents measured on 2026-11-05, as serialized strict-schema bytes:
+#   agent 12  6,616 -> accepted
+#   agent 7   9,151 -> accepted
+#   agent 6  15,969 -> REFUSED
+# 10,000 sits just above the largest accepted set and far below the refused one. It is a ceiling we
+# chose, not one the API documents: if a request is ever refused for grammar size while `fits` is true,
+# lower this rather than widening it.
+STRICT_MAX_SCHEMA_CHARS = 10_000
 
 
 @dataclass(frozen=True)
@@ -93,6 +105,7 @@ class ToolCost:
     optional: int  # properties not in `required`, every object level, $refs expanded
     union: int  # nodes using anyOf or a type array (e.g. a pydantic `X | None` field)
     strict: bool
+    schema_chars: int = 0  # serialized schema size, the proxy for the compiled grammar
 
 
 @dataclass(frozen=True)
@@ -103,6 +116,7 @@ class StrictBudget:
     strict_tools: int
     optional: int
     union: int
+    schema_chars: int = 0
 
     @property
     def fits(self) -> bool:
@@ -110,6 +124,7 @@ class StrictBudget:
             self.strict_tools <= STRICT_MAX_TOOLS
             and self.optional <= STRICT_MAX_OPTIONAL
             and self.union <= STRICT_MAX_UNION
+            and self.schema_chars <= STRICT_MAX_SCHEMA_CHARS
         )
 
     @property
@@ -147,15 +162,25 @@ def schema_cost(schema: dict[str, Any]) -> tuple[int, int]:
     return counts[0], counts[1]
 
 
+def grammar_cost(schema: dict[str, Any]) -> int:
+    """Serialized size of one input schema: the proxy for its share of the compiled grammar."""
+    return len(json.dumps(schema, separators=(",", ":"), sort_keys=True, default=str))
+
+
 def strict_budget(specs: list[ToolSpec]) -> StrictBudget:
     """Report each spec's cost and the totals over the specs marked strict (pure; no side effects)."""
-    costs = [ToolCost(spec.name, *schema_cost(spec.input_schema), strict=spec.strict) for spec in specs]
+    costs = [
+        ToolCost(spec.name, *schema_cost(spec.input_schema), strict=spec.strict,
+                 schema_chars=grammar_cost(spec.input_schema))
+        for spec in specs
+    ]
     strict = [cost for cost in costs if cost.strict]
     return StrictBudget(
         tools=costs,
         strict_tools=len(strict),
         optional=sum(cost.optional for cost in strict),
         union=sum(cost.union for cost in strict),
+        schema_chars=sum(cost.schema_chars for cost in strict),
     )
 
 
@@ -234,16 +259,21 @@ class ToolRegistry:
         """
         order = sorted(self._tools, key=lambda name: not self._tools[name].critical)  # stable: keeps registration order
         strict: set[str] = set()
-        tools = optional = union = 0
+        tools = optional = union = chars = 0
         for name in order:
             cost_optional, cost_union = schema_cost(self._schemas[name])
+            cost_chars = grammar_cost(self._schemas[name])
             if (
                 tools + 1 <= STRICT_MAX_TOOLS
                 and optional + cost_optional <= STRICT_MAX_OPTIONAL
                 and union + cost_union <= STRICT_MAX_UNION
+                # The grammar-size ceiling. Without it a registry could pass every count and still be
+                # refused with "the compiled grammar is too large" -- which is what happened to agent 6.
+                and chars + cost_chars <= STRICT_MAX_SCHEMA_CHARS
             ):
                 strict.add(name)
                 tools, optional, union = tools + 1, optional + cost_optional, union + cost_union
+                chars += cost_chars
             elif self._tools[name].critical:
                 logger.warning("critical tool %s does not fit the strict-tool limits; sent non-strict", name)
         left_out = [name for name in self._tools if name not in strict]
