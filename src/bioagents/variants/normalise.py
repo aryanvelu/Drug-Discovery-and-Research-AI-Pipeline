@@ -50,6 +50,18 @@ Response shapes verified live on 2026-11-03 (no secrets involved):
   ambiguous under this rule: P10636-8 (2N4R) and P10636-5 (410 aa) both have P301, and the two readings land on
   MANE P693 and P724, so it refuses with both readings listed. GBA1 N370S (no isoform has N370; mature-protein
   frame N409 listed) and APOE C112R (no named isoforms; mature frame C130 listed) also refuse.
+* Documented frames (contract 17.7, owner's decision 2026-11-05): when canonical fails and the gene is in
+  `legacy_frames.LEGACY_FRAMES`, its documented frame is applied INSTEAD of the exact-isoform rule, with the
+  same checks: an isoform frame (MAPT -> P10636-8, 2N4R) must hold the residue and reach the MANE protein by the
+  exact unique window with the same MANE residue; a mature frame (GBA1 +39, APOE +18) must hold the residue at
+  position + offset on canonical (and the offset must still equal UniProt's signal-peptide end), then canonical
+  -> MANE (identical, or the exact window). Any failed check refuses with the table frame and every other
+  candidate frame; the exact-isoform rule is never tried as a fallback for a listed gene.
+  When canonical PASSES and the gene's documented frame also holds the residue (coordinator's decision
+  2026-11-05), both readings are mapped to the MANE protein: different MANE positions, or a documented reading
+  that cannot be placed, refuse as ambiguous with both readings and the frame's source; the same MANE position
+  is accepted and stated. For GBA1/APOE (MANE identical to canonical) the two readings always differ by the
+  offset, so such a name always refuses.
 * The GRCh38 chromosome -> RefSeq accession table below was read from Ensembl
   `/info/assembly/homo_sapiens?synonyms=1` (GRCh38.p14) on 2026-11-03.
 
@@ -77,6 +89,7 @@ from bioagents.llm.retry import RetryPolicy
 from bioagents.structure.numbering import NumberingCheck, check_residue_numbering
 from bioagents.structure.sources import THREE_TO_ONE, Protein, StructureHttp, fetch_protein, split_accession
 from bioagents.variants.dbsnp import DBSNP_HOST, resolve_rsid
+from bioagents.variants.legacy_frames import DocumentedFrame, documented_frame
 from bioagents.variants.models import (
     AmbiguousVariant,
     InvalidVariant,
@@ -721,13 +734,19 @@ class LegacyFrame(BaseModel):
     """The numbering frame a legacy protein name was read in, and where its residue sits on the MANE protein.
 
     `frame` is "canonical" when UniProt canonical holds the stated wild type at that position, "isoform" when
-    canonical does not and exactly one named UniProt isoform does. `mane_position` is the number used in the
-    protein change handed to ClinGen; `canonical_position` is None when the window rule could not place it.
+    the name was read in a UniProt isoform, "mature" when it was read on the mature protein (canonical position
+    = legacy position + `offset`). `convention` says why that frame: canonical passed, the gene's documented
+    frame (contract 17.7, `legacy_frames.py`, with its `source`), or the only named isoform holding the residue.
+    `mane_position` is the number used in the protein change handed to ClinGen; `canonical_position` is None
+    when the window rule could not place it.
     """
 
     legacy_name: str
-    frame: Literal["canonical", "isoform"]
+    frame: Literal["canonical", "isoform", "mature"]
+    convention: Literal["uniprot_canonical", "documented_table", "unique_isoform"]
     frame_id: str  # the UniProt accession or isoform id whose numbering was used, e.g. P10636-8
+    offset: int | None = None  # mature frames only: canonical position = legacy position + offset
+    source: str  # where the frame comes from (the table entry's source for documented frames)
     wild_type: str  # one letter
     position: int  # as written in the legacy name
     mane_protein: str  # Ensembl ENSP.version of the MANE Select transcript
@@ -767,7 +786,9 @@ def _canonical_frame(
             "numbering cannot be carried over. Give the c. description instead."
         )
     return LegacyFrame(
-        legacy_name=name, frame="canonical", frame_id=protein.uniprot_id, wild_type=wild_type, position=position,
+        legacy_name=name, frame="canonical", convention="uniprot_canonical", frame_id=protein.uniprot_id,
+        source=f"UniProt canonical {protein.uniprot_id} holds {wild_type}{position}", wild_type=wild_type,
+        position=position,
         mane_protein=ensp, mane_position=position, canonical_id=protein.uniprot_id, canonical_position=position,
         sequence_version=protein.sequence_version, release=protein.release,
         mapping_detail=f"the MANE Select protein {ensp} is identical to UniProt canonical {protein.uniprot_id}, so "
@@ -804,6 +825,42 @@ def _ambiguous_frame_lines(
     return lines
 
 
+_GUARD_TAIL = (
+    " Nothing was looked up for the variant itself. Use one of the candidate frames, or cite the paper's own "
+    "numbering statement and give the variant in that numbering (or as a c. description)."
+)
+
+
+def _guard_head(canonical: Protein, check: NumberingCheck, name: str) -> str:
+    """The first sentence of every legacy refusal: what canonical holds where the name expects its residue."""
+    return (
+        f"Numbering check failed: {canonical.uniprot_id} (canonical, sequence version {canonical.sequence_version}, "
+        f"release {canonical.release}) has {check.found or 'no residue'} where {name} expects {check.expected}."
+    )
+
+
+def _fetched_isoforms(structure_http: StructureHttp, canonical: Protein) -> list[Protein] | None:
+    """Every named UniProt isoform of canonical, or None when there are too many to compare."""
+    # UniProt only: an empty MANE sequence makes _mane_isoform just fetch.
+    try:
+        _identical, _notes, fetched = _mane_isoform(structure_http, canonical, "")
+    except NumberingMismatch:
+        return None
+    return fetched
+
+
+def _canonical_position(
+    source: Protein, label: str, canonical: Protein, wild_type: str, position: int, flank: int
+) -> tuple[int | None, str]:
+    """(canonical position, how) for an isoform position by the window rule; None unless canonical holds the residue."""
+    mapped, detail = _window_map(source.sequence, label, canonical.sequence, f"canonical {canonical.uniprot_id}",
+                                 position, flank)
+    if mapped is not None and canonical.sequence[mapped - 1] != wild_type:
+        return None, (f"{detail}, but canonical has {canonical.sequence[mapped - 1]} there, so no canonical "
+                      "position is given")
+    return mapped, detail
+
+
 def _isoform_frame(
     http: GenomicsHTTPClient,
     structure_http: StructureHttp,
@@ -817,29 +874,20 @@ def _isoform_frame(
 ) -> LegacyFrame:
     """Canonical failed the guard: read the name in the ONE named isoform holding the stated residue, or refuse.
 
-    The isoform position is carried to the MANE protein by the exact, unique +-`flank` window rule (default
-    ISOFORM_MAP_FLANK) and the MANE residue must equal the stated wild type. Zero or several matching isoforms,
-    a non-unique window or a different MANE residue all refuse with every candidate frame. Nothing about the
-    variant is looked up first.
+    Used only for genes without a documented frame (contract 17.7). The isoform position is carried to the
+    MANE protein by the exact, unique +-`flank` window rule (default ISOFORM_MAP_FLANK) and the MANE residue
+    must equal the stated wild type. Zero or several matching isoforms, a non-unique window or a different MANE
+    residue all refuse with every candidate frame. Nothing about the variant is looked up first.
     """
     flank = ISOFORM_MAP_FLANK if flank is None else flank
-    head = (
-        f"Numbering check failed: {canonical.uniprot_id} (canonical, sequence version {canonical.sequence_version}, "
-        f"release {canonical.release}) has {check.found or 'no residue'} where {name} expects {check.expected}."
-    )
-    tail = (
-        " Nothing was looked up for the variant itself. Use one of the candidate frames, or cite the paper's own "
-        "numbering statement and give the variant in that numbering (or as a c. description)."
-    )
-    # UniProt only until one isoform is known to match: an empty MANE sequence makes _mane_isoform just fetch.
-    try:
-        _identical, _notes, fetched = _mane_isoform(structure_http, canonical, "")
-    except NumberingMismatch:  # too many isoforms to compare: a unique match could not be shown
+    head, tail = _guard_head(canonical, check, name), _GUARD_TAIL
+    fetched = _fetched_isoforms(structure_http, canonical)
+    if fetched is None:  # too many isoforms to compare: a unique match could not be shown
         raise NumberingMismatch(
             f"{head} UniProt names more than {MAX_ISOFORMS_COMPARED} isoforms for {canonical.uniprot_id}, so a "
             f"single isoform frame cannot be shown.{tail}",
             candidate_frames=check.candidate_frames,
-        ) from None
+        )
     # The "fetch the isoform" hints are answered by the residue lines now, so only the other frames are kept.
     frames = [f for f in check.candidate_frames if not f.startswith(("isoform ", "canonical "))]
     frames += _isoform_frame_lines(fetched, wild_type, position)
@@ -879,17 +927,14 @@ def _isoform_frame(
             f"the MANE protein has {mane_sequence[mane_position - 1]} there.{tail}",
             candidate_frames=frames,
         )
-    canonical_position, canonical_detail = _window_map(
-        isoform.sequence, label, canonical.sequence, f"canonical {canonical.uniprot_id}", position, flank)
-    if canonical_position is not None and canonical.sequence[canonical_position - 1] != wild_type:
-        canonical_detail = (f"{canonical_detail}, but canonical has {canonical.sequence[canonical_position - 1]} "
-                            "there, so no canonical position is given")
-        canonical_position = None
+    canonical_position, canonical_detail = _canonical_position(isoform, label, canonical, wild_type, position, flank)
     in_canonical = f"{wild_type}{canonical_position}" if canonical_position is not None else "not placed"
     logger.info("legacy %s read in %s: MANE %s %d, canonical %s", name, isoform.uniprot_id, ensp, mane_position,
                 in_canonical)
     return LegacyFrame(
-        legacy_name=name, frame="isoform", frame_id=isoform.uniprot_id, wild_type=wild_type, position=position,
+        legacy_name=name, frame="isoform", convention="unique_isoform", frame_id=isoform.uniprot_id,
+        source=f"the only named UniProt isoform of {canonical.uniprot_id} with {wild_type}{position} "
+        "(not a documented frame)", wild_type=wild_type, position=position,
         mane_protein=ensp, mane_position=mane_position, canonical_id=canonical.uniprot_id,
         canonical_position=canonical_position, sequence_version=canonical.sequence_version, release=canonical.release,
         mapping_detail=f"canonical {canonical.uniprot_id} has {check.found or f'no residue at {position}'}; of "
@@ -900,10 +945,247 @@ def _isoform_frame(
     )
 
 
+# ----------------------------------------------------------------------------- documented frames (contract 17.7)
+
+
+def _documented_label(entry: DocumentedFrame) -> str:
+    """How a documented frame is named in statements and candidate frames."""
+    return f"the documented {entry.symbol} frame ({entry.description})"
+
+
+def _documented_refusal(
+    structure_http: StructureHttp,
+    canonical: Protein,
+    check: NumberingCheck,
+    name: str,
+    wild_type: str,
+    position: int,
+    why: str,
+    documented_line: str,
+) -> NumberingMismatch:
+    """A refusal after the documented frame failed: the table frame, canonical, mature offsets and every isoform."""
+    fetched = _fetched_isoforms(structure_http, canonical)
+    if fetched is None:
+        frames = list(check.candidate_frames)
+    else:
+        frames = [f for f in check.candidate_frames if not f.startswith(("isoform ", "canonical "))]
+        frames += _isoform_frame_lines(fetched, wild_type, position)
+    why = why[:1].upper() + why[1:]  # `why` may open with the frame label ("the documented ...")
+    return NumberingMismatch(
+        f"{_guard_head(canonical, check, name)} {why} The documented frame is not applied.{_GUARD_TAIL}",
+        candidate_frames=[documented_line, *frames],
+    )
+
+
+def _documented_isoform_frame(
+    http: GenomicsHTTPClient,
+    structure_http: StructureHttp,
+    identity: GeneIdentity,
+    canonical: Protein,
+    check: NumberingCheck,
+    entry: DocumentedFrame,
+    name: str,
+    wild_type: str,
+    position: int,
+    flank: int,
+) -> LegacyFrame:
+    """Read the name in the table's isoform: residue must match there, then the exact window to the MANE protein."""
+    label = _documented_label(entry)
+
+    def refuse(why: str, line: str) -> NumberingMismatch:
+        return _documented_refusal(structure_http, canonical, check, name, wild_type, position, why, line)
+
+    isoform_id = str(entry.isoform)
+    if split_accession(isoform_id)[0] != canonical.uniprot_id:
+        raise refuse(f"The table names {isoform_id}, which is not an isoform of {canonical.uniprot_id} (the "
+                     "table needs review).", f"{label}: not an isoform of {canonical.uniprot_id}")
+    isoform = fetch_protein(structure_http, isoform_id)
+    iso_check = check_residue_numbering(isoform, wild_type, position, isoform=isoform.uniprot_id)
+    if not iso_check.ok:
+        found = iso_check.found or f"no residue at {position}"
+        raise refuse(f"In {label} the position holds {found}, not {wild_type}{position}.",
+                     f"{label}: {isoform.uniprot_id} ({len(isoform.sequence)} aa) has {found} (no match)")
+    matched_line = f"{label}: {isoform.uniprot_id} position {position} is {wild_type} (matches)"
+    _transcript, ensp, _refseq = _mane_translation(http, str(identity.ensembl_id))
+    mane_sequence = _ensembl_protein_sequence(http, ensp)
+    mane_label = f"the MANE Select protein {ensp}"
+    iso_label = f"isoform {isoform.uniprot_id}"
+    mane_position, detail = _window_map(isoform.sequence, iso_label, mane_sequence, mane_label, position, flank)
+    if mane_position is None:
+        raise refuse(f"{label} holds {wild_type}{position}, but it could not be placed on {mane_label}: {detail}. "
+                     "The MANE position is never guessed.", matched_line)
+    if mane_sequence[mane_position - 1] != wild_type:
+        raise refuse(f"{label} {wild_type}{position} maps to {mane_label} position {mane_position} ({detail}), but "
+                     f"the MANE protein has {mane_sequence[mane_position - 1]} there.", matched_line)
+    canonical_position, canonical_detail = _canonical_position(
+        isoform, iso_label, canonical, wild_type, position, flank)
+    in_canonical = f"{wild_type}{canonical_position}" if canonical_position is not None else "not placed"
+    logger.info("legacy %s read in the documented %s frame %s: MANE %s %d, canonical %s", name, entry.symbol,
+                isoform.uniprot_id, ensp, mane_position, in_canonical)
+    return LegacyFrame(
+        legacy_name=name, frame="isoform", convention="documented_table", frame_id=isoform.uniprot_id,
+        source=entry.source, wild_type=wild_type, position=position, mane_protein=ensp, mane_position=mane_position,
+        canonical_id=canonical.uniprot_id, canonical_position=canonical_position,
+        sequence_version=canonical.sequence_version, release=canonical.release,
+        mapping_detail=f"canonical {canonical.uniprot_id} has {check.found or f'no residue at {position}'}; "
+        f"{label} has {wild_type}{position}; {detail}; canonical: {canonical_detail}",
+        statement=f"{name} read in {label}; MANE protein position {wild_type}{mane_position}; canonical "
+        f"{in_canonical}",
+    )
+
+
+def _canonical_to_mane(
+    http: GenomicsHTTPClient, identity: GeneIdentity, canonical: Protein, wild_type: str, position: int, flank: int
+) -> tuple[str, int | None, str]:
+    """(MANE ENSP, MANE position or None, how) for a checked canonical position: identical, or the exact window."""
+    _transcript, ensp, _refseq = _mane_translation(http, str(identity.ensembl_id))
+    mane_sequence = _ensembl_protein_sequence(http, ensp)
+    mane_label = f"the MANE Select protein {ensp}"
+    if mane_sequence == canonical.sequence:
+        return ensp, position, (f"{mane_label} is identical to UniProt canonical {canonical.uniprot_id}, so the "
+                                "numbering is the same")
+    mapped, detail = _window_map(canonical.sequence, f"canonical {canonical.uniprot_id}", mane_sequence, mane_label,
+                                 position, flank)
+    if mapped is not None and mane_sequence[mapped - 1] != wild_type:
+        return ensp, None, f"{detail}, but the MANE protein has {mane_sequence[mapped - 1]} there"
+    return ensp, mapped, detail
+
+
+def _documented_mature_frame(
+    http: GenomicsHTTPClient,
+    structure_http: StructureHttp,
+    identity: GeneIdentity,
+    canonical: Protein,
+    check: NumberingCheck,
+    entry: DocumentedFrame,
+    name: str,
+    wild_type: str,
+    position: int,
+    flank: int,
+) -> LegacyFrame:
+    """Read the name on the mature protein: position + offset on canonical must match, then canonical -> MANE."""
+    label = _documented_label(entry)
+    offset = int(entry.offset or 0)
+    shifted = position + offset
+
+    def refuse(why: str, line: str) -> NumberingMismatch:
+        return _documented_refusal(structure_http, canonical, check, name, wild_type, position, why, line)
+
+    if canonical.signal_peptide_end != offset:
+        # The table's offset came from UniProt's signal peptide; if UniProt changed it, the table is stale.
+        live = canonical.signal_peptide_end
+        raise refuse(f"UniProt {canonical.uniprot_id} release {canonical.release} gives the signal peptide end as "
+                     f"{live if live is not None else 'not stated'}, but the table's offset is {offset} (the table "
+                     "needs review).", f"{label}: offset {offset} differs from UniProt's signal peptide end {live}")
+    canonical_check = check_residue_numbering(canonical, wild_type, shifted)
+    if not canonical_check.ok:
+        found = canonical_check.found or f"no residue at {shifted}"
+        raise refuse(f"{label} puts {wild_type}{position} at canonical position {shifted}, which has {found}.",
+                     f"{label}: {canonical.uniprot_id} position {shifted} has {found} (no match)")
+    matched_line = f"{label}: {canonical.uniprot_id} position {shifted} is {wild_type} (matches)"
+    ensp, mane_position, detail = _canonical_to_mane(http, identity, canonical, wild_type, shifted, flank)
+    if mane_position is None:
+        raise refuse(f"{label} gives canonical {wild_type}{shifted}, but it could not be placed on the MANE Select "
+                     f"protein {ensp}: {detail}. The MANE position is never guessed.", matched_line)
+    logger.info("legacy %s read in the documented %s frame (+%d): MANE %s %d, canonical %d", name, entry.symbol,
+                offset, ensp, mane_position, shifted)
+    return LegacyFrame(
+        legacy_name=name, frame="mature", convention="documented_table", frame_id=canonical.uniprot_id,
+        offset=offset, source=entry.source, wild_type=wild_type, position=position, mane_protein=ensp,
+        mane_position=mane_position, canonical_id=canonical.uniprot_id, canonical_position=shifted,
+        sequence_version=canonical.sequence_version, release=canonical.release,
+        mapping_detail=f"canonical {canonical.uniprot_id} has {check.found or f'no residue at {position}'}; "
+        f"legacy {position} + {offset} = canonical {shifted}, which has {wild_type}; {detail}",
+        statement=f"{name} read in {label}; legacy {position} + {offset} = canonical {shifted}; MANE protein "
+        f"position {wild_type}{mane_position}; canonical {wild_type}{shifted}",
+    )
+
+
+def _documented_frame_reading(
+    http: GenomicsHTTPClient,
+    structure_http: StructureHttp,
+    identity: GeneIdentity,
+    canonical: Protein,
+    check: NumberingCheck,
+    entry: DocumentedFrame,
+    name: str,
+    wild_type: str,
+    position: int,
+    flank: int | None = None,
+) -> LegacyFrame:
+    """Canonical failed the guard and the gene has a documented frame: apply it with every check, or refuse."""
+    flank = ISOFORM_MAP_FLANK if flank is None else flank
+    reader = _documented_isoform_frame if entry.kind == "isoform" else _documented_mature_frame
+    return reader(http, structure_http, identity, canonical, check, entry, name, wild_type, position, flank)
+
+
+def _documented_holds_residue(
+    structure_http: StructureHttp, canonical: Protein, entry: DocumentedFrame, wild_type: str, position: int
+) -> bool:
+    """Whether the gene's documented frame also has the stated wild type at the stated position (residue only)."""
+    if entry.kind == "mature":
+        shifted = position + int(entry.offset or 0)
+        return shifted <= len(canonical.sequence) and canonical.sequence[shifted - 1] == wild_type
+    isoform = fetch_protein(structure_http, str(entry.isoform))
+    return position <= len(isoform.sequence) and isoform.sequence[position - 1] == wild_type
+
+
+def _check_documented_alternative(
+    http: GenomicsHTTPClient,
+    structure_http: StructureHttp,
+    identity: GeneIdentity,
+    canonical: Protein,
+    check: NumberingCheck,
+    entry: DocumentedFrame,
+    chosen: LegacyFrame,
+    wild_type: str,
+    position: int,
+) -> str | None:
+    """Canonical passed: if the documented frame also holds the residue, both readings must reach one MANE position.
+
+    Coordinator's decision 2026-11-05: different MANE positions (or a documented reading that cannot be placed
+    on the MANE protein) refuse as ambiguous with both readings listed; the same MANE position is accepted and
+    stated (the returned warning). None when the documented frame does not hold the residue.
+    """
+    if not _documented_holds_residue(structure_http, canonical, entry, wild_type, position):
+        return None
+    name = chosen.legacy_name
+    canonical_line = (f"UniProt canonical reading: {canonical.uniprot_id} {wild_type}{position} -> MANE protein "
+                      f"{chosen.mane_protein} position {wild_type}{chosen.mane_position}")
+    try:
+        documented = _documented_frame_reading(http, structure_http, identity, canonical, check, entry, name,
+                                               wild_type, position)
+    except NumberingMismatch as exc:
+        detail = exc.candidate_frames[0] if exc.candidate_frames else "no detail"
+        documented_line = (f"{_documented_label(entry)} reading: holds {wild_type}{position} but was not placed on "
+                           f"the MANE protein ({_clip(detail, 200)}); source: {entry.source}")
+        raise NumberingMismatch(
+            f"{name} holds {wild_type}{position} both in UniProt canonical {canonical.uniprot_id} and in "
+            f"{_documented_label(entry)}, and the documented reading could not be placed on the MANE protein, so "
+            f"the two readings cannot be shown to agree and none is chosen.{_GUARD_TAIL}",
+            candidate_frames=[canonical_line, documented_line],
+        ) from None
+    documented_line = (f"{_documented_label(entry)} reading: -> MANE protein {documented.mane_protein} position "
+                       f"{wild_type}{documented.mane_position}; source: {entry.source}")
+    same = (documented.mane_protein, documented.mane_position) == (chosen.mane_protein, chosen.mane_position)
+    if not same:
+        raise NumberingMismatch(
+            f"{name} holds {wild_type}{position} both in UniProt canonical {canonical.uniprot_id} (MANE protein "
+            f"position {wild_type}{chosen.mane_position}) and in {_documented_label(entry)} (MANE protein position "
+            f"{wild_type}{documented.mane_position}), so the numbering frame is ambiguous and none is chosen."
+            f"{_GUARD_TAIL}",
+            candidate_frames=[canonical_line, documented_line],
+        )
+    logger.info("legacy %s: canonical and documented %s frame agree on MANE %d", name, entry.symbol,
+                chosen.mane_position)
+    return (f"{name} also holds in {_documented_label(entry)}, and both readings reach the same MANE protein "
+            f"position {wild_type}{chosen.mane_position}")
+
+
 def _normalise_legacy(
     http: GenomicsHTTPClient, query: VariantQuery, structure_http: StructureHttp | None, warnings: list[str]
 ) -> NormalisedVariant | None:
-    """A legacy protein name: numbering guard (canonical, else exactly one isoform frame), then one registered allele."""
+    """A legacy protein name: guard on canonical, else the documented frame, else exactly one isoform; one allele."""
     match = _LEGACY_RE.fullmatch(query.text.strip())
     if match is None:
         raise InvalidVariant("A legacy protein name must look like N370S, p.Asn370Ser or P301L.")
@@ -917,10 +1199,19 @@ def _normalise_legacy(
         return None
     identity, protein = found
     name = query.text.strip()
+    entry = documented_frame(identity.hgnc_id)
     # The guard runs before anything about the variant itself is looked up (contract 15.1).
     check = check_residue_numbering(protein, wild_type, position)
     if check.ok:
         frame = _canonical_frame(http, identity, protein, name, wild_type, position)
+        if entry is not None:
+            agreed = _check_documented_alternative(http, structure_http, identity, protein, check, entry, frame,
+                                                   wild_type, position)
+            if agreed:
+                warnings.append(agreed)
+    elif entry is not None:
+        frame = _documented_frame_reading(http, structure_http, identity, protein, check, entry, name, wild_type,
+                                          position)
     else:
         frame = _isoform_frame(http, structure_http, identity, protein, check, name, wild_type, position)
     mutant3 = "Ter" if mutant == "*" else ONE_TO_THREE[mutant]
@@ -934,6 +1225,8 @@ def _normalise_legacy(
     refseq = _clingen_reading(http, registered).hgvs_c
     described = refseq or registered
     warnings.append(f"numbering frame: {frame.statement} ({frame.mapping_detail})")
+    if frame.convention == "documented_table":
+        warnings.append(f"documented frame source: {frame.source}")
     warnings.append(
         f"legacy name {name!r}: numbering checked against UniProt {frame.frame_id} (sequence version "
         f"{protein.sequence_version}, release {protein.release}); traced through {protein_hgvs} to the "
