@@ -10,11 +10,28 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from bioagents.llm.errors import LLMBadRequestError
 from bioagents.llm.types import LLMClient, LLMRequest, LLMResponse, Message, ToolCall, Usage
 from bioagents.steplog import StepLogger
 from bioagents.tools import ToolContext, ToolRegistry, ToolResult
+from bioagents.tools.registry import StrictDowngrade
 
 _log = logging.getLogger(__name__)
+
+# The API refuses a request whose strict tool schemas compile to too large a grammar (contract 18.24):
+# HTTP 400 invalid_request_error, "The compiled grammar is too large, which would cause performance issues.
+# Simplify your tool schemas or reduce the number of strict tools." The limit is unpublished and is not a
+# byte count, so no check on the schemas can predict it; we react instead (contract 18.25).
+# Matched on this wording alone: the full message carries a request id, and every other bad request -- a
+# malformed body, a bad model name -- must fail at once rather than be retried three times and reported as
+# a grammar problem.
+GRAMMAR_TOO_LARGE_TEXT = "compiled grammar is too large"
+
+# Drop-and-retry attempts allowed per LLM call: each drops one more non-critical tool from strict mode, so a
+# call makes at most MAX_GRAMMAR_DOWNGRADES + 1 requests. This budget is separate from the backoff retries of
+# rule 3 (RetryingClient) and does not consume them: a grammar refusal is not transient, and retrying the same
+# specs would only be refused again. What is learned is remembered for the rest of the run.
+MAX_GRAMMAR_DOWNGRADES = 3
 
 
 class LoopConfig(BaseModel):
@@ -38,6 +55,9 @@ class AgentResult(BaseModel):
     error: str | None = None
     messages: list[Message]
     usage: Usage
+    # Tools this run had to stop sending strict after a compiled-grammar refusal, in the order they were
+    # dropped: the request that ran was not the one the registry first built (contract 18.25).
+    forced_non_strict: list[str] = Field(default_factory=list)
 
 
 def _add_usage(total: Usage, extra: Usage) -> None:
@@ -197,6 +217,78 @@ def _wall_clock_exceeded(
     return _finish("error", final_text, _WALL_ERROR, messages, usage, steps)
 
 
+def is_grammar_too_large(exc: BaseException) -> bool:
+    """True only for the API's compiled-grammar-size refusal, matched on the grammar wording (not the request id)."""
+    return isinstance(exc, LLMBadRequestError) and GRAMMAR_TOO_LARGE_TEXT in str(exc).lower()
+
+
+def _log_downgrade(
+    logger: StepLogger | None,
+    drop: StrictDowngrade,
+    attempt: int,
+    detail: str,
+    forced: list[str],
+) -> None:
+    """Record one grammar-size downgrade as a guard step: which tool, how big it was, which attempt (rule 6)."""
+    _log.warning(
+        "compiled grammar too large; sending %s non-strict (%d schema bytes), attempt %d/%d",
+        drop.name, drop.grammar_cost, attempt, MAX_GRAMMAR_DOWNGRADES,
+    )
+    _safe_log(
+        logger,
+        kind="guard",
+        name="strict_downgrade",
+        inputs={"tool": drop.name, "grammar_cost": drop.grammar_cost, "attempt": attempt},
+        output={"forced_non_strict": list(forced)},
+        error=detail[:500],
+        duration_ms=0,
+        meta={"reason": "compiled_grammar_too_large", "max_attempts": MAX_GRAMMAR_DOWNGRADES},
+    )
+
+
+def _complete_with_specs(
+    llm: LLMClient,
+    registry: ToolRegistry,
+    config: LoopConfig,
+    messages: list[Message],
+    logger: StepLogger | None,
+    forced: list[str],
+) -> LLMResponse:
+    """Call the LLM, recovering from a compiled-grammar refusal by dropping non-critical strict tools.
+
+    On that refusal only (see `is_grammar_too_large`), the largest non-critical strict tool by `grammar_cost`
+    stops being strict and the same request is sent again, up to MAX_GRAMMAR_DOWNGRADES times; `forced` keeps
+    the names so later calls in the run start from what was learned. Any other error, and a refusal with only
+    critical tools left strict, is raised unchanged -- `submit_report`'s schema enforcement is never traded away.
+    """
+    attempt = 0
+    while True:
+        # Called with no argument until something has been dropped, so the common path is exactly the call
+        # (and the behaviour) it was before this piece, including for a registry that overrides specs().
+        specs = registry.specs(forced) if forced else registry.specs()
+        request = LLMRequest(
+            model=config.model,
+            system=config.system,
+            messages=list(messages),
+            tools=specs,
+            max_tokens=config.max_tokens,
+            effort=config.effort,
+            timeout_s=config.llm_timeout_s,
+        )
+        try:
+            return llm.complete(request)
+        except LLMBadRequestError as exc:
+            if not is_grammar_too_large(exc) or attempt >= MAX_GRAMMAR_DOWNGRADES:
+                raise
+            drop = registry.next_downgrade(forced)
+            if drop is None:  # only critical tools are strict: fail loudly instead of weakening them
+                _log.error("compiled grammar still too large with only critical tools strict; giving up")
+                raise
+            attempt += 1
+            forced.append(drop.name)
+            _log_downgrade(logger, drop, attempt, f"{type(exc).__name__}: {exc}", forced)
+
+
 def _step(
     llm: LLMClient,
     registry: ToolRegistry,
@@ -209,19 +301,11 @@ def _step(
     steps: int,
     t0: float,
     start: float,
+    forced: list[str],
 ) -> _StepOutcome:
     """Do one LLM call (started at clock reading t0) plus its tool calls; steps counts this call."""
-    request = LLMRequest(
-        model=config.model,
-        system=config.system,
-        messages=list(messages),
-        tools=registry.specs(),
-        max_tokens=config.max_tokens,
-        effort=config.effort,
-        timeout_s=config.llm_timeout_s,
-    )
     try:
-        response = llm.complete(request)
+        response = _complete_with_specs(llm, registry, config, messages, logger, forced)
     except Exception as exc:  # noqa: BLE001 - an LLMError, but also any client bug: the loop never raises
         detail = f"{type(exc).__name__}: {exc}"
         _log_llm_step(logger, config, len(messages), None, detail, int((clock() - t0) * 1000))
@@ -265,6 +349,24 @@ def run_agent(
     clock: Callable[[], float] = time.monotonic,
 ) -> AgentResult:
     """Run the bounded LLM and tool loop for one task; never raises, failures come back in the result."""
+    forced: list[str] = []  # tools a compiled-grammar refusal forced non-strict; remembered for the whole run
+    result = _run_loop(llm, registry, task, config, ctx, logger, history, clock, forced)
+    result.forced_non_strict = list(forced)
+    return result
+
+
+def _run_loop(
+    llm: LLMClient,
+    registry: ToolRegistry,
+    task: str,
+    config: LoopConfig,
+    ctx: ToolContext,
+    logger: StepLogger | None,
+    history: Sequence[Message],
+    clock: Callable[[], float],
+    forced: list[str],
+) -> AgentResult:
+    """The loop itself; `forced` is read and extended by every step (see _complete_with_specs)."""
     start = clock()
     messages: list[Message] = [*history, Message(role="user", content=task)]
     usage = Usage()
@@ -276,7 +378,7 @@ def run_agent(
             if now - start > config.max_wall_s:
                 return _wall_clock_exceeded(logger, config, now - start, last_text, messages, usage, steps)
             steps += 1
-            outcome = _step(llm, registry, config, ctx, logger, messages, clock, usage, steps, now, start)
+            outcome = _step(llm, registry, config, ctx, logger, messages, clock, usage, steps, now, start, forced)
             last_text = outcome.text
             if outcome.result is not None:
                 return outcome.result

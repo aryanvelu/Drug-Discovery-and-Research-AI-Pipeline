@@ -8,7 +8,7 @@ import math
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import Any
 
@@ -87,14 +87,28 @@ STRICT_MAX_UNION = 14
 # The grammar-size limit, which the counts above do NOT capture. Agent 6 passed every count and was
 # still refused: HTTP 400 "The compiled grammar is too large, which would cause performance issues.
 # Simplify your tool schemas or reduce the number of strict tools." The limit is unpublished, so this
-# is an empirical bound from three agents measured on 2026-11-05, as serialized strict-schema bytes:
-#   agent 12  6,616 -> accepted
-#   agent 7   9,151 -> accepted
-#   agent 6  15,969 -> REFUSED
-# 10,000 sits just above the largest accepted set and far below the refused one. It is a ceiling we
-# chose, not one the API documents: if a request is ever refused for grammar size while `fits` is true,
-# lower this rather than widening it.
+# is an empirical bound from the sets measured on 2026-11-05, as serialized strict-schema bytes:
+#   agent 12  6,616 over  7 tools -> accepted
+#   probe     5,240 over 10 tools -> accepted
+#   agent 7   9,151 over  9 tools -> accepted
+#   probe     9,436 over 14 tools -> REFUSED
+#   agent 6  15,969 over 11 tools -> REFUSED
+#
+# ADVISORY, NOT A GUARANTEE (contract 18.25). The real limit is not a byte count: 9,151 bytes over 9
+# tools is accepted while 9,436 over 14 is refused, so tool count and schema shape feed the compiled
+# grammar too and no metric computable here predicts the boundary. This ceiling is only a cheap
+# pre-filter so the common case never pays a refused call. The guarantee comes from the runtime
+# fallback in bioagents.agent.loop, which catches the refusal, drops the largest non-critical strict
+# tool (see `ToolRegistry.next_downgrade`) and retries. Do not tune this number and trust it.
 STRICT_MAX_SCHEMA_CHARS = 10_000
+
+
+@dataclass(frozen=True)
+class StrictDowngrade:
+    """One tool the grammar-size fallback may stop sending strict, with the schema size that costs."""
+
+    name: str
+    grammar_cost: int
 
 
 @dataclass(frozen=True)
@@ -250,13 +264,22 @@ class ToolRegistry:
         except TypeError:  # unhashable name
             return None
 
-    def specs(self) -> list[ToolSpec]:
-        """Advertise all tools (unsupported schema keywords removed), strict while the API's limits allow.
+    def _forced_names(self, force_non_strict: Collection[str]) -> frozenset[str]:
+        """The subset of `force_non_strict` that may actually be downgraded: known, non-critical tools."""
+        names: set[str] = set()
+        for name in force_non_strict or ():
+            if not isinstance(name, str) or name not in self._tools:
+                continue
+            if self._tools[name].critical:
+                # Defence in depth: the grammar fallback never asks for this, and must not get it if it does.
+                logger.warning("refusing to send critical tool %s non-strict", name)
+                continue
+            names.add(name)
+        return frozenset(names)
 
-        Critical tools are considered first, then the rest in registration order; a tool that would push the
-        strict totals past the margins is sent non-strict (contract 15.13). Arguments are validated in
-        `execute` either way (rule 4). Specs come back in registration order.
-        """
+    def _strict_names(self, force_non_strict: Collection[str] = ()) -> set[str]:
+        """Which tools are sent strict: critical first, then registration order, within the margins."""
+        forced = self._forced_names(force_non_strict)
         order = sorted(self._tools, key=lambda name: not self._tools[name].critical)  # stable: keeps registration order
         strict: set[str] = set()
         tools = optional = union = chars = 0
@@ -267,15 +290,49 @@ class ToolRegistry:
                 tools + 1 <= STRICT_MAX_TOOLS
                 and optional + cost_optional <= STRICT_MAX_OPTIONAL
                 and union + cost_union <= STRICT_MAX_UNION
-                # The grammar-size ceiling. Without it a registry could pass every count and still be
-                # refused with "the compiled grammar is too large" -- which is what happened to agent 6.
+                # The grammar-size ceiling: advisory (see STRICT_MAX_SCHEMA_CHARS), a cheap pre-filter only.
                 and chars + cost_chars <= STRICT_MAX_SCHEMA_CHARS
             ):
-                strict.add(name)
+                # A forced tool still spends its allowance even though it is not sent strict. Without that,
+                # dropping the largest tool would free room for one the margins had excluded, and the retried
+                # request need not be any smaller than the refused one. Charging it keeps the strict set equal
+                # to "what the margins allow, minus what was dropped", so every drop strictly shrinks it.
+                if name not in forced:
+                    strict.add(name)
                 tools, optional, union = tools + 1, optional + cost_optional, union + cost_union
                 chars += cost_chars
             elif self._tools[name].critical:
                 logger.warning("critical tool %s does not fit the strict-tool limits; sent non-strict", name)
+        return strict
+
+    def next_downgrade(self, force_non_strict: Collection[str] = ()) -> StrictDowngrade | None:
+        """The largest non-critical tool still sent strict, by `grammar_cost`, or None if only critical ones are.
+
+        This is what the loop's grammar-size fallback drops next (contract 18.25). None means there is nothing
+        safe left to give up: the caller must fail loudly rather than downgrade a critical tool.
+        """
+        strict = self._strict_names(force_non_strict)
+        candidates = [name for name in strict if not self._tools[name].critical]
+        if not candidates:
+            return None
+        costs = {name: grammar_cost(self._schemas[name]) for name in candidates}
+        name = max(candidates, key=lambda candidate: (costs[candidate], candidate))  # ties: by name, deterministic
+        return StrictDowngrade(name=name, grammar_cost=costs[name])
+
+    def specs(self, force_non_strict: Collection[str] = ()) -> list[ToolSpec]:
+        """Advertise all tools (unsupported schema keywords removed), strict while the API's limits allow.
+
+        Critical tools are considered first, then the rest in registration order; a tool that would push the
+        strict totals past the margins is sent non-strict (contract 15.13). `force_non_strict` names tools
+        that must be sent non-strict whatever the budget says -- the loop's recovery from a compiled-grammar
+        refusal (contract 18.25); critical names in it are ignored with a warning. With no argument the
+        behaviour is unchanged.
+
+        Strictness only buys API-side schema enforcement. Every tool's arguments are still validated against
+        its pydantic model in `execute` before the body runs, strict or not (rule 4): a downgrade here must
+        never be read as permission to skip that validation. Specs come back in registration order.
+        """
+        strict = self._strict_names(force_non_strict)
         left_out = [name for name in self._tools if name not in strict]
         if left_out:
             logger.info("tools sent non-strict to stay within the strict-tool limits: %s", ", ".join(left_out))
@@ -290,7 +347,12 @@ class ToolRegistry:
         ]
 
     def execute(self, name: str, raw_input: Any, ctx: ToolContext) -> ToolResult:
-        """Validate the arguments and run the tool with a timeout; never raises."""
+        """Validate the arguments and run the tool with a timeout; never raises.
+
+        Validation here is unconditional and does not depend on how the tool was advertised (rule 4). A tool
+        sent non-strict -- by the budget of contract 15.13 or by the grammar-size fallback of 18.25 -- loses
+        only the API's own schema enforcement; its pydantic model is still checked before the body runs.
+        """
         start = self._safe_clock()
         try:
             result = self._execute(name, raw_input, ctx)
