@@ -123,6 +123,7 @@ How to work:
 1. Retrieve first. Use vector_search (and dossier_lookup for prior work on the gene) to learn which cell types matter \
 for the gene and disease and which marker genes are known, before choosing a dataset.
 2. find_sc_datasets, then load_sc_dataset with the genes you need (a handle_id comes back). Read sc_qc_report.
+   Pass find_sc_datasets the tissue, disease and cell type named in the question; "any" only for a field it leaves open.
 3. gene_by_celltype gives per-cell-type expression read against the dataset authors' labels, with n_donors and \
 per-donor values. Cells are not replicates: always read numbers with their donor counts.
 4. sc_pseudobulk_de tests one cell type at the donor level (case versus control, labels exactly as the dataset states \
@@ -544,8 +545,13 @@ def _submission_failures(
             failures.extend(_cell_type_claim_failures(index, claim, session, records, db, not no_literature))
     finally:
         db.close()
-    run_labels = tuple(dict.fromkeys(label for record in records for label in record.disease_labels))
-    failures.extend(_wording_failures("message", args.message, run_labels))
+    if records:
+        run_labels = tuple(dict.fromkeys(label for record in records for label in record.disease_labels))
+        failures.extend(_wording_failures("message", args.message, run_labels))
+    else:
+        # The Alzheimer rule protects a dataset's labels ("dementia" is never reworded). With no dataset result in
+        # this run there is no label to protect, and the message may name the question's or the literature's disease.
+        failures.extend(_banned_and_absence_failures("message", args.message))
     return [f[:_MAX_FAILURE_CHARS] for f in failures]
 
 
@@ -740,6 +746,48 @@ def _marking_search_tool(tool: Tool, searched: threading.Event, state: _Literatu
     return tool.model_copy(update={"fn": run})
 
 
+_REPEAT_NOTE = (
+    "You already have this result: {name} with these exact arguments has returned it {count} times. Change the "
+    "arguments or call submit_report; repeating the call will not return anything new."
+)
+
+
+class _RepeatGuard:
+    """Counts identical calls (same tool, same arguments) that return the same result. A live run (2026-11-06)
+    repeated one find_sc_datasets call ten times until max_steps; from the second identical result on, the result
+    tells the model so. Provenance is left out of the comparison because it carries a timestamp."""
+
+    def __init__(self) -> None:
+        self._seen: dict[tuple[str, str], tuple[str, int]] = {}
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _key(value: Any) -> str:
+        if isinstance(value, dict):
+            value = {k: v for k, v in value.items() if k != "provenance"}
+        return json.dumps(value, sort_keys=True, default=str)
+
+    def wrap(self, tool: Tool) -> Tool:
+        """The same tool, with the repeat note added to a result already returned for the same arguments."""
+        inner = tool.fn
+
+        def run(args: BaseModel, ctx: ToolContext) -> Any:
+            result = inner(args, ctx)
+            call_key = (tool.name, self._key(args.model_dump(mode="json")))
+            result_key = self._key(result)
+            with self._lock:
+                previous, count = self._seen.get(call_key, ("", 0))
+                count = count + 1 if previous == result_key else 1
+                self._seen[call_key] = (result_key, count)
+            if count < 2:
+                return result
+            note = _REPEAT_NOTE.format(name=tool.name, count=count)
+            return {"repeat_note": note, **result} if isinstance(result, dict) else {"repeat_note": note,
+                                                                                      "result": result}
+
+        return tool.model_copy(update={"fn": run})
+
+
 _NO_LITERATURE_NOTE = (
     "Literature unavailable: {reason}. Cell-type claims rest on tool results only and carry no literature citation "
     "(the usual requirement of a quote naming the gene was dropped); every other check was applied."
@@ -807,13 +855,15 @@ def analyse_single_cell(
     literature = _LiteratureState()
     searched = literature.searched
     registry = ToolRegistry()
+    repeats = _RepeatGuard()  # not on submit_report: its failures already say what to fix
     for tool in make_singlecell_tools(support):
-        registry.register(tool)
-    registry.register(_marking_search_tool(make_vector_search_tool(conn_factory, embedder, session,
-                                                                   settings=settings), searched, literature))
-    registry.register(make_get_chunk_tool(conn_factory, session))
-    registry.register(make_document_metadata_tool(conn_factory, session))
-    registry.register(make_dossier_lookup_tool(conn_factory))  # read-only prior work (12.9), never citable
+        registry.register(repeats.wrap(tool))
+    registry.register(repeats.wrap(_marking_search_tool(make_vector_search_tool(conn_factory, embedder, session,
+                                                                               settings=settings),
+                                                        searched, literature)))
+    registry.register(repeats.wrap(make_get_chunk_tool(conn_factory, session)))
+    registry.register(repeats.wrap(make_document_metadata_tool(conn_factory, session)))
+    registry.register(repeats.wrap(make_dossier_lookup_tool(conn_factory)))  # read-only prior work, never cited
     registry.register(make_submit_report_tool(session, ledger, sink, search_ran=searched.is_set,
                                               conn_factory=conn_factory,
                                               literature_unavailable=literature.unavailable_reason))
