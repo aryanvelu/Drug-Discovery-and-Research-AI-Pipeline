@@ -57,6 +57,11 @@ Response shapes verified live on 2026-11-03 (no secrets involved):
   position + offset on canonical (and the offset must still equal UniProt's signal-peptide end), then canonical
   -> MANE (identical, or the exact window). Any failed check refuses with the table frame and every other
   candidate frame; the exact-isoform rule is never tried as a fallback for a listed gene.
+  When canonical PASSES and the gene's documented frame also holds the residue (coordinator's decision
+  2026-11-05), both readings are mapped to the MANE protein: different MANE positions, or a documented reading
+  that cannot be placed, refuse as ambiguous with both readings and the frame's source; the same MANE position
+  is accepted and stated. For GBA1/APOE (MANE identical to canonical) the two readings always differ by the
+  offset, so such a name always refuses.
 * The GRCh38 chromosome -> RefSeq accession table below was read from Ensembl
   `/info/assembly/homo_sapiens?synonyms=1` (GRCh38.p14) on 2026-11-03.
 
@@ -1114,22 +1119,67 @@ def _documented_frame_reading(
     return reader(http, structure_http, identity, canonical, check, entry, name, wild_type, position, flank)
 
 
-def _documented_also_matches(
+def _documented_holds_residue(
     structure_http: StructureHttp, canonical: Protein, entry: DocumentedFrame, wild_type: str, position: int
-) -> str | None:
-    """A warning when canonical passed but the gene's documented frame would also hold the residue, else None."""
+) -> bool:
+    """Whether the gene's documented frame also has the stated wild type at the stated position (residue only)."""
     if entry.kind == "mature":
         shifted = position + int(entry.offset or 0)
-        if shifted > len(canonical.sequence) or canonical.sequence[shifted - 1] != wild_type:
-            return None
-        where = f"canonical position {shifted}"
-    else:
-        isoform = fetch_protein(structure_http, str(entry.isoform))
-        if position > len(isoform.sequence) or isoform.sequence[position - 1] != wild_type:
-            return None
-        where = f"{isoform.uniprot_id} position {position}"
-    return (f"the name was read in UniProt canonical numbering, but {_documented_label(entry)} also has "
-            f"{wild_type} at {where}; if the source uses that frame, give the variant as a c. description")
+        return shifted <= len(canonical.sequence) and canonical.sequence[shifted - 1] == wild_type
+    isoform = fetch_protein(structure_http, str(entry.isoform))
+    return position <= len(isoform.sequence) and isoform.sequence[position - 1] == wild_type
+
+
+def _check_documented_alternative(
+    http: GenomicsHTTPClient,
+    structure_http: StructureHttp,
+    identity: GeneIdentity,
+    canonical: Protein,
+    check: NumberingCheck,
+    entry: DocumentedFrame,
+    chosen: LegacyFrame,
+    wild_type: str,
+    position: int,
+) -> str | None:
+    """Canonical passed: if the documented frame also holds the residue, both readings must reach one MANE position.
+
+    Coordinator's decision 2026-11-05: different MANE positions (or a documented reading that cannot be placed
+    on the MANE protein) refuse as ambiguous with both readings listed; the same MANE position is accepted and
+    stated (the returned warning). None when the documented frame does not hold the residue.
+    """
+    if not _documented_holds_residue(structure_http, canonical, entry, wild_type, position):
+        return None
+    name = chosen.legacy_name
+    canonical_line = (f"UniProt canonical reading: {canonical.uniprot_id} {wild_type}{position} -> MANE protein "
+                      f"{chosen.mane_protein} position {wild_type}{chosen.mane_position}")
+    try:
+        documented = _documented_frame_reading(http, structure_http, identity, canonical, check, entry, name,
+                                               wild_type, position)
+    except NumberingMismatch as exc:
+        detail = exc.candidate_frames[0] if exc.candidate_frames else "no detail"
+        documented_line = (f"{_documented_label(entry)} reading: holds {wild_type}{position} but was not placed on "
+                           f"the MANE protein ({_clip(detail, 200)}); source: {entry.source}")
+        raise NumberingMismatch(
+            f"{name} holds {wild_type}{position} both in UniProt canonical {canonical.uniprot_id} and in "
+            f"{_documented_label(entry)}, and the documented reading could not be placed on the MANE protein, so "
+            f"the two readings cannot be shown to agree and none is chosen.{_GUARD_TAIL}",
+            candidate_frames=[canonical_line, documented_line],
+        ) from None
+    documented_line = (f"{_documented_label(entry)} reading: -> MANE protein {documented.mane_protein} position "
+                       f"{wild_type}{documented.mane_position}; source: {entry.source}")
+    same = (documented.mane_protein, documented.mane_position) == (chosen.mane_protein, chosen.mane_position)
+    if not same:
+        raise NumberingMismatch(
+            f"{name} holds {wild_type}{position} both in UniProt canonical {canonical.uniprot_id} (MANE protein "
+            f"position {wild_type}{chosen.mane_position}) and in {_documented_label(entry)} (MANE protein position "
+            f"{wild_type}{documented.mane_position}), so the numbering frame is ambiguous and none is chosen."
+            f"{_GUARD_TAIL}",
+            candidate_frames=[canonical_line, documented_line],
+        )
+    logger.info("legacy %s: canonical and documented %s frame agree on MANE %d", name, entry.symbol,
+                chosen.mane_position)
+    return (f"{name} also holds in {_documented_label(entry)}, and both readings reach the same MANE protein "
+            f"position {wild_type}{chosen.mane_position}")
 
 
 def _normalise_legacy(
@@ -1154,9 +1204,11 @@ def _normalise_legacy(
     check = check_residue_numbering(protein, wild_type, position)
     if check.ok:
         frame = _canonical_frame(http, identity, protein, name, wild_type, position)
-        also = _documented_also_matches(structure_http, protein, entry, wild_type, position) if entry else None
-        if also:
-            warnings.append(also)
+        if entry is not None:
+            agreed = _check_documented_alternative(http, structure_http, identity, protein, check, entry, frame,
+                                                   wild_type, position)
+            if agreed:
+                warnings.append(agreed)
     elif entry is not None:
         frame = _documented_frame_reading(http, structure_http, identity, protein, check, entry, name, wild_type,
                                           position)
