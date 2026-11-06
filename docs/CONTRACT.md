@@ -1441,3 +1441,25 @@ Two consequences to be honest about:
 2. **The proper fix is a runtime fallback, not a static ceiling.** Since no computable metric predicts the limit, the loop should catch an `LLMBadRequestError` naming the grammar, downgrade the largest non-critical strict tools and retry once, logging what it dropped. That makes the static ceiling advisory and cannot be wrong in the dangerous direction. **Open item**, not built: it is a shared-core change affecting every agent and needs its own piece.
 
 The general lesson, the third of the night: **a budget that passes is not a request that works.** `strict_budget(...).fits` asserted the limits we knew about and was silent about the one that actually refused us.
+
+### 18.25 Piece 7.17: recover from the grammar-size refusal at runtime
+
+18.24's `STRICT_MAX_SCHEMA_CHARS` is a bound, not a model: agent 7 is accepted at 9,151 strict schema bytes across 9 tools while a probe is refused at 9,436 across 14, so no metric computable from the schemas predicts the boundary. A static ceiling is therefore wrong in both directions at once — it refuses strictness some registries could have had, and it cannot promise that a registry under it will be accepted. Agent 7 sits 849 bytes under the ceiling and one more tool could tip it over.
+
+The fix is to stop predicting and start reacting.
+
+**Where.** The agent loop, not `AnthropicClient`: the client cannot re-ask the registry for different specs. The registry gains a way to produce specs with named tools forced non-strict; the loop catches the refusal and asks for them.
+
+**Behaviour.**
+1. A request is refused with `LLMBadRequestError` whose message names the compiled grammar (match on the grammar wording, not on the whole string, which carries a request id).
+2. The loop drops the **largest non-critical strict tool by `grammar_cost`** — never a `critical` tool, so `submit_report` keeps its schema enforcement — and retries the same request.
+3. Repeat up to a small bounded number of times (3), then give up and surface the error as now. The retry budget is separate from the backoff retries of rule 3: this is not a transient failure and must not be retried on the same specs.
+4. Every drop is logged as a step (rule 6) naming the tool, its `grammar_cost` and the attempt number, and the dropped names are recorded on the run so a reader can see the request was not the one the registry first built.
+5. Once a run has learned which tools must be non-strict, later calls in the same run start from that set rather than rediscovering it: the refusal costs one wasted call per tool, once.
+6. `STRICT_MAX_SCHEMA_CHARS` stays as a cheap pre-filter so the common case never pays a refused call, but it is **advisory**: the runtime path is what makes the guarantee. A comment must say so, otherwise the next reader will tune the constant and trust it.
+
+**What must not change.** Arguments are validated in `execute` whether a tool is strict or not (rule 4), so a downgrade is a loss of API-side schema enforcement, never of validation. A `critical` tool is never downgraded by this path; if the grammar is still too large with only critical tools strict, the run fails loudly rather than weakening the submit tool.
+
+**Tests.** A fake LLM that refuses with the real grammar message on the first N calls and then succeeds; assert the largest non-critical strict tool is dropped first, that `submit_report` stays strict throughout, that the drop is logged with its size, that the set is remembered for later calls in the run, that an unrelated `LLMBadRequestError` is **not** retried this way, and that the loop gives up after the bounded number of attempts. Use the measured figures of 18.24 as fixtures rather than invented ones.
+
+Once this lands, agent 9's `compare_cell_types` goes back to strict (its owner asked for that) and the ceiling can be raised, because being wrong about it stops being fatal.
