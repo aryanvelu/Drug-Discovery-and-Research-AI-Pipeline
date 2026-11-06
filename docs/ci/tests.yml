@@ -1,0 +1,53 @@
+name: tests
+
+# Runs the suite on every push and pull request. Two Claude Code sessions build in this repo at once,
+# so a red `main` can otherwise sit unnoticed between them: this is the check that catches it.
+#
+# Postgres tests are NOT run here. They are marked `db` and skipped unless RUN_DB_TESTS=1, which the
+# project sets only in the main checkout, because their fixtures issue CREATE/DROP DATABASE and read
+# the repo's .env. Keeping CI to the mocked suite matches that convention and keeps the signal honest:
+# a green badge here means the mocked suite passes, NOT that the database layer was exercised.
+#
+# Verified in this exact configuration on 2026-11-05 before this file was committed:
+#   with    RUN_DB_TESTS=1 (laptop):  10219 passed,   3 skipped
+#   without RUN_DB_TESTS   (CI here):  9943 passed, 279 skipped
+# So 276 database tests do not run here, and migration tests are among them. Run the full suite in the
+# main checkout before trusting a release.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      # Test-only values. No real key is needed or wanted: every test mocks the LLM and the embedder
+      # (project rule 7) and no test may reach the network. A real secret must never appear here.
+      NCBI_EMAIL: ci@example.org
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+
+      - name: Install
+        # The dependency set includes torch (via sentence-transformers) and so is large; the pip cache
+        # above is what keeps this from dominating the run.
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e . pytest
+
+      - name: Run the suite
+        run: pytest -q --maxfail=5
