@@ -87,7 +87,14 @@ from bioagents.genomics.ids import HGNC_BASE, GeneIdentity, resolve_gene_identit
 from bioagents.llm.errors import LLMBadRequestError, LLMError
 from bioagents.llm.retry import RetryPolicy
 from bioagents.structure.numbering import NumberingCheck, check_residue_numbering
-from bioagents.structure.sources import THREE_TO_ONE, Protein, StructureHttp, fetch_protein, split_accession
+from bioagents.structure.sources import (
+    THREE_TO_ONE,
+    Protein,
+    ResourceNotFound,
+    StructureHttp,
+    fetch_protein,
+    split_accession,
+)
 from bioagents.variants.dbsnp import DBSNP_HOST, resolve_rsid
 from bioagents.variants.legacy_frames import DocumentedFrame, documented_frame
 from bioagents.variants.models import (
@@ -964,7 +971,10 @@ def _documented_refusal(
     documented_line: str,
 ) -> NumberingMismatch:
     """A refusal after the documented frame failed: the table frame, canonical, mature offsets and every isoform."""
-    fetched = _fetched_isoforms(structure_http, canonical)
+    try:
+        fetched = _fetched_isoforms(structure_http, canonical)
+    except ResourceNotFound:  # an isoform UniProt does not serve: list the guard's own frames only
+        fetched = None
     if fetched is None:
         frames = list(check.candidate_frames)
     else:
@@ -999,7 +1009,12 @@ def _documented_isoform_frame(
     if split_accession(isoform_id)[0] != canonical.uniprot_id:
         raise refuse(f"The table names {isoform_id}, which is not an isoform of {canonical.uniprot_id} (the "
                      "table needs review).", f"{label}: not an isoform of {canonical.uniprot_id}")
-    isoform = fetch_protein(structure_http, isoform_id)
+    try:
+        isoform = fetch_protein(structure_http, isoform_id)
+    except ResourceNotFound:
+        raise refuse(f"UniProt did not serve {isoform_id} (HTTP 404), so the documented frame's isoform could not "
+                     "be fetched.", f"{label}: the documented frame's isoform {isoform_id} could not be fetched "
+                     "(UniProt HTTP 404)") from None
     iso_check = check_residue_numbering(isoform, wild_type, position, isoform=isoform.uniprot_id)
     if not iso_check.ok:
         found = iso_check.found or f"no residue at {position}"

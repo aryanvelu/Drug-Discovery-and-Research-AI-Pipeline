@@ -1184,10 +1184,16 @@ def make_link_variant_to_structure_tool(support: _Support, *, logger_factory: Lo
             "structures_error": error,
             "structures": [_structure_view(h) for h in hits or []],
         }
+        statements = _structure_statements(site, hits, error)
+        if isinstance(variant, LegacyNormalisedVariant):
+            # Contract 17.7: the frame the legacy name was read in travels next to the handoff, never inside it,
+            # so the handoff holds only canonical numbering.
+            body["numbering_frame"] = _frame_view(variant.numbering_frame)
+            statements.append(f"Numbering: {variant.numbering_frame.statement}.")
         return support.result(
             "ok", "Numbering checked; structures listed for agent 6. This tool measures nothing.",
             tier=DATABASE, licence=combined_licence(*keys), provenance=provenance,
-            statements=_structure_statements(site, hits, error), body=body,
+            statements=statements, body=body,
         )
 
     return Tool(
