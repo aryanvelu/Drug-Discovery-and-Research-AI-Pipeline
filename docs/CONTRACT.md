@@ -1463,3 +1463,32 @@ The fix is to stop predicting and start reacting.
 **Tests.** A fake LLM that refuses with the real grammar message on the first N calls and then succeeds; assert the largest non-critical strict tool is dropped first, that `submit_report` stays strict throughout, that the drop is logged with its size, that the set is remembered for later calls in the run, that an unrelated `LLMBadRequestError` is **not** retried this way, and that the loop gives up after the bounded number of attempts. Use the measured figures of 18.24 as fixtures rather than invented ones.
 
 Once this lands, agent 9's `compare_cell_types` goes back to strict (its owner asked for that) and the ceiling can be raised, because being wrong about it stops being fatal.
+
+### 18.26 What the compiled-grammar limit actually tracks: total properties (measured 2026-11-05)
+
+18.24 established that the limit is not a byte count and set `STRICT_MAX_SCHEMA_CHARS = 10_000` as an admitted guess. Further probing against the live API found the predictor, so the guess can be replaced with a measurement.
+
+Synthetic tools (all properties required, plain strings, no descriptions) plus the real agents:
+
+| configuration | strict tools | bytes | **total properties** | result |
+|---|---|---|---|---|
+| 1 tool x 20 props | 1 | 1,095 | 20 | accepted |
+| 20 tools x 1 prop | 20 | 2,040 | 20 | accepted |
+| 11 tools x 2 props | 11 | 1,430 | 22 | accepted |
+| agent 7 | 9 | 9,151 | **34** | accepted |
+| agent 12 | 7 | 6,616 | **35** | accepted |
+| 10 tools x 6 props | 10 | 5,240 | 60 | accepted |
+| 8 tools x 8 props | 8 | 3,320 | 64 | **refused** |
+| 9 tools x 8 props | 9 | 3,735 | 72 | **refused** |
+| 12 tools x 7 props | 12 | 6,348 | 84 | **refused** |
+| 9 tools x 12 props | 9 | 3,726 | 108 | **refused** |
+| 20 tools x 6 props | 20 | 10,480 | 120 | **refused** |
+| agent 6 | 11 | 15,969 | >60 | **refused** |
+
+**It is neither tool count nor serialized size.** 20 tools at 2,040 bytes are accepted while 9 tools at 3,726 bytes are refused, and a single tool with 20 properties is fine. What tracks the boundary is the **total number of properties across every strict tool**, counted at every object level with `$ref`s expanded per use — the grammar's branching surface. The boundary lies between **60 (accepted)** and **64 (refused)**.
+
+`STRICT_MAX_PROPERTIES = 60`, computed by `property_cost` and enforced in `specs()` and `strict_budget`. It is the largest value observed to work, with no margin invented on top: the runtime fallback of 18.25 is what absorbs being wrong, so a tight honest ceiling beats a padded guess. `STRICT_MAX_SCHEMA_CHARS` stays for diagnostics and as a second cheap filter; neither is a promise.
+
+Note `property_cost` is **not** `schema_cost`'s `optional`: that counts only properties *not* in `required`, so a tool whose fields are all required costs 0 there and its full count here. That is why the existing margins could not see this coming — wave 6 made every option required (15.13), which drove `optional` toward 0 while leaving the grammar surface untouched.
+
+Verified after the change: agent 6 runs live, `status: ok`, no grammar refusal and no runtime downgrade needed, with `submit_report` strict.
