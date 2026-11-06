@@ -42,9 +42,19 @@ FINDING_SOURCE = "literature_qa"  # the agent whose verified claims become dossi
 TOOL_VERSION = "agents.pipeline/1"
 
 # A literature chunk for the gene (or any literature chunk at all) means the index is not empty for this subject.
-_ANY_LITERATURE_SQL = "SELECT 1 AS found FROM chunks WHERE evidence_tier = 'literature' LIMIT 1"
+# Count DISTINCT literature documents, not chunks, and compare against a threshold.
+#
+# These used to be `SELECT 1 ... LIMIT 1`, so the index counted as covered the moment ONE literature
+# chunk existed. A single paper yields about twenty chunks, and a paper that merely mentions the gene is
+# tagged with it, so after any one ingest `--ingest` became a permanent no-op for that gene: it ran,
+# quietly did nothing, and the answer step then reported `not_found` from almost no evidence. The owner
+# never saw that ingestion had been skipped. Found by the other session re-ingesting APP/MAPT/TREM2.
+_ANY_LITERATURE_SQL = (
+    "SELECT count(DISTINCT document_id) AS n FROM chunks WHERE evidence_tier = 'literature'"
+)
 _GENE_LITERATURE_SQL = (
-    "SELECT 1 AS found FROM chunks WHERE evidence_tier = 'literature' AND gene_ids @> %s::text[] LIMIT 1"
+    "SELECT count(DISTINCT document_id) AS n FROM chunks "
+    "WHERE evidence_tier = 'literature' AND gene_ids @> %s::text[]"
 )
 
 _RESULT_STATUS: dict[str, Literal["ok", "not_found", "refused", "error"]] = {
@@ -110,12 +120,25 @@ def _gene_scope(conn: Connection[Any], gene: str | None) -> str | None:
     return str(resolved["hgnc_id"])
 
 
-def _index_is_thin(conn: Connection[Any], hgnc_id: str | None) -> bool:
-    """True when the index holds no literature chunk for the gene (no literature chunk at all if no gene was named)."""
+def _literature_documents(conn: Connection[Any], hgnc_id: str | None) -> int:
+    """How many distinct literature documents the index holds for the gene (or in total if none was named)."""
     sql, params = (_ANY_LITERATURE_SQL, ()) if hgnc_id is None else (_GENE_LITERATURE_SQL, ([hgnc_id],))
     with conn.cursor() as cur:
         cur.execute(sql, params)
-        return cur.fetchone() is None
+        row = cur.fetchone()
+    if row is None:
+        return 0
+    count = row["n"] if isinstance(row, dict) else row[0]
+    return int(count or 0)
+
+
+def _index_is_thin(conn: Connection[Any], hgnc_id: str | None, settings: Settings) -> bool:
+    """True when the index holds fewer than `Settings.min_literature_documents` documents for the gene.
+
+    A threshold, not "any evidence at all": see the comment on the SQL above. The count is returned to
+    the caller as well, so the step log shows how thin the index actually was rather than just a boolean.
+    """
+    return _literature_documents(conn, hgnc_id) < settings.min_literature_documents
 
 
 def _ingest_subject(question: str, gene: str | None) -> str:
@@ -295,14 +318,19 @@ def ask(
     try:
         # Inside the try, because the run row now exists: a failure here has to finish that row, not escape.
         thin = False
+        held = None
         if ingest_if_thin:
             with _open(conn_factory) as conn:
-                thin = _index_is_thin(conn, hgnc_id)
+                held = _literature_documents(conn, hgnc_id)
+            thin = held < settings.min_literature_documents
         step_logger.log(
             "guard",
             "index_check",
             {"gene": gene, "hgnc_id": hgnc_id, "ingest_if_thin": bool(ingest_if_thin)},
-            output={"thin": thin},  # ingestion runs exactly when this is true
+            # The count and the threshold are logged, not just the verdict: when ingestion is skipped
+            # the owner needs to see how much evidence was already held and what the bar was.
+            output={"thin": thin, "literature_documents": held,
+                    "threshold": settings.min_literature_documents},
         )
         if thin:
             coverage = _run_ingestion(

@@ -37,6 +37,12 @@ class Settings(BaseModel):
     # embedder's own dim check or at Postgres rejecting the vector -- far from the setting that caused it.
     embedding_dim: int = Field(default=EMBEDDING_DIM, gt=0)
 
+    # How many distinct literature documents a gene needs before `ask --ingest` considers the index
+    # covered and skips ingestion. UNCALIBRATED: 5 is a judgement call, not a measured figure. It
+    # replaces a test for "any literature chunk at all", under which one paper -- even one that merely
+    # mentions the gene -- made --ingest a permanent silent no-op for that gene.
+    min_literature_documents: int = Field(default=5, gt=0)
+
     # Relevance floor for vector hits (cosine similarity). UNCALIBRATED: 0.25 is a placeholder and must be
     # tuned on the evaluation set in piece 1.3 before anything relies on it.
     retrieval_min_score: float = DEFAULT_RETRIEVAL_MIN_SCORE
@@ -128,6 +134,7 @@ def load_settings(env_file: str | os.PathLike[str] | None = ".env", environ: dic
         ("reasoning_model", "REASONING_MODEL"),
         ("embedder", "EMBEDDER"),             # 'local' or 'openai'
         ("embedding_dim", "EMBEDDING_DIM"),   # must match the chunks.embedding column
+        ("min_literature_documents", "MIN_LITERATURE_DOCUMENTS"),  # ingest threshold for `ask --ingest`
         ("vina_binary", "VINA_BINARY"),   # path to the hand-installed AutoDock Vina binary (never in git)
     ]:
         if (v := get(env)) is not None:

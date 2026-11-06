@@ -1393,3 +1393,18 @@ Agents 5 and 6 have no subcommand because they have no agentic layer yet (18.13,
 **Two wiring traps this piece exists to stop being rediscovered**, both of which cost time already:
 - `ConnFactory` is `Callable[[], Connection]`. Returning the `connect(...)` context manager instead gives `'_GeneratorContextManager' object has no attribute 'cursor'`, far from the cause.
 - The client that may reach **UniProt** is `genomics.ids.identity_http_client`, not a bare `GenomicsHTTPClient`, whose host allow-list excludes UniProt. Using the wrong one does not raise: it logs "UniProt could not be read" and leaves a gene/protein pair **unchecked**, which is exactly the quiet degradation 18.0 forbids. Found by running the CLI, not by reading it.
+
+### 18.23 `ask --ingest` was a silent no-op after any single paper (found by the other session, 2026-11-05)
+
+`_index_is_thin` in `agents/pipeline.py` tested `SELECT 1 FROM chunks WHERE evidence_tier = 'literature' AND gene_ids @> ... LIMIT 1` and returned `fetchone() is None`. So the index counted as covered the moment **one literature chunk** existed — not one document, one chunk. A single paper yields roughly twenty chunks, and a paper that merely *mentions* a gene is tagged with it, so after any one ingest `--ingest` became a permanent no-op for that gene. It ran, did nothing, and the answer step then reported `not_found` from almost no evidence, with nothing in the output saying ingestion had been skipped.
+
+Found by the other session when its APP/MAPT/TREM2 re-ingest skipped ingestion entirely: the index held 1, 1 and 2 documents for those genes from an earlier run, and agent 2 correctly answered `not_found` from almost nothing.
+
+Fixed:
+- `_literature_documents(conn, hgnc_id)` counts `DISTINCT document_id`.
+- `_index_is_thin(conn, hgnc_id, settings)` compares that count against **`Settings.min_literature_documents`** (default 5, env `MIN_LITERATURE_DOCUMENTS`, `Field(gt=0)`). The default is **UNCALIBRATED**: 5 is a judgement call, not a measured figure, and neither session has a basis for it yet. The other session will report whether TREM2's 5 papers give thin answers.
+- The step log records `literature_documents` and `threshold`, not just `thin`. **This is the part that matters most**: a skipped ingestion now states how much evidence was held and what the bar was. The old log printed only the boolean verdict, which is why the defect was invisible to both sessions until a re-ingest made it obvious.
+
+Verified against the live database (52 literature documents at the time): APOE 26, MAPT 20, APP 14, TREM2 5 all not thin; SNCA 4, LRRK2 0, GBA1 0, MYH7 0 all thin. 1,728 tests across `tests/agents` and `tests/ingest` pass.
+
+The general lesson, and the second time tonight: **an existence probe is not a coverage test**, and a guard that logs only its verdict hides its own inputs. Log the number and the threshold beside the decision.
