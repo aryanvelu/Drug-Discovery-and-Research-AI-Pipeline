@@ -155,13 +155,15 @@ def test_every_downstream_tool_refuses_a_disagree_variant_without_asking_its_sou
 
 @pytest.mark.parametrize("tool", VARIANT_TOOLS)
 def test_a_legacy_mismatch_stops_every_tool_with_candidate_frames(env, tool):
+    # Contract 17.7: N370S now resolves (documented mature frame); N371S fails there too (410 is A), so it refuses.
     _numbering_api(env.api)
-    _result, out = env.run(tool, {"variant": "N370S", "gene": "GBA1", "numbering": "legacy_protein"})
+    _result, out = env.run(tool, {"variant": "N371S", "gene": "GBA1", "numbering": "legacy_protein"})
     assert_result_shape(out)
     assert out["status"] == "numbering_mismatch"
     assert out["may_continue"] is False
     assert list(out)[1:3] == ["message", "candidate_frames"]
-    assert any("position 409 is N (matches)" in f for f in out["candidate_frames"])
+    assert out["candidate_frames"][0].startswith("the documented GBA1 frame"), out["candidate_frames"]
+    assert "P04062 position 410 has A410 (no match)" in out["candidate_frames"][0]
     assert not set(env.api.hosts) & (DOWNSTREAM_HOSTS | {CLINGEN, VV}), env.api.hosts
 
 
@@ -285,12 +287,14 @@ def test_an_oversized_ancestry_list_is_trimmed_and_status_survives(make_env):
 
 
 def test_a_refusal_with_many_candidate_frames_fits_and_keeps_its_reason(make_env):
-    api = _numbering_api(VariantApi())
-    isoforms = [f"{sh.TAU_ID}-{i}" for i in range(2, 400)]
-    api.uniprot[sh.TAU_ID] = sh.uniprot_entry(sh.TAU_SEQUENCE, version=5, isoforms=isoforms,
-                                              displayed_isoform=f"{sh.TAU_ID}-1")
+    # APP is outside the documented frame table (contract 17.7), so the exact-isoform rule applies and refuses on
+    # the isoform cap; UniProt is the only thing asked.
+    api = VariantApi().seed_gene(p.APP)
+    isoforms = [f"P05067-{i}" for i in range(2, 400)]
+    api.uniprot["P05067"] = sh.uniprot_entry(sh.sequence(770, {717: "V"}), version=3, isoforms=isoforms,
+                                             displayed_isoform="P05067-1")
     env = make_env(api)
-    result, out = env.run("get_clinvar_record", {"variant": "P301L", "gene": "MAPT", "numbering": "legacy_protein"})
+    result, out = env.run("get_clinvar_record", {"variant": "V642I", "gene": "APP", "numbering": "legacy_protein"})
     assert result.ok and len(result.content) <= MAX_CONTENT_CHARS
     assert_result_shape(out)
     assert out["status"] == "numbering_mismatch"
