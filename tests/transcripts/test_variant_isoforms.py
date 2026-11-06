@@ -69,7 +69,10 @@ ARGS = {"variant": "NM_000001.1:c.902C>T", "hgnc_id": "HGNC:1111", "numbering": 
 # The gene's Ensembl transcripts (stable ids chosen clear of the standard MANE test rows 02-11).
 A, B, C, D, E, F, G, H, I, J = (f"ENST000000000{n:02d}" for n in (1, 21, 22, 23, 24, 25, 26, 27, 28, 29))
 VEP_ONLY = "ENST00000000099"  # VEP reports it for this gene, the gene lookup does not list it
-GTEX_A, GTEX_B, GTEX_X = "ENST00000000001.2", "ENST00000000021.1", "ENST00000000088.1"  # X: no current transcript
+# GTEx ids at the SAME version Ensembl serves now (A .3, B .2), so dominant_hit can be stated; X: no current transcript.
+GTEX_A, GTEX_B, GTEX_X = "ENST00000000001.3", "ENST00000000021.2", "ENST00000000088.1"
+# The same isoforms at an OLDER version (GTEx v10 is GENCODE v39): no hit is ever claimed across a version change.
+GTEX_A_OLD, GTEX_B_OLD = "ENST00000000001.2", "ENST00000000021.1"
 
 
 def gene_transcripts():
@@ -119,6 +122,8 @@ ISOFORM_TABLE = {
     "Muscle_Skeletal": {GTEX_A: 0.0, GTEX_B: 0.0, GTEX_X: 0.0},
 }
 HITS = {A, C, D, E, I, J, VEP_ONLY}
+_OLD = {GTEX_A: GTEX_A_OLD, GTEX_B: GTEX_B_OLD}
+ISOFORM_TABLE_OLD = {tissue: {_OLD.get(t, t): v for t, v in row.items()} for tissue, row in ISOFORM_TABLE.items()}
 
 
 def variant(**overrides: Any) -> NormalisedVariant:
@@ -242,6 +247,13 @@ def usage(make_client):
     return isoform_usage(client, GENCODE, "gtex_v10")
 
 
+@pytest.fixture
+def usage_old(make_client):
+    """GTEx usage where A and B were measured at an older version than Ensembl serves now."""
+    client, _ = make_client(Router({GTEX_TX: transcript_medians(ISOFORM_TABLE_OLD)}))
+    return isoform_usage(client, GENCODE, "gtex_v10")
+
+
 def test_every_ensembl_transcript_is_listed_and_a_vep_silent_one_is_outside(usage):
     rows, other_genes, vep_only = isoform_hits({"transcript_consequences": consequences()}, listed_transcripts(),
                                                GENE, usage)
@@ -280,12 +292,21 @@ def test_hits_come_first_with_mane_select_leading(usage):
     assert flags == sorted(flags, reverse=True)
 
 
-def test_gtex_isoforms_are_matched_by_stable_id_across_versions(usage):
+def test_gtex_isoforms_are_matched_by_stable_id_across_versions(usage_old):
+    rows, _, _ = isoform_hits({"transcript_consequences": consequences()}, listed_transcripts(), GENE, usage_old)
+    by_id = {r.transcript_id.split(".")[0]: r for r in rows}
+    assert by_id[A].gtex_transcript_id == GTEX_A_OLD  # .2 in GTEx, .3 in Ensembl: same stable id
+    assert by_id[B].gtex_transcript_id == GTEX_B_OLD
+    assert by_id[A].version_differs is True and by_id[B].version_differs is True  # flagged, not hidden
+    assert all(by_id[k].gtex_transcript_id is None for k in (C, D, E, F, G, H, I, J, VEP_ONLY))
+    assert all(by_id[k].version_differs is None for k in (C, D, E, F, G, H, I, J, VEP_ONLY))
+
+
+def test_gtex_isoforms_at_the_current_version_are_matched_and_not_flagged(usage):
     rows, _, _ = isoform_hits({"transcript_consequences": consequences()}, listed_transcripts(), GENE, usage)
     by_id = {r.transcript_id.split(".")[0]: r for r in rows}
-    assert by_id[A].gtex_transcript_id == GTEX_A  # .2 in GTEx, .3 in Ensembl: same stable id
-    assert by_id[B].gtex_transcript_id == GTEX_B
-    assert all(by_id[k].gtex_transcript_id is None for k in (C, D, E, F, G, H, I, J, VEP_ONLY))
+    assert by_id[A].gtex_transcript_id == GTEX_A and by_id[B].gtex_transcript_id == GTEX_B
+    assert by_id[A].version_differs is False and by_id[B].version_differs is False
 
 
 def test_the_gene_filter_accepts_a_versioned_or_lower_case_gene_id(usage):
@@ -321,6 +342,24 @@ def test_per_tissue_fractions_split_hit_not_hit_unmatched_and_sum_to_one(usage):
     assert cortex.brain is True and liver.brain is False
     assert mapping.gtex_unmatched_isoforms == [GTEX_X]
     assert mapping.vep_assembly == "GRCh38" and mapping.vep_most_severe == "missense_variant"
+    # same versions: nothing is flagged and no note is written
+    assert all(t.dominant_version_differs in (False, None) and t.note is None for t in mapping.tissues)
+
+
+def test_across_a_version_change_the_fractions_stand_but_dominant_hit_is_not_stated(usage_old):
+    mapping = map_variant({"transcript_consequences": consequences()}, listed_transcripts(), GENE, usage_old)
+    tissues = {t.tissue: t for t in mapping.tissues}
+    cortex, liver, lung, muscle = (tissues[k] for k in ("Brain_Cortex", "Liver", "Lung", "Muscle_Skeletal"))
+    # the fraction sums are matched by stable id, so they are the same as with matching versions
+    assert (cortex.hit_fraction, cortex.not_hit_fraction, cortex.unmatched_fraction) == (0.6, 0.2, 0.2)
+    assert (liver.hit_fraction, liver.not_hit_fraction, liver.unmatched_fraction) == (0.2, 0.8, 0.0)
+    # but no hit / not hit is claimed for a dominant isoform GTEx measured at another version
+    for use, gtex_id, current in ((cortex, GTEX_A_OLD, "ENST00000000001.3"), (liver, GTEX_B_OLD, "ENST00000000021.2")):
+        assert (use.dominant, use.dominant_hit, use.dominant_version_differs) == (gtex_id, None, True)
+        assert use.note is not None and "versions differ" in use.note
+        assert gtex_id in use.note and current in use.note
+    assert (lung.dominant_hit, lung.dominant_version_differs, lung.note) == (None, None, None)  # unmatched, not a version
+    assert (muscle.dominant_hit, muscle.dominant_version_differs, muscle.note) == (None, None, None)
 
 
 @pytest.mark.parametrize("found", [None, False])
@@ -553,6 +592,35 @@ def test_the_tissue_join_reports_hit_fractions_as_computed_and_dominant_isoforms
     assert data["gtex"]["status"] == "ok" and "healthy post-mortem" in data["gtex"]["donors"]
     assert "mainly uses" in data["tissue_usage_note"] and "dominant" in data["tissue_usage_note"]
     assert "1 of 4 tissues" in data["message"]
+    # same versions: no version flag, count, note or sentence
+    assert all("dominant_version_differs" not in row for row in data["tissue_usage"])
+    assert summary["n_tissues_dominant_version_differs"] == 0 and data["tissue_version_note"] is None
+    assert "versions differ" not in data["message"]
+
+
+def test_the_tissue_join_states_no_dominant_hit_across_a_version_change(build, ctx):
+    registry, _, _ = build(FakeNormaliser(), routes=map_routes(gtex_tx=transcript_medians(ISOFORM_TABLE_OLD)))
+    data = run_map(registry, ctx).data
+    usage = {t["tissue"]: t for t in data["tissue_usage"]}
+    assert usage["Brain_Cortex"] == {"tissue": "Brain_Cortex", "dominant": GTEX_A_OLD, "dominant_hit": None,
+                                     "dominant_fraction": 0.6, "hit_fraction": 0.6, "not_hit_fraction": 0.2,
+                                     "total_median_tpm": 50.0, "unmatched_fraction": 0.2,
+                                     "dominant_version_differs": True}
+    assert usage["Liver"]["dominant_hit"] is None and usage["Liver"]["dominant_version_differs"] is True
+    assert "dominant_version_differs" not in usage["Lung"] and "dominant_version_differs" not in usage["Muscle_Skeletal"]
+    summary = data["tissue_summary"]
+    assert (summary["n_tissues_dominant_hit"], summary["n_tissues_dominant_not_hit"],
+            summary["n_tissues_dominant_unmatched"], summary["n_tissues_no_dominant"],
+            summary["n_tissues_dominant_version_differs"]) == (0, 0, 3, 1, 2)
+    assert summary["tissues_dominant_version_differs"] == ["Brain_Cortex", "Liver"]
+    assert set(summary["tissues_dominant_version_differs"]) <= set(summary["tissues_dominant_unmatched"])
+    note = data["tissue_version_note"]
+    assert "2 tissues" in note and GTEX_A_OLD in note and GTEX_B_OLD in note and "dominant_hit is null" in note
+    assert "0 of 4 tissues" in data["message"] and "For 2 tissues the versions differ" in data["message"]
+    rows = {r["transcript_id"]: r for r in data["isoforms"]}
+    assert rows["ENST00000000001.3"]["gtex_transcript_id"] == GTEX_A_OLD
+    assert rows["ENST00000000001.3"]["version_differs"] is True
+    assert rows["ENST00000000021.2"]["version_differs"] is True
 
 
 def test_wording_is_falls_in_never_causes_and_no_predictor_score_is_requested_or_echoed(build, ctx):

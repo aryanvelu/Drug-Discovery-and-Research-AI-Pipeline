@@ -233,7 +233,9 @@ def test_marking_search_records_llm_errors_reraises_them_and_ignores_other_failu
         ta._marking_search(_search_tool(llm_down), searched, failures).fn(_Args(), ctx)
     with pytest.raises(RuntimeError):
         ta._marking_search(_search_tool(db_down), searched, failures).fn(_Args(), ctx)
-    assert failures.reasons() == ["LLMAuthError: OpenAI credits are exhausted (insufficient_quota)"]
+    # the error TYPE only: the provider's message text is never stored or reported
+    assert failures.reasons() == ["LLMAuthError"]
+    assert not any("insufficient_quota" in r or "credits" in r for r in failures.reasons())
     assert not searched.is_set()  # neither failure counts as a completed search
     ta._marking_search(_search_tool(lambda a, c: []), searched, failures).fn(_Args(), ctx)
     assert searched.is_set()  # an empty result is still a completed search
@@ -294,7 +296,9 @@ def test_e2e_a_failed_search_allows_an_unavailable_report_with_the_reason_record
     assert rep.status == "ok", (rep.message, run.submissions())
     assert rep.literature_status == "unavailable"
     assert rep.literature_unavailable_reason is not None
-    assert "LLMAuthError" in rep.literature_unavailable_reason and "insufficient_quota" in rep.literature_unavailable_reason
+    assert "LLMAuthError" in rep.literature_unavailable_reason  # the type, recorded by code
+    assert "insufficient_quota" not in rep.literature_unavailable_reason  # the provider's text never is
+    assert "credits" not in rep.literature_unavailable_reason
     assert rep.claims == [] and [r.tool for r in rep.results] == ["list_transcripts"]
     assert {f.payload["fact"] for f in rep.findings} == {"isoform_count"}
 

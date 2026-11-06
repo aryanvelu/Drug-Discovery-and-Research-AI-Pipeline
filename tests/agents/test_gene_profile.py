@@ -12,8 +12,8 @@ The gathering steps run through the real `ToolRegistry` and `StepLogger`, with e
 stub (tests/agents/gene_profile_helpers.py). The narrative step runs through the real `run_agent` with a scripted
 `FakeLLMClient`. No network, no database, no API key, no real LLM.
 
-Tests written to 17.6 against `number_matches`, which still implements 17.5's rule, are expected to fail until the
-code is brought up to 17.6; they are not weakened.
+`number_matches` implements 17.6 since the review fixes (a868534); the 17.6 tests were never weakened. Regression
+tests for those review fixes are in tests/agents/test_gene_profile_review.py.
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from typing import Any
 import pytest
 
 from bioagents.agents import gene_profile as gp
-from bioagents.config import Settings
+from bioagents.config import EMBEDDING_DIM, Settings
 from bioagents.llm.errors import LLMAuthError, LLMServerError
 from bioagents.llm.fake import FakeLLMClient, text_response, tool_call_response
 from bioagents.llm.types import LLMResponse
@@ -546,8 +546,12 @@ def test_summary_lines_are_deterministic_across_runs(monkeypatch, tmp_path):
 
 def test_summary_wording_for_cellxgene_says_expressed_in_x_percent_of_cells(run):
     lines = run.profile.summary_lines
+    # The line also states what "expressed" means in CELLxGENE (the detection rule, added after review).
     assert any("APOE is expressed in 81.2% of cells labelled 'astrocyte' in brain (8,123 of 10,000 cells; "
-               "CELLxGENE Gene Expression snapshot 1730851200)." == line for line in lines), lines
+               "CELLxGENE Gene Expression snapshot 1730851200; CELLxGENE Gene Expression: gene counts of 3 or less "
+               "are set to missing (not expressing))." == line for line in lines), lines
+    assert gp.ATLAS_DETECTION_RULE == ("CELLxGENE Gene Expression: gene counts of 3 or less are set to missing "
+                                       "(not expressing)")
 
 
 def test_summary_wording_for_gtex_says_healthy_post_mortem_and_no_p_values(run):
@@ -1364,7 +1368,7 @@ class _FakeAnthropic:
 class _FakeEmbedderClass:
     def __init__(self, **kwargs: Any) -> None:
         self.kwargs = kwargs
-        self.dim = 1024
+        self.dim = EMBEDDING_DIM
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         raise AssertionError("the stubbed search never embeds")
@@ -1391,8 +1395,18 @@ def _cli_env(monkeypatch, tmp_path, *, world: World | None = None, llm_script: l
     monkeypatch.setattr(llm_module, "AnthropicClient", _FakeAnthropic)
     monkeypatch.setattr(llm_module, "RetryingClient", lambda inner, *a, **k: fake)
     monkeypatch.setattr(retrieval_module, "OpenAIEmbedder", _FakeEmbedderClass)
+    # The CLI builds its embedder through make_embedder (Settings.embedder, default 'local'): stub it so no CLI
+    # test ever loads the real bge model or reaches OpenAI. Each call's settings are recorded.
+    embedder_calls: list[Any] = []
+
+    def make_embedder(settings: Any = None) -> _FakeEmbedderClass:
+        embedder_calls.append(settings)
+        return _FakeEmbedderClass()
+
+    monkeypatch.setattr(retrieval_module, "make_embedder", make_embedder)
     monkeypatch.setattr(gp, "make_profile_clients", lambda settings, cache_dir: clients())
     world.fake_llm = fake  # type: ignore[attr-defined]
+    world.embedder_calls = embedder_calls  # type: ignore[attr-defined]
     return world
 
 

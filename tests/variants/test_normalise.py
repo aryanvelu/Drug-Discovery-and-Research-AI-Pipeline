@@ -44,6 +44,7 @@ from .conftest import (
     html,
     status,
 )
+from .structure_fakes import StructureVariantApi
 
 CLINGEN_NAME, VV_NAME, MUTALYZER_NAME = "ClinGen Allele Registry", "VariantValidator", "Mutalyzer"
 DOWNSTREAM_HOSTS = {EUTILS, GNOMAD, ENSEMBL}
@@ -364,16 +365,102 @@ def _numbering_api(api: VariantApi) -> VariantApi:
         ("N370S", "GBA1", "position 409 is N (matches)"),
         ("p.Asn370Ser", "GBA1", "position 409 is N (matches)"),
         ("C112R", "APOE", "position 130 is C (matches)"),
-        ("P301L", "MAPT", "P10636-8"),
     ],
 )
 def test_legacy_names_stop_with_candidate_frames_before_any_variant_lookup(env, text, gene, expected_frame):
+    # GBA1 and APOE name no UniProt isoforms, so no isoform frame can hold the residue: refused, UniProt only.
     _numbering_api(env.api)
     with pytest.raises(NumberingMismatch) as info:
         norm(env, text, gene=gene, numbering="legacy_protein")
     assert any(expected_frame in frame for frame in info.value.candidate_frames), info.value.candidate_frames
     assert "Nothing was looked up" in info.value.message
     assert set(env.api.hosts) <= {HGNC, UNIPROT}, f"looked something up before the guard passed: {env.api.hosts}"
+
+
+# MAPT through the isoform frame (contract 15.1 legacy path, 2026-11-05). Synthetic alanine-filler sequences with
+# the real lengths: canonical P10636 has F at 301 and P at 618; the 833-aa MANE protein has P at 693. The decoy
+# P10636-5 also has P301 (as live), with a W 6 residues before it, so its window lands on a second MANE P at 724.
+MAPT_ENSP, MAPT_ENSP_VERSION = "ENSP00000262410", 6
+MAPT_PROTEIN_HGVS = f"{MAPT_ENSP}.{MAPT_ENSP_VERSION}:p.Pro693Leu"
+MAPT_REGISTERED = "ENST00000262410.10:c.2078C>T"  # synthetic
+MAPT_MANE_C = "NM_001377265.1:c.2078C>T"
+MAPT_G = "NC_000017.11:g.46010389C>T"  # synthetic
+MAPT_CANONICAL = sh.sequence(758, {301: "F", 618: "P"})
+ISO_8 = sh.sequence(441, {301: "P"})  # 2N4R
+ISO_5_DECOY = sh.sequence(410, {295: "W", 301: "P"})
+ISO_2_NO_P = sh.sequence(352)
+
+
+def _mapt_env(make_env, isoforms: dict[str, str], mane: str):
+    api = StructureVariantApi()
+    api.seed_gene(p.MAPT)
+    api.seed_protein(sh.TAU_ID, p.MAPT["ensembl_gene_id"], canonical=MAPT_CANONICAL, isoforms=isoforms,
+                     mane_sequence=mane, refseq_match="NM_001377265.1", enst="ENST00000262410", ensp=MAPT_ENSP,
+                     ensp_version=MAPT_ENSP_VERSION, version=5)
+    return make_env(api)
+
+
+def _only_gene_level_ensembl(api) -> None:
+    """Ensembl may be asked for the MANE transcript and protein (gene-level), never about the variant."""
+    for request in api.on(ENSEMBL):
+        assert request.url.path.startswith(("/lookup/id/", "/sequence/id/")), request.url
+
+
+def test_legacy_p301l_with_two_isoforms_holding_p301_refuses_listing_both_readings(make_env):
+    env = _mapt_env(make_env, {"P10636-2": ISO_2_NO_P, "P10636-5": ISO_5_DECOY, "P10636-8": ISO_8},
+                    mane=sh.sequence(833, {693: "P", 718: "W", 724: "P"}))
+    with pytest.raises(NumberingMismatch) as info:
+        norm(env, "P301L", gene="MAPT", numbering="legacy_protein")
+    message, frames = info.value.message, info.value.candidate_frames
+    assert "2 named UniProt isoforms have P301" in message and "ambiguous" in message
+    assert "P10636-5" in message and "P10636-8" in message
+    assert "Nothing was looked up" in message
+    assert any("P10636-8" in f and "position 301 is P (matches)" in f for f in frames), frames
+    assert any("P10636-5" in f and "position 301 is P (matches)" in f for f in frames), frames
+    assert any("P10636-2" in f and "no match" in f for f in frames), frames
+    # both readings are shown with where each would land on the MANE protein; neither is chosen
+    assert "isoform P10636-8 reading: P301 would be MANE protein position 693" in frames
+    assert "isoform P10636-5 reading: P301 would be MANE protein position 724" in frames
+    assert set(env.api.hosts) <= {HGNC, UNIPROT, ENSEMBL}, env.api.hosts
+    assert env.api.on(CLINGEN) == [] and env.api.on(VV) == []
+    _only_gene_level_ensembl(env.api)
+
+
+def test_legacy_name_with_no_isoform_holding_the_residue_never_asks_ensembl(make_env):
+    env = _mapt_env(make_env, {"P10636-2": ISO_2_NO_P}, mane=sh.sequence(833, {693: "P"}))
+    with pytest.raises(NumberingMismatch) as info:
+        norm(env, "P301L", gene="MAPT", numbering="legacy_protein")
+    assert "No named UniProt isoform" in info.value.message
+    assert any("P10636-2" in f and "no match" in f for f in info.value.candidate_frames)
+    assert set(env.api.hosts) <= {HGNC, UNIPROT}, env.api.hosts
+
+
+def _seed_mapt_traced(api) -> None:
+    api.clingen[MAPT_PROTEIN_HGVS] = {"aminoAcidAlleles": [{"matchingRegisteredTranscripts": [{"hgvs": MAPT_REGISTERED}]}]}
+    doc = p.clingen_allele("CA225444", MAPT_G, hgvs_c=MAPT_MANE_C, gene="MAPT", extra_transcript_hgvs=[MAPT_REGISTERED])
+    api.clingen[MAPT_REGISTERED] = doc
+    api.clingen[MAPT_MANE_C] = doc
+    api.vv[MAPT_MANE_C] = p.vv_doc(MAPT_G, MAPT_MANE_C, hgnc_id=p.MAPT["hgnc_id"], gene_symbol="MAPT",
+                                   vcf=("17", "46010389", "C", "T"))
+
+
+def test_legacy_p301l_with_exactly_one_matching_isoform_resolves_and_states_the_frame(make_env):
+    env = _mapt_env(make_env, {"P10636-2": ISO_2_NO_P, "P10636-8": ISO_8}, mane=sh.sequence(833, {693: "P"}))
+    _seed_mapt_traced(env.api)
+    variant = norm(env, "P301L", gene="MAPT", numbering="legacy_protein")
+    assert variant.agreement == "agree" and variant.hgvs_g == MAPT_G
+    frame = variant.numbering_frame
+    assert (frame.frame, frame.frame_id, frame.wild_type, frame.position) == ("isoform", "P10636-8", "P", 301)
+    assert (frame.mane_protein, frame.mane_position) == (f"{MAPT_ENSP}.{MAPT_ENSP_VERSION}", 693)
+    assert (frame.canonical_id, frame.canonical_position) == (sh.TAU_ID, 618)
+    assert frame.statement == "P301L read in isoform P10636-8 numbering; MANE protein position P693; canonical P618"
+    assert any(w.startswith("numbering frame: P301L read in isoform P10636-8 numbering") for w in variant.warnings)
+    # ClinGen is asked with the MANE position, after the guard; the legacy text never travels
+    assert env.api.on(CLINGEN)[0].url.params.get("hgvs") == MAPT_PROTEIN_HGVS
+    hosts = env.api.hosts
+    assert hosts.index(UNIPROT) < hosts.index(ENSEMBL) < hosts.index(CLINGEN)
+    for request in env.api.on(CLINGEN) + env.api.on(VV):
+        assert "P301L" not in str(request.url)
 
 
 def test_legacy_name_without_uniprot_access_is_refused_offline(env):
