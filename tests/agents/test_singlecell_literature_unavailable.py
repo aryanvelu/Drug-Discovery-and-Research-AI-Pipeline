@@ -550,10 +550,11 @@ def test_agent_nine_registry_sends_the_new_tools_strict_within_the_budget(tmp_pa
         env.close()
     by_name = {s.name: s for s in specs}
     assert by_name["submit_report"].strict is True
-    # Contract 18.24: the compiled-grammar ceiling may send compare_cell_types non-strict; its arguments are
-    # still validated in code before the body runs (rule 4), so only API-side schema enforcement is lost.
+    # Contract 18.24: the compiled-grammar ceiling may send compare_cell_types and expression_across_body
+    # non-strict (find_sc_datasets' required filters made its schema larger); their arguments are still validated
+    # in code before the body runs (rule 4), so only API-side schema enforcement is lost.
     assert "compare_cell_types" in by_name
-    assert by_name["expression_across_body"].strict is True
+    assert "expression_across_body" in by_name
     assert strict_budget(specs).fits
     literature_status = by_name["submit_report"].input_schema["properties"]["literature_status"]
     assert set(literature_status["enum"]) == {"available", "unavailable"}

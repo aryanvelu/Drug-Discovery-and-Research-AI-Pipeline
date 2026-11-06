@@ -92,8 +92,9 @@ def load_ok(env: ScEnv, **extra: Any) -> dict[str, Any]:
 
 
 # Contract 15.13 made find's max_results and load's genes required: every case below that is not about those
-# fields sends their stated defaults, so it is rejected only for its one deliberate defect.
-F = {"max_results": 10}
+# fields sends their stated defaults, so it is rejected only for its one deliberate defect. Since agent 9's live
+# fixes (contract 15.13 / 18.24) find also requires tissue, disease and cell_type, with "any" meaning no filter.
+F = {"tissue": "any", "disease": "any", "cell_type": "any", "max_results": 10}
 G = {"genes": []}
 
 INVALID_CALLS = [
@@ -102,13 +103,20 @@ INVALID_CALLS = [
     ("find_sc_datasets", {**F, "disease": "Alzheimer's disease"}),
     ("find_sc_datasets", {**F, "disease": "AD"}),
     ("find_sc_datasets", {**F, "cell_type": "microglia"}),
-    ("find_sc_datasets", {"max_results": 0}),
-    ("find_sc_datasets", {"max_results": 21}),
-    ("find_sc_datasets", {"max_results": "5"}),
-    ("find_sc_datasets", {"max_results": True}),
-    ("find_sc_datasets", {"max_results": 5.0}),
+    ("find_sc_datasets", {**F, "max_results": 0}),
+    ("find_sc_datasets", {**F, "max_results": 21}),
+    ("find_sc_datasets", {**F, "max_results": "5"}),
+    ("find_sc_datasets", {**F, "max_results": True}),
+    ("find_sc_datasets", {**F, "max_results": 5.0}),
     ("find_sc_datasets", {**F, "url": "https://api.cellxgene.cziscience.com/x"}),
     ("find_sc_datasets", {**F, "filter": "disease == 'normal'"}),
+    ("find_sc_datasets", {**F, "tissue": None}),
+    ("find_sc_datasets", {**F, "disease": None}),
+    ("find_sc_datasets", {**F, "cell_type": None}),
+    ("find_sc_datasets", {"disease": "any", "cell_type": "any", "max_results": 10}),
+    ("find_sc_datasets", {"tissue": "any", "cell_type": "any", "max_results": 10}),
+    ("find_sc_datasets", {"tissue": "any", "disease": "any", "max_results": 10}),
+    ("find_sc_datasets", {**F, "tissue": "ANY"}),
     ("load_sc_dataset", {**G, "dataset_id": "../../etc/passwd"}),
     ("load_sc_dataset", {**G, "dataset_id": f"https://datasets.cellxgene.cziscience.com/{VERSION_ID}.h5ad"}),
     ("load_sc_dataset", {**G, "dataset_id": f"/tmp/{VERSION_ID}.h5ad"}),
@@ -247,7 +255,7 @@ def test_dataset_the_index_says_has_no_primary_cells_is_listed_loadable_and_mark
     # Contract 15.9: no primary cells is no longer a refusal; discovery says so on the row.
     body = make_file(tmp_path, primary=[False] * 36)
     env = env_factory(records=[cxg_record(filesize=len(body), primary_cell_count=0)], files={VERSION_ID: body})
-    _, found = env.run_json("find_sc_datasets", {"max_results": 10})
+    _, found = env.run_json("find_sc_datasets", F)
     row = found["datasets"][0]
     assert row["loadable"] is True and row["not_loadable_reasons"] == []
     assert row["primary_data"] is False
@@ -353,7 +361,7 @@ def test_qc_and_celltype_results_carry_provenance_and_tiers(env):
 
 
 def test_find_and_gtex_results_carry_provenance(env):
-    _, found = env.run_json("find_sc_datasets", {"tissue": "middle temporal gyrus", "max_results": 10})
+    _, found = env.run_json("find_sc_datasets", {**F, "tissue": "middle temporal gyrus"})
     _, gtex = env.run_json("gtex_single_nucleus", {"gene": "APOE"})
     for out in (found, gtex):
         assert list(out)[0] == "status"
@@ -459,21 +467,21 @@ def test_dementia_label_is_never_reworded(tmp_path, env_factory):
     result, out = env.run_json("load_sc_dataset", {"dataset_id": DATASET_ID, "genes": ["APOE"]})
     assert [d["label"] for d in out["disease_labels_as_stated"]] == ["dementia", "normal"]
     expr = env.run("gene_by_celltype", {"handle_id": out["handle_id"], "gene": "APOE"})
-    found = env.run("find_sc_datasets", {"disease": "dementia", "max_results": 10})
+    found = env.run("find_sc_datasets", {**F, "disease": "dementia"})
     assert found.ok, found.content  # 15.13: a rejected call would make the wording check below vacuous
     for content in (result.content, expr.content, found.content):
         assert "alzheimer" not in content.lower()
 
 
 def test_alzheimer_filter_does_not_match_a_dementia_only_dataset(env):
-    _, out = env.run_json("find_sc_datasets", {"disease": "Alzheimer disease", "max_results": 10})
+    _, out = env.run_json("find_sc_datasets", {**F, "disease": "Alzheimer disease"})
     assert out["status"] == "none_found"
     assert out["datasets"] == []
 
 
 def test_compound_disease_label_is_shown_exactly_as_stated(tmp_path, env_factory):
     env = env_factory(records=[cxg_record(diseases=("dementia || Alzheimer disease", "normal"))])
-    _, out = env.run_json("find_sc_datasets", {"disease": "dementia", "max_results": 10})
+    _, out = env.run_json("find_sc_datasets", {**F, "disease": "dementia"})
     assert out["datasets"][0]["diseases_as_stated"]["values"] == ["dementia || Alzheimer disease", "normal"]
 
 
@@ -498,7 +506,8 @@ def test_find_with_many_long_records_fits_the_budget(tmp_path, env_factory):
         for i in range(80)
     ]
     env = env_factory(records=records)
-    out = _assert_complete_json_within_budget(env.run("find_sc_datasets", {"max_results": 20}))
+    # All filters "any" (no filter) is the largest output: it also carries the no-filter hint.
+    out = _assert_complete_json_within_budget(env.run("find_sc_datasets", {**F, "max_results": 20}))
     assert out["status"] == "ok"
     assert out["n_matched"] == 80
     assert out["provenance"]["tool_version"] == TOOL_VERSION
@@ -569,8 +578,10 @@ def _contents_of_every_path(tmp_path, env_factory) -> list[str]:
                       gtex_routes=GTEX_ROUTES)
     out: list[str] = []
     # 15.13 required fields sent, so these reach the tool body (an argument error would test nothing here).
-    out.append(env.run("find_sc_datasets", {"max_results": 10}).content)
-    out.append(env.run("find_sc_datasets", {"disease": "Huntington disease", "max_results": 10}).content)
+    for args in (F, {**F, "max_results": 1}, {**F, "disease": "Huntington disease"}):  # max_results 1: the hint
+        found = env.run("find_sc_datasets", args)
+        assert found.ok, found.content
+        out.append(found.content)
     for dataset_id in (uid(1, 1), uid(2, 1), uid(3, 1), uid(4, 1)):
         out.append(env.run("load_sc_dataset", {"dataset_id": dataset_id, "genes": []}).content)
     out.append(env.run("load_sc_dataset", {"dataset_id": DATASET_ID, "genes": [], "cell_types": ["neuron"]}).content)

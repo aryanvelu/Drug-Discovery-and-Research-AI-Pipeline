@@ -176,13 +176,14 @@ def assert_error(env: ScEnv, result: Any) -> dict[str, Any]:
 
 
 LOAD_ARGS = {"dataset_id": DATASET_ID, "genes": ["APOE"]}
+FIND_ARGS = {"tissue": "any", "disease": "any", "cell_type": "any", "max_results": 10}
 GTEX_OK = {
     GTEX_REF: lambda r: json_response({"data": [{"gencodeId": f"{APOE_ENSEMBL}.9", "geneSymbol": "APOE"}]}),
     GTEX_SN: lambda r: json_response(gtex_sn_payload([("Lung", "Macrophage", 30, 70)])),
 }
 
 
-@pytest.mark.parametrize("tool, args", [("find_sc_datasets", {"max_results": 10}), ("load_sc_dataset", LOAD_ARGS)])
+@pytest.mark.parametrize("tool, args", [("find_sc_datasets", FIND_ARGS), ("load_sc_dataset", LOAD_ARGS)])
 @pytest.mark.parametrize(
     "index_answer",
     [unavailable, lambda r: json_response({"datasets": []})],

@@ -406,7 +406,7 @@ FULL_CALLS: dict[str, dict[str, Any]] = {
     "mirna_clip_interactions": {"hgnc_id": HGNC, "clip_min_experiments": 1, "max_rows": 50},
     "isoform_usage_gtex": {"hgnc_id": HGNC, "dataset_id": "gtex_v10", "max_isoforms": 30},
     # agent 9 tools
-    "find_sc_datasets": {"max_results": 10},
+    "find_sc_datasets": {"tissue": "any", "disease": "any", "cell_type": "any", "max_results": 10},
     "load_sc_dataset": {"dataset_id": SC_DATASET, "genes": []},
     "sc_pseudobulk_de": {"handle_id": HANDLE, "cell_type": "microglial cell", "case_label": "dementia",
                          "control_label": "normal", "genes": []},
@@ -425,6 +425,10 @@ NEWLY_REQUIRED: list[tuple[str, str, str]] = [
     ("isoform_usage_gtex", "dataset_id", 'use "gtex_v10" by default'),
     ("isoform_usage_gtex", "max_isoforms", "use 30 by default"),
     ("find_sc_datasets", "max_results", "use 10 by default"),
+    # Agent 9 live fixes: the filters are required, "any" meaning no filter on that field.
+    ("find_sc_datasets", "tissue", '"any" = no tissue filter'),
+    ("find_sc_datasets", "disease", '"any" = no disease filter'),
+    ("find_sc_datasets", "cell_type", '"any" = no cell-type filter'),
     ("load_sc_dataset", "genes", "[] for none"),
     ("sc_pseudobulk_de", "control_label", 'use "normal" by default'),
     ("sc_pseudobulk_de", "genes", "[] reports every loaded gene"),
