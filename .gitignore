@@ -23,3 +23,7 @@ ml/checkpoints/
 
 # macOS Finder metadata
 .DS_Store
+
+# CLI scratch: HTTP response cache and docking work files (never committed)
+.cache/
+.work/
