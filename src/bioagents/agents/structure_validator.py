@@ -77,7 +77,12 @@ from bioagents.steplog import MemorySink, StepLogger
 from bioagents.structure.geometry import DEFAULT_THRESHOLDS, ConfidenceThresholds
 from bioagents.structure.numbering import STOP_MESSAGE, check_residue_numbering
 from bioagents.structure.sources import TOOL_VERSION, Protein, StructureHttp, fetch_protein
-from bioagents.structure.tools import MeasureGeometryInput, make_geometry_tools, make_structure_tools
+from bioagents.structure.tools import (
+    MeasureGeometryInput,
+    ToolInput,
+    make_geometry_tools,
+    make_structure_tools,
+)
 from bioagents.structure.verdict import OVERCLAIM_RE, VERDICTS
 from bioagents.tools import Tool, ToolContext, ToolRegistry
 
@@ -646,37 +651,27 @@ class ToolStatement(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    tool: ToolName = Field(description="The agent 6 tool whose result this statement reports.")
-    statement: str = Field(min_length=1, max_length=600, description="The statement; numbers copied exactly.")
-    evidence_tier: Literal["database", "computational_prediction"] = Field(
-        description=(
-            "database for resolve_protein, check_residue_numbering, find_structures, map_residue and "
-            "fetch_structure; computational_prediction for measure_geometry, interface_contacts, "
-            "get_confidence and evaluate_claim."
-        )
-    )
+    tool: ToolName
+    statement: str = Field(min_length=1, max_length=600, description="Numbers copied exactly.")
+    # Which tier goes with which tool is in the tool description and the system prompt; code checks it
+    # against TOOL_TIERS either way.
+    evidence_tier: Literal["database", "computational_prediction"]
 
 
-class SubmitReportInput(BaseModel):
-    """Arguments the model may pass to submit_report; every field is required (contract 15.13)."""
+class SubmitReportInput(ToolInput):
+    """Arguments the model may pass to submit_report; every field is required (contract 15.13).
+
+    Field guidance lives in the tool description (not part of the strict grammar), so the schema stays
+    within the strict-tool limits (contract 18.40 item 2).
+    """
 
     model_config = ConfigDict(extra="forbid")
 
-    status: Literal["ok", "not_found", "refused"] = Field(
-        description='ok when the tools answered; not_found when no structure exists; refused when a '
-                    "numbering check failed or a tool stopped the run."
-    )
-    message: str = Field(max_length=_MAX_MESSAGE_CHARS, description='Short scope note; not verified. "" if none.')
-    results: list[ToolStatement] = Field(max_length=_MAX_RESULTS, description="Tool-result statements; [] if none.")
-    claims: list[Claim] = Field(max_length=_MAX_CLAIMS, description="Literature claims with citations; [] if none.")
-    predicted_instead_of_experimental_because: str = Field(
-        max_length=600,
-        description=(
-            "Why an AlphaFold model was used although find_structures listed an experimental PDB entry for "
-            'that accession (source priority: experimental first). "" when no verdict came from a '
-            "predicted model, or when no experimental entry was listed."
-        ),
-    )
+    status: Literal["ok", "not_found", "refused"]
+    message: str = Field(max_length=_MAX_MESSAGE_CHARS, description='Scope note, unverified; "" if none.')
+    results: list[ToolStatement] = Field(max_length=_MAX_RESULTS)
+    claims: list[Claim] = Field(max_length=_MAX_CLAIMS)
+    predicted_instead_of_experimental_because: str = Field(max_length=600, description='"" unless needed.')
 
 
 class VerdictRecord(BaseModel):
@@ -1061,7 +1056,20 @@ def make_submit_report_tool(
     return Tool(
         name="submit_report",
         description=(
-            "Submit the final structural-claim report. Checks in code that the status matches what the "
+            "Submit the final structural-claim report. status: ok when the tools answered; not_found when "
+            "no structure exists (find_structures returned count 0); refused when a numbering check failed "
+            "or a tool stopped the run. message: a short scope note, not verified (\"\" if none). results: "
+            "statements about tool results of this run ([] if none), each naming its tool, copying every "
+            "number exactly, and giving evidence_tier database for resolve_protein, "
+            "check_residue_numbering, find_structures, map_residue and fetch_structure, or "
+            "computational_prediction for measure_geometry, interface_contacts, get_confidence and "
+            "evaluate_claim. claims: literature claims with citations ([] if none); each citation is "
+            "either a verbatim quote from a retrieved chunk (kind quote, chunk_id, quote) or a fact from "
+            "a document's record (kind metadata, document_id, field, value), never a mix. "
+            "predicted_instead_of_experimental_because: why an AlphaFold model was used although "
+            "find_structures listed an experimental PDB entry for that accession (source priority: "
+            "experimental first); \"\" when no verdict came from a predicted model, or when no "
+            "experimental entry was listed. Checks in code that the status matches what the "
             "numbering guard and the tools did in this run, that each statement is backed by ONE result of "
             "its tool (tier, numbers, the confidence beside every distance, and the verdict word code "
             "decided), that literature claims cite chunks or documents retrieved in this run with verbatim "
