@@ -219,6 +219,17 @@ def _is_word_char(ch: str) -> bool:
     return ch.isalnum() or ch == "_"
 
 
+def _folded(value: Any) -> Any:
+    """A payload with every string folded by `_visible`, so it compares like the folded statement (18.42.3)."""
+    if isinstance(value, str):
+        return _visible(value)
+    if isinstance(value, dict):
+        return {key: _folded(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_folded(item) for item in value]
+    return value
+
+
 def _blank_source_labels(statement: str, payload: Any) -> str:
     """The statement with each double-quoted span that is a whole payload string value blanked (contract 18.42.3).
 
@@ -228,7 +239,8 @@ def _blank_source_labels(statement: str, payload: Any) -> str:
     to a letter on either side is not blanked, so `"Establish"ed` cannot smuggle `Established` past the check.
     """
     try:
-        evidence = [json.dumps(payload, default=str)]
+        # Folded like the statement: an unfolded `Ca²⁺` label would no longer equal its own folded span.
+        evidence = [json.dumps(_folded(payload), default=str)]
     except (TypeError, ValueError):
         return statement  # an unreadable payload exempts nothing
 

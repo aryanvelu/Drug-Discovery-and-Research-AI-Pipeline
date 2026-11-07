@@ -166,11 +166,6 @@ def test_every_banned_word_beside_an_exempt_quote_is_still_seen(word: str) -> No
     _wording_reason(_curate(f"{word} {CLINVAR_STATEMENT}", BOTH_PAYLOAD))
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "Defect: curator._forbidden_word folds the statement with NFKC before matching quoted spans, but the "
-    "payload values are not folded, so a verbatim label containing a compatibility character (here the "
-    "superscripts in 'Ca²⁺') no longer equals its own payload value and is refused. Over-wide in "
-    "the direction 18.32 warns about: correct output refused."))
 def test_a_label_with_a_compatibility_character_is_still_its_own_label() -> None:
     label = "Establishment of Ca²⁺ homeostasis"
     result = _curate(f'Member of Reactome pathway "{label}"', {"pathway_name": label}, kind="pathway")
