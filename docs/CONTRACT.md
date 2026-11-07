@@ -1586,3 +1586,23 @@ This is the third instance of the 18.19 / 18.27 shape: a correct guard, duplicat
 Held for a piece of its own: decide per agent (5, 8, 9) whether a hyphenated identifier may donate a number and whether a range's right-hand side may back a statement, then fix all three with tests that pin each decision.
 
 Also noted, not fixed (CLAUDE.md rule 1, no unrelated cleanup): `_result_failures` in `structure_validator.py` reports only `per_result[-1]`'s reasons when no single result backs a statement, so with several results of one tool the message can name the wrong mismatch. Cosmetic — it selects a message, not an accept/reject — and a correct fix (report the best-scoring result's reasons) is a design choice.
+
+### 18.35 Correction to 18.34: five copies, and the range decision splits per agent (2026-11-06)
+
+**18.34 undercounts the duplication.** Agent 9 holds a **second** variant of the same check in the same file: `_RESULT_NUMBER` / `_result_numbers` (`singlecell_analyst.py:350-363`), used beside the first at `:421-422` as `_number_in(n, h) or _rounds_to(n, _result_numbers(h))`. Fixing only `_number_in` there leaves the hole **fully open** through `_rounds_to`. Verified by the coordinator by calling it: `_result_numbers('{"dataset_id": "1ca90a2d-2943-483d-b678-b809bf464c30"}')` returns `[Decimal('2943')]`, so a CELLxGENE collection id donates a number to a statement. Five copies, not four.
+
+Agent 3's version (`agents/citation.py:284-305`, `_number_tokens` / `_has_minus_sign`) is **not** affected: it tokenises whole tokens, so `IL-6` is the token `IL-6` and never yields `6`. Its docstring says so and it holds — independent support for the fix direction.
+
+**18.34 said each agent needs its own decision. It does, and the answer is not uniform — which is why this was never a copy-paste.** Measured against what each agent's own tools really return:
+
+| agent | identifier that donated a number | may a free-text range back a statement? |
+|---|---|---|
+| 5 `genomic_analyst` | `CPTAC-3` → 3; `Control-12` → 12 (a GEO sample title) | **No — fail-closed**, as agent 6. Its reportable numbers are all numeric JSON fields (log2FC, FDR, group sizes, GTEx medians, ledger denominators). The only free-text ranges in its output are GEO characteristics lines kept verbatim, which are `propose_groups` *arguments*, never figures it reports. Priced cost: the model can no longer write an upper band bound ("in the 60-69 band") and must quote the lower bound or omit it. |
+| 8 `transcript_analyst` | `hsa-miR-16-5p` → 16; `21-25891784-C-T` → 25891784 | **Yes — narrow the identifier fix instead.** `tests/agents/test_transcript_analyst_round3.py:384` pins `_number_in("69", "60-69") is True` with the comment "a range hyphen is not a sign". A deliberate decision, not a typo. |
+| 9 `singlecell_analyst` | a CELLxGENE UUID → 2943, through **both** variants | **Yes — narrow.** `tests/agents/test_review_round2_singlecell.py:363` requires *"age modelled in bands such as 60-69"* to be accepted, and agent 9's own `AGE_BAND_NOTE` / `AGE_BANDS` put the literal `60-69` in its output (`singlecell/pseudobulk.py:63-72`). Agent 9 genuinely needs ranges readable. |
+
+Fail-closed in agents 8 and 9 would have meant **weakening a deliberately pinned test to make a fix pass** — the failure mode the builder/test-writer split exists to prevent.
+
+**The narrow classifier** (agents 8 and 9): a hyphen before digits is one of three things, and only the first two carry a number. Nothing glued before it is a **minus sign** (`-1.25`). A *complete* number before it, with the digits not followed by another hyphen, is a **range separator** (`60-69`, `chr1:100-200`). Anything else — a token containing a letter — is an **identifier** and donates nothing. "The left side must be a complete number" is what separates `60-` from `P10636-` and `miR-`; "the right side is not followed by another hyphen" is what closes `21-25891784-C-T` and a date's month.
+
+**Residual risk, priced rather than overlooked** (agents 8 and 9 only; 5 and 6 are immune because they are fail-closed): a bare two-element numeric identifier that ends there (`21-25891784` without the allele suffix) still donates its right-hand number, and a date's final component (`2026-11-06` → 6) is still readable. Provenance sits outside the haystack in both agents (`transcript_analyst.py:486`, `singlecell_analyst.py:420`), which is where timestamps actually live, so the date path needs a date inside a result body to bite. Judged smaller than refusing the pinned age-band statement. That is the price of range readability.
