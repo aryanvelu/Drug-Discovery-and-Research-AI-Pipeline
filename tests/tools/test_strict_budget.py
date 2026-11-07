@@ -1735,3 +1735,77 @@ def test_the_critical_flag_is_what_protects_agent18_submit_critique():
 AGENTS_COVERED_HERE.add("hypothesis_critic")
 
 # END agent 18 (hypothesis_critic) block
+
+
+# BEGIN agent 19 (orchestrator, piece 9.5) -- added by the agent-19 test-writer as a separate block.
+# Agent 19 runs the shared loop twice per report, each time with a one-tool registry: `submit_plan` (planning)
+# and `submit_draft` (drafting), both critical. Its routing call is a direct request with one strict tool,
+# `route_question`. The live requests come from a full `write_report` run on the fakes in
+# tests/agents/test_orchestrator.py (no network, no database, no real key).
+# ======================================================================================================
+
+# Measured 2026-11-07 on the merge of piece 9.5 (b6030c4): SubmitPlanInput has 2 top-level properties plus the 9
+# of PlanTaskInput; SubmitDraftInput has 3 plus the 2 of DraftTopic. Every field is required, so no optional or
+# union cost.
+AGENT19_SUBMIT_PLAN_PROPERTIES = 11
+AGENT19_SUBMIT_DRAFT_PROPERTIES = 5
+
+
+def agent19_tools() -> dict[str, Tool]:
+    from bioagents.agents import orchestrator
+
+    return {"submit_plan": orchestrator.make_submit_plan_tool([]),
+            "submit_draft": orchestrator.make_submit_draft_tool([])}
+
+
+@pytest.mark.parametrize("name, properties", [("submit_plan", AGENT19_SUBMIT_PLAN_PROPERTIES),
+                                              ("submit_draft", AGENT19_SUBMIT_DRAFT_PROPERTIES)])
+def test_agent19_submit_tools_are_critical_strict_and_measured(name, properties):
+    tool = agent19_tools()[name]
+    assert tool.critical is True, f"mark {name} critical=True so specs() keeps it strict first"
+    (advertised,) = registry_of(tool).specs()
+    assert advertised.name == name and advertised.strict is True
+    assert property_cost(advertised.input_schema) == properties
+    budget = strict_budget([advertised])
+    assert (budget.strict_tools, budget.optional, budget.union, budget.properties) == (1, 0, 0, properties)
+    assert budget.fits and budget.non_strict == []
+
+
+def test_agent19_route_question_tool_is_strict_and_tiny():
+    from bioagents.agents import orchestrator
+
+    spec = orchestrator._route_tool_spec()
+    assert spec.strict is True and property_cost(spec.input_schema) == 1
+    assert strict_budget([spec]).fits
+
+
+def test_agent19_live_requests_send_every_tool_strict(tmp_path, monkeypatch):
+    """Through the real entry point: routing, planning (two calls) and drafting (two calls); every request fits
+    and its one tool is strict."""
+    from tests.agents.test_orchestrator import HAPPY_DRAFT, HAPPY_PLAN, LIT_Q, World, end, route
+
+    world = World(tmp_path, monkeypatch, [route("orchestrate"), HAPPY_PLAN, end(), HAPPY_DRAFT, end()])
+    report = world.run(LIT_Q)
+    assert report.status == "ok", report.message
+    names = [[spec.name for spec in request.tools] for request in world.fake.requests]
+    assert names == [["route_question"], ["submit_plan"], ["submit_plan"], ["submit_draft"], ["submit_draft"]]
+    for request in world.fake.requests:
+        specs = list(request.tools)
+        budget = strict_budget(specs)
+        assert budget.fits and budget.non_strict == [], (budget.optional, budget.union, budget.properties)
+        assert all(spec.strict for spec in specs)
+
+
+def test_the_critical_flag_is_what_protects_agent19_submit_tools():
+    """Non-vacuity: a one-tool registry has nothing to downgrade but the tool itself; with `critical` cleared
+    the grammar fallback offers it up, with the flag set it never does."""
+    for tool in agent19_tools().values():
+        assert registry_of(tool).next_downgrade([]) is None
+        cleared = registry_of(tool.model_copy(update={"critical": False}))
+        drop = cleared.next_downgrade([])
+        assert drop is not None and drop.name == tool.name
+
+
+AGENTS_COVERED_HERE.add("orchestrator")
+
+# END agent 19 (orchestrator) block
