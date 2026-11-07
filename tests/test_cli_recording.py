@@ -31,7 +31,9 @@ import bioagents.agents.curator as curator_module
 import bioagents.steplog as steplog
 from bioagents import cli
 from bioagents.agents.claims import Finding, Provenance
-from bioagents.agents.curator import CurationResult
+from bioagents.agents.curator import CurationResult, VerifiedGene
+from bioagents.retrieval.embedder import FakeEmbedder
+from tests.agents.gene_registry_fakes import GeneRegistryConn, GeneRegistryDB, hgnc_for
 from tests.test_cli import (
     AGENT_SUBCOMMANDS,
     REPORT_MODELS,
@@ -47,6 +49,7 @@ from tests.test_cli import (
 FAKE_PASSWORD = "not-a-real-password-8x4"  # noqa: S105 - an obviously fake value; no real secret is read
 FAKE_DSN = f"postgresql://postgres:{FAKE_PASSWORD}@127.0.0.1:5432/bioagents"
 APOE = "HGNC:613"
+REAL_CURATE = curator_module.curate  # kept before the `rec` fixture swaps in the recording fake
 
 #: Subcommands whose report carries `findings` (agents 5-13), read off the report models, not listed by hand.
 FINDING_SUBCOMMANDS = sorted(name for name, model in REPORT_MODELS.items() if "findings" in model.model_fields)
@@ -65,9 +68,51 @@ EXPECTED_RUN_STATUS = {
 # --------------------------------------------------------------------------------------------- the fakes
 
 
+class _GeneCursor:
+    """Answers only `dossier.store.resolve_gene`'s exact-term query on the gene table; anything else fails loudly."""
+
+    def __init__(self, conn: FakeConn) -> None:
+        self._conn = conn
+        self._rows: list[dict[str, Any]] = []
+
+    def __enter__(self) -> _GeneCursor:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def execute(self, sql: Any, params: Any = None) -> None:
+        text = " ".join(str(sql).split())
+        assert "match_rank" in text and "FROM genes" in text, f"unexpected statement in a CLI test: {text}"
+        self._conn.gene_lookups.append(params["term"])
+        if self._conn.lookup_error is not None:
+            raise self._conn.lookup_error
+        term = params["term"]
+        self._rows = [
+            {"hgnc_id": hgnc_id, "symbol": f"SYM{hgnc_id[5:]}", "ensembl_id": "", "uniprot_id": None,
+             "name": "", "aliases": [], "match_rank": 0}
+            for hgnc_id in sorted(self._conn.registered) if hgnc_id == term
+        ]
+
+    def fetchall(self) -> list[dict[str, Any]]:
+        return list(self._rows)
+
+
 class FakeConn:
-    def __init__(self) -> None:
+    """A connection that knows which HGNC ids the gene table holds (piece 8.5 reads them before curating)."""
+
+    def __init__(self, registered: set[str], lookup_error: BaseException | None = None) -> None:
         self.closed = False
+        self.registered = registered
+        self.lookup_error = lookup_error
+        self.gene_lookups: list[str] = []
+        self.rollbacks = 0
+
+    def cursor(self) -> _GeneCursor:
+        return _GeneCursor(self)
+
+    def rollback(self) -> None:
+        self.rollbacks += 1
 
     def close(self) -> None:
         self.closed = True
@@ -80,22 +125,40 @@ class Recorder:
         self.created: list[dict[str, Any]] = []
         self.finished: list[tuple[str, str, dict[str, Any] | None]] = []
         self.curate_calls: list[list[Finding]] = []
+        self.curate_kwargs: list[dict[str, Any]] = []
         self.sinks: list[FakePostgresSink] = []
-        self.connections: list[FakeConn] = []
+        self.connections: list[Any] = []
         self.create_error: BaseException | None = None
         self.finish_error: BaseException | None = None
         self.curate_error: BaseException | None = None
         self.curate_rejects_all = False
         self.curate_accepts_all = True
         self.conn_error: BaseException | None = None
+        # The gene table as the CLI's pre-curation lookup sees it: APOE (every fake finding's gene) is a starter.
+        self.registered: set[str] = {APOE}
+        self.lookup_error: BaseException | None = None
+        self.make_conn: Any = None  # a test may hand out a richer fake connection instead
+        # The HGNC identity client factory (cli._identity_http): how often it was built, and what it returns.
+        self.identity_calls = 0
+        self.identity_error: BaseException | None = None
+        self.identity_error_from_call = 1  # some subcommands build one for the agent too; fail only from here
+        self.identity_client: Any = None
+        self.embedder: Any = None  # a real (fake) embedder for the end-to-end curation tests
 
     # conn factory
-    def conn_factory(self) -> FakeConn:
+    def conn_factory(self) -> Any:
         if self.conn_error is not None:
             raise self.conn_error
-        conn = FakeConn()
+        conn = self.make_conn() if self.make_conn is not None else FakeConn(self.registered, self.lookup_error)
         self.connections.append(conn)
         return conn
+
+    # cli._identity_http(deps)
+    def identity_http(self, deps: Any) -> Any:
+        self.identity_calls += 1
+        if self.identity_error is not None and self.identity_calls >= self.identity_error_from_call:
+            raise self.identity_error
+        return self.identity_client if self.identity_client is not None else _Dummy()
 
     # steplog.create_run / finish_run
     def create_run(self, conn: Any, agent: str, model: str, config: dict[str, Any], input: dict[str, Any]) -> str:  # noqa: A002
@@ -113,6 +176,7 @@ class Recorder:
     # curator.curate
     def curate(self, conn: Any, embedder: Any, findings: list[Finding], **kwargs: Any) -> CurationResult:
         self.curate_calls.append(list(findings))
+        self.curate_kwargs.append(dict(kwargs))
         if self.curate_error is not None:
             raise self.curate_error
         if self.curate_rejects_all:
@@ -184,9 +248,12 @@ def rec(monkeypatch: pytest.MonkeyPatch) -> Recorder:
 
 
 def _wire(subcommand: str, agent: FakeAgent, rec: Recorder, monkeypatch: pytest.MonkeyPatch) -> None:
-    for helper in ("_llm", "_embedder", "_session", "_identity_http", "_genomics_http", "_structure_http",
-                   "_http_cache"):
+    for helper in ("_llm", "_embedder", "_session", "_genomics_http", "_structure_http", "_http_cache"):
         monkeypatch.setattr(cli, helper, _Dummy())
+    # Counted, so a test can show the HGNC client is built only when a finding's gene is unregistered (8.5).
+    monkeypatch.setattr(cli, "_identity_http", rec.identity_http)
+    if rec.embedder is not None:
+        monkeypatch.setattr(cli, "_embedder", lambda *args, **kwargs: rec.embedder)
     monkeypatch.setattr(cli, "_conn_factory", lambda settings: rec.conn_factory)
     func = _subparsers()[subcommand].get_default("func")
     for module_name, name in _imports_of(func):
@@ -522,6 +589,158 @@ def test_ask_closes_its_postgres_sink_even_when_the_pipeline_raises(rec: Recorde
     with pytest.raises(RuntimeError):
         _run("ask", agent, rec, monkeypatch, tmp_path)
     assert rec.sinks and all(s.closed >= 1 for s in rec.sinks)
+
+
+# ------------------------------------------- unregistered genes are verified in HGNC first (CONTRACT 18.43.4)
+
+#: HGNC's record for APOE, for the tests where the gene table does not (yet) hold it.
+APOE_DOC = {
+    "hgnc_id": APOE, "symbol": "APOE", "ensembl_gene_id": "ENSG00000130203", "alias_symbol": ["AD2"],
+    "prev_symbol": [], "uniprot_ids": ["P02649"], "entrez_id": "348",
+}
+
+
+def _identity_calls_with_no_curate(subcommand: str, rec: Recorder, monkeypatch: pytest.MonkeyPatch,
+                                   tmp_path: Path) -> int:
+    """How often the subcommand builds an identity client on its own (curation skipped), so a test can
+    count only the builds curation adds. Resets the counter afterwards."""
+    _run(subcommand, _agent(subcommand, n_findings=2), rec, monkeypatch, tmp_path, after=("--no-curate",))
+    baseline = rec.identity_calls
+    rec.identity_calls = 0
+    return baseline
+
+
+@pytest.mark.parametrize("subcommand", FINDING_SUBCOMMANDS)
+def test_registered_genes_build_no_hgnc_client_and_offer_no_identities(subcommand: str, rec: Recorder,
+                                                                       monkeypatch: pytest.MonkeyPatch,
+                                                                       tmp_path: Path, capsys: Any) -> None:
+    baseline = _identity_calls_with_no_curate(subcommand, rec, monkeypatch, tmp_path)
+    code = _run(subcommand, _agent(subcommand, n_findings=2), rec, monkeypatch, tmp_path)
+    capsys.readouterr()
+
+    assert code == 0
+    assert rec.identity_calls == baseline, "curation built an HGNC client although every gene is registered"
+    assert len(rec.curate_calls) == 1
+    assert rec.curate_kwargs[0]["genes"] == {}
+    assert rec.curate_kwargs[0]["step_logger"] is not None
+    # the gene table was asked once about the one distinct gene, and nothing was looked up in HGNC
+    assert [c.gene_lookups for c in rec.connections if c.gene_lookups] == [[APOE]]
+    assert "hgnc_identity" not in [r.name for r in rec.sinks[-1].records]
+
+
+@pytest.mark.parametrize("subcommand", FINDING_SUBCOMMANDS)
+def test_an_unregistered_gene_is_verified_once_in_hgnc_and_offered(subcommand: str, rec: Recorder,
+                                                                    monkeypatch: pytest.MonkeyPatch,
+                                                                    tmp_path: Path, capsys: Any) -> None:
+    baseline = _identity_calls_with_no_curate(subcommand, rec, monkeypatch, tmp_path)
+    rec.registered = set()
+    rec.identity_client = hgnc_for(APOE_DOC)
+    code = _run(subcommand, _agent(subcommand, n_findings=2), rec, monkeypatch, tmp_path)
+    capsys.readouterr()
+
+    assert code == 0
+    assert rec.identity_calls == baseline + 1, "the HGNC client must be built exactly once, only when needed"
+    (genes,) = [kw["genes"] for kw in rec.curate_kwargs]
+    assert set(genes) == {APOE}
+    offered = genes[APOE]
+    assert isinstance(offered, VerifiedGene)
+    assert (offered.source, offered.hgnc_id, offered.symbol, offered.ensembl_id) == (
+        "hgnc", APOE, "APOE", "ENSG00000130203")
+    # one logged HGNC lookup for the one gene, although two findings name it, before the curate step
+    names = [(r.kind, r.name) for r in rec.sinks[-1].records]
+    assert names.count(("tool", "hgnc_identity")) == 1
+    assert names.index(("tool", "hgnc_identity")) < names.index(("guard", "curate"))
+    step = next(r for r in rec.sinks[-1].records if r.name == "hgnc_identity")
+    assert step.inputs == {"hgnc_id": APOE}
+    assert step.output["outcome"] == "verified"
+
+
+@pytest.mark.parametrize("failure", ["identity_client", "gene_lookup"])
+def test_a_failed_verify_phase_still_curates_with_no_identities(failure: str, rec: Recorder,
+                                                                monkeypatch: pytest.MonkeyPatch,
+                                                                tmp_path: Path, capsys: Any,
+                                                                caplog: Any) -> None:
+    baseline = _identity_calls_with_no_curate("pathways", rec, monkeypatch, tmp_path)
+    capsys.readouterr()
+    rec.registered = set()
+    if failure == "identity_client":
+        rec.identity_error = RuntimeError(f"cannot build client for {FAKE_DSN}")
+        rec.identity_error_from_call = baseline + 1  # only the build curation asks for fails
+    else:
+        rec.lookup_error = RuntimeError(f"genes lookup failed on {FAKE_DSN}")
+    code = _run("pathways", _agent("pathways", n_findings=2), rec, monkeypatch, tmp_path)
+    captured = capsys.readouterr()
+
+    assert code == 0
+    assert len(rec.curate_calls) == 1, "a verify failure must not stop curation"
+    assert rec.curate_kwargs[0]["genes"] == {}
+    assert "verifying unregistered genes failed: RuntimeError" in caplog.text
+    assert FAKE_PASSWORD not in captured.out + captured.err + caplog.text
+    (curation_conn,) = [c for c in rec.connections if c.gene_lookups]
+    assert curation_conn.rollbacks >= 1  # the failed read transaction was ended before curating
+    assert all(c.closed for c in rec.connections)
+
+
+def test_a_failed_verify_phase_leaves_the_real_curator_refusing_the_unknown_gene_with_a_reason(
+        rec: Recorder, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: Any) -> None:
+    """End to end through the real curator: the gene table lacks APOE and HGNC cannot be reached."""
+    baseline = _identity_calls_with_no_curate("pathways", rec, monkeypatch, tmp_path)
+    capsys.readouterr()
+    db = GeneRegistryDB()
+    del db.genes[APOE]
+    rec.make_conn = lambda: GeneRegistryConn(db)
+    rec.identity_error = RuntimeError("HGNC client could not be built")
+    rec.identity_error_from_call = baseline + 1
+    monkeypatch.setattr(curator_module, "curate", REAL_CURATE)
+
+    code = _run("pathways", _agent("pathways", n_findings=2), rec, monkeypatch, tmp_path)
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert "curation (agent 4): 0 accepted, 2 rejected" in out
+    reason = f"unknown gene: {APOE} (not registered: no HGNC-verified identity was supplied for it)"
+    assert out.count(reason) == 2
+    assert db.findings == {} and APOE not in db.genes
+    records = rec.sinks[-1].records
+    register_steps = [r for r in records if (r.kind, r.name) == ("guard", "register_gene")]
+    assert len(register_steps) == 1, "one registration attempt per gene per call"
+    assert register_steps[0].output == {"outcome": "refused",
+                                        "reason": "no HGNC-verified identity was supplied for it"}
+    curate_step = next(r for r in records if r.name == "curate")
+    assert curate_step.output["accepted"] == 0 and len(curate_step.output["rejected"]) == 2
+
+
+def test_an_unregistered_gene_verified_by_hgnc_is_registered_and_its_findings_filed(
+        rec: Recorder, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: Any) -> None:
+    """End to end through the real curator: HGNC verifies the gene, it is inserted, the findings are filed."""
+    db = GeneRegistryDB()
+    del db.genes[APOE]
+    run_holder: dict[str, str] = {}
+
+    def create_run(conn: Any, agent: str, model: str, config: dict[str, Any], input: dict[str, Any]) -> str:  # noqa: A002
+        run_holder["id"] = rec.create_run(conn, agent, model, config, input)
+        db.runs.append(run_holder["id"])  # the curator checks that the finding's run exists
+        return run_holder["id"]
+
+    monkeypatch.setattr(steplog, "create_run", create_run)
+    rec.make_conn = lambda: GeneRegistryConn(db)
+    rec.identity_client = hgnc_for(APOE_DOC)
+    rec.embedder = FakeEmbedder()
+    monkeypatch.setattr(curator_module, "curate", REAL_CURATE)
+
+    code = _run("pathways", _agent("pathways", n_findings=2), rec, monkeypatch, tmp_path)
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert "curation (agent 4): 2 accepted, 0 rejected" in out, out
+    assert db.genes[APOE]["symbol"] == "APOE"
+    assert db.genes[APOE]["ensembl_id"] == "ENSG00000130203"
+    assert len(db.findings) == 2 and {f["hgnc_id"] for f in db.findings.values()} == {APOE}
+    names = [(r.kind, r.name) for r in rec.sinks[-1].records]
+    assert names.count(("tool", "hgnc_identity")) == 1
+    assert names.count(("guard", "register_gene")) == 1
+    step = next(r for r in rec.sinks[-1].records if r.name == "register_gene")
+    assert step.output == {"outcome": "inserted", "reason": None}
 
 
 # ------------------------------------------------------------------------------------------- help text
