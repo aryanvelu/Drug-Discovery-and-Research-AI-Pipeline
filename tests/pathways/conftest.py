@@ -23,6 +23,7 @@ import pytest
 
 from bioagents.genomics.cache import HttpCache
 from bioagents.llm.retry import RetryPolicy
+from bioagents.pathways.enrich import ReactomeAnalysisHTTPClient, reactome_analysis_client
 from bioagents.pathways.reactome import ReactomeHTTPClient, reactome_http_client
 from bioagents.pathways.string_db import StringHTTPClient, string_http_client
 
@@ -87,6 +88,44 @@ def make_reactome_http(fake_time: FakeTime) -> Iterator[Callable[..., tuple[Reac
     ) -> tuple[ReactomeHTTPClient, Router]:
         router = routes if isinstance(routes, Router) else Router(routes)
         client = reactome_http_client(
+            cache,
+            transport=httpx.MockTransport(router),
+            timeout_s=timeout_s,
+            retry=retry,
+            min_interval_s=min_interval_s,
+            sleep=fake_time.sleep,
+            clock=fake_time.clock,
+            rng=lambda: 0.5,
+        )
+        created.append(client)
+        return client, router
+
+    yield _make
+    for client in created:
+        client.close()
+
+
+@pytest.fixture
+def make_analysis_http(
+    fake_time: FakeTime,
+) -> Iterator[Callable[..., tuple[ReactomeAnalysisHTTPClient, Router]]]:
+    """Factory for piece 7.3's client: Reactome's content *and* analysis service on one host slot.
+
+    `reactome_overrepresentation` refuses anything that is not a `ReactomeAnalysisHTTPClient`, because the
+    `text/plain` POST only exists on the subclass, so the enrichment tests cannot reuse `make_reactome_http`.
+    """
+    created: list[ReactomeAnalysisHTTPClient] = []
+
+    def _make(
+        routes: Mapping[str, Any] | Router | None = None,
+        *,
+        cache: HttpCache | None = None,
+        retry: RetryPolicy = RetryPolicy(max_attempts=3, base_delay_s=1.0),
+        min_interval_s: float = 0.0,
+        timeout_s: float = 60.0,
+    ) -> tuple[ReactomeAnalysisHTTPClient, Router]:
+        router = routes if isinstance(routes, Router) else Router(routes)
+        client = reactome_analysis_client(
             cache,
             transport=httpx.MockTransport(router),
             timeout_s=timeout_s,

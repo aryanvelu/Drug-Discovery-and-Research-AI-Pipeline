@@ -19,6 +19,13 @@ Pinned here:
   compiled-grammar refusal is recovered from and bounded by MAX_GRAMMAR_DOWNGRADES, that the run still
   reaches a terminal status, and that `submit_report` is critical and survives every downgrade -- proved
   non-vacuous by rebuilding each registry with `critical=True` removed and watching it lose the race;
+* **agents 13 and 14** (the wave-8 section): agent 13's measured surface (44 properties, 21 optional, 15
+  union) fits the property ceiling and the optional margin and overflows **union**, so `dossier_lookup` is
+  the one tool it downgrades; agent 14 downgrades nothing at 35 properties and 9,237 schema bytes against
+  the advisory 10,000. Both keep `submit_report` critical and strict -- proved non-vacuous for agent 13 by
+  removing `critical=True` and watching the live request send it non-strict, and for agent 14 (which
+  downgrades nothing, so the live request cannot show it) by walking `next_downgrade` to exhaustion with
+  and without the flag;
 * every agent module that runs the shared loop is covered by this file, so agent 13 or 14 landing without
   a case here is a test failure rather than a hole.
 
@@ -60,6 +67,7 @@ from bioagents.tools import Tool, ToolContext, ToolRegistry
 from bioagents.tools.registry import (
     STRICT_MAX_OPTIONAL,
     STRICT_MAX_PROPERTIES,
+    STRICT_MAX_SCHEMA_CHARS,
     STRICT_MAX_TOOLS,
     STRICT_MAX_UNION,
     property_cost,
@@ -1056,6 +1064,296 @@ def test_every_own_tool_of_agents_5_and_6_has_a_full_call(tools_5_and_6, agent, 
     assert set(FULL_CALLS_BY_AGENT[agent]) == set(own) | {"submit_report"}
 
 
+# ------------------------------------------------ agents 13 and 14 (contract 18.5, 18.9, 18.26, 18.28)
+# Added by the wave-8 test-writer, for the reason 18.27 gives: the coverage test below fails while any
+# looping agent is missing from this file, and agents 13 and 14 were the two it named. Both were built
+# "under instructions to fit" (18.28), so unlike agents 5 and 6 the interesting claim is that they stay
+# UNDER the ceiling - which is a claim that only stays true if a number is pinned.
+#
+# Measured here, not copied from the build reports (and the reports' figures are checked against these):
+#   agent 13: 41 properties of 60, `dossier_lookup` the single downgraded tool, and the binding
+#             constraint is `union` at its cap of 14 - not properties.
+#   agent 14: 35 properties, nothing downgraded, 9,237 schema bytes against the advisory 10,000.
+
+AGENT13_QUESTION = "What pathway and network context do Reactome and STRING hold for APP?"
+AGENT14_QUESTION = "What does the trials landscape look like for Alzheimer Disease?"
+
+# Agent 13's six tools (contract 18.4) and agent 14's six (18.8), in registration order.
+AGENT13_OWN_TOOLS = (
+    "reactome_pathways_for_gene", "string_resolve", "string_neighbours",
+    "reactome_overrepresentation", "string_enrichment", "network_metrics",
+)
+AGENT14_OWN_TOOLS = (
+    "ct_data_version", "ct_search_studies", "ct_get_study", "ct_landscape_counts", "ct_stop_reasons",
+    "ct_primary_endpoints",
+)
+
+# Measured property counts over EVERY advertised tool of each agent (strict or not).
+AGENT13_PROPERTIES = 44
+AGENT14_PROPERTIES = 35
+# Measured (tools, optional, union, properties) if nothing were downgraded, against (20, 22, 14) and 60.
+AGENT13_IF_ALL_STRICT = (11, 21, 15, AGENT13_PROPERTIES)
+AGENT14_IF_ALL_STRICT = (11, 12, 10, AGENT14_PROPERTIES)
+# The tools each agent actually sends non-strict on every call.
+AGENT13_NON_STRICT = ["dossier_lookup"]
+AGENT14_NON_STRICT: list[str] = []
+# Agent 14's strict schema size against the advisory ceiling of 18.24: pinned so the next tool added trips
+# a test here instead of a live refusal.
+AGENT14_SCHEMA_CHARS = 9_237
+
+
+def pathway_clients() -> tuple[Any, Any]:
+    """Agent 13's Reactome and STRING clients, wired to a transport that refuses every request."""
+    from bioagents.pathways.enrich import reactome_analysis_client
+    from bioagents.pathways.string_db import string_http_client
+
+    transport = httpx.MockTransport(deny_network)
+    return (
+        reactome_analysis_client(None, transport=transport, min_interval_s=0.0,
+                                 sleep=lambda _seconds: None),
+        string_http_client(None, transport=transport, min_interval_s=0.0, sleep=lambda _seconds: None),
+    )
+
+
+def trials_client() -> Any:
+    """Agent 14's ClinicalTrials.gov client, wired to a transport that refuses every request."""
+    from bioagents.trials import ctgov_http_client
+
+    return ctgov_http_client(
+        None, transport=httpx.MockTransport(deny_network), min_interval_s=0.0,
+        sleep=lambda _seconds: None,
+    )
+
+
+def agent13_run(script: list[Any]) -> tuple[FakeLLMClient, Any]:
+    """Run agent 13 end to end on a scripted fake LLM; no network, no database, no real key."""
+    from bioagents.agents import pathway_analyst as pw
+
+    llm = FakeLLMClient(list(script))
+    reactome, string = pathway_clients()
+    try:
+        report = pw.analyse_pathways(
+            llm, no_database, FakeEmbedder(), reactome, string, object(), AGENT13_QUESTION,
+            settings=Settings(), session=RetrievalSession(),
+            logger=StepLogger("strict-budget-agent13", [MemorySink()]),
+        )
+    finally:
+        reactome.close()
+        string.close()
+    return llm, report
+
+
+def agent14_run(script: list[Any]) -> tuple[FakeLLMClient, Any]:
+    """Run agent 14 end to end on a scripted fake LLM; no network, no database, no real key."""
+    from bioagents.agents import trials_analyst as tr
+
+    llm = FakeLLMClient(list(script))
+    http = trials_client()
+    try:
+        report = tr.analyse_trials(
+            llm, no_database, FakeEmbedder(), http, AGENT14_QUESTION,
+            settings=Settings(), session=RetrievalSession(),
+            logger=StepLogger("strict-budget-agent14", [MemorySink()]),
+        )
+    finally:
+        http.close()
+    return llm, report
+
+
+def _agent13_requests(tmp_path: Path) -> list[LLMRequest]:
+    return agent13_run([text_response("stopping here")])[0].requests
+
+
+def _agent14_requests(tmp_path: Path) -> list[LLMRequest]:
+    return agent14_run([text_response("stopping here")])[0].requests
+
+
+@pytest.mark.parametrize(
+    "requests_of, submit, at_least",
+    [(_agent13_requests, "submit_report", 11), (_agent14_requests, "submit_report", 11)],
+    ids=["agent13_pathways", "agent14_trials"],
+)
+def test_each_real_agent_registry_fits_with_its_submit_tool_strict_13_and_14(
+    tmp_path, requests_of, submit, at_least
+):
+    requests = requests_of(tmp_path)
+    assert requests, "the agent made no LLM call"
+    for request in requests:
+        specs = list(request.tools)
+        assert len(specs) >= at_least, [spec.name for spec in specs]
+        budget = strict_budget(specs)
+        assert budget.fits, (budget.strict_tools, budget.optional, budget.union, budget.properties)
+        assert strict_map(specs)[submit] is True, f"{submit} must be strict (critical)"
+
+
+def test_agent13_registry_tools_are_the_expected_ones(tmp_path):
+    specs = specs_of(_agent13_requests(tmp_path))
+    assert [spec.name for spec in specs] == [*AGENT13_OWN_TOOLS, *SHARED_TOOLS, "submit_report"]
+
+
+def test_agent14_registry_tools_are_the_expected_ones(tmp_path):
+    specs = specs_of(_agent14_requests(tmp_path))
+    assert [spec.name for spec in specs] == [*AGENT14_OWN_TOOLS, *SHARED_TOOLS, "submit_report"]
+
+
+def test_agent13_property_count_is_the_measured_one_and_union_is_what_binds(tmp_path):
+    """Agent 13 fits the 60-property ceiling (44 measured) and the 22-optional margin (21). What it does
+    NOT fit is `union` at 14: it needs 15, so one tool is downgraded for that reason alone. Asserting the
+    property count alone would therefore have missed the constraint that actually binds."""
+    specs = specs_of(_agent13_requests(tmp_path))
+    assert total_properties(specs) == AGENT13_PROPERTIES
+    would_be = strict_budget(all_strict(specs))
+    assert (would_be.strict_tools, would_be.optional, would_be.union,
+            would_be.properties) == AGENT13_IF_ALL_STRICT
+    assert would_be.properties <= STRICT_MAX_PROPERTIES, "agent 13 was built to fit the ceiling"
+    assert would_be.optional <= STRICT_MAX_OPTIONAL
+    assert would_be.union > STRICT_MAX_UNION, "the union margin is the constraint that binds here"
+    assert would_be.fits is False
+    budget = strict_budget(specs)
+    assert budget.non_strict == AGENT13_NON_STRICT
+    assert "submit_report" not in budget.non_strict
+    assert budget.union <= STRICT_MAX_UNION and budget.properties <= STRICT_MAX_PROPERTIES
+    assert budget.fits, (budget.strict_tools, budget.optional, budget.union, budget.properties)
+    assert strict_map(specs)["submit_report"] is True
+
+
+def test_agent14_sends_every_tool_strict(tmp_path):
+    """Agent 14 is the only agent of waves 7-8 that downgrades nothing. Pinned so a new tool, or a wider
+    schema on an existing one, fails here rather than at the first live call."""
+    specs = specs_of(_agent14_requests(tmp_path))
+    assert total_properties(specs) == AGENT14_PROPERTIES
+    budget = strict_budget(specs)
+    assert budget.non_strict == AGENT14_NON_STRICT
+    assert (budget.strict_tools, budget.optional, budget.union,
+            budget.properties) == AGENT14_IF_ALL_STRICT
+    assert budget.properties <= STRICT_MAX_PROPERTIES
+    assert budget.union <= STRICT_MAX_UNION
+    assert budget.optional <= STRICT_MAX_OPTIONAL
+    assert budget.fits
+    assert all(spec.strict for spec in specs), [s.name for s in specs if not s.strict]
+
+
+def test_agent14_schema_bytes_against_the_advisory_ceiling(tmp_path):
+    """18.24's byte ceiling is advisory, and agent 14 sits close to it: 9,237 of 10,000. The margin is
+    pinned so the next schema change shows up as a number here."""
+    specs = specs_of(_agent14_requests(tmp_path))
+    budget = strict_budget(specs)
+    assert budget.schema_chars == AGENT14_SCHEMA_CHARS
+    assert budget.schema_chars <= STRICT_MAX_SCHEMA_CHARS
+    assert STRICT_MAX_SCHEMA_CHARS - budget.schema_chars < 1_000, (
+        "agent 14 is within 1,000 bytes of the advisory ceiling; adding a tool will cross it"
+    )
+
+
+@pytest.mark.parametrize(
+    "requests_of, expected",
+    [(_agent13_requests, AGENT13_NON_STRICT), (_agent14_requests, AGENT14_NON_STRICT)],
+    ids=["agent13_pathways", "agent14_trials"],
+)
+def test_the_downgrade_set_is_exactly_these_tools(tmp_path, requests_of, expected):
+    specs = specs_of(requests_of(tmp_path))
+    assert [spec.name for spec in specs if not spec.strict] == expected
+
+
+@pytest.fixture
+def submit_tools_13_and_14() -> dict[str, Tool]:
+    """The real submit_report tools of agents 13 and 14, built with fake dependencies."""
+    from bioagents.agents import pathway_analyst as pw
+    from bioagents.agents import trials_analyst as tr
+    from bioagents.pathways.tools import PathwayLedger
+
+    agent13 = pw.make_submit_report_tool(
+        RetrievalSession(), pw._RunState(), PathwayLedger(), [], search_ran=lambda: True
+    )
+    agent14 = tr.make_submit_report_tool(
+        RetrievalSession(), tr._RunOutputs(), [], searched=lambda: True, evidence=tr._RunEvidence()
+    )
+    return {"agent13": agent13, "agent14": agent14}
+
+
+@pytest.mark.parametrize("agent", ["agent13", "agent14"])
+def test_the_submit_report_tool_of_13_and_14_is_critical_and_advertised_strict(
+    submit_tools_13_and_14, agent
+):
+    tool = submit_tools_13_and_14[agent]
+    assert tool.critical is True, "mark submit_report critical=True so specs() keeps it strict first"
+    (advertised,) = registry_of(tool).specs()
+    assert advertised.name == "submit_report"
+    assert advertised.strict is True
+
+
+def test_without_critical_agent13_would_send_submit_report_non_strict(monkeypatch, tmp_path):
+    """The proof that agent 13's strict assertions are load-bearing: with `critical=True` removed from the
+    factory, the request the loop actually sends carries submit_report NON-strict - the wave-6 bug, on the
+    agent that has to downgrade something."""
+    from bioagents.agents import pathway_analyst as pw
+
+    real = pw.make_submit_report_tool
+    monkeypatch.setattr(
+        pw, "make_submit_report_tool",
+        lambda *args, **kwargs: real(*args, **kwargs).model_copy(update={"critical": False}),
+    )
+    specs = specs_of(_agent13_requests(tmp_path))
+    assert strict_map(specs)["submit_report"] is False
+    assert "submit_report" in [spec.name for spec in specs if not spec.strict]
+
+
+def agent14_registry(critical: bool = True) -> ToolRegistry:
+    """Agent 14's real registry, built by the agent's own `_registry` with fake dependencies."""
+    from bioagents.agents import trials_analyst as tr
+    from bioagents.trials.tools import make_trials_tools
+
+    http = trials_client()
+    try:
+        tools, _ledger = make_trials_tools(http)
+    finally:
+        http.close()
+    registry = tr._registry(
+        tools, outputs=tr._RunOutputs(), evidence=tr._RunEvidence(), searched=threading.Event(),
+        sink=[], conn_factory=no_database, embedder=FakeEmbedder(), session=RetrievalSession(),
+        settings=Settings(),
+    )
+    if critical:
+        return registry
+    # Rebuild with the flag cleared, which is the state wave 6 shipped three agents in.
+    return registry_of(*[
+        registry.get(spec.name).model_copy(update={"critical": False})  # type: ignore[union-attr]
+        if spec.name == "submit_report" else registry.get(spec.name)  # type: ignore[arg-type]
+        for spec in registry.specs()
+    ])
+
+
+def test_agent14_submit_report_survives_every_downgrade_step():
+    """Agent 14 downgrades nothing today, so the live request cannot show the `critical` flag doing work.
+    `next_downgrade` can: it is what the grammar fallback drops next, and submit_report is never offered."""
+    registry = agent14_registry()
+    forced: list[str] = []
+    for _ in range(50):
+        drop = registry.next_downgrade(forced)
+        if drop is None:
+            break
+        assert drop.name != "submit_report", "the grammar fallback must never drop the critical tool"
+        forced.append(drop.name)
+        assert strict_map(registry.specs(forced))["submit_report"] is True
+    else:
+        pytest.fail("next_downgrade never ran out of non-critical tools")
+    assert len(forced) == 10, forced  # every other tool was offered up first
+    assert [spec.name for spec in registry.specs(forced) if spec.strict] == ["submit_report"]
+
+
+def test_the_critical_flag_is_what_protects_agent14_submit_report():
+    """Proof the assertion above is not free: with `critical` cleared, the same walk offers submit_report
+    up like any other tool and nothing is left strict at the end."""
+    mutated = agent14_registry(critical=False)
+    forced: list[str] = []
+    while (drop := mutated.next_downgrade(forced)) is not None:
+        forced.append(drop.name)
+    assert "submit_report" in forced
+    assert [spec.name for spec in mutated.specs(forced) if spec.strict] == []
+    with pytest.raises(AssertionError):  # and the guarantee the test above asserts is gone
+        assert "submit_report" not in forced
+
+
 # ---------------------------------------------------------------- the hole itself: an uncovered agent
 
 
@@ -1064,6 +1362,7 @@ def test_every_own_tool_of_agents_5_and_6_has_a_full_call(tools_5_and_6, agent, 
 AGENTS_COVERED_HERE = {
     "ingestion", "literature_qa", "genomic_analyst", "structure_validator", "variant_interpreter",
     "transcript_analyst", "singlecell_analyst", "docking_agent", "medchem", "target_prioritiser",
+    "pathway_analyst", "trials_analyst",
 }
 # Looping modules deliberately checked elsewhere, with the reason. Not a place to park a fleet agent.
 AGENTS_COVERED_ELSEWHERE = {
