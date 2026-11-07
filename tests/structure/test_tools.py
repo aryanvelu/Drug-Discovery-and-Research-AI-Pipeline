@@ -90,7 +90,7 @@ def test_every_description_tells_the_model_what_an_empty_result_means(registry):
         ("resolve_protein", {"uniprot_id": 10636}),
         ("check_residue_numbering", {"uniprot_id": "P10636", "wild_type": "P", "position": "301"}),
         ("check_residue_numbering", {"uniprot_id": "P10636", "wild_type": "P", "position": 301.0}),
-        ("find_structures", {"uniprot_id": "P04062", "include_predicted": "yes"}),
+        ("find_structures", {"uniprot_id": 4062}),
         ("find_structures", {"uniprot_id": "P04062", "max_results": "3"}),
         ("map_residue", {"pdb_id": "1ogs", "uniprot_id": "P04062", "uniprot_position": None}),
         # out of range
@@ -103,15 +103,22 @@ def test_every_description_tells_the_model_what_an_empty_result_means(registry):
         # disallowed value
         ("check_residue_numbering", {"uniprot_id": "P10636", "wild_type": "Z", "position": 301}),
         ("check_residue_numbering", {"uniprot_id": "P10636", "wild_type": "PRO", "position": 301}),
+        ("fetch_structure", {"identifier": "../../etc/passwd"}),
+        ("fetch_structure", {"identifier": "1OG"}),  # too short for any identifier
+        # contract 18.40 item 2: these arguments were removed; supplying one is refused, never ignored
         ("fetch_structure", {"kind": "theoretical", "identifier": "1OGS"}),
-        ("fetch_structure", {"kind": "predicted", "identifier": "../../etc/passwd"}),
+        ("fetch_structure", {"kind": "experimental", "identifier": "1OGS"}),
+        ("fetch_structure", {"identifier": "1OGS", "uniprot_id": "P04062"}),
+        ("find_structures", {"uniprot_id": "P04062", "include_predicted": False}),
+        ("check_residue_numbering",
+         {"uniprot_id": "P10636", "wild_type": "P", "position": 301, "isoform": "P10636-8"}),
         ("map_residue", {"pdb_id": "1ogs; DROP TABLE", "uniprot_id": "P04062", "uniprot_position": 409}),
         ("resolve_protein", {"uniprot_id": "P10636 "}),
         # missing or extra fields
         ("resolve_protein", {}),
         ("check_residue_numbering", {"uniprot_id": "P10636", "wild_type": "P"}),
         ("resolve_protein", {"uniprot_id": "P10636", "extra": 1}),
-        ("fetch_structure", {"kind": "predicted"}),
+        ("fetch_structure", {}),
         # not an object at all
         ("resolve_protein", "P10636"),
         ("resolve_protein", None),
@@ -150,7 +157,7 @@ def test_every_tool_result_carries_the_four_provenance_fields(registry, ctx):
         ("check_residue_numbering", {"uniprot_id": "P04062", "wild_type": "N", "position": 409}),
         ("find_structures", {"uniprot_id": "P04062", "max_results": 3}),
         ("map_residue", {"pdb_id": "1ogs", "uniprot_id": "P04062", "uniprot_position": 409}),
-        ("fetch_structure", {"kind": "predicted", "identifier": "P04062"}),
+        ("fetch_structure", {"identifier": "P04062"}),
     ]
     for name, args in calls:
         result, payload = run(registry, ctx, name, args)
@@ -256,10 +263,11 @@ def test_the_numbering_tool_stops_the_run_on_a_mismatch(registry, ctx):
 
 
 def test_the_numbering_tool_passes_on_the_isoform_the_paper_used(registry, ctx):
+    """Contract 18.40 item 2: the isoform is passed as the uniprot_id itself (no separate argument)."""
     _, payload = run(
         registry, ctx,
         "check_residue_numbering",
-        {"uniprot_id": "P10636", "wild_type": "P", "position": 301, "isoform": "P10636-8"},
+        {"uniprot_id": "P10636-8", "wild_type": "P", "position": 301},
     )
     assert payload["ok"] is True
     assert payload["may_measure"] is True
@@ -341,7 +349,7 @@ def test_an_empty_structure_list_is_not_an_error(registry, ctx, api):
 
 
 def test_fetch_structure_downloads_the_predicted_model_and_labels_it(registry, ctx, tmp_path):
-    _, payload = run(registry, ctx, "fetch_structure", {"kind": "predicted", "identifier": "P04062"})
+    _, payload = run(registry, ctx, "fetch_structure", {"identifier": "P04062"})
     assert payload["kind"] == "predicted"
     assert payload["identifier"] == AFDB_GBA_ENTRY
     assert payload["file_name"] == "AF-P04062-F1_v6.cif"
@@ -353,7 +361,7 @@ def test_fetch_structure_downloads_the_predicted_model_and_labels_it(registry, c
 
 
 def test_fetch_structure_does_not_call_an_experimental_entry_a_prediction(registry, ctx):
-    _, payload = run(registry, ctx, "fetch_structure", {"kind": "experimental", "identifier": "1OGS"})
+    _, payload = run(registry, ctx, "fetch_structure", {"identifier": "1OGS"})
     assert payload["kind"] == "experimental"
     assert payload["provenance"]["source"] == "RCSB PDB file service"
     assert "computational predictions" not in payload["notes"]
@@ -362,7 +370,7 @@ def test_fetch_structure_does_not_call_an_experimental_entry_a_prediction(regist
 
 def test_fetch_structure_reports_a_missing_model_instead_of_inventing_a_url(registry, ctx, api):
     api.afdb.clear()
-    result, content = run(registry, ctx, "fetch_structure", {"kind": "predicted", "identifier": "P02649"})
+    result, content = run(registry, ctx, "fetch_structure", {"identifier": "P02649"})
     assert result.ok is False and result.error_kind == "exception"
     assert "no model for that identifier" in content
     assert not any("/files/" in url for url in api.urls)
@@ -371,8 +379,8 @@ def test_fetch_structure_reports_a_missing_model_instead_of_inventing_a_url(regi
 def test_the_model_cannot_choose_where_a_file_is_written(registry, ctx, tmp_path):
     """`fetch_structure` takes no path argument: the destination is fixed by the server."""
     spec = next(s for s in registry.specs() if s.name == "fetch_structure")
-    assert set(spec.input_schema["properties"]) == {"kind", "identifier", "uniprot_id"}
-    _, payload = run(registry, ctx, "fetch_structure", {"kind": "experimental", "identifier": "1OGS"})
+    assert set(spec.input_schema["properties"]) == {"identifier"}
+    _, payload = run(registry, ctx, "fetch_structure", {"identifier": "1OGS"})
     assert Path(payload["path"]).parent == (tmp_path / "files").resolve()
 
 

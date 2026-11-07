@@ -162,23 +162,21 @@ def check_numbering(position: int = 409, wild_type: str = "N", **extra: Any) -> 
 
 
 def find(**extra: Any) -> Any:
-    body: dict[str, Any] = {"uniprot_id": GBA, "include_predicted": True, "max_results": 5}
+    body: dict[str, Any] = {"uniprot_id": GBA, "max_results": 5}
     body.update(extra)
     return call("find_structures", **body)
 
 
-def fetch(kind: str = "predicted", identifier: str = GBA, **extra: Any) -> Any:
-    return call("fetch_structure", kind=kind, identifier=identifier, **extra)
+def fetch(identifier: str = GBA, **extra: Any) -> Any:
+    """fetch_structure; the kind is read from the identifier (contract 18.40 item 2)."""
+    return call("fetch_structure", identifier=identifier, **extra)
 
 
 _PAIR: dict[str, Any] = {
-    "kind": "predicted",
-    "identifier": GBA,
+    "identifier": GBA,  # a UniProt accession: an AlphaFold DB model
     "uniprot_id": GBA,
-    "wild_type_a": "N",
-    "position_a": 409,
-    "wild_type_b": "F",
-    "position_b": 370,
+    "residue_a": "N409",
+    "residue_b": "F370",
 }
 _CLAIM: dict[str, Any] = {
     **_PAIR,
@@ -197,7 +195,7 @@ def evaluate(**over: Any) -> Any:
 
 
 def confidence(**over: Any) -> Any:
-    return call("get_confidence", **{"kind": "predicted", "identifier": GBA, **over})
+    return call("get_confidence", **{"identifier": GBA, **over})
 
 
 def statement(tool: str, text: str, tier: str | None = None) -> dict[str, Any]:

@@ -1,9 +1,9 @@
 """Agent 6's loop discipline, advertised surface and terminal statuses (CONTRACT 18.14, 18.24-18.28).
 
 Attacked here: the step ceiling, the per-call timeout, retries with exponential backoff (mocked clock),
-rule 6's step log, every value of the report's `status` Literal, and the compiled-grammar downgrade of
-18.28 -- in particular that `submit_report`, the one tool that runs the citation guard, is **never** the
-tool that loses its schema enforcement.
+rule 6's step log, every value of the report's `status` Literal, and the strict-tool surface: since the
+18.40 item 2 trim every tool is sent strict, and the runtime compiled-grammar fallback of 18.25 must
+**never** make `submit_report`, the one tool that runs the citation guard, lose its schema enforcement.
 """
 from __future__ import annotations
 
@@ -21,8 +21,11 @@ from bioagents.llm.errors import LLMBadRequestError, LLMServerError
 from bioagents.llm.fake import FakeLLMClient
 from bioagents.llm.retry import RetryingClient, RetryPolicy
 from bioagents.tools.registry import (
+    STRICT_MAX_OPTIONAL,
     STRICT_MAX_PROPERTIES,
+    STRICT_MAX_SCHEMA_CHARS,
     STRICT_MAX_TOOLS,
+    STRICT_MAX_UNION,
     property_cost,
     strict_budget,
 )
@@ -52,16 +55,9 @@ from tests.agents.wave6_fakes import assert_assistant_content_replayed, assert_c
 
 HGNC_GBA1 = "HGNC:4177"
 
-# Contract 18.28: agent 6's registry exceeds STRICT_MAX_PROPERTIES, so specs() sheds these six on every
-# call. That is the designed build-time fallback -- but submit_report must never be among them.
-EXPECTED_NON_STRICT = {
-    "interface_contacts",
-    "get_confidence",
-    "evaluate_claim",
-    "vector_search",
-    "get_document_metadata",
-    "dossier_lookup",
-}
+# Contract 18.40 item 2 trimmed agent 6's schemas so the whole registry fits every strict-tool margin:
+# specs() downgrades NO tool (it shed six under 18.28). Every tool is sent strict on every call; the
+# runtime grammar fallback (18.25) is still what protects submit_report if the API refuses anyway.
 
 AGENT6_TOOLS = {
     "resolve_protein",
@@ -154,24 +150,27 @@ def test_every_tool_has_a_finite_timeout(registry):
 # --------------------------------------------------------------------------------------------------
 
 
-def test_the_registry_really_exceeds_the_property_ceiling(registry):
-    """Non-vacuity for the downgrade tests below: without this there would be nothing to shed."""
+def test_the_whole_registry_fits_every_strict_margin_with_nothing_downgraded(registry):
+    """Contract 18.40 item 2: the trim's goal, margin by margin (it used to be 74 properties, over 60)."""
     specs = registry.specs()
-    if_all_strict = sum(property_cost(spec.input_schema) for spec in specs)
-    assert if_all_strict > STRICT_MAX_PROPERTIES
-    assert len(specs) <= STRICT_MAX_TOOLS
+    budget = strict_budget(specs)
+    assert sum(property_cost(spec.input_schema) for spec in specs) == budget.properties
+    assert budget.strict_tools == len(specs) <= STRICT_MAX_TOOLS
+    assert budget.properties <= STRICT_MAX_PROPERTIES
+    assert budget.optional <= STRICT_MAX_OPTIONAL
+    assert budget.union <= STRICT_MAX_UNION
+    assert budget.schema_chars <= STRICT_MAX_SCHEMA_CHARS
+    assert budget.fits
 
 
-def test_submit_report_is_sent_strict_and_the_six_expected_tools_are_downgraded(registry):
-    specs = registry.specs()
-    strict_by_name = {spec.name: spec.strict for spec in specs}
+def test_every_tool_of_agent_six_is_sent_strict(registry):
+    """By name, not by count: no tool loses API-side schema enforcement, submit_report least of all."""
+    strict_by_name = {spec.name: spec.strict for spec in registry.specs()}
+    assert set(strict_by_name) == AGENT6_TOOLS
+    assert [name for name, strict in strict_by_name.items() if not strict] == []
     assert strict_by_name["submit_report"] is True, (
         "submit_report runs the citation guard: it is critical and must keep its schema enforcement"
     )
-    assert {name for name, strict in strict_by_name.items() if not strict} == EXPECTED_NON_STRICT
-    budget = strict_budget(specs)
-    assert budget.fits
-    assert budget.properties <= STRICT_MAX_PROPERTIES
 
 
 def test_the_downgrade_never_picks_submit_report(registry):
@@ -184,11 +183,13 @@ def test_the_downgrade_never_picks_submit_report(registry):
     assert forced["submit_report"] is True
 
 
-def test_without_critical_true_submit_report_would_lose_the_budget_race(tmp_path):
-    """Proves the test above is load-bearing: this is exactly the defect of contract 18.19.
+def test_without_critical_true_the_runtime_fallback_would_drop_submit_report(tmp_path):
+    """Rewritten for 18.40 item 2. Proves `critical` is still load-bearing, now at RUNTIME.
 
-    The same fourteen tools, with `critical` cleared on `submit_report`, put it at the back of the
-    queue and the one tool running the citation guard is the one sent non-strict.
+    Before the trim, clearing `critical` lost submit_report the build-time budget race (contract 18.19).
+    With everything fitting there is no race left at build time -- so what `critical` still decides is the
+    grammar fallback of 18.25: walk `next_downgrade` to exhaustion with the flag cleared and submit_report
+    is offered up like any other tool; with the flag set (test above) it never is.
     """
     from bioagents.tools import ToolRegistry
 
@@ -200,32 +201,48 @@ def test_without_critical_true_submit_report_would_lose_the_budget_race(tmp_path
         for spec in source.specs():
             tool = source.get(spec.name)
             rebuilt.register(tool.model_copy(update={"critical": False}))
-        strict_by_name = {spec.name: spec.strict for spec in rebuilt.specs()}
     finally:
         http.close()
-    assert strict_by_name["submit_report"] is False
-    assert strict_budget(rebuilt.specs()).fits, "the budget still 'fits' while the wrong tool was dropped"
+    # What no longer holds: at build time the flag changes nothing, everything is strict either way.
+    assert all(spec.strict for spec in rebuilt.specs())
+    forced: list[str] = []
+    while (drop := rebuilt.next_downgrade(forced)) is not None:
+        forced.append(drop.name)
+    assert "submit_report" in forced, "without critical, the fallback gives up the citation guard's schema"
+    assert [spec.name for spec in rebuilt.specs(forced) if spec.strict] == []
 
 
-def test_the_downgraded_tools_still_validate_their_arguments(registry):
-    """A downgrade costs API-side enforcement only; rule 4 is unconditional."""
+def test_a_tool_forced_non_strict_still_validates_its_arguments(registry):
+    """Nothing is downgraded at build time now, so force one the way the grammar fallback would.
+
+    A downgrade costs API-side enforcement only; rule 4 is unconditional.
+    """
     from bioagents.tools import ToolContext
 
     ctx = ToolContext(run_id="agent6-downgrade-test")
-    non_strict = {spec.name for spec in registry.specs() if not spec.strict}
-    assert "evaluate_claim" in non_strict
-    result = registry.execute("evaluate_claim", {"kind": "theoretical"}, ctx)
-    assert (result.ok, result.error_kind) == (False, "invalid_arguments")
+    non_strict = {spec.name for spec in registry.specs(["evaluate_claim"]) if not spec.strict}
+    assert non_strict == {"evaluate_claim"}
+    for bad in (
+        {"kind": "theoretical"},
+        # a contradicting kind: 1OGS is a PDB entry, and kind is no longer an argument at all
+        {"identifier": "1OGS", "kind": "predicted", "uniprot_id": GBA, "residue_a": "N409",
+         "residue_b": "F370", "claim_statement": "x", "relation": "less_than", "claimed_distance_a": 8.0},
+        # a residue that is not one
+        {"identifier": GBA, "uniprot_id": GBA, "residue_a": "409", "residue_b": "F370",
+         "claim_statement": "x", "relation": "less_than", "claimed_distance_a": 8.0},
+    ):
+        result = registry.execute("evaluate_claim", bad, ctx)
+        assert (result.ok, result.error_kind) == (False, "invalid_arguments"), bad
 
 
-def test_every_request_of_a_real_run_keeps_submit_report_strict(tmp_path):
+def test_every_request_of_a_real_run_sends_every_tool_strict(tmp_path):
     run = Run(happy_script(), tmp_path=tmp_path)
     assert run.report.status == "ok", run.report.message
     assert_claude5_rules(run.requests)
     for request in run.requests:
         by_name = {spec.name: spec.strict for spec in request.tools}
         assert by_name["submit_report"] is True
-        assert {name for name, strict in by_name.items() if not strict} == EXPECTED_NON_STRICT
+        assert [name for name, strict in by_name.items() if not strict] == []
 
 
 def test_a_compiled_grammar_refusal_drops_a_non_critical_tool_and_the_run_still_completes(tmp_path):
@@ -352,8 +369,8 @@ def test_every_llm_and_tool_step_is_logged_with_inputs_duration_and_output(tmp_p
 def test_the_step_log_records_the_arguments_each_tool_was_called_with(tmp_path):
     run = Run(happy_script(), tmp_path=tmp_path)
     measured = [r for r in run.records if r.kind == "tool" and r.name == "evaluate_claim"][0]
-    assert measured.inputs["position_a"] == 409
-    assert measured.inputs["position_b"] == 370
+    assert measured.inputs["residue_a"] == "N409"
+    assert measured.inputs["residue_b"] == "F370"
     assert measured.inputs["identifier"] == GBA
     assert '"verdict":"consistent_with"' in measured.output
 

@@ -32,14 +32,13 @@ FIXED_NOW = datetime(2026, 11, 3, 9, 15, 0, tzinfo=UTC)
 TOOL_NAMES = ["evaluate_claim", "get_confidence", "interface_contacts", "measure_geometry"]
 GBA = h.GBA_ID
 
+# Contract 18.40 item 2: a residue is one string ("N409", or "N409:A" for chain A only) and the
+# structure's kind is read from the identifier (a UniProt accession here, so an AlphaFold DB model).
 MEASURE_ARGS = {
-    "kind": "predicted",
     "identifier": GBA,
     "uniprot_id": GBA,
-    "wild_type_a": "N",
-    "position_a": 409,
-    "wild_type_b": "F",
-    "position_b": 370,
+    "residue_a": "N409",
+    "residue_b": "F370",
 }
 CLAIM_ARGS = {
     **MEASURE_ARGS,
@@ -121,11 +120,17 @@ def test_no_geometry_tool_lets_the_model_name_a_file(registry, forbidden):
         assert forbidden not in property_names(spec.input_schema), spec.name
 
 
-def test_the_verdict_tool_tells_the_model_that_code_decides_and_proof_is_not_the_word(registry):
+def test_the_verdict_tool_tells_the_model_that_code_decides_and_to_claim_nothing_stronger(registry):
+    """Rewritten for 18.40 item 2 / 18.39: the old sentence ("Never report the result as proof or
+    validation.") contained a word agent 6's own guard bans, so the description now says the same thing
+    without it -- and must pass that guard."""
+    from bioagents.agents.structure_validator import banned_wording
+
     description = next(s.description for s in registry.specs() if s.name == "evaluate_claim")
     assert "code decides" in description
     assert "'consistent_with', 'inconsistent_with' or 'inconclusive'" in description
-    assert "Never report the result as proof or validation." in description
+    assert "Report the verdict word unchanged and claim nothing stronger than it." in description
+    assert banned_wording(description) is None, banned_wording(description)
 
 
 def test_no_tool_description_claims_a_structure_can_prove_anything(registry):
@@ -160,49 +165,42 @@ def test_the_descriptions_explain_what_counts_as_evidence(registry):
     [
         # --- wrong type -------------------------------------------------------------------------
         ("measure_geometry", {**MEASURE_ARGS, "identifier": 1636}),
-        ("measure_geometry", {**MEASURE_ARGS, "position_a": "409"}),
-        ("measure_geometry", {**MEASURE_ARGS, "position_a": 409.0}),
-        ("measure_geometry", {**MEASURE_ARGS, "chain_a": 5}),
+        ("measure_geometry", {**MEASURE_ARGS, "residue_a": 409}),
+        ("measure_geometry", {**MEASURE_ARGS, "residue_a": None}),
+        ("measure_geometry", {**MEASURE_ARGS, "residue_a": ["N", 409]}),
+        ("measure_geometry", {**MEASURE_ARGS, "residue_b": {"wild_type": "F", "position": 370}}),
         ("measure_geometry", {**MEASURE_ARGS, "distance_type": True}),
-        ("interface_contacts", {"kind": "predicted", "identifier": GBA, "chain_a": "A",
-                                "chain_b": "B", "cutoff_a": "5"}),
-        ("get_confidence", {"kind": "predicted", "identifier": GBA, "chain": ["A"]}),
+        ("interface_contacts", {"identifier": GBA, "chain_a": "A", "chain_b": "B", "cutoff_a": "5"}),
+        ("get_confidence", {"identifier": GBA, "chain": ["A"]}),
         ("evaluate_claim", {**CLAIM_ARGS, "claimed_distance_a": "8"}),
-        ("evaluate_claim", {**CLAIM_ARGS, "tolerance_a": None}),
         ("evaluate_claim", {**CLAIM_ARGS, "compares_wild_type_and_mutant": "yes"}),
         ("evaluate_claim", {**CLAIM_ARGS, "independent_support": "PMID:12345678"}),
         ("evaluate_claim", {**CLAIM_ARGS, "independent_support": [12345678]}),
         # --- out of range -----------------------------------------------------------------------
-        ("measure_geometry", {**MEASURE_ARGS, "position_a": 0}),
-        ("measure_geometry", {**MEASURE_ARGS, "position_a": -409}),
-        ("measure_geometry", {**MEASURE_ARGS, "position_b": 100_001}),
+        ("measure_geometry", {**MEASURE_ARGS, "residue_a": "N0"}),
+        ("measure_geometry", {**MEASURE_ARGS, "residue_a": "N-409"}),
+        ("measure_geometry", {**MEASURE_ARGS, "residue_b": "F100000"}),
         ("measure_geometry", {**MEASURE_ARGS, "identifier": "1OG"}),
         ("measure_geometry", {**MEASURE_ARGS, "identifier": "A" * 41}),
-        ("measure_geometry", {**MEASURE_ARGS, "chain_a": "A" * 9}),
-        ("interface_contacts", {"kind": "predicted", "identifier": GBA, "chain_a": "A",
-                                "chain_b": "B", "cutoff_a": 0.5}),
-        ("interface_contacts", {"kind": "predicted", "identifier": GBA, "chain_a": "A",
-                                "chain_b": "B", "cutoff_a": 20.1}),
+        ("measure_geometry", {**MEASURE_ARGS, "residue_a": "N409:" + "A" * 9}),
+        ("interface_contacts", {"identifier": GBA, "chain_a": "A", "chain_b": "B", "cutoff_a": 0.5}),
+        ("interface_contacts", {"identifier": GBA, "chain_a": "A", "chain_b": "B", "cutoff_a": 20.1}),
         ("evaluate_claim", {**CLAIM_ARGS, "claimed_distance_a": 0.0}),
         ("evaluate_claim", {**CLAIM_ARGS, "claimed_distance_a": -8.0}),
         ("evaluate_claim", {**CLAIM_ARGS, "claimed_distance_a": 1000.1}),
-        ("evaluate_claim", {**CLAIM_ARGS, "tolerance_a": -0.5}),
-        ("evaluate_claim", {**CLAIM_ARGS, "tolerance_a": 101.0}),
         ("evaluate_claim", {**CLAIM_ARGS, "claim_statement": ""}),
         ("evaluate_claim", {**CLAIM_ARGS, "claim_statement": "x" * 601}),
         ("evaluate_claim", {**CLAIM_ARGS, "independent_support": [f"PMID:{n}" for n in range(11)]}),
         # --- disallowed value -------------------------------------------------------------------
-        ("measure_geometry", {**MEASURE_ARGS, "kind": "theoretical"}),
-        ("measure_geometry", {**MEASURE_ARGS, "kind": "PREDICTED"}),
         ("measure_geometry", {**MEASURE_ARGS, "distance_type": "centre_of_mass"}),
-        ("measure_geometry", {**MEASURE_ARGS, "wild_type_a": "Z"}),
-        ("measure_geometry", {**MEASURE_ARGS, "wild_type_b": "PRO"}),
+        ("measure_geometry", {**MEASURE_ARGS, "residue_a": "Z409"}),
+        ("measure_geometry", {**MEASURE_ARGS, "residue_b": "PRO370"}),
         ("measure_geometry", {**MEASURE_ARGS, "identifier": "../../etc/passwd"}),
         ("measure_geometry", {**MEASURE_ARGS, "identifier": "/etc/passwd"}),
         ("measure_geometry", {**MEASURE_ARGS, "identifier": "1ogs.cif;rm -rf /"}),
         ("measure_geometry", {**MEASURE_ARGS, "uniprot_id": "P04062 "}),
-        ("measure_geometry", {**MEASURE_ARGS, "chain_a": ""}),
-        ("measure_geometry", {**MEASURE_ARGS, "chain_b": "A/B"}),
+        ("measure_geometry", {**MEASURE_ARGS, "residue_a": "N409:"}),
+        ("measure_geometry", {**MEASURE_ARGS, "residue_b": "F370:A/B"}),
         ("evaluate_claim", {**CLAIM_ARGS, "relation": "roughly"}),
         ("evaluate_claim", {**CLAIM_ARGS, "relation": "equals"}),
         # --- the relation and its number must agree ---------------------------------------------
@@ -210,13 +208,26 @@ def test_the_descriptions_explain_what_counts_as_evidence(registry):
         ("evaluate_claim", {**CLAIM_ARGS, "relation": "not_in_contact"}),
         ("evaluate_claim", {**CLAIM_ARGS, "relation": "at_most", "claimed_distance_a": None}),
         ("evaluate_claim", {**CLAIM_ARGS, "relation": "about", "claimed_distance_a": None}),
+        # --- arguments removed by 18.40 item 2: refused, never silently ignored ------------------
+        ("measure_geometry", {**MEASURE_ARGS, "kind": "theoretical"}),
+        ("measure_geometry", {**MEASURE_ARGS, "kind": "PREDICTED"}),
+        ("measure_geometry", {**MEASURE_ARGS, "kind": "predicted"}),
+        ("measure_geometry", {**MEASURE_ARGS, "wild_type_a": "N", "position_a": 409}),
+        ("measure_geometry", {**MEASURE_ARGS, "chain_a": "A"}),
+        ("evaluate_claim", {**CLAIM_ARGS, "tolerance_a": 0.5}),
+        ("evaluate_claim", {**CLAIM_ARGS, "tolerance_a": 100.0}),
+        ("evaluate_claim", {**CLAIM_ARGS, "tolerance_a": None}),
+        ("interface_contacts", {"kind": "experimental", "identifier": "1OGS", "chain_a": "A",
+                                "chain_b": "B"}),
+        ("get_confidence", {"kind": "predicted", "identifier": GBA}),
         # --- extra or missing fields ------------------------------------------------------------
         ("measure_geometry", {**MEASURE_ARGS, "path": "/etc/passwd"}),
         ("measure_geometry", {**MEASURE_ARGS, "file_name": "AF-P04062-F1_v6.pdb"}),
         ("measure_geometry", {**MEASURE_ARGS, "thresholds": {"min_plddt": 0}}),
-        ("measure_geometry", {k: v for k, v in MEASURE_ARGS.items() if k != "position_b"}),
-        ("interface_contacts", {"kind": "predicted", "identifier": GBA, "chain_a": "A"}),
-        ("get_confidence", {"identifier": GBA}),
+        ("measure_geometry", {k: v for k, v in MEASURE_ARGS.items() if k != "residue_b"}),
+        ("measure_geometry", {k: v for k, v in MEASURE_ARGS.items() if k != "identifier"}),
+        ("interface_contacts", {"identifier": GBA, "chain_a": "A"}),
+        ("get_confidence", {}),
         ("evaluate_claim", {k: v for k, v in CLAIM_ARGS.items() if k != "relation"}),
         # --- not an object at all ---------------------------------------------------------------
         ("measure_geometry", "P04062"),
@@ -308,7 +319,7 @@ def test_measure_geometry_tells_the_model_what_counts_false_means(registry, ctx)
 def test_measure_geometry_stops_on_a_numbering_mismatch_without_a_measurement(registry, ctx, geo_api):
     _result, payload = run(
         registry, ctx, "measure_geometry",
-        {**MEASURE_ARGS, "wild_type_a": "N", "position_a": 370, "wild_type_b": "W", "position_b": 100},
+        {**MEASURE_ARGS, "residue_a": "N370", "residue_b": "W100"},
     )
     assert payload["status"] == "numbering_failed"
     assert payload["stop"] is True
@@ -324,11 +335,9 @@ def test_measure_geometry_never_shows_the_model_a_server_path(registry, ctx, tmp
 
 
 def test_measure_geometry_on_an_experimental_entry_keeps_the_database_identity(registry, ctx):
-    _result, payload = run(
-        registry, ctx, "measure_geometry", {**MEASURE_ARGS, "kind": "experimental", "identifier": "1OGS"}
-    )
+    _result, payload = run(registry, ctx, "measure_geometry", {**MEASURE_ARGS, "identifier": "1OGS"})
     assert payload["status"] == "ok"
-    assert payload["kind"] == "experimental"
+    assert payload["kind"] == "experimental"  # read from the PDB id, never supplied
     assert payload["confidence"]["metric"] == "b_factor"
     assert payload["confidence"]["resolution_a"] == 2.0
     assert payload["confidence"]["method"] == "X-RAY DIFFRACTION"
@@ -351,9 +360,7 @@ def test_a_junk_pdb_file_yields_no_measurement_at_all(registry, ctx, geo_api):
 
 def test_an_unparsable_mmcif_file_is_an_error_not_a_measurement(registry, ctx, geo_api):
     geo_api.files[RCSB_1OGS_FILE_URL] = b"this is not a coordinate file\n"
-    result, content = run(
-        registry, ctx, "measure_geometry", {**MEASURE_ARGS, "kind": "experimental", "identifier": "1OGS"}
-    )
+    result, content = run(registry, ctx, "measure_geometry", {**MEASURE_ARGS, "identifier": "1OGS"})
     assert result.ok is False
     assert result.error_kind == "exception"
     assert "Traceback" not in content
@@ -440,17 +447,15 @@ def test_nothing_in_a_verdict_result_overclaims(registry, ctx):
     "name, args",
     [
         ("measure_geometry", MEASURE_ARGS),
-        ("measure_geometry", {**MEASURE_ARGS, "kind": "experimental", "identifier": "1OGS"}),
-        ("measure_geometry", {**MEASURE_ARGS, "position_a": 370, "wild_type_b": "W",
-                              "position_b": 100}),
+        ("measure_geometry", {**MEASURE_ARGS, "identifier": "1OGS"}),
+        ("measure_geometry", {**MEASURE_ARGS, "residue_a": "N370", "residue_b": "W100"}),
         ("evaluate_claim", CLAIM_ARGS),
         ("evaluate_claim", {**CLAIM_ARGS, "claimed_distance_a": 3.0}),
         ("evaluate_claim", {**CLAIM_ARGS, "compares_wild_type_and_mutant": True}),
-        ("evaluate_claim", {**CLAIM_ARGS, "kind": "experimental", "identifier": "1OGS"}),
-        ("interface_contacts", {"kind": "experimental", "identifier": "1OGS", "chain_a": "A",
-                                "chain_b": "B"}),
-        ("get_confidence", {"kind": "predicted", "identifier": GBA}),
-        ("get_confidence", {"kind": "experimental", "identifier": "1OGS"}),
+        ("evaluate_claim", {**CLAIM_ARGS, "identifier": "1OGS"}),
+        ("interface_contacts", {"identifier": "1OGS", "chain_a": "A", "chain_b": "B"}),
+        ("get_confidence", {"identifier": GBA}),
+        ("get_confidence", {"identifier": "1OGS"}),
     ],
 )
 def test_no_result_of_any_geometry_tool_claims_proof(registry, ctx, name, args):
@@ -465,7 +470,7 @@ def test_no_result_of_any_geometry_tool_claims_proof(registry, ctx, name, args):
 def test_a_failed_numbering_check_reaches_the_model_as_inconclusive(registry, ctx):
     _result, payload = run(
         registry, ctx, "evaluate_claim",
-        {**CLAIM_ARGS, "wild_type_a": "N", "position_a": 370, "wild_type_b": "W", "position_b": 100},
+        {**CLAIM_ARGS, "residue_a": "N370", "residue_b": "W100"},
     )
     assert payload["verdict"] == "inconclusive"
     assert payload["geometry_status"] == "numbering_failed"
@@ -478,7 +483,8 @@ def test_a_cross_chain_predicted_claim_is_inconclusive_even_with_support(registr
     ).encode("utf-8")
     _result, payload = run(
         registry, ctx, "evaluate_claim",
-        {**CLAIM_ARGS, "chain_a": "A", "chain_b": "B", "independent_support": ["PMID:12345678"]},
+        {**CLAIM_ARGS, "residue_a": "N409:A", "residue_b": "F370:B",
+         "independent_support": ["PMID:12345678"]},
     )
     assert payload["verdict"] == "inconclusive"
     assert any("PAE" in reason and "ipTM" in reason for reason in payload["reasons"])
@@ -495,7 +501,7 @@ def test_interface_contacts_marks_a_predicted_interface_unusable(registry, ctx, 
     ).encode("utf-8")
     result, payload = run(
         registry, ctx, "interface_contacts",
-        {"kind": "predicted", "identifier": GBA, "chain_a": "A", "chain_b": "B"},
+        {"identifier": GBA, "chain_a": "A", "chain_b": "B"},
     )
     assert result.ok is True, result.content
     assert payload["status"] == "ok"
@@ -512,14 +518,14 @@ def test_interface_contacts_marks_a_predicted_interface_unusable(registry, ctx, 
 def test_interface_contacts_refuses_one_chain_against_itself(registry, ctx):
     _result, payload = run(
         registry, ctx, "interface_contacts",
-        {"kind": "experimental", "identifier": "1OGS", "chain_a": "A", "chain_b": "A"},
+        {"identifier": "1OGS", "chain_a": "A", "chain_b": "A"},
     )
     assert payload["status"] == "chain_not_found"
     assert any("different chains" in reason for reason in payload["reasons"])
 
 
 def test_get_confidence_reports_plddt_for_a_prediction(registry, ctx):
-    result, payload = run(registry, ctx, "get_confidence", {"kind": "predicted", "identifier": GBA})
+    result, payload = run(registry, ctx, "get_confidence", {"identifier": GBA})
     assert result.ok is True, result.content
     assert payload["metric"] == "plddt"
     assert payload["chains"][0]["fraction_below_very_low"] == 0.25
@@ -529,7 +535,7 @@ def test_get_confidence_reports_plddt_for_a_prediction(registry, ctx):
 
 
 def test_get_confidence_refuses_to_call_a_b_factor_a_plddt(registry, ctx):
-    _result, payload = run(registry, ctx, "get_confidence", {"kind": "experimental", "identifier": "1OGS"})
+    _result, payload = run(registry, ctx, "get_confidence", {"identifier": "1OGS"})
     assert payload["metric"] == "b_factor"
     assert payload["chains"][0]["fraction_at_or_above_min"] is None
     assert any("NOT" in reason and "pLDDT" in reason for reason in payload["reasons"])
@@ -555,7 +561,7 @@ def test_each_geometry_step_is_logged_with_its_tool_inputs_and_output(registry, 
 def test_the_registry_records_the_duration_of_every_geometry_call(registry, ctx, caplog):
     caplog.set_level(logging.INFO, logger="bioagents.tools.registry")
     good = registry.execute("measure_geometry", MEASURE_ARGS, ctx)
-    bad = registry.execute("measure_geometry", {"kind": "predicted"}, ctx)
+    bad = registry.execute("measure_geometry", {"identifier": GBA}, ctx)
     assert good.duration_ms >= 0 and bad.duration_ms >= 0
     assert "tool=measure_geometry ok=True error_kind=None duration_ms=" in caplog.text
     assert "tool=measure_geometry ok=False error_kind=invalid_arguments duration_ms=" in caplog.text
@@ -639,7 +645,7 @@ def test_a_crowded_interface_keeps_its_status_and_provenance(registry, ctx, geo_
     geo_api.files[AFDB_GBA_PDB_URL] = c.pdb_text([{"A": wide_a, "B": wide_b}]).encode("utf-8")
     result = registry.execute(
         "interface_contacts",
-        {"kind": "predicted", "identifier": GBA, "chain_a": "A", "chain_b": "B", "cutoff_a": 20.0},
+        {"identifier": GBA, "chain_a": "A", "chain_b": "B", "cutoff_a": 20.0},
         ctx,
     )
     assert_within_budget(result)
@@ -657,7 +663,7 @@ def test_a_crowded_confidence_report_keeps_its_status_and_provenance(registry, c
         for chain in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
     }
     geo_api.files[AFDB_GBA_PDB_URL] = c.pdb_text([many_chains]).encode("utf-8")
-    result = registry.execute("get_confidence", {"kind": "predicted", "identifier": GBA}, ctx)
+    result = registry.execute("get_confidence", {"identifier": GBA}, ctx)
     assert_within_budget(result)
     payload = content_of(result)
     assert payload["status"] == "ok"
