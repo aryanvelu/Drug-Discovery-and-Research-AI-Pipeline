@@ -447,7 +447,9 @@ class RetractionChecker:
             raise ValueError("a valid DOI or PMID is needed to check retraction status")
         key = f"doi:{clean_doi}" if clean_doi else f"pmid:{clean_pmid}"
         cached = self._cached(key)
-        if cached is not None and (clean_pmid is None or cached.pmid in (None, clean_pmid)):
+        # A caller's PMID is only served from cache when the cached answer carries that same PMID; an entry
+        # with no PMID never had it checked, so it is looked up afresh.
+        if cached is not None and (clean_pmid is None or cached.pmid == clean_pmid):
             return cached.model_copy(update={"notes": [*cached.notes, "served from this process's cache", *notes]})
         result = self._lookup(clean_doi, clean_pmid, notes)
         if result.status != "unknown":  # a failure is retried next time, never remembered

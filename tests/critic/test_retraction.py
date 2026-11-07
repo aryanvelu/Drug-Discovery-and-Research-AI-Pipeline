@@ -487,6 +487,19 @@ def test_a_cached_doi_result_is_not_served_for_a_conflicting_pmid():
     assert result.status == "unknown"  # looked up afresh and the mismatch caught
 
 
+def test_a_cached_result_with_no_pmid_is_not_served_for_a_call_that_gives_a_pmid():
+    """Europe PMC's record has no PMID, so the cached answer never checked one; a later PMID is looked up."""
+    router = Router(crossref_body(DOI, updated_by=[]), epmc_body(epmc_record(DOI, None)))
+    checker = make_checker(router)
+    first = checker.check(doi=DOI)
+    assert first.pmid is None
+    count = len(router.requests)
+    second = checker.check(doi=DOI, pmid=PMID)
+    assert len(router.requests) > count
+    assert "served from this process's cache" not in second.notes
+    assert second.pmid == PMID
+
+
 def test_cache_ttl_must_be_positive():
     with pytest.raises(ValueError):
         make_checker(clean_router(), cache_ttl_s=0)

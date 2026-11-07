@@ -2,7 +2,8 @@
 
 `tier_and_wording_audit` flags, by rule and without a model:
 
-* `overclaim`: a certainty word ("proves", "established", "definitively", ...) in any statement.
+* `overclaim`: a certainty word ("proves", "established", "definitively", ...) in any statement, unless
+  "not", "no", "cannot" or "never" is within the three words before it ("could not confirm").
 * `causal_language`: a causal verb ("causes", "drives", "leads to", ...); worth checking against the
   cited design, which is often observational.
 * `prediction_unlabelled`: a `computational_prediction` statement without "predicted" / "computed" (or
@@ -33,18 +34,27 @@ TOOL_VERSION = "bioagents.critic.audit/0.1"
 EvidenceTier = Literal["literature", "database", "computational_prediction"]
 FlagKind = Literal["overclaim", "causal_language", "prediction_unlabelled", "prediction_as_fact"]
 
+# "validation cohort/set/dataset/study/sample" names a design element, not a claim, so it is not matched.
 OVERCLAIM_RE = re.compile(
-    r"\b(prov(?:e|es|ed|en|ing)|proof|establish(?:es|ed|ing)?|validat\w*|confirm(?:s|ed|ing)?|"
+    r"\b(prov(?:e|es|ed|en|ing)|proof|establish(?:es|ed|ing)?|"
+    r"validat(?!ion\s+(?:cohorts?|sets?|datasets?|stud(?:y|ies)|samples?)\b)\w*|confirm(?:s|ed|ing)?|"
     r"definitive(?:ly)?|conclusive(?:ly)?|undoubtedly|unequivocal(?:ly)?|indisputabl[ey]|irrefutabl[ey]|"
     r"beyond (?:any |all )?doubt|clearly (?:shows?|demonstrates?)|certainly|guarantee[sd]?|cures?|breakthrough)\b",
     re.IGNORECASE,
 )
+# Not matched: "induced pluripotent" (a cell type), and the noun "results in" ("the results in our cohort",
+# "results in Table 2"). "X results in the loss of Y" is still matched: a following "the" is ambiguous.
 CAUSAL_RE = re.compile(
-    r"\b(caus(?:e|es|ed|ing|al|ally|ation)|leads? to|led to|drives?|driven by|driving|results? in|"
-    r"resulted in|responsible for|induc(?:e|es|ed|ing)|triggers?|triggered|determines?|underlies|"
-    r"is the mechanism)\b",
+    r"\b(caus(?:e|es|ed|ing|al|ally|ation)|leads? to|led to|drives?|driven by|driving|"
+    r"(?<!\bthe )(?<!\bour )(?<!\bthese )(?<!\bthose )(?<!\btheir )"
+    r"results? in(?!\s+(?:tables?|fig(?:ure)?s?|supplementary|our|this|these)\b)|"
+    r"resulted in|responsible for|induc(?:e|es|ing|ed(?!\s+pluripotent))|triggers?|triggered|determines?|"
+    r"underlies|is the mechanism)\b",
     re.IGNORECASE,
 )
+# A certainty word with one of these within the three words before it is negated ("could not confirm").
+_NEGATORS = frozenset({"not", "no", "cannot", "never"})
+_NEGATION_WINDOW = 3
 PREDICTION_LABEL_RE = re.compile(
     r"\b(predict\w*|comput\w*|in silico|model(?:l)?ed|estimated?|simulat\w*)\b", re.IGNORECASE
 )
@@ -83,10 +93,18 @@ class AuditResult(BaseModel):
     tool_version: str = TOOL_VERSION
 
 
-def _matches(pattern: re.Pattern[str], text: str) -> list[str]:
-    """Distinct matched phrases, lower-cased, in order of first appearance."""
+def _negated(text: str, start: int) -> bool:
+    """True when one of `_NEGATORS` is among the three words before position `start`."""
+    before = re.findall(r"\w+", text[:start].lower())[-_NEGATION_WINDOW:]
+    return any(word in _NEGATORS for word in before)
+
+
+def _matches(pattern: re.Pattern[str], text: str, *, skip_negated: bool = False) -> list[str]:
+    """Distinct matched phrases, lower-cased, in order of first appearance; optionally minus negated ones."""
     seen: list[str] = []
     for match in pattern.finditer(text):
+        if skip_negated and _negated(text, match.start()):
+            continue
         phrase = match.group(0).lower()
         if phrase not in seen:
             seen.append(phrase)
@@ -96,7 +114,7 @@ def _matches(pattern: re.Pattern[str], text: str) -> list[str]:
 def _flags_for(index: int, statement: AuditStatement) -> list[AuditFlag]:
     """All rule flags for one statement."""
     flags: list[AuditFlag] = []
-    overclaim = _matches(OVERCLAIM_RE, statement.text)
+    overclaim = _matches(OVERCLAIM_RE, statement.text, skip_negated=True)
     causal = _matches(CAUSAL_RE, statement.text)
     is_prediction = statement.evidence_tier == PREDICTION_TIER
     if overclaim:
@@ -190,11 +208,17 @@ class IndependenceResult(BaseModel):
     tool_version: str = TOOL_VERSION
 
 
+# Placeholders GEO and paper metadata use for a missing cohort or accession, on top of BLANK_IDS.
+_TEXT_PLACEHOLDERS = BLANK_IDS | frozenset({
+    "not applicable", "not reported", "not specified", "not provided", "missing", "tbd", "none reported",
+})
+
+
 def _clean_text_id(value: str) -> str | None:
     """Case-folded, whitespace-collapsed identifier text, or None when blank or a placeholder ('n/a')."""
     text = " ".join(str(value).split()).casefold()
     # Two items both saying "unavailable" share no data; a placeholder must never make a pair.
-    return None if text in BLANK_IDS else text
+    return None if text in _TEXT_PLACEHOLDERS else text
 
 
 def _is_placeholder(raw: str) -> bool:

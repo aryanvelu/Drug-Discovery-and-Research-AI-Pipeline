@@ -138,29 +138,73 @@ def test_audit_rejects_bad_input():
     assert tier_and_wording_audit([]).flags == []
 
 
-# ------------------------------------------------------------------------- pinned behaviour (reported)
-# These pin what the word rules do today on common neuroscience phrasing. They are NOT endorsements: each
-# is a false positive the coordinator should know about. If the rule is narrowed, flip the assertion.
+# ------------------------------------------------------------------------- common neuroscience phrasing
+# These were false positives (reported, then narrowed). Each accepted case has a rejected twin so the
+# narrowing cannot silently swallow the real overclaim or causal claim.
 
 
-def test_pinned_validation_cohort_is_flagged_as_overclaim():
-    """`validat\\w*` fires on the neutral design term 'validation cohort' (false positive, reported)."""
-    assert "overclaim" in kinds("The association replicated in an independent validation cohort.")
+@pytest.mark.parametrize("text", [
+    "The association replicated in an independent validation cohort.",
+    "Performance held in the validation set and the validation dataset.",
+    "A validation study and validation samples were used.",
+])
+def test_validation_design_terms_are_not_overclaim(text):
+    assert "overclaim" not in kinds(text)
 
 
-def test_pinned_induced_pluripotent_stem_cells_is_flagged_as_causal():
-    """`induc(e|es|ed|ing)` fires on 'induced pluripotent stem cell' (false positive, reported)."""
-    assert "causal_language" in kinds("TREM2 expression was measured in induced pluripotent stem cell microglia.")
+@pytest.mark.parametrize("text", ["We validated the finding in mice.", "This validates TREM2 as a target."])
+def test_validation_as_a_claim_is_still_overclaim(text):
+    assert "overclaim" in kinds(text)
 
 
-def test_pinned_results_in_table_is_flagged_as_causal():
-    """`results? in` fires on 'the results in Table 2' (false positive, reported)."""
-    assert "causal_language" in kinds("The results in Table 2 show an association with APOE4.")
+@pytest.mark.parametrize("text", [
+    "TREM2 expression was measured in induced pluripotent stem cell microglia.",
+    "iPSC-derived neurons from GBA1 carriers were profiled.",
+])
+def test_induced_pluripotent_cells_are_not_causal(text):
+    assert "causal_language" not in kinds(text)
 
 
-def test_pinned_negated_certainty_is_still_flagged():
-    """'could not confirm' is flagged overclaim: the rules do not read negation (reported)."""
-    assert "overclaim" in kinds("We could not confirm the association.")
+def test_induces_as_a_verb_is_still_causal():
+    assert "causal_language" in kinds("LRRK2 activity induces apoptosis in dopaminergic neurons.")
+
+
+@pytest.mark.parametrize("text", [
+    "The results in Table 2 show an association with APOE4.",
+    "Results in Figure 3 show lower SNCA levels.",
+    "Our results in this cohort are consistent with prior work.",
+    "The results in the replication sample were similar.",
+])
+def test_results_in_as_a_noun_is_not_causal(text):
+    assert "causal_language" not in kinds(text)
+
+
+@pytest.mark.parametrize("text", [
+    "GBA1 loss results in increased lysosomal stress.",
+    "TREM2 deletion results in the loss of microglial clustering.",
+])
+def test_results_in_as_a_verb_is_still_causal(text):
+    assert "causal_language" in kinds(text)
+
+
+@pytest.mark.parametrize("text", [
+    "We could not confirm the association.",
+    "This analysis did not prove a causal role.",
+    "No evidence firmly establishes MAPT as the driver.",
+    "The effect was never confirmed in humans.",
+    "These data cannot prove that APOE4 is harmful.",
+])
+def test_negated_certainty_is_not_overclaim(text):
+    assert "overclaim" not in kinds(text)
+
+
+@pytest.mark.parametrize("text", [
+    "We confirmed the association.",
+    "This analysis proves a causal role.",
+    "Not only was the effect small, but this study proves APOE4 is harmful.",  # negator too far away
+])
+def test_unnegated_certainty_is_still_overclaim(text):
+    assert "overclaim" in kinds(text)
 
 
 # ------------------------------------------------------------------------- check_independence
@@ -221,7 +265,8 @@ def test_placeholders_never_pair(placeholder):
     assert result.ignored_identifiers == []  # a placeholder is dropped silently, not reported as unusable
 
 
-@pytest.mark.parametrize("placeholder", ["not applicable", "Not reported"])
+@pytest.mark.parametrize("placeholder", ["not applicable", "Not reported", "not  specified", "Not Provided",
+                                         "MISSING", "tbd", "None reported"])
 def test_geo_style_placeholders_never_pair(placeholder):
     """GEO and paper metadata often say 'not applicable' / 'not reported' for a missing cohort. These are not
     in BLANK_IDS, so two items both saying it are paired as 'sharing a cohort'. Adversarial; reported."""
