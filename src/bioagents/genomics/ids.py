@@ -88,7 +88,9 @@ _HGNC_FIELDS = (
 )
 _HGNC_ID_PATTERN = r"^HGNC:[0-9]+$"
 # UniProtKB accession, the format UniProt documents (and rejects anything else with HTTP 400).
-_UNIPROT_PATTERN = r"^([OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){1,2})$"
+# Public so other modules import it rather than copy it (contract 18.45); the private name stays as an alias.
+UNIPROT_PATTERN = r"^([OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){1,2})$"
+_UNIPROT_PATTERN = UNIPROT_PATTERN
 _MAX_NAME_CHARS = 120
 _MAX_LISTED_VALUES = 5  # an echoed list names the first few and counts the rest (write-a-tool, rule 5)
 
@@ -314,7 +316,7 @@ def _checked_hgnc_id(hgnc_id: Any) -> str:
 def _checked_accession(uniprot_id: Any) -> str:
     """A UniProtKB accession in canonical form, or ValueError. An isoform suffix (`-2`) is not accepted."""
     text = uniprot_id.strip().upper() if isinstance(uniprot_id, str) else ""
-    if not re.fullmatch(_UNIPROT_PATTERN, text):
+    if not re.fullmatch(UNIPROT_PATTERN, text):
         raise ValueError(f"uniprot_id must be a UniProtKB accession such as P05067, got {uniprot_id!r}")
     return text
 
