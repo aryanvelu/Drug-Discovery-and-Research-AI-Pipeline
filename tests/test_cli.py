@@ -114,6 +114,9 @@ def _statuses(model: type[BaseModel]) -> tuple[str, ...]:
 # --------------------------------------------------------------------------------- the fakes and deps
 
 
+_real_build_logger = cli._build_logger
+
+
 class _Dummy:
     """Stands in for anything a subcommand wires up: an LLM, an embedder, an HTTP client, a cache."""
 
@@ -173,6 +176,11 @@ def _run_subcommand(subcommand: str, report: Any, monkeypatch: pytest.MonkeyPatc
     for helper in ("_llm", "_embedder", "_conn_factory", "_session",
                    "_identity_http", "_genomics_http", "_structure_http", "_http_cache"):
         monkeypatch.setattr(cli, helper, _Dummy())
+    if subcommand == "report":  # `report` needs a runs row (19.14: agent 19's ledger references it); fake one
+        monkeypatch.setattr(cli, "_open_run", lambda *a, **k: "00000000-0000-4000-8000-000000000019")
+        monkeypatch.setattr(cli, "_close_run", lambda *a, **k: None)
+        monkeypatch.setattr(cli, "_build_logger", lambda run_id, log_file, conn_factory: (_real_build_logger(
+            run_id, log_file, None)[0], None))
 
     agent_module, agent_name = AGENT_SUBCOMMANDS[subcommand]
     fake = _FakeAgent(report)
@@ -297,6 +305,11 @@ def test_json_output_is_still_the_exact_one(subcommand: str, monkeypatch: pytest
     for helper in ("_llm", "_embedder", "_conn_factory", "_session",
                    "_identity_http", "_genomics_http", "_structure_http", "_http_cache"):
         monkeypatch.setattr(cli, helper, _Dummy())
+    if subcommand == "report":  # `report` needs a runs row (19.14); fake one, as in _run_subcommand
+        monkeypatch.setattr(cli, "_open_run", lambda *a, **k: "00000000-0000-4000-8000-000000000019")
+        monkeypatch.setattr(cli, "_close_run", lambda *a, **k: None)
+        monkeypatch.setattr(cli, "_build_logger", lambda run_id, log_file, conn_factory: (_real_build_logger(
+            run_id, log_file, None)[0], None))
     agent_module, agent_name = AGENT_SUBCOMMANDS[subcommand]
     for module_name, name in _imports_of(args.func):
         if not module_name.startswith("bioagents.agents."):
@@ -560,3 +573,20 @@ def _secret(value: str) -> Any:
     from pydantic import SecretStr
 
     return SecretStr(value)
+
+
+def test_report_with_no_runs_row_stops_before_any_agent_call(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                                             capsys: pytest.CaptureFixture[str]) -> None:
+    """Review of 19.14: agent 19's ledger references the runs row, so `report` refuses to run without one
+    (an empty report would otherwise read as "nothing found"). Twin: with a row, the agent is called."""
+    import bioagents.agents.orchestrator as orch
+
+    calls: list[Any] = []
+    monkeypatch.setattr(orch, "write_report", lambda *a, **k: calls.append(1))
+    for helper in ("_llm", "_embedder", "_conn_factory"):
+        monkeypatch.setattr(cli, helper, _Dummy())
+    monkeypatch.setattr(cli, "_open_run", lambda *a, **k: None)
+    args = cli.build_parser().parse_args(["report", "Is TREM2 a good therapeutic target?"])
+    assert args.func(args, _deps(tmp_path)) == 1
+    assert calls == []
+    assert "could not record the report run" in capsys.readouterr().err

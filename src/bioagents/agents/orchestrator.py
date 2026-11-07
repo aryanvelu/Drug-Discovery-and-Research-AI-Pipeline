@@ -1023,7 +1023,7 @@ def render_markdown(*, run_id: str, question: str, status: ReportStatus, banner:
     lines += [f"- {item}" for item in not_completed] or ["Nothing."]
     lines += _review_lines(review_verdict, review_items)
     if blockers:
-        lines += ["", "## Blockers (agent 18)", "", *(f"- {b}" for b in blockers)]
+        lines += ["", "## Blockers (agent 18)", "", *(f"- {_md_escape(b)}" for b in blockers)]  # model text inside
     lines += ["", "## References", ""]
     if notes.references:
         for number, (text, ids) in enumerate(notes.references, start=1):

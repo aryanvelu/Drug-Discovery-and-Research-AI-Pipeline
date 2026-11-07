@@ -710,7 +710,8 @@ def _run_recorded(args: argparse.Namespace, deps: Deps, agent: str, inputs: dict
                   conn_factory: Callable[[], Any], embedder: Any,
                   call: Callable[[Any], Any],
                   protein_of: Callable[[Any], str | None] | None = None,
-                  printer: Callable[[Any, bool], None] | None = None) -> tuple[Any, int]:
+                  printer: Callable[[Any, bool], None] | None = None,
+                  require_run: bool = False) -> tuple[Any, int]:
     """Run one agent as a recorded run: runs row, Postgres + `--log-file` step log, result, curation, finish.
 
     `call(step_logger)` runs the agent. Returns (the agent's report, the exit code). The exit code is the
@@ -722,6 +723,11 @@ def _run_recorded(args: argparse.Namespace, deps: Deps, agent: str, inputs: dict
     `printer(result, as_json)` replaces `_print_result` for a subcommand that renders a field itself.
     """
     run_id = _open_run(conn_factory, deps.settings, agent, inputs)
+    if require_run and run_id is None:
+        # Agent 19's ledger entries reference this runs row; without it every write fails and an empty report
+        # would read as "nothing found" (review, 19.14). Stop before any model call instead.
+        print(f"could not record the {agent} run in the database; nothing was run (check `doctor`)", file=sys.stderr)
+        return None, 1
     step_logger, postgres = _build_logger(
         run_id or str(uuid.uuid4()), args.log_file, conn_factory if run_id else None
     )
@@ -1144,7 +1150,9 @@ def _item_value(item: Any, key: str) -> Any:
 
 
 def _clip_line(text: Any, limit: int) -> str:
-    one_line = " ".join(str(text).split())
+    """One line of model-written text for the terminal: whitespace collapsed, control characters dropped (so an
+    escape sequence in a finding is not interpreted by the terminal), clipped to `limit`."""
+    one_line = " ".join("".join(ch for ch in str(text) if ch.isprintable() or ch.isspace()).split())
     return one_line if len(one_line) <= limit else one_line[: limit - 3] + "..."
 
 
@@ -1238,7 +1246,7 @@ def cmd_critique(args: argparse.Namespace, deps: Deps) -> int:
         return 2
     claim = args.claim.strip()
     conn_factory, embedder = _conn_factory(deps.settings), _embedder(deps.settings)
-    _, code = _run_recorded(
+    result, code = _run_recorded(
         args, deps, "critique", {"claim": claim}, conn_factory, embedder,
         lambda step_logger: critique(
             _llm(deps.settings),
@@ -1252,7 +1260,12 @@ def cmd_critique(args: argparse.Namespace, deps: Deps) -> int:
         ),
         printer=_print_critique,
     )
+    # A blocked verdict (a retracted or failing citation) exits 1 like a blocked report, so a script can see it; the
+    # runs row stays `ok` (the critique itself ran) with the verdict in its output (review, 19.14).
+    if code == 0 and getattr(result, "verdict", None) == "blocked":
+        return 1
     return code
+
 
 
 def cmd_report(args: argparse.Namespace, deps: Deps) -> int:
@@ -1283,7 +1296,7 @@ def cmd_report(args: argparse.Namespace, deps: Deps) -> int:
 
     _, code = _run_recorded(
         args, deps, "report", {"question": question, "out_dir": str(out_dir)}, conn_factory, embedder,
-        call, printer=_print_orchestrator_report,
+        call, printer=_print_orchestrator_report, require_run=True,
     )
     return code
 

@@ -102,6 +102,9 @@ def _run_wired(cli_module: Any, subcommand: str, monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(cli_module, "_embedder", lambda settings: _Dummy())
     monkeypatch.setattr(cli_module, "_conn_factory", lambda settings: _no_db)
     monkeypatch.setattr(steplog, "PostgresSink", _NullSink)
+    if subcommand == "report":  # `report` needs a runs row (19.14: agent 19's ledger references it); fake one
+        monkeypatch.setattr(cli_module, "_open_run", lambda *a, **k: "00000000-0000-4000-8000-000000000019")
+        monkeypatch.setattr(cli_module, "_close_run", lambda *a, **k: None)
 
     module_name, func_name = AGENT_SUBCOMMANDS[subcommand]
     module = importlib.import_module(module_name)

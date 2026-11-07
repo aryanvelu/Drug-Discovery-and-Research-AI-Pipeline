@@ -245,6 +245,12 @@ class CitedDocument(BaseModel):
     cite_as: list[str] = []
 
 
+# A failure from `record_failures` (database record of the ledger), told apart from a literature-citation failure so
+# the required fix points at the record, not at swapping a correct registry source for literature (review, 19.13).
+_RECORD_FAILURE_RE = re.compile(r": record L[0-9]+ ")
+_RECORD_FIX = "Cite a verified ledger record of this run, unchanged (its source_ref and text exactly as stored)."
+
+
 class StatementFacts(BaseModel):
     """What code established about one target statement."""
 
@@ -402,7 +408,7 @@ def _statement_facts(
     facts.cited_tiers = sorted({
         chunk.evidence_tier for c in statement.citations
         if c.kind == "quote" and c.chunk_id is not None and (chunk := session.get(c.chunk_id)) is not None
-    } | ({"database"} if statement.records else set()))
+    } | ({"database"} if statement.records and not bad_records else set()))
     if not statement.citations:
         if bad_records:
             facts.citation_failures = bad_records
@@ -430,7 +436,11 @@ def _statement_facts(
             facts.numbers_found_in_citations = True  # the numbers its quotes lack are in its database records
             return facts
         facts.numbers_found_in_citations = False
-        facts.missing_numbers = _missing_number_words(statement.text, facts.evidence_texts)
+        # Look for the missing numbers where they were allowed to come from: a literature statement's numbers
+        # only in its quotes and metadata values, never in its records.
+        allowed = facts.evidence_texts if statement.evidence_tier == "database" else [
+            t for t in facts.evidence_texts if t not in record_texts]
+        facts.missing_numbers = _missing_number_words(statement.text, allowed)
     elif reasons:
         facts.citation_failures = reasons
     else:
@@ -641,7 +651,8 @@ def code_blockers(facts: Sequence[StatementFacts]) -> list[CritiqueItem]:
             items.append(CritiqueItem(
                 statement_index=fact.index, check="citation", severity="blocker", origin="code",
                 finding=f"A citation fails the citation check: {reasons}"[:_MAX_FINDING_CHARS],
-                required_fix="Cite a retrieved literature passage with a verbatim quote of at most 40 words.",
+                required_fix=(_RECORD_FIX if all(_RECORD_FAILURE_RE.search(f) for f in fact.citation_failures)
+                              else "Cite a retrieved literature passage with a verbatim quote of at most 40 words."),
             ))
     return items
 
