@@ -27,3 +27,6 @@ ml/checkpoints/
 # CLI scratch: HTTP response cache and docking work files (never committed)
 .cache/
 .work/
+
+# Agent 19 report files (contract 19.5): generated output, never committed
+reports/
