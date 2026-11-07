@@ -71,6 +71,20 @@ def test_a_setup_with_a_passing_control_records_everything_needed_to_distrust_it
     assert store.calls == [{"kind": "experimental", "identifier": "1OGS", "uniprot_id": None}]
 
 
+def test_the_uncalibrated_threshold_travels_with_the_setup_and_with_every_score(
+    make_workspace: Callable[..., DockingWorkspace], store: h.FakeStore
+) -> None:
+    """The 2.0 A threshold is the field's convention, not a number measured here, and says so wherever it
+    goes: a reader of a passing control must not take the limit for a calibrated one."""
+    workspace = make_workspace(store, runner=h.FakeVina(rmsd_offset=0.8, scores=(-9.1,)))
+    setup = _setup(workspace)
+    result = workspace.dock_smiles(kind="experimental", identifier="1OGS", smiles=ASPIRIN)
+
+    assert setup.redock_rmsd_max_a == 2.0
+    assert "not calibrated on this setup" in " ".join(setup.warnings)
+    assert "not calibrated on this setup" in " ".join(result.warnings)
+
+
 def test_the_setup_is_remembered_so_a_later_score_can_find_it(
     make_workspace: Callable[..., DockingWorkspace], store: h.FakeStore
 ) -> None:

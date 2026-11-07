@@ -12,10 +12,13 @@ reported is code:
   separated the reference compounds from the background. One `dock_compound` score can never support a
   ranking claim at all.
 * Every score claim must name an InChIKey and receptor this run actually scored, and **every number in it
-  must be a number this run's tools reported** (score, rank, counts, seed, exhaustiveness, box, control).
-  A number from nowhere is a failure the model is told to fix.
-* The wording rule of 16.0 is applied to the model's statements with `docking.models.is_overclaim`: no
-  binds / active / hit / potent / selective / efficacy / safe / drug, ever.
+  must be a number this run's tools reported for that compound** (its own score and position, plus the
+  run's counts, seed, exhaustiveness, box and control). A number from nowhere, or another compound's
+  score, is a failure the model is told to fix.
+* The wording rule of 16.0 is applied to every statement the model writes - the message, every score
+  claim and every literature claim - with `docking.models.is_overclaim`: no binds / active / hit / potent
+  / selective / efficacy / safe / drug, ever. A literature claim may still quote a paper that uses those
+  words, because a span verified against its chunk is the paper's wording and not ours (16.14).
 * The numbers in the report come from the run's ledger, not from the model's prose, and the dossier
   findings are written from fixed templates: tier `computational_prediction`, kind `compound` (16.11), and
   only ever "scored X kcal/mol under <engine> against receptor Y, box from Z". Findings are returned;
@@ -45,7 +48,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from bioagents.agent import AgentResult, LoopConfig, run_agent
 from bioagents.agents.claims import Citation, Claim, Edge, Entity, Finding, Provenance
-from bioagents.compounds.models import INCHIKEY_PATTERN
+from bioagents.compounds.models import INCHIKEY_PATTERN, blank_verified_quotes
 from bioagents.compounds.tools import make_compound_tools
 from bioagents.config import Settings
 from bioagents.docking.models import (
@@ -63,6 +66,7 @@ from bioagents.docking.models import (
 )
 from bioagents.docking.screen import (
     CONTROL_NOTE,
+    MAX_SCREEN_BUDGET_S,
     SCREEN_TOOL_TIMEOUT_S,
     ScreenResult,
     ScreenSupport,
@@ -97,6 +101,14 @@ _MAX_STEPS = 16
 # rise in that order: clamped budget 35,880 s < tool timeout 36,000 s < this wall clock 39,600 s).
 _SETUP_HEADROOM_S = 3_600.0  # structure fetch, box, redocking control and the model's own turns
 _MAX_WALL_S = SCREEN_TOOL_TIMEOUT_S + _SETUP_HEADROOM_S
+# The ordering is *asserted*, not only described (contract 16.15). A comment cannot stop the regression
+# 16.14 decision 2 fixed: with either limit out of order a screen the registry let run to its timeout is
+# thrown away by the limit above it, which looks like the screen failing rather than like a misconfigured
+# budget. This fires on import, so the three numbers cannot drift apart unnoticed.
+assert MAX_SCREEN_BUDGET_S < SCREEN_TOOL_TIMEOUT_S < _MAX_WALL_S, (
+    "a screen must stop on its own clamped budget, inside screen_library's tool timeout, inside agent "
+    f"10's wall clock: {MAX_SCREEN_BUDGET_S} < {SCREEN_TOOL_TIMEOUT_S} < {_MAX_WALL_S} does not hold"
+)
 _MAX_QUOTE_WORDS = 40
 _MAX_CLAIMS = 15
 _MAX_SCORE_CLAIMS = 15
@@ -118,6 +130,17 @@ _RANKING_RE = re.compile(
     re.IGNORECASE,
 )
 _NUMBER_RE = re.compile(r"-?\d+(?:[.,]\d+)*")
+# Tokens that only look numeric: a UniProt accession (P05067), an AlphaFold entry id (AF-P05067-F1), a
+# ligand code (E20), an engine version (v1.2.7). Agents 11 and 14 use the same pattern.
+_IDENTIFIER_RE = re.compile(r"\b[A-Za-z][A-Za-z_]*[0-9][A-Za-z0-9_.\-]*\b")
+# A PDB-style entry id, which the pattern above cannot catch because it starts with its digit: 1TUP, 1EVE,
+# 4HHB. Four characters, the second a letter, so a count ("2001 residues", "10 compounds") is never eaten.
+_PDB_ID_RE = re.compile(r"\b\d[A-Za-z][A-Za-z0-9]{2}\b")
+# Keys whose numbers never back a statement: `provenance` carries the tool version, the parameters and the
+# run's own timestamp, which record how a number was obtained, not what was found (contract 17.5). Agent
+# 14 left this out and its test passed or failed depending on the time of day, because the run's own
+# minute supplied the number a statement needed.
+_NON_EVIDENCE_KEYS = frozenset({"provenance"})
 # UniProt's own accession regex, used to read the accession out of a receptor identifier such as
 # "P05067", "P05067-8" or an AlphaFold entry id "AF-P05067-F1".
 _UNIPROT_RE = re.compile(r"([OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){1,2})")
@@ -167,7 +190,10 @@ a refusal, and "not_found" only after a vector_search that returned nothing rele
 - Each score_claim names the compound's InChIKey, the receptor and the tool whose result supports it, and every \
 number in its statement must be a number that run's tool results reported. Nothing else is accepted.
 - Each literature claim cites chunks you retrieved in this run, with verbatim contiguous quotes of at most \
-{_MAX_QUOTE_WORDS} words (no ellipses, no joined passages), or a document record for a bibliographic fact.
+{_MAX_QUOTE_WORDS} words (no ellipses, no joined passages), or a document record for a bibliographic fact. \
+The wording rule and the numbers rule apply to a literature claim exactly as they do to a score claim: every \
+number in its statement must appear in one of that claim's own verified quotes, and a word from the forbidden \
+list is accepted only inside such a quote, where it is the paper's word and not yours.
 - A dossier_lookup finding is prior work, not a source: never cite it.
 - Keep message to a short note on scope; it is not verified, so put no findings in it.
 - If submit_report returns accepted false, fix the listed failures and call it again. If accepted true, end your turn.
@@ -209,47 +235,84 @@ class ScoreRecord(BaseModel):
     numbers: list[float] = []
 
 
-def _numbers_in(value: Any) -> list[float]:
-    """Every number inside a nested structure of dicts, lists, strings and scalars."""
+def _numbers_in(value: Any, *, identifier_safe: bool = False) -> list[float]:
+    """Every number inside a nested structure of dicts, lists, strings and scalars.
+
+    `identifier_safe=True` drops the digits of anything that is an identifier rather than a measurement
+    before reading a string, and is what the allowed pool of a score claim is built with: the pool is the
+    only place a number may enter a claim from, so a ligand code or an accession must not donate digits to
+    it. The default is permissive, for reading a quote the model verified against its chunk, where the
+    digits inside an identifier ("P301L") are the paper's own and refusing them would refuse correct work.
+    `provenance` is skipped either way (contract 17.5).
+    """
     out: list[float] = []
     if isinstance(value, bool) or value is None:
         return out
     if isinstance(value, (int, float)):
         return [float(value)]
     if isinstance(value, str):
-        for match in _NUMBER_RE.finditer(value):
+        text = _PDB_ID_RE.sub(" ", _IDENTIFIER_RE.sub(" ", value)) if identifier_safe else value
+        for match in _NUMBER_RE.finditer(text):
             try:
                 out.append(float(match.group(0).replace(",", "")))
             except ValueError:  # "1,2,3" and similar: not one number
                 continue
         return out
     if isinstance(value, dict):
-        for item in value.values():
-            out.extend(_numbers_in(item))
+        for key, item in value.items():
+            if key in _NON_EVIDENCE_KEYS:
+                continue
+            out.extend(_numbers_in(item, identifier_safe=identifier_safe))
         return out
     if isinstance(value, (list, tuple)):
         for item in value:
-            out.extend(_numbers_in(item))
+            out.extend(_numbers_in(item, identifier_safe=identifier_safe))
     return out
 
 
-def _screen_records(result: ScreenResult, index: int) -> list[ScoreRecord]:
-    """Every scored compound of one screen as a record, with that screen's own numbers attached."""
+# Fields of `ScreenControl` that are another compound's score rather than a property of the control, and
+# so are kept out of the run-level pool below.
+_CONTROL_SCORE_KEYS = frozenset({"median_reference", "median_background", "best_reference"})
+
+
+def _run_level_numbers(result: ScreenResult) -> list[float]:
+    """The numbers of one screen that belong to the whole run rather than to any single compound.
+
+    Deliberately excluded: **every other compound's score.** `score_distribution` (its minimum, maximum,
+    median, quartiles, mean and spread), the control's `median_reference` / `median_background` /
+    `best_reference`, and the per-compound rows of `controls` are all scores of other compounds, and
+    pooling them per screen let one compound's claim quote another compound's number - a library compound
+    that really scored -11.0 was allowed to report a reference compound's -9.8, and a mid-ranked compound
+    was allowed to report the screen's best score. No ranking word appears in either sentence, so the
+    position check never fires: the number itself has to be the compound's own.
+
+    A legitimate sentence about the reference set or the spread therefore cannot live inside a claim about
+    one compound. It does not need to: each reference compound is itself in `ranked`, so a claim about
+    that compound carries its own score, and the screen's distribution, control and wording are reported
+    by code in `DockingReport.screens`, where no model prose can reshape them.
+    """
     control = result.control
-    pool = _numbers_in(
+    dumped = control.model_dump() if control is not None else {}
+    return _numbers_in(
         {
-            "distribution": result.score_distribution,
+            # The count of the distribution is a count; every other entry in it is a score.
+            "n_scored": result.score_distribution.get("n"),
             "counts": [result.n_requested, result.n_attempted, result.n_docked, result.n_failed],
-            "control": control.model_dump() if control is not None else {},
+            "control": {key: value for key, value in dumped.items() if key not in _CONTROL_SCORE_KEYS},
             "percent": [round((control.separation or 0.0) * 100, 1)] if control is not None else [],
-            "controls": result.controls,
             "box": result.box.model_dump() if result.box is not None else {},
             "engine": result.vina_version,
             "redock_rmsd_a": result.redock_rmsd_a,
             "seed": result.seed,
             "exhaustiveness": result.exhaustiveness,
-        }
+        },
+        identifier_safe=True,
     )
+
+
+def _screen_records(result: ScreenResult, index: int) -> list[ScoreRecord]:
+    """Every scored compound of one screen as a record, with that screen's own numbers attached."""
+    pool = _run_level_numbers(result)
     records: list[ScoreRecord] = []
     for row in result.ranked:
         records.append(
@@ -272,7 +335,15 @@ def _screen_records(result: ScreenResult, index: int) -> list[ScoreRecord]:
                 redock_rmsd_a=result.redock_rmsd_a,
                 rankings_meaningful=result.rankings_meaningful,
                 screen_index=index,
-                numbers=sorted({*pool, float(row.get("score_kcal_mol") or 0.0), float(row.get("rank") or 0)}),
+                # This row's own score and position, plus the run-level numbers. Nothing from another row.
+                numbers=sorted(
+                    {
+                        *pool,
+                        float(row.get("score_kcal_mol") or 0.0),
+                        float(row.get("rank") or 0),
+                        float(row.get("n_ranked") or 0),
+                    }
+                ),
             )
         )
     return records
@@ -304,6 +375,7 @@ def _dock_record(output: dict[str, Any]) -> ScoreRecord | None:
             float(rmsd_max) if isinstance(rmsd_max, (int, float)) and not isinstance(rmsd_max, bool) else None
         ),
         rankings_meaningful=False,
+        # One compound, so every number here is its own or the run's. `poses` are this compound's poses.
         numbers=sorted(
             set(
                 _numbers_in(
@@ -316,7 +388,8 @@ def _dock_record(output: dict[str, Any]) -> ScoreRecord | None:
                         "engine": output.get("vina_version"),
                         "redock_rmsd_a": rmsd,
                         "redock_rmsd_max_a": rmsd_max,
-                    }
+                    },
+                    identifier_safe=True,
                 )
             )
         ),
@@ -471,6 +544,59 @@ def _citations_failures(prefix: str, citations: Sequence[Citation], session: Ret
     return failures
 
 
+def _verified_quotes(citations: Sequence[Citation], session: RetrievalSession) -> list[str]:
+    """The quotes of one claim that passed the citation check: the only spans a guard may treat as data."""
+    return [
+        citation.quote or ""
+        for citation in citations
+        if citation.kind == "quote" and _citation_failure(citation, session) is None
+    ]
+
+
+def _claim_failures(index: int, claim: Claim, session: RetrievalSession) -> list[str]:
+    """Everything wrong with one literature claim: its citations, its wording and its numbers.
+
+    Before this existed, `args.claims` was checked for citations only, while the message and every score
+    claim were wording- and number-checked. So the whole forbidden vocabulary of 16.0 plus any number at
+    all was sayable simply by putting the sentence in a literature claim: "a potent, selective inhibitor
+    that binds the active site with an IC50 of 3 nM in 97% of 4,812 assays, and is safe in humans" was
+    accepted with `status: ok` and kept verbatim in the report. A citation proves a chunk was retrieved;
+    it does not prove the sentence attached to it says what the chunk says.
+
+    The shape is agent 11's (`agents.medchem._submission_failures`), including the exemption that keeps
+    this guard from refusing correct output: a **verified** quoted span is the paper's words, not ours, so
+    a paper that calls a compound an inhibitor in its own voice can still be quoted. Any other quoted span
+    is checked as the model's own words (contract 16.14). The exemption is keyed on this claim's verified
+    quotes only, which is the whole of a literature claim's evidence - agent 10 records tool *statuses*,
+    not tool text, and a docking tool's output is not what a literature claim rests on.
+    """
+    prefix = f"claims[{index}]"
+    failures = _citations_failures(prefix, claim.citations, session)
+    verbatim = _verified_quotes(claim.citations, session)
+    word = is_overclaim(blank_verified_quotes(claim.statement, verbatim))
+    if word is not None:
+        failures.append(
+            f"{prefix}: the word {word!r} may not be used in your own voice (contract 16.0). Put the "
+            "paper's own wording inside a verified quote, or say what was measured without that word."
+        )
+    candidates: list[float] = []
+    for text in verbatim:
+        candidates.extend(_numbers_in(text))
+    for citation in claim.citations:
+        if citation.kind == "metadata" and _citation_failure(citation, session) is None:
+            candidates.extend(_numbers_in(citation.value))
+    # The model's own identifiers are not numbers: a PDB entry id (1TUP) or an accession (P05067) in a
+    # sentence is a name, and checking its digits would refuse an honest claim (contract 18.32's lesson).
+    cleaned = _PDB_ID_RE.sub(" ", _IDENTIFIER_RE.sub(" ", blank_verified_quotes(claim.statement, verbatim)))
+    unsupported = _unsupported(cleaned, candidates)
+    if unsupported:
+        failures.append(
+            f"{prefix}: the number(s) {', '.join(unsupported[:5])} appear in none of this claim's "
+            "verified quotes. Cite a quote that contains the number, or leave the number out."
+        )
+    return failures
+
+
 def _matching_records(claim: ScoreClaim, records: Sequence[ScoreRecord]) -> list[ScoreRecord]:
     """The run's results that support this claim: same compound, same receptor, same tool."""
     return [
@@ -486,19 +612,25 @@ def _supported(value: float, decimals: int, candidates: Iterable[float]) -> bool
     """True when a number the model wrote is one the run reported, at the precision it was written to.
 
     Rounding is allowed, invention is not: "-9.1" stands for -9.137, but "0.93" is not supported by a 0.9
-    the run happened to report somewhere. A fixed +/- window would accept the second (this is the shape
-    `agents.medchem._supported` already uses).
+    the run happened to report somewhere. A fixed +/- window would accept the second.
+
+    A **whole** number must EQUAL the value it reports (contract 17.6, the rule agents 8 and 9 use, which
+    that section binds on anything reusing their check): "10 compounds" does not report 10.4, and "0" does
+    not report 0.42. Only a number written with decimal places may be the value rounded to those places,
+    because writing them says how precisely it is being reported.
     """
     tolerance = 10 ** -(decimals + 4)
-    return any(
-        abs(candidate - value) < 1e-9 or abs(round(candidate, decimals) - value) < tolerance
-        for candidate in candidates
-    )
+    for candidate in candidates:
+        if abs(candidate - value) < 1e-9:
+            return True
+        if decimals and abs(round(candidate, decimals) - value) < tolerance:
+            return True
+    return False
 
 
-def _unsupported_numbers(statement: str, records: Sequence[ScoreRecord]) -> list[str]:
-    """Numbers in the statement that no matching result reported, at the precision they were written to."""
-    allowed = {value for record in records for value in record.numbers}
+def _unsupported(statement: str, candidates: Iterable[float]) -> list[str]:
+    """Every number literal in the statement that none of `candidates` reports, as it was written."""
+    allowed = list(candidates)
     unsupported: list[str] = []
     for match in _NUMBER_RE.finditer(statement):
         text = match.group(0)
@@ -511,6 +643,11 @@ def _unsupported_numbers(statement: str, records: Sequence[ScoreRecord]) -> list
         if not _supported(value, decimals, allowed):
             unsupported.append(text)
     return unsupported
+
+
+def _unsupported_numbers(statement: str, records: Sequence[ScoreRecord]) -> list[str]:
+    """Numbers in the statement that no matching result reported, at the precision they were written to."""
+    return _unsupported(statement, {value for record in records for value in record.numbers})
 
 
 # Positions a statement can claim. Only an explicit position is accepted: "ranks it 4th of 10" can be
@@ -658,7 +795,7 @@ def _submission_failures(
         failures.append(f"message: the word {word!r} may not be used about a docking score (contract 16.0)")
     records = state.records()
     for index, claim in enumerate(args.claims):
-        failures.extend(_citations_failures(f"claims[{index}]", claim.citations, session))
+        failures.extend(_claim_failures(index, claim, session))
     for index, claim in enumerate(args.score_claims):
         failures.extend(_score_claim_failures(index, claim, records))
     return [failure[:_MAX_FAILURE_CHARS] for failure in failures]
