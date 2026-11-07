@@ -281,14 +281,59 @@ def verify_claim(claim: Claim, session: RetrievalSession, conn: Any) -> str | No
         return f"verification failed: {type(exc).__name__}"
 
 
-def _is_identifier(token: str) -> bool:
-    """True for a label that starts with a letter and holds a digit: "APOE4", "ε4", "rs429358", "H21.33", "IL-6".
+# A token that mixes letters and digits is matched, never skipped (contract 19.6 amendment, coordinator's correction):
+# a number with a listed unit ("10nM") is matched as that number and unit, scientific notation ("1e-5") as a number,
+# and anything else ("APOE4", "R273H", "IL-6", "1TUP", "5xFAD", "17q21.31") as an identifier that must appear in the
+# evidence. Identifiers compare case-insensitively, with hyphens and dots ignored and ε read as e.
+_UNITS = frozenset({
+    "nM", "pM", "uM", "mM", "mg", "kg", "kDa", "bp", "kb", "Mb", "nt", "aa", "h", "min", "s", "fold", "x",
+})
+_SCIENTIFIC = re.compile(r"\d+(?:\.\d+)?[eE][+\-‐−]?\d+")
+_NUMBER_WITH_UNIT = re.compile(r"(\d+(?:\.\d+)?)([^\W\d_]+)")
+_ALLELE = re.compile(r"[eε](\d+)")  # "e4" / "ε4": an allele written apart from its gene ("APOE e4")
+_TOKEN_GAP = re.compile(r"[ \-‐]*")  # what may separate two tokens read together
+_IDENTIFIER_DROP = str.maketrans({"-": None, "‐": None, ".": None, "ε": "e"})
 
-    Its digits name a thing, not a quantity, so they are not numbers for `numbers_supported` (contract 19.6
-    amendment). A token that starts with a digit ("10nM", "1e-5", "17q21.31", "5xFAD") stays a number, the cautious
-    side: it must still occur whole in the evidence.
-    """
-    return token[0].isalpha()
+
+def _unit(text: str) -> str | None:
+    """The unit as listed in `_UNITS` (micro written u), or None if it is not one."""
+    unit = text.replace("μ", "u").replace("µ", "u")
+    return unit if unit in _UNITS else None
+
+
+def _identifier_key(token: str) -> str:
+    """An identifier in comparable form: lower case, hyphens and dots dropped, ε as e ("IL-6" -> "I:il6")."""
+    return "I:" + token.lower().translate(_IDENTIFIER_DROP)
+
+
+def _plain_number(token: str) -> str:
+    """A number in canonical form: without thousands commas, ".5" written "0.5"."""
+    if _THOUSANDS.fullmatch(token):
+        token = token.replace(",", "")
+    return "0" + token if token.startswith(".") else token
+
+
+def _canonical_token(token: str, sign: str) -> str:
+    """One digit-holding token as a number ("N:"), a number with a unit ("U:") or an identifier ("I:")."""
+    if not any(ch.isalpha() for ch in token) or _SCIENTIFIC.fullmatch(token):
+        return f"N:{sign}{_plain_number(token)}"
+    match = _NUMBER_WITH_UNIT.fullmatch(token)
+    if match and (unit := _unit(match.group(2))):
+        return f"U:{sign}{_plain_number(match.group(1))}{unit}"
+    return _identifier_key(token)
+
+
+def _joined_forms(first: str, second: str, sign: str) -> set[str]:
+    """Forms two neighbouring evidence tokens also stand for: "10 nM" for "10nM", "APOE e4" for "APOE4"."""
+    forms: set[str] = set()
+    is_number = any(ch.isdigit() for ch in first) and not any(ch.isalpha() for ch in first)
+    if is_number and (unit := _unit(second)):
+        forms.add(f"U:{sign}{_plain_number(first)}{unit}")
+    allele = _ALLELE.fullmatch(second)
+    if allele and first.isalpha():
+        forms.add(_identifier_key(first + allele.group(1)))
+        forms.add(_identifier_key(first + "e" + allele.group(1)))
+    return forms
 
 
 # ------------------------------------------------------------------ the shared citation check (contract 19.6)
@@ -438,23 +483,28 @@ def claim_citation_failures(
     return [f"{prefix}: {reason}"] if reason else []
 
 
-def _number_tokens(text: str) -> set[str]:
-    """Every number token, in canonical form: signed, without thousands commas, ".5" written "0.5".
+def _number_tokens(text: str, *, joined: bool = False) -> set[str]:
+    """Every digit-holding token of `text`, canonical and tagged as a number, a number with a unit or an identifier.
 
-    A token holding a digit counts unless it is an identifier (see `_is_identifier`).
+    With `joined`, two neighbouring tokens also count in their written-together form. Only the evidence is read
+    this way, so a statement never gains a looser reading.
     """
     normalized = normalize_text(text)
     tokens: set[str] = set()
+    previous: re.Match[str] | None = None
     for match in _TOKEN.finditer(normalized):
         token = match.group()
-        if not any(ch.isdigit() for ch in token) or _is_identifier(token):
-            continue
-        if _THOUSANDS.fullmatch(token):
-            token = token.replace(",", "")
-        if token.startswith("."):
-            token = "0" + token
-        tokens.add(("-" if _has_minus_sign(normalized, match.start()) else "") + token)
+        if any(ch.isdigit() for ch in token):
+            tokens.add(_canonical_token(token, _sign(normalized, match.start())))
+        if joined and previous is not None and _TOKEN_GAP.fullmatch(normalized[previous.end():match.start()]):
+            tokens |= _joined_forms(previous.group(), token, _sign(normalized, previous.start()))
+        previous = match
     return tokens
+
+
+def _sign(text: str, start: int) -> str:
+    """"-" when a minus sign belongs to the token starting at `start`, else ""."""
+    return "-" if _has_minus_sign(text, start) else ""
 
 
 def _has_minus_sign(text: str, start: int) -> bool:
@@ -465,12 +515,13 @@ def _has_minus_sign(text: str, start: int) -> bool:
 
 
 def numbers_supported(statement: str, evidence: Sequence[str]) -> bool:
-    """True if every number in `statement` occurs as a whole number in `evidence`.
+    """True if every number and identifier in `statement` occurs whole in `evidence`.
 
-    "5" is not found in "15", "0.5", "5.2", "-5" or "IL-6", and "5.0" is not "5". A label that starts with a letter
-    ("APOE4", "ε4", "rs429358", "R273H") is an identifier, not a number, so it is not checked here; a token that starts
-    with a digit ("10nM", "17q21.31") must occur whole. Numbers spelled as words are not seen here; the support check
-    handles those.
+    "5" is not found in "15", "0.5", "5.2", "-5" or "IL-6", and "5.0" is not "5". An identifier mixing letters and
+    digits ("R273H", "IL-6", "1TUP", "17q21.31") must appear in the evidence, compared case-insensitively with hyphens
+    and dots ignored and ε read as e; an allele form also matches its gene written apart ("APOE4" in "APOE e4"). A
+    number with a listed unit ("10nM") also matches it written apart ("10 nM"). Numbers spelled as words are not seen
+    here; the support check handles those.
     """
     wanted = _number_tokens(statement)
     if not wanted:
@@ -480,7 +531,7 @@ def numbers_supported(statement: str, evidence: Sequence[str]) -> bool:
     available: set[str] = set()
     for text in evidence:
         if isinstance(text, str):
-            available |= _number_tokens(text)
+            available |= _number_tokens(text, joined=True)
     return wanted <= available
 
 
