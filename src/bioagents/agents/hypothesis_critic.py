@@ -28,6 +28,12 @@ the critique may say is code:
   target or a verified quote is the source's words, not the critic's). An absence is stated only as
   `critic.contradict.NOTHING_FOUND` with the N a search of this run reported; "none exists" and its
   relatives are refused.
+* **Database records** (contract 19.13). A report statement may also carry `records`: verified agent 19
+  ledger entries from a database or registry tool (`RecordCitation`). Before the loop, code reads each from
+  `ledger_entries` and requires it to be a verified `metadata` entry of tier `database` in this run, with the
+  same `source_ref` and `claim_text` verbatim; a record that fails is a failing citation (a `blocker`). A
+  record is database-tier evidence only: it backs a `database` statement and its numbers, and is never
+  literature support, so a literature statement backed only by records is still uncited (a `blocker`).
 * **Display rounding.** Every float the critic tools show the model is at 4 significant figures (contract
   17.8); `CriticRecord` keeps full precision.
 * **Nothing is written to the gene dossier** (contract 19.0): `WRITES_DOSSIER_FINDINGS` is False and no
@@ -60,7 +66,7 @@ from bioagents.agents.citation import (
     numbers_supported,
     verified_quotes,
 )
-from bioagents.agents.claims import Citation, Claim, EvidenceTier
+from bioagents.agents.claims import Citation, Claim, EvidenceTier, RecordCitation
 from bioagents.config import Settings
 from bioagents.critic.contradict import NOTHING_FOUND
 from bioagents.critic.retraction import (
@@ -156,6 +162,11 @@ and cited_tiers including the tiers listed for its citations.
 verbatim (its first 500 characters if it is longer).
 4. Every number in a cited statement must be in its citations. Where code_checks says \
 numbers_found_in_citations is false, add an item with check "numbers" on that statement.
+A statement may also list records: database-tier records code read from the evidence ledger (a curated \
+database or registry result, its text verbatim) and checked. A record is the citation of a database-tier \
+statement, so such a statement is cited; a record is never literature support, and a literature statement \
+backed only by records is uncited. Numbers in a database statement may come from its records; a \
+literature statement's numbers must be in its quotes.
 Use recompute_p and grim_check when a statement reports a test statistic or a mean of integer data, and \
 check_independence when several citations may share data.
 
@@ -192,6 +203,7 @@ class TargetStatement(BaseModel):
     text: str = Field(min_length=1, max_length=MAX_STATEMENT_CHARS)
     evidence_tier: EvidenceTier = "literature"
     citations: list[Citation] = Field(default_factory=list, max_length=5)
+    records: list[RecordCitation] = Field(default_factory=list, max_length=5)  # database-tier only (19.13)
 
     @field_validator("text")
     @classmethod
@@ -294,6 +306,56 @@ def prefetch_cited(
     return documents
 
 
+_LEDGER_SQL = (
+    "SELECT id, run_id::text AS run_id, kind, source_ref, claim_text, evidence_tier, verified "
+    "FROM ledger_entries WHERE id = ANY(%(ids)s)"
+)
+
+
+def prefetch_records(conn_factory: Callable[[], Any], statements: Sequence[TargetStatement]) -> dict[int, dict[str, Any]]:
+    """{ledger id: row} for every database record the target's statements carry; no query when there are none."""
+    ids = sorted({r.ledger_id for s in statements for r in s.records})
+    if not ids:
+        return {}
+    conn = conn_factory()
+    try:
+        return {int(row["id"]): row for row in _rows(conn, _LEDGER_SQL, ids)}
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001 - closing must not turn a prefetch into a failure
+            _log.warning("closing the record prefetch connection failed")
+
+
+def _same_run(a: Any, b: Any) -> bool:
+    """True when both are the same UUID (a non-UUID never matches)."""
+    try:
+        return uuid.UUID(str(a)) == uuid.UUID(str(b))
+    except ValueError:
+        return False
+
+
+def record_failures(prefix: str, statement: TargetStatement, rows: dict[int, dict[str, Any]],
+                    run_id: str | None) -> list[str]:
+    """Why each database record of a statement cannot back it: it must be this run's verified database-tier
+    `metadata` ledger entry, with the same source_ref and claim_text verbatim."""
+    failures: list[str] = []
+    for record in statement.records:
+        label = f"{prefix}: record L{record.ledger_id}"
+        row = rows.get(record.ledger_id)
+        if row is None:
+            failures.append(f"{label} is not in the ledger")
+        elif run_id is not None and not _same_run(row.get("run_id"), run_id):
+            failures.append(f"{label} belongs to another run")
+        elif row.get("kind") != "metadata" or row.get("evidence_tier") != "database":
+            failures.append(f"{label} is not a database-tier record")
+        elif row.get("verified") is not True:
+            failures.append(f"{label} is not verified")
+        elif row.get("source_ref") != record.source_ref or row.get("claim_text") != record.claim_text:
+            failures.append(f"{label} does not match its ledger entry verbatim")
+    return failures
+
+
 def _cited_document_ids(statement: TargetStatement, session: RetrievalSession) -> list[int]:
     """The documents a statement cites, in citation order: a quote's chunk's document, a metadata document."""
     ids: list[int] = []
@@ -321,10 +383,17 @@ def _statement_facts(
     session: RetrievalSession,
     documents: dict[int, dict[str, Any]],
     db: ConnectionSource,
+    records: dict[int, dict[str, Any]] | None = None,
+    run_id: str | None = None,
 ) -> StatementFacts:
-    """The shared citation check, the number re-finding and the cited documents of one statement."""
+    """The shared citation check, the number re-finding and the cited documents of one statement.
+
+    Database records (19.13) are checked against the ledger and count as database-tier evidence only: they
+    back the statement's numbers, never stand in for a literature citation."""
     prefix = f"statements[{index}]"
     facts = StatementFacts(index=index)
+    bad_records = record_failures(prefix, statement, records or {}, run_id)
+    record_texts = [] if bad_records else [r.claim_text for r in statement.records]
     for document_id in _cited_document_ids(statement, session):
         record = documents.get(document_id, {})
         facts.documents.append(CitedDocument(
@@ -333,21 +402,33 @@ def _statement_facts(
     facts.cited_tiers = sorted({
         chunk.evidence_tier for c in statement.citations
         if c.kind == "quote" and c.chunk_id is not None and (chunk := session.get(c.chunk_id)) is not None
-    })
+    } | ({"database"} if statement.records else set()))
     if not statement.citations:
-        if mode == "report" and statement.evidence_tier == "literature":
-            facts.citation_failures = [f"{prefix}: a literature statement with no citations"]
+        if bad_records:
+            facts.citation_failures = bad_records
+        elif mode == "report" and statement.evidence_tier == "literature":
+            facts.citation_failures = [f"{prefix}: a literature statement with no citations"
+                                       + (" (a database record is not literature support)" if statement.records else "")]
+        elif record_texts:
+            _numbers_from(facts, statement.text, record_texts)
         return facts
-    facts.citation_failures = citations_failures(prefix, statement.citations, session, db)
+    facts.citation_failures = citations_failures(prefix, statement.citations, session, db) + bad_records
     facts.evidence_texts = [
         *verified_quotes(statement.citations, session),
         *(c.value for c in statement.citations if c.kind == "metadata" and c.value),
+        *record_texts,
     ]
     if facts.citation_failures:
         return facts
     claim = Claim(statement=statement.text, citations=statement.citations)
     reasons = claim_citation_failures(claim, session, db, prefix=prefix)
     if len(reasons) == 1 and reasons[0].startswith(f"{prefix}: {_NUMBERS_REASON}"):  # the tokens follow the prefix
+        # Only a database-tier statement may take its numbers from its records: a literature statement's numbers
+        # must be in its literature quotes (project rule 5), never in a registry record (coordinator, 19.13).
+        if (record_texts and statement.evidence_tier == "database"
+                and numbers_supported(statement.text, facts.evidence_texts)):
+            facts.numbers_found_in_citations = True  # the numbers its quotes lack are in its database records
+            return facts
         facts.numbers_found_in_citations = False
         facts.missing_numbers = _missing_number_words(statement.text, facts.evidence_texts)
     elif reasons:
@@ -357,17 +438,34 @@ def _statement_facts(
     return facts
 
 
+def _numbers_from(facts: StatementFacts, text: str, evidence: Sequence[str]) -> None:
+    """Record whether every number of a record-only statement is in its records (19.13)."""
+    facts.evidence_texts = list(evidence)
+    if numbers_supported(text, evidence):
+        facts.numbers_found_in_citations = True
+    else:
+        facts.numbers_found_in_citations = False
+        facts.missing_numbers = _missing_number_words(text, evidence)
+
+
 def precheck_target(
     statements: Sequence[TargetStatement],
     mode: str,
     session: RetrievalSession,
     documents: dict[int, dict[str, Any]],
     conn_factory: Callable[[], Any],
+    *,
+    run_id: str | None = None,
 ) -> list[StatementFacts]:
-    """Run the code checks on every target statement (one database connection for the metadata values)."""
+    """Run the code checks on every target statement (one database connection for the metadata values).
+
+    Database records (19.13) are read from the ledger first (no query when no statement has one); `run_id` is
+    the run they must belong to."""
+    records = prefetch_records(conn_factory, statements)
     db = ClaimDatabase(conn_factory)
     try:
-        return [_statement_facts(i, s, mode, session, documents, db) for i, s in enumerate(statements)]
+        return [_statement_facts(i, s, mode, session, documents, db, records, run_id)
+                for i, s in enumerate(statements)]
     finally:
         db.close()
 
@@ -844,6 +942,7 @@ def _task_text(mode: str, statements: Sequence[TargetStatement], facts: Sequence
             "text": statement.text,
             "evidence_tier": statement.evidence_tier,
             "citations": [c.model_dump(exclude_none=True) for c in statement.citations],
+            "records": [r.model_dump() for r in statement.records],
             "cited_documents": [d.model_dump(include={"document_id", "doi", "pmid"}) for d in fact.documents],
             "cited_tiers": fact.cited_tiers,
             "code_checks": {
@@ -951,7 +1050,7 @@ def critique(
     try:
         with run_logger.timed("guard", "critic_prefetch_and_citation_check", {"mode": mode, "statements": len(statements)}) as step:
             documents = prefetch_cited(conn_factory, statements, session)
-            facts = precheck_target(statements, mode, session, documents, conn_factory)
+            facts = precheck_target(statements, mode, session, documents, conn_factory, run_id=run_id)
             step.set_output({"documents": len(documents),
                              "citation_failures": sum(len(f.citation_failures) for f in facts)})
     except Exception as exc:  # noqa: BLE001 - the type only, so a driver message cannot leak a DSN

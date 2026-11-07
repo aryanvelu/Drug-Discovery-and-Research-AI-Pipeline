@@ -5,11 +5,11 @@ import math
 import re
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from bioagents.agents.claims import Citation
+from bioagents.agents.claims import Citation, RecordCitation
 
 LedgerKind = Literal["chunk_ref", "computation", "metadata", "critique"]
 EvidenceTier = Literal["literature", "database", "computational_prediction"]
@@ -174,7 +174,9 @@ class AgentResult(BaseModel):
     `Settings.model_prices_usd_per_mtok` (prices from CLAUDE.md, check against current pricing); it is None when
     the specialist made no model call or used a model with no price. `verdict` and `blockers` are set by agent
     18's adapter only (its overall verdict and every blocker item), so agent 19 sees a blocker even if the
-    critique's ledger entries could not be written.
+    critique's ledger entries could not be written. `review_items` (agent 18's adapter only, contract 19.13)
+    holds every critique item as a dict: statement_index, statement (the reviewed text), check, severity,
+    finding, required_fix, origin ("code" or "model").
     """
 
     agent: SpecialistName
@@ -187,16 +189,19 @@ class AgentResult(BaseModel):
     usage: dict[str, dict[str, int]] = {}
     verdict: str | None = None
     blockers: list[str] = []
+    review_items: list[dict[str, Any]] = []
 
 
 class ReportStatement(BaseModel):
-    """One statement of a report for agent 18 to critique: its text, its tier, and its literature citations."""
+    """One statement of a report for agent 18 to critique: its text, its tier, its literature citations, and
+    the database-tier ledger records it rests on (`records`, contract 19.13; never literature support)."""
 
     model_config = ConfigDict(extra="forbid")
 
     text: str = Field(min_length=1, max_length=1000)
     evidence_tier: EvidenceTier = "literature"
     citations: list[Citation] = Field(default=[], max_length=5)
+    records: list[RecordCitation] = Field(default=[], max_length=5)
 
     @field_validator("text")
     @classmethod

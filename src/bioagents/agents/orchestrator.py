@@ -36,7 +36,9 @@ every factual sentence traces to a verified ledger entry. What code decides, nev
   overclaiming word (agent 18's audit pattern, negation-aware) is refused; a sentence citing a computational
   prediction must say so. A failing sentence is removed and logged.
 * **Review.** Agent 18 critiques the kept sentences with their ledger citations mapped to chunk quotes and
-  document facts. Any blocker, or a review that did not complete, means the report is NOT finalised: it is
+  document facts, and their database-tier tool entries passed as records (19.13: ledger id, source_ref and
+  stored claim_text verbatim; agent 18 re-reads each from the ledger). A completed review's verdict and items
+  are in `OrchestratorReport.review_items` and the "Review by agent 18" section. Any blocker, or a review that did not complete, means the report is NOT finalised: it is
   saved as BLOCKED with the blockers listed. Otherwise it is written to `<out_dir>/<run_id>.md` with
   Nature-style numbered references (agent 3's `format_reference`) and "Computation n" notes for computational
   entries.
@@ -74,6 +76,7 @@ from bioagents.orchestrator.models import (
     CACHE_WRITE_INPUT_MULTIPLIER,
     CHUNK_REF_PATTERN,
     DOCUMENT_REF_PATTERN,
+    TOOL_REF_PATTERN,
     AgentResult,
     LedgerEntry,
     ReportStatement,
@@ -346,6 +349,9 @@ class OrchestratorReport(BaseModel):
     blockers: list[str] = []
     removed_sentences: list[RemovedSentence] = []
     budget_stop_reason: str | None = None
+    # Agent 18's items when its review completed (contract 19.13), blocker first; [] for an unreviewed report.
+    # Each: statement_index, statement, check, severity, finding, required_fix, origin.
+    review_items: list[dict[str, Any]] = []
 
 
 # ================================================================== routing
@@ -807,9 +813,19 @@ def _citations_for(entry: LedgerEntry) -> list[dict[str, Any]]:
     return []
 
 
+def _record_for(entry: LedgerEntry) -> list[dict[str, Any]]:
+    """The database record a database-tier tool entry maps to (contract 19.13): its ledger id, source_ref and
+    stored claim_text verbatim; [] for every other entry (literature maps to citations, computations to nothing)."""
+    if (entry.kind == "metadata" and entry.evidence_tier == "database"
+            and TOOL_REF_PATTERN.fullmatch(entry.source_ref)):
+        return [{"kind": "record", "ledger_id": entry.id, "source_ref": entry.source_ref,
+                 "claim_text": entry.claim_text}]
+    return []
+
+
 def review_statements(kept: Sequence[KeptSentence], entries: dict[int, LedgerEntry]) -> list[ReportStatement]:
     """The kept sentences that cite ledger entries, as agent 18's statements: marker-free text, tier from the
-    cited entries, citations.
+    cited entries, literature citations, and database records (19.13) for the database-tier entries cited.
 
     A kept sentence without markers is not sent: it passed the guard, so it carries no number, gene-like symbol
     or causal verb, and agent 18 would block it as an uncited literature statement. It stays in the report.
@@ -827,8 +843,9 @@ def review_statements(kept: Sequence[KeptSentence], entries: dict[int, LedgerEnt
         else:
             tier = "literature"
         citations = [c for e in cited for c in _citations_for(e)][:MAX_MARKERS_PER_SENTENCE]
+        records = [r for e in cited for r in _record_for(e)][:MAX_MARKERS_PER_SENTENCE]
         statements.append(ReportStatement(text=_strip_markers(sentence.text)[:MAX_SENTENCE_CHARS],
-                                          evidence_tier=tier, citations=citations))
+                                          evidence_tier=tier, citations=citations, records=records))
     return statements
 
 
@@ -933,11 +950,49 @@ def _md_escape_heading(text: str) -> str:
     return " ".join(text.replace("#", "").split()) or "Findings"
 
 
+_MD_SPECIAL = re.compile(r"([\\`*_\[\]<>#|~])")
+_SEVERITY_ORDER = {"blocker": 0, "major": 1, "minor": 2, "info": 3}
+
+
+def _md_escape(text: str) -> str:
+    """Backslash-escape the characters that would turn reviewer text into markdown or HTML."""
+    return _MD_SPECIAL.sub(r"\\\1", text)
+
+
+def order_review_items(items: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Agent 18's items ordered blocker, major, minor, info (anything else last), keeping their order within one."""
+    return sorted(items, key=lambda item: _SEVERITY_ORDER.get(str(item.get("severity")), len(_SEVERITY_ORDER)))
+
+
+def _review_lines(verdict: str | None, items: Sequence[dict[str, Any]]) -> list[str]:
+    """The "Review by agent 18" section: the not-reviewed note, or the verdict and every item, clipped and escaped."""
+    lines = ["", "## Review by agent 18", ""]
+    if verdict is None:
+        return lines + [UNREVIEWED_NOTE]
+    lines.append(f"Verdict: **{_md_escape(_clip(verdict, 40))}** ({len(items)} item{'s' if len(items) != 1 else ''})")
+    if not items:
+        return lines
+    lines.append("")
+    for item in order_review_items(items):
+        statement = _clip(item.get("statement"), 200)
+        finding = _clip(item.get("finding"))
+        if finding and finding[-1] not in ".!?":
+            finding += "."
+        line = (f"- **{_md_escape(_clip(item.get('severity'), 20))}** ({_md_escape(_clip(item.get('check'), 40))}, "
+                f"statement {_md_escape(_clip(str(item.get('statement_index')), 10))}"
+                + (f": \"{_md_escape(statement)}\"" if statement else "") + f"). {_md_escape(finding)}")
+        fix = _clip(item.get("required_fix"))
+        lines.append(line + (f" Required fix: {_md_escape(fix)}" if fix else ""))
+    return lines
+
+
 def render_markdown(*, run_id: str, question: str, status: ReportStatus, banner: str | None,
                     kept: Sequence[KeptSentence], notes: _Notes, not_completed: Sequence[str],
-                    blockers: Sequence[str], generated_at: datetime, summary_fallback: str) -> str:
+                    blockers: Sequence[str], generated_at: datetime, summary_fallback: str,
+                    review_verdict: str | None = None, review_items: Sequence[dict[str, Any]] = ()) -> str:
     """The report as markdown, sections in the contract's order (Question, Summary, Findings by topic,
-    Computational predictions, Not completed, References), with Blockers before References when blocked."""
+    Computational predictions, Not completed, Review by agent 18, References), with Blockers before References
+    when blocked. `review_verdict` None means agent 18 did not review the report (19.13)."""
     lines = [f"# Research report: {_clip(question, 120)}", "",
              f"Run `{run_id}` · status **{status.upper()}** · generated {generated_at.isoformat(timespec='seconds')}"]
     if banner:
@@ -966,6 +1021,7 @@ def render_markdown(*, run_id: str, question: str, status: ReportStatus, banner:
                          f"{_clip(entry.source_ref, 200)}, produced by {entry.produced_by}; computational prediction)")
     lines += ["", "## Not completed", ""]
     lines += [f"- {item}" for item in not_completed] or ["Nothing."]
+    lines += _review_lines(review_verdict, review_items)
     if blockers:
         lines += ["", "## Blockers (agent 18)", "", *(f"- {b}" for b in blockers)]
     lines += ["", "## References", ""]
@@ -1018,6 +1074,8 @@ class _Run:
     not_completed: list[str] = field(default_factory=list)
     removed: list[RemovedSentence] = field(default_factory=list)
     blockers: list[str] = field(default_factory=list)
+    review_verdict: str | None = None  # set only when agent 18's review completed (status ok)
+    review_items: list[dict[str, Any]] = field(default_factory=list)
 
     def report(self, status: ReportStatus, message: str, *, path: Path | None = None,
                ledger_ids: Sequence[int] = ()) -> OrchestratorReport:
@@ -1029,6 +1087,7 @@ class _Run:
             specialist_calls=self.budget.specialist_calls, cache_hits=self.cache_hits,
             not_completed=list(self.not_completed), blockers=list(self.blockers), removed_sentences=list(self.removed),
             budget_stop_reason=self.budget.stop_reason,
+            review_items=[dict(item) for item in self.review_items] if self.review_verdict is not None else [],
         )
 
 
@@ -1096,7 +1155,8 @@ def _finish(run: _Run, status: ReportStatus, message: str, kept: Sequence[KeptSe
     notes = build_notes(kept, entries, chunk_docs, documents)
     text = render_markdown(run_id=run.run_id, question=run.question, status=status, banner=banner, kept=kept,
                            notes=notes, not_completed=run.not_completed, blockers=run.blockers,
-                           generated_at=run.now(), summary_fallback=summary_fallback)
+                           generated_at=run.now(), summary_fallback=summary_fallback,
+                           review_verdict=run.review_verdict, review_items=run.review_items)
     try:
         path = save_markdown(text, report_path(run.out_dir, run.run_id, status))
     except OSError as exc:
@@ -1112,6 +1172,7 @@ def _finish(run: _Run, status: ReportStatus, message: str, kept: Sequence[KeptSe
 def _budget_stop(run: _Run, kept: Sequence[KeptSentence] | None, entries: dict[int, LedgerEntry]
                  ) -> OrchestratorReport:
     """Save what is verified so far, with the Not completed section, without any further model call."""
+    run.review_verdict, run.review_items = None, []  # a budget-stopped report is never reviewed (19.13)
     if kept is None:
         kept, removed = guard_sentences(listing_sections(list(entries.values()), run.topics), entries, run.log)
         run.removed += removed
@@ -1313,6 +1374,9 @@ def _orchestrate(run: _Run) -> OrchestratorReport:
         run.blockers = list(review.blockers)  # code blockers found before the stop are listed, not lost
         return _budget_stop(run, kept, entries)
     run.blockers = list(review.blockers)
+    if review.status == "ok" and review.verdict is not None:  # a completed review: its verdict and items are shown
+        run.review_verdict = str(review.verdict)
+        run.review_items = order_review_items(review.review_items)
     if review.status != "ok" or review.verdict == "blocked" or review.blockers:
         if not run.blockers:
             run.blockers = [f"agent 18's review did not complete ({review.status}: "

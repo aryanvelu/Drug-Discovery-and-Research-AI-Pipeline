@@ -17,7 +17,8 @@ carries into ledger entries:
 - agent 17's plan numbers (its checked statements, the sample size, the effect size) -> `computation` on the
   design tool result each rests on;
 - agent 18's critique items -> `critique` (unverified: the ledger has no code check for them yet). The critic
-  adds no facts, so its counter-evidence is not ledgered; its verdict and blockers go on the AgentResult.
+  adds no facts, so its counter-evidence is not ledgered; its verdict, blockers and items (`review_items`) go on
+  the AgentResult.
 
 Every entry is verified in code at once (`ledger.verify`) and stays in the ledger either way; the
 orchestrator cites only verified ones. Raw tool outputs the reports also carry (agent 9 and 11 `results`,
@@ -594,6 +595,21 @@ def critique_blockers(report: Any) -> list[str]:
             for item in getattr(report, "items", None) or () if item.severity == "blocker"]
 
 
+def critique_review_items(report: Any) -> list[dict[str, Any]]:
+    """Every item of an agent 18 result as a plain dict, with the text of the statement it refers to (19.13)."""
+    statements = list(getattr(report, "statements", None) or ())
+    items: list[dict[str, Any]] = []
+    for item in getattr(report, "items", None) or ():
+        index = item.statement_index
+        in_range = isinstance(index, int) and 0 <= index < len(statements)
+        statement = str(getattr(statements[index], "text", "") or "") if in_range else ""
+        items.append({"statement_index": index, "statement": statement, "check": str(item.check),
+                      "severity": str(item.severity), "finding": str(item.finding),
+                      "required_fix": str(getattr(item, "required_fix", "") or ""),
+                      "origin": str(getattr(item, "origin", "") or "")})
+    return items
+
+
 _Call = Callable[[SpecialistEnv, SpecialistTask, StepLogger], Any]
 _Extract = Callable[[Any, str], list[NewLedgerEntry]]
 
@@ -754,9 +770,10 @@ def _run(env: SpecialistEnv, task: SpecialistTask, call: _Call, extract: _Extrac
     _curate(env, task, report)
     verdict = getattr(report, "verdict", None) if agent == "critique" else None
     blockers = critique_blockers(report) if agent == "critique" else []
+    review_items = critique_review_items(report) if agent == "critique" else []
     return AgentResult(agent=agent, status=status, summary=_summary(agent, report, len(ids), passed),
                        ledger_ids=ids, cost_usd=None, steps=_llm_steps(memory.records), error=error,
-                       verdict=verdict, blockers=blockers)
+                       verdict=verdict, blockers=blockers, review_items=review_items)
 
 
 def _llm_steps(records: Sequence[StepRecord]) -> int:

@@ -45,6 +45,27 @@ class Citation(BaseModel):
         return self
 
 
+class RecordCitation(BaseModel):
+    """A database-tier record a report statement rests on (contract 19.13): one verified agent 19 ledger entry
+    from a curated database or registry tool, named by its ledger id and `source_ref`, with the entry's stored
+    `claim_text` verbatim. Database evidence only: it is never literature support, so it is kept apart from
+    `Citation` and checked by agent 18 against the ledger row itself."""
+
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["record"] = "record"
+    ledger_id: int = Field(ge=1)
+    source_ref: str = Field(min_length=1, max_length=500, pattern=r"^tool:[a-z][a-z0-9_]{0,63}(?::.*)?$")
+    claim_text: str = Field(min_length=1, max_length=4000)
+    evidence_tier: Literal["database"] = "database"
+
+    @field_validator("claim_text")
+    @classmethod
+    def _claim_text_has_text(cls, value: str) -> str:
+        if not _has_text(value):
+            raise ValueError("claim_text must contain text")
+        return value
+
+
 class Claim(BaseModel):
     model_config = ConfigDict(extra="forbid")
     statement: str = Field(min_length=1, max_length=1000)
