@@ -974,7 +974,7 @@ def _documented_refusal(
     """A refusal after the documented frame failed: the table frame, canonical, mature offsets and every isoform."""
     try:
         fetched = _fetched_isoforms(structure_http, canonical)
-    except ResourceNotFound:  # an isoform UniProt does not serve: list the guard's own frames only
+    except (LLMError, ValueError):  # an isoform UniProt did not serve (404, timeout, 5xx): the guard's own frames only
         fetched = None
     if fetched is None:
         frames = list(check.candidate_frames)
@@ -1012,10 +1012,13 @@ def _documented_isoform_frame(
                      "table needs review).", f"{label}: not an isoform of {canonical.uniprot_id}")
     try:
         isoform = fetch_protein(structure_http, isoform_id)
-    except ResourceNotFound:
-        raise refuse(f"UniProt did not serve {isoform_id} (HTTP 404), so the documented frame's isoform could not "
-                     "be fetched.", f"{label}: the documented frame's isoform {isoform_id} could not be fetched "
-                     "(UniProt HTTP 404)") from None
+    except (LLMError, ValueError) as exc:  # fail closed on any fetch failure (contract 17.8, piece 5.13)
+        logger.warning("documented isoform %s not fetched (%s)", isoform_id, type(exc).__name__)
+        reason = ("UniProt HTTP 404" if isinstance(exc, ResourceNotFound)
+                  else f"{type(exc).__name__}: {_clip(masked_foreign(exc), 200)}")
+        raise refuse(f"UniProt did not serve {isoform_id} ({reason}), so the documented frame's isoform could not "
+                     "be fetched and none is chosen.", f"{label}: the documented frame's isoform {isoform_id} could "
+                     f"not be fetched ({reason})") from None
     iso_check = check_residue_numbering(isoform, wild_type, position, isoform=isoform.uniprot_id)
     if not iso_check.ok:
         found = iso_check.found or f"no residue at {position}"
