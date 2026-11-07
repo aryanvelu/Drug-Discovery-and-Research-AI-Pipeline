@@ -61,6 +61,9 @@ class Transcript(BaseModel):
     length_nt: int
     cds_length_nt: int | None
     protein_id: str | None
+    # Ensembl's translation length of this version (contract 17.8); None for a non-coding transcript. Code never
+    # maps a length to a literature isoform name.
+    protein_length_aa: int | None = None
 
 
 class TranscriptRegions(BaseModel):
