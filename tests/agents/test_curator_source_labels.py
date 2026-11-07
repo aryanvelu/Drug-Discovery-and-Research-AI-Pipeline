@@ -170,3 +170,62 @@ def test_a_label_with_a_compatibility_character_is_still_its_own_label() -> None
     label = "Establishment of Ca²⁺ homeostasis"
     result = _curate(f'Member of Reactome pathway "{label}"', {"pathway_name": label}, kind="pathway")
     assert _accepted(result), result.rejected
+
+
+# ------------------------------------- payload values are folded too (piece 8.4 review fix, 18.42.3)
+#
+# The fix folds payload strings (NFKC + invisible-character removal) the way the statement is folded, so a
+# label with a compatibility character equals its own quote. Folding must widen nothing else: these attack it.
+
+CA_LABEL = "Establishment of Ca²⁺ homeostasis"
+CA_STATEMENT = f'Member of Reactome pathway "{CA_LABEL}"'
+
+FOLDED_ACCEPTED = [
+    pytest.param(CA_STATEMENT, {"pathway_name": CA_LABEL}, id="compatibility-label-in-payload"),
+    pytest.param(CA_STATEMENT, {"pathway_name": "Establishment of Ca2+ homeostasis"},
+                 id="payload-holds-the-folded-spelling"),
+    pytest.param('Member of Reactome pathway "Establishment of Ca2+ homeostasis"', {"pathway_name": CA_LABEL},
+                 id="statement-holds-the-folded-spelling"),
+    pytest.param(CA_STATEMENT, {"pathway_name": "Establish​ment of Ca²⁺ homeostasis"},
+                 id="zero-width-inside-the-payload-value"),
+    pytest.param(CA_STATEMENT, {"pathways": [{"name": CA_LABEL}]}, id="folded-label-nested-in-a-list"),
+]
+
+
+@pytest.mark.parametrize(("statement", "payload"), FOLDED_ACCEPTED)
+def test_a_folded_payload_label_exempts_its_own_quote(statement: str, payload: dict[str, Any]) -> None:
+    assert _accepted(_curate(statement, payload, kind="pathway")), "folding refused a verbatim label"
+
+
+@pytest.mark.parametrize(("statement", "payload"), FOLDED_ACCEPTED)
+def test_the_folded_twin_without_its_payload_is_refused(statement: str, payload: dict[str, Any]) -> None:
+    """Each accepted twin is accepted because of its payload value, not because folding blinds the guard."""
+    _wording_reason(_curate(statement, {}, kind="pathway"))
+
+
+FOLDED_REFUSED = [
+    pytest.param(CA_STATEMENT, {"pathway_name": "Establishment of Ca²⁺ transport"}, "Establishment",
+                 id="quoted-folded-span-matching-no-payload-value"),
+    pytest.param(CA_STATEMENT, {"pathway_name": "Establishment of Ca²⁺"}, "Establishment",
+                 id="payload-value-only-part-of-the-folded-quote"),
+    pytest.param('Member of Reactome pathway "Establishment of Ca²⁺"', {"pathway_name": CA_LABEL},
+                 "Establishment", id="folded-quote-only-part-of-the-payload-value"),
+    pytest.param(f"{CA_STATEMENT}, proven", {"pathway_name": CA_LABEL}, "proven",
+                 id="banned-word-beside-an-exempt-folded-quote"),
+    pytest.param(f"{CA_STATEMENT}; ｃｏｎｆｉｒｍｅｄ", {"pathway_name": CA_LABEL}, "confirmed",
+                 id="fullwidth-banned-word-beside-an-exempt-folded-quote"),
+    pytest.param(f"{CA_STATEMENT}; establ­ished", {"pathway_name": CA_LABEL}, "established",
+                 id="soft-hyphen-banned-word-beside-an-exempt-folded-quote"),
+    pytest.param(CA_STATEMENT, {"query": CA_LABEL}, "Establishment", id="folded-label-only-as-an-echoed-query"),
+    pytest.param(CA_STATEMENT, {"provenance": {"label": CA_LABEL}}, "Establishment",
+                 id="folded-label-only-under-provenance"),
+    pytest.param(CA_STATEMENT, {CA_LABEL: "yes"}, "Establishment", id="folded-label-only-as-a-key"),
+    pytest.param('Member of Reactome pathway "establishment of Ca²⁺ homeostasis"', {"pathway_name": CA_LABEL},
+                 "establishment", id="case-mismatch-survives-folding"),
+]
+
+
+@pytest.mark.parametrize(("statement", "payload", "word"), FOLDED_REFUSED)
+def test_folding_the_payload_opens_no_new_exemption(statement: str, payload: dict[str, Any], word: str) -> None:
+    reason = _wording_reason(_curate(statement, payload, kind="pathway"))
+    assert repr(word) in reason, reason
