@@ -446,17 +446,18 @@ def test_display_values_of_another_row_are_not_evidence_either():
     assert number_failures(found), found
 
 
-def test_pin_double_rounding_through_the_display():
-    # Pinned current behaviour, reported: -1.2549999 is shown as -1.255, and 17.6 rounding is applied to the
-    # displayed value too, so "-1.26" is accepted although the stored value rounds to -1.25 at two decimals.
-    # Contract 17.8 item 3 allows rounding of the displayed value; the error is at most one unit in the last
-    # written place.
+def test_double_rounding_through_the_display_is_not_a_match():
+    # -1.2549999 is shown as -1.255. 17.6 (unchanged by 17.8 item 3) matches a value that rounds to the statement
+    # at its own decimal places; the stored value rounds to -1.25 at two decimals, so "-1.26" is a rounding of the
+    # display, not of the value, and is refused. "-1.255" (the display itself) and "-1.25" (the value) are fine.
     record = de_record([APOE_ROW, {**TREM2_ROW, "log2_fold_change": -1.2549999}])
-    for written in ("-1.255", "-1.25", "-1.26"):
+    for written in ("-1.255", "-1.25"):
         assert failures([record], ct(f"TREM2 had a computed log2 fold change of {written} in microglial cells.",
                                      gene="TREM2")) == [], written
-    assert number_failures(failures([record], ct("TREM2 had a computed log2 fold change of -1.27 in microglial "
-                                                 "cells.", gene="TREM2")))
+    for written in ("-1.26", "-1.27"):
+        found = failures([record], ct(f"TREM2 had a computed log2 fold change of {written} in microglial cells.",
+                                      gene="TREM2"))
+        assert number_failures(found), written
 
 
 def test_the_number_check_does_not_mutate_the_ledger_record():

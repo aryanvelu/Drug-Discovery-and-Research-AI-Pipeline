@@ -435,8 +435,9 @@ def _significant_digits(number: Decimal) -> int:
     return len(digits)
 
 
-def _rounds_to(number: str, values: list[Decimal]) -> bool:
+def _rounds_to(number: str, values: list[Decimal], *, may_round: bool = True) -> bool:
     """True when a result value equals the statement number, or rounds to it at its decimal places, sign included.
+    With `may_round=False` only an equal value (same sign) matches.
 
     Coordinator's stricter rule (2026-11-05): a whole number ("95", no decimal point) matches only an equal value
     (95.0), so "1" never matches 1.25 and "0" never 0.42. A decimal matches a value that rounds to it only when it
@@ -450,7 +451,7 @@ def _rounds_to(number: str, values: list[Decimal]) -> bool:
     if not wanted.is_finite() or not isinstance(exponent, int):
         return False
     quantum = Decimal(1).scaleb(min(exponent, 0))  # the statement's own decimal places
-    may_round = "." in number and _significant_digits(wanted) >= 2
+    may_round = may_round and "." in number and _significant_digits(wanted) >= 2
     for value in values:
         if value.is_signed() != wanted.is_signed():
             continue
@@ -541,10 +542,14 @@ def _numbers_failure(prefix: str, claim: CellTypeClaim, view: dict[str, Any], id
     for name in sorted((n for n in names if n), key=len, reverse=True):
         text = text.replace(name, " ")
     # The stored record keeps full precision; the model was shown floats at 4 significant figures (17.8 item 3).
-    # Both are evidence, so a number copied from the display always matches and 17.6 rounding applies to either.
-    haystack = json.dumps(view, default=str) + " " + json.dumps(round_for_display(view), default=str)
-    values = _result_numbers(haystack)
-    missing = [n for n in dict.fromkeys(_numbers(text)) if not (_number_in(n, haystack) or _rounds_to(n, values))]
+    # Both are evidence, so a number copied from the display always matches; 17.6 rounding applies to the stored
+    # value only, never to the display again (-1.2549999 shown as -1.255 does not back "-1.26").
+    full = json.dumps(view, default=str)
+    shown = json.dumps(round_for_display(view), default=str)
+    haystack = full + " " + shown
+    values, shown_values = _result_numbers(full), _result_numbers(shown)
+    missing = [n for n in dict.fromkeys(_numbers(text))
+               if not (_number_in(n, haystack) or _rounds_to(n, values) or _rounds_to(n, shown_values, may_round=False))]
     if not missing:
         return None
     scope = (f"{identity.symbol}'s row" if claim.source_tool == "sc_pseudobulk_de"

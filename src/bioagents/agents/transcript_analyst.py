@@ -450,9 +450,9 @@ def _same_at_precision(written: str, value: Decimal) -> bool:
         return False
 
 
-def _number_in(number: str, haystack: str) -> bool:
+def _number_in(number: str, haystack: str, *, may_round: bool = True) -> bool:
     """True when the number matches a whole numeric token of the output text with the same sign, exactly or at the
-    statement's own precision (`_same_at_precision`).
+    statement's own precision (`_same_at_precision`). With `may_round=False` only an equal value matches.
 
     "-1.25" matches only a negative value and "1.25" only a non-negative one, so a fold change cannot be quoted
     with its direction flipped or its minus dropped. A hyphen between two complete numbers ("60-69",
@@ -472,9 +472,17 @@ def _number_in(number: str, haystack: str) -> bool:
             value = Decimal(match.group(0))
         except InvalidOperation:
             continue
-        if _same_at_precision(written, value):
+        if _same_at_precision(written, value) if may_round else _equal(written, value):
             return True
     return False
+
+
+def _equal(written: str, value: Decimal) -> bool:
+    """True when the written number has the same numeric value ("1235" equals 1235.0)."""
+    try:
+        return value == Decimal(written)
+    except InvalidOperation:
+        return False
 
 
 # Per-entity lists in tool outputs and the ids naming each row. A statement is checked against one tool result with
@@ -589,18 +597,20 @@ def _view_failures(item: ToolStatement, args: dict[str, Any], view: dict[str, An
     """Why a statement is not backed by one target view: numbers or ids missing, or a statistic quoted as database.
 
     Numbers must be in the view (a result); an ENST or HGNC id may also be the one the call was made with. A number
-    may match the value at full precision or as displayed to the model (4 significant figures, `_for_model`), so a
-    number copied from the display always matches; 17.6's rounding and sign rules apply to either.
+    may match the value at full precision under 17.6's rounding and sign rules, or equal the value as displayed to
+    the model (4 significant figures, `_for_model`), so a number copied from the display always matches. The
+    display is never rounded again: 2.4449 shown as 2.445 does not back "2.45".
     """
     leaves = _leaves(view)
     text = " ".join(t for _, t in leaves) + " " + json.dumps(args, default=str)
     # Same paths, so a displayed value is classified as a statistic exactly as its full-precision value is.
-    number_leaves = leaves + _leaves(round_for_display(view))
+    shown_leaves = _leaves(round_for_display(view))
     failures: list[str] = []
     missing: list[str] = []
     statistic_numbers: list[str] = []
     for number in _numbers(item.statement):
-        paths = [path for path, t in number_leaves if _number_in(number, t)]
+        paths = ([path for path, t in leaves if _number_in(number, t)]
+                 + [path for path, t in shown_leaves if _number_in(number, t, may_round=False)])
         if not paths:
             missing.append(number)
         elif all(_is_statistic(item.tool, path) for path in paths):
