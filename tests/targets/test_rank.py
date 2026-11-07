@@ -58,9 +58,11 @@ RELEASE = "26.09"
 # Verified live on 2026-11-03 and recorded in contract 16.4 / 16.10: APOE against hyperlipoproteinemia
 # type 3 scores 0.803 overall from genetic_association 0.936, genetic_literature 0.847, animal_model
 # 0.553, literature 0.350; APP scores 0.874 indirect against Alzheimer disease.
+# `clinical` is the Open Targets 26.09 datatype id for drugs and clinical candidates; there is no
+# `known_drug` datatype (contract 18.43 item 3), so a fixture that used it tested a key that never arrives.
 APP_SCORES = {
     "genetic_association": 0.936,
-    "known_drug": 0.2,
+    "clinical": 0.2,
     "animal_model": 0.553,
     "literature": 0.35,
     "somatic_mutation": 0.1,
@@ -115,10 +117,12 @@ class TestTheSplitIsAlwaysShown:
         assert total == pytest.approx(row.priority_score, abs=1e-12)
 
     def test_genetic_and_text_mined_are_reported_separately(self) -> None:
+        # Genetics-first weights (contract 18.43 item 3) total 1.0, so each part is weight * value.
         row = row_for("APP")
-        assert row.genetic_score == pytest.approx(0.4 * 0.936)
-        assert row.text_mined_score == pytest.approx(0.1 * 0.35)
-        assert row.other_score == pytest.approx(0.25 * 0.2 + 0.15 * 0.553)
+        assert row.genetic_score == pytest.approx(0.6 * 0.936)
+        assert row.text_mined_score == pytest.approx(0.05 * 0.35)
+        # clinical carries weight 0, and affected_pathway/expression are absent for APP: only animal_model.
+        assert row.other_score == pytest.approx(0.15 * 0.553 + 0.0 * 0.2)
         assert row.text_mined_datatypes == ["literature"]
 
     def test_genetic_literature_is_never_folded_into_genetic_association(self) -> None:
@@ -128,18 +132,20 @@ class TestTheSplitIsAlwaysShown:
         row = row_for("APOE")
         assert row.genetic_score == 0.0
         assert row.has_genetic_evidence is False
-        assert row.text_mined_score == pytest.approx(0.1 * 0.9)
+        assert row.text_mined_score == pytest.approx(0.05 * 0.9)  # max of the two text-mined scores
         assert set(row.text_mined_datatypes) == {"literature", "genetic_literature"}
         assert TEXT_MINED_DATATYPES == frozenset({"literature", "genetic_literature"})
 
     def test_every_component_is_listed_with_its_weight_and_contribution(self) -> None:
         row = row_for("APP")
+        # Largest weight first, ties by name; clinical (weight 0) is still listed, not dropped.
         assert [component.name for component in row.components] == [
             "genetic_association",
-            "known_drug",
             "animal_model",
+            "affected_pathway",
             "expression",
             "literature",
+            "clinical",
         ]
         weights = rank_weights(Settings())
         for component in row.components:
@@ -216,14 +222,33 @@ class TestWeightsAreUncalibrated:
         with pytest.raises(ValueError):
             rank_weights(_Settings())  # type: ignore[arg-type]
 
-    def test_the_configured_weights_are_the_owners_proposal(self) -> None:
+    def test_the_configured_weights_are_the_owners_genetics_first_choice(self) -> None:
+        """Contract 18.43 item 3: the owner's "Genetics-first" set, with `clinical` replacing `known_drug`."""
         assert rank_weights(Settings()) == {
-            "genetic_association": 0.4,
-            "known_drug": 0.25,
+            "genetic_association": 0.6,
             "animal_model": 0.15,
+            "affected_pathway": 0.1,
             "expression": 0.1,
-            "literature": 0.1,
+            "literature": 0.05,
+            "clinical": 0.0,
         }
+        assert "known_drug" not in Settings().target_rank_weights
+        assert sum(Settings().target_rank_weights.values()) == pytest.approx(1.0)
+
+    def test_a_single_zero_weight_is_accepted(self) -> None:
+        """Accepted twin of the all-zero refusal: one key at 0 (as `clinical` is) is a valid choice."""
+
+        class _Settings:
+            target_rank_weights = {"genetic_association": 0.6, "clinical": 0.0}
+
+        assert rank_weights(_Settings()) == {"genetic_association": 0.6, "clinical": 0.0}  # type: ignore[arg-type]
+
+    def test_an_all_zero_weight_set_is_refused(self) -> None:
+        class _Settings:
+            target_rank_weights = {"genetic_association": 0.0, "clinical": 0.0}
+
+        with pytest.raises(ValueError, match="all zero"):
+            rank_weights(_Settings())  # type: ignore[arg-type]
 
     def test_an_empty_component_list_scores_zero_rather_than_dividing_by_zero(self) -> None:
         assert priority_score([]) == 0.0
@@ -273,17 +298,21 @@ class TestAbsenceIsReportedNotHidden:
 
     def test_a_missing_component_is_shown_at_zero_rather_than_dropped(self) -> None:
         row = row_for("APP")
-        expression = next(c for c in row.components if c.name == "expression")
-        assert expression.present is False
-        assert expression.value == 0.0 and expression.weighted == 0.0
-        assert row.missing_components == ["expression"]
+        for name in ("affected_pathway", "expression"):  # APP's fixture has neither datatype
+            component = next(c for c in row.components if c.name == name)
+            assert component.present is False
+            assert component.value == 0.0 and component.weighted == 0.0
+        # clinical was returned (0.2), so it is not missing even though its weight is 0.
+        assert row.missing_components == ["affected_pathway", "expression"]
         assert "A component Open Targets lists no evidence for scores 0.0" in MISSING_COMPONENT_NOTE
 
     def test_a_datatype_no_weight_covers_is_shown_contributing_nothing(self) -> None:
         row = row_for("APP")
-        assert row.unweighted_datatypes == {"somatic_mutation": 0.1}
+        # somatic_mutation has no weight key; clinical has one, at weight 0. Both are shown, contributing 0.
+        assert row.unweighted_datatypes == {"clinical": 0.2, "somatic_mutation": 0.1}
         assert "contribute" in UNWEIGHTED_NOTE
-        assert row.priority_score == pytest.approx(0.54235)
+        # 0.6*0.936 + 0.15*0.553 + 0.05*0.35 = 0.5616 + 0.08295 + 0.0175, over a weight total of 1.0.
+        assert row.priority_score == pytest.approx(0.66205)
 
     def test_a_disease_name_that_contains_a_banned_word_does_not_break_the_ranking(self) -> None:
         """"benign prostatic hyperplasia" is Open Targets' word, quoted, not ours (contract 16.10)."""
@@ -462,3 +491,92 @@ class TestRankTargetsTool:
         assert output["rows_shown"] < output["n_ranked"]
         # The caveats and the counts are never what gets trimmed.
         assert WEIGHTS_NOTE in output["notes"] and output["targets_total"] == 13_006
+
+
+# ============================================================ the known_drug defect (contract 18.43 item 3)
+
+
+class TestClinicalIsShownNotCalledAbsent:
+    """Regression for `known_drug`: a weight key naming a datatype Open Targets never returns.
+
+    The old key could never be matched, so every row with a real drug score had that score silently
+    ignored and the statement could call it absent. `clinical` is the 26.09 datatype id; at weight 0 its
+    score must still be shown (as unweighted) and must never be described as missing.
+    """
+
+    CLINICAL_ROW = {"genetic_association": 0.5, "clinical": 0.996}
+
+    def clinical_row(self, weights: dict[str, float] | None = None) -> Any:
+        result = rank_associations(
+            [association(APP, "APP", 0.9, self.CLINICAL_ROW)],
+            release=RELEASE,
+            weights=weights if weights is not None else rank_weights(Settings()),
+            disease_id=DISEASE,
+            disease_name=DISEASE_NAME,
+            enable_indirect=True,
+        )
+        return result.rows[0]
+
+    def test_a_clinical_score_is_shown_in_unweighted_datatypes_with_its_value(self) -> None:
+        row = self.clinical_row()
+        assert row.unweighted_datatypes == {"clinical": 0.996}
+        assert row.opentargets_datatype_scores["clinical"] == 0.996
+
+    def test_a_returned_clinical_score_is_never_called_missing(self) -> None:
+        row = self.clinical_row()
+        assert "clinical" not in row.missing_components
+        assert "lists no clinical" not in row.statement
+        assert "no clinical evidence" not in row.statement.lower()
+        clinical = next(c for c in row.components if c.name == "clinical")
+        assert clinical.present is True and clinical.value == 0.996
+        assert clinical.weight == 0.0 and clinical.weighted == 0.0
+
+    def test_the_statement_quotes_the_clinical_score_and_passes_the_word_guard(self) -> None:
+        """Accepted twin: a statement containing 'clinical' is legitimate output, not refused."""
+        row = self.clinical_row()
+        assert "clinical 0.996" in row.statement
+        assert banned_words(row.statement) == []
+
+    def test_a_zero_weight_clinical_score_does_not_move_the_composite(self) -> None:
+        with_clinical = self.clinical_row().priority_score
+        without = rank_associations(
+            [association(APP, "APP", 0.9, {"genetic_association": 0.5})],
+            release=RELEASE,
+            weights=rank_weights(Settings()),
+            disease_id=DISEASE,
+            enable_indirect=True,
+        ).rows[0].priority_score
+        assert with_clinical == pytest.approx(without) == pytest.approx(0.6 * 0.5)
+
+    def test_a_row_without_clinical_still_states_that_absence(self) -> None:
+        """The other direction: an absence that is real is still named, not hidden by the weight of 0."""
+        row = rank_associations(
+            [association(APP, "APP", 0.9, {"genetic_association": 0.5})],
+            release=RELEASE,
+            weights=rank_weights(Settings()),
+            disease_id=DISEASE,
+            enable_indirect=True,
+        ).rows[0]
+        assert "clinical" in row.missing_components
+        assert "clinical" not in row.unweighted_datatypes
+        # clinical sorts last (weight 0), so the absence sentence ends "..., clinical evidence for this pair".
+        assert "clinical evidence for this pair" in row.statement
+
+    def test_a_positive_clinical_weight_covers_it_so_it_is_no_longer_unweighted(self) -> None:
+        row = self.clinical_row({"genetic_association": 0.6, "clinical": 0.4})
+        assert row.unweighted_datatypes == {}
+        assert row.priority_score == pytest.approx(0.6 * 0.5 + 0.4 * 0.996)
+
+    def test_the_model_sees_the_clinical_score_in_the_tool_output(self) -> None:
+        rows = [
+            {
+                "score": 0.9,
+                "target": {"id": APP, "approvedSymbol": "APP"},
+                "datatypeScores": [{"id": name, "score": value} for name, value in self.CLINICAL_ROW.items()],
+            }
+        ]
+        output, _ = rank_tool_result(ot_payload(rows=rows))
+        (row,) = output["rows"]
+        assert row["unweighted_datatypes"] == {"clinical": 0.996}
+        assert "clinical" not in row["missing_components"]
+        assert "lists no clinical" not in row["statement"]

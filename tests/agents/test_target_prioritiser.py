@@ -713,8 +713,14 @@ class TestFindings:
         assert len(run.report.rankings) == 1
         ranking = run.report.rankings[0]
         assert ranking.weights_calibrated is False
-        assert [row.target_symbol for row in ranking.rows] == ["APP", "APOE", "TREM2"]
-        assert ranking.without_genetic_evidence == ["APOE", "TREM2"]
+        # Under the Genetics-first weights (contract 18.43 item 3) TREM2's animal_model 0.5 * 0.15 = 0.075
+        # outranks APOE's text-mined literature 0.9 * 0.05 = 0.045. Under the old 0.1 literature weight APOE
+        # scored 0.09 and came second; the new order is what the owner's weights correctly produce.
+        assert [row.target_symbol for row in ranking.rows] == ["APP", "TREM2", "APOE"]
+        by_symbol = {row.target_symbol: row.priority_score for row in ranking.rows}
+        assert by_symbol["TREM2"] == pytest.approx(0.15 * 0.5)
+        assert by_symbol["APOE"] == pytest.approx(0.05 * 0.9)
+        assert ranking.without_genetic_evidence == ["TREM2", "APOE"]
 
 
 # ============================================================================== rule 4 at the boundary
