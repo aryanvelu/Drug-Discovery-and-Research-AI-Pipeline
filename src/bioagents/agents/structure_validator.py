@@ -151,9 +151,21 @@ _SHOW_RE = re.compile(
 # in contact in the mutant structure"); asserting a difference is not. The two orders are built from the
 # same four fragments so they cannot drift apart.
 _MUT = r"(?:mutant|mutations?|substitution|variant)"
-_EFFECT_ACTIVE = (
+_EFFECT_PRESENT = (
     r"(?:shortens?|lengthens?|increases?|decreases?|reduces?|widens?|narrows?|disrupts?|shifts?|"
     r"alters?|changes?|destabilis\w*|destabiliz\w*|stabilis\w*|stabiliz\w*|abolishes?|breaks?)"
+)
+# The named and anaphoric rules also take the past tense ("R273H shortened the distance", 18.46): their
+# subject must stand directly before the verb, so an adjectival participle cannot reach them from afar.
+# `_MUTANT_EFFECT_RE` keeps the present tense only, because its 80-character run-up would let an
+# adjective ("the mutant residue has reduced pLDDT near the interface") read as the effect verb.
+_EFFECT_ACTIVE = (
+    r"(?:shorten(?:s|ed)?|lengthen(?:s|ed)?|increas(?:es?|ed)|decreas(?:es?|ed)|reduc(?:es?|ed)|"
+    r"widen(?:s|ed)?|narrow(?:s|ed)?|disrupt(?:s|ed)?|shift(?:s|ed)?|alter(?:s|ed)?|chang(?:es?|ed)|"
+    r"destabilis\w*|destabiliz\w*|stabilis\w*|stabiliz\w*|abolish(?:es|ed)?|br(?:eaks?|oke))"
+    # ... except a participle that is an adjective on a confidence metric: "R273H has reduced pLDDT near
+    # the interface" reports confidence, which every distance must carry, and asserts no effect.
+    r"(?!(?<=ed)\s+(?:pLDDT|PAE|ipTM|B[-\s]?factors?|resolution|confidence)\b)"
 )
 _EFFECT_PASSIVE = (
     r"(?:shortened|lengthened|increased|decreased|reduced|widened|narrowed|disrupted|shifted|"
@@ -163,7 +175,7 @@ _STRUCTURE_NOUN = (
     r"(?:distances?|contacts?|interface|structure|conformation|fold|folding|stability|packing|geometry)"
 )
 _MUTANT_EFFECT_RE = re.compile(
-    rf"\b{_MUT}\b[^.;]{{0,80}}?\b{_EFFECT_ACTIVE}\b[^.;]{{0,40}}?\b{_STRUCTURE_NOUN}\b"
+    rf"\b{_MUT}\b[^.;]{{0,80}}?\b{_EFFECT_PRESENT}\b[^.;]{{0,40}}?\b{_STRUCTURE_NOUN}\b"
     rf"|\b{_STRUCTURE_NOUN}\b[^.;]{{0,40}}?\b{_EFFECT_PASSIVE}\b[^.;]{{0,80}}?\b{_MUT}\b",
     re.IGNORECASE,
 )
@@ -179,7 +191,8 @@ _AA3 = r"(?:Ala|Arg|Asn|Asp|Cys|Gln|Glu|Gly|His|Ile|Leu|Lys|Met|Phe|Pro|Ser|Thr|
 _PROTEIN_CHANGE = rf"(?:p\.)?(?:{_AA1}\d{{1,5}}{_AA1}|{_AA3}\d{{1,5}}{_AA3})"
 _AUXILIARY = (
     r"(?:also|further|thereby|then|therefore|thus|not|never|may|might|could|would|will|can|cannot|"
-    r"should|must|does|did|do|is|was|predicted|expected|likely|thought|found|seen|to|\w+ly)"
+    r"should|must|does|did|do|is|was|has|had|been|appears|appeared|seems|seemed|predicted|expected|"
+    r"likely|thought|found|seen|to|\w+ly)"
 )
 _NAMED_EFFECT_RE = re.compile(
     rf"\b{_PROTEIN_CHANGE}(?:\s+(?:change|{_MUT}))?(?:\s+{_AUXILIARY}){{0,4}}\s+{_EFFECT_ACTIVE}\b"
@@ -205,12 +218,30 @@ _ANAPHOR_EFFECT_RE = re.compile(
     rf"|\b{_STRUCTURE_NOUN}\b[^.;]{{0,40}}?\b{_EFFECT_PASSIVE}\s+by\s+(?:it|this|that|the\s+change)\b",
     re.IGNORECASE,
 )
-_MUTATION_NAMED_RE = re.compile(rf"\b(?:{_MUT}|{_PROTEIN_CHANGE})\b", re.IGNORECASE)
+# What arms the pronoun rule: a mutation word, or a protein change that is a real change. Not one whose
+# wild-type and mutant letters are the same (A2A, the adenosine receptor), not one followed by a construct
+# or receptor noun ("the M2R receptor", "the T4L fusion"), and not T4L itself (T4 lysozyme, the usual
+# crystallisation fusion: "carries T4L in place of intracellular loop 3"). Only this trigger is narrowed;
+# the direct named rule still refuses "T4L disrupts the contact" (18.46).
+_CONSTRUCT_NOUN = r"(?:receptors?|lysozymes?|fusions?|constructs?|domains?)"
+_MUTATION_NAMED_RE = re.compile(
+    rf"\b(?:{_MUT}|(?!T4L\b)(?:p\.)?(?:(?P<wt1>{_AA1})\d{{1,5}}(?!(?P=wt1)){_AA1}"
+    rf"|(?P<wt3>{_AA3})\d{{1,5}}(?!(?P=wt3)){_AA3})\b(?!\s+{_CONSTRUCT_NOUN}\b))\b",
+    re.IGNORECASE,
+)
+# "this changes the numbering of the structure" is about residue numbers (a legacy name counted from the
+# mature chain), not a structural effect: the verb's object is the numbering. Only that exact shape, so
+# "it changes the numbering and disrupts the structure" is still refused.
+_NUMBERING_ONLY_RE = re.compile(
+    rf"\b{_EFFECT_ACTIVE}\s+(?:the\s+)?numbering\s+(?:of|in)\s+(?:the\s+)?{_STRUCTURE_NOUN}$", re.IGNORECASE
+)
 
 
 def _anaphoric_effect(text: str) -> str | None:
     """A mutation effect asserted through a pronoun or "the change" after a mutation was named, or None."""
     for match in _ANAPHOR_EFFECT_RE.finditer(text):
+        if _NUMBERING_ONLY_RE.search(match.group(0)) is not None:
+            continue
         if _MUTATION_NAMED_RE.search(text, 0, match.start()) is not None:
             return match.group(0).strip()
     return None
@@ -256,6 +287,9 @@ _MENTION_FRAME = re.compile(
 # whether the variant destabilises the fold cannot be answered" begins inside the prohibition) while an
 # assertion bolted on after a break never does, because it begins after it.
 _SENTENCE_END = re.compile(r"[.;!?\n]")
+# Where a re-assertion is looked for: the whole sentence, across a semicolon, because "cannot confirm the
+# contact; in fact it does" retracts the denial as surely as the comma form does (18.46).
+_REASSERTION_END = re.compile(r"[.!?\n]")
 _CLAUSE_BREAK = re.compile(r",\s*(?:and|but|yet|so|while|although|though|however|whereas)\b|\s[-]+\s|[–—]")
 # What defeats a frame outright: a contrast or a re-assertion after it. This is the refused twin 18.37
 # asks for -- "Never say that this mutation destabilises the fold -- although it does" is prohibition-
@@ -267,7 +301,7 @@ _REASSERTION = re.compile(
     r"\b(?:although|though|but|however|nevertheless|nonetheless|yet|whereas|regardless|anyway|"
     r"actually|indeed|really|truly|undeniably|clearly|obviously)\b|"
     r"\bin\s+(?:fact|reality|truth)\b|"
-    r"\b(?:it|this|that|these|those|which|they|we|here)\s+(?:do|does|did)\b",
+    r"\b(?:it|this|that|these|those|which|they|we|here)\s+(?:do|does|did)\b(?!\s+not\b)",
     re.IGNORECASE,
 )
 # A denied overclaim: "so it cannot confirm the contact", "the entry does not establish the interface",
@@ -827,6 +861,12 @@ def banned_wording_in_claim(text: str) -> str | None:
     return _anaphoric_effect(text or "")
 
 
+def _reassertion_end(text: str, start: int) -> int:
+    """Where the sentence that `start` is in ends (a semicolon does not end it), or len(text)."""
+    end_match = _REASSERTION_END.search(text, start)
+    return end_match.start() if end_match is not None else len(text)
+
+
 def _mention_spans(text: str) -> list[tuple[int, int]]:
     """Character ranges of `text` in which a banned word is being prohibited rather than asserted.
 
@@ -839,7 +879,7 @@ def _mention_spans(text: str) -> list[tuple[int, int]]:
     for frame in _MENTION_FRAME.finditer(text):
         end_match = _SENTENCE_END.search(text, frame.end())
         sentence_end = end_match.start() if end_match is not None else len(text)
-        if _REASSERTION.search(text, frame.end(), sentence_end) is not None:
+        if _REASSERTION.search(text, frame.end(), _reassertion_end(text, frame.end())) is not None:
             continue
         clause = _CLAUSE_BREAK.search(text, frame.end(), sentence_end)
         spans.append((frame.start(), clause.start() if clause is not None else sentence_end))
@@ -854,10 +894,8 @@ def _denied_overclaim_spans(text: str) -> list[tuple[int, int]]:
     """
     spans: list[tuple[int, int]] = []
     for match in _NEGATED_OVERCLAIM.finditer(text):
-        end_match = _SENTENCE_END.search(text, match.end())
-        sentence_end = end_match.start() if end_match is not None else len(text)
         # "it cannot confirm the contact, but it does" retracts the denial, as it would a frame.
-        if _REASSERTION.search(text, match.end(), sentence_end) is None:
+        if _REASSERTION.search(text, match.end(), _reassertion_end(text, match.end())) is None:
             spans.append((match.end(), match.end() + 1))
     return spans
 
@@ -1288,8 +1326,11 @@ def _submission_failures(
     # ("the entry does not resolve residues 250-300, so it cannot confirm the contact"), not a claim: it
     # carries no citation, backs no verdict, is never filed in the dossier, and nothing verifies it. So
     # it gets the message's strength, where a denied or prohibited overclaim is forgiven but an asserted
-    # one ("the AlphaFold model proves the interaction") is still refused.
-    if (word := banned_wording(args.predicted_instead_of_experimental_because)) is not None:
+    # one ("the AlphaFold model proves the interaction") is still refused. Unlike `message`, it also gets
+    # the pronoun rule: "N409S lies outside the resolved region. It shortens the distance." is the
+    # forbidden mutation-effect claim, and this field explains a choice; it never has to state that claim.
+    because = args.predicted_instead_of_experimental_because
+    if (word := banned_wording(because) or _anaphoric_effect(because)) is not None:
         failures.append(f"predicted_instead_of_experimental_because: banned wording {word!r}")
     status_failures = _status_failures(args, gate, outputs, searched)
     failures += status_failures

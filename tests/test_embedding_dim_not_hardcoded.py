@@ -35,6 +35,10 @@ ALLOWED_FILES = {
     # 1023/1025/1536-dimensional output, so the numbers are the assertions.
     "tests/retrieval/test_local_embedder.py",
     "tests/test_embedding_dim_not_hardcoded.py",
+    # Contract 18.46: the dimension is the subject: it parses "vector(1024)" / "vector(1536)" column types from
+    # Postgres and checks that error messages name the configured and embedder dimensions, so the numbers are
+    # the assertions. Its fixture vectors still come from EMBEDDING_DIM.
+    "tests/retrieval/test_embedding_dim_18_46.py",
 }
 
 # No leading "-" (a negative test value), no neighbouring word character or dot (so 10240 and 1.1024 pass).
