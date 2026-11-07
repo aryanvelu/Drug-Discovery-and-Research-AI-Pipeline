@@ -135,14 +135,56 @@ python -m bioagents report "Is TREM2 a good therapeutic target for Alzheimer's d
 
 `report` writes `reports/<run_id>.md` (or `.BLOCKED.md` when agent 18 finds a blocker; `--out-dir` changes the folder), prints agent 18's review items, and stops at about $1 of model usage (live reviewed reports have cost about $0.40). It exits 1 when the report is blocked, budget-stopped, refused or failed.
 
+### What you'll see
+
+A run prints one progress line, then the answer as plain sentences with numbered references. Claims that failed the citation check are listed last, with the reason each was dropped:
+
+```text
+running ask ... (this can take a minute; -v shows each step)
+
+status: ok
+run_id: 041669c8-de87-4218-ba24-8d285942592e
+question: How does APOE4 affect amyloid clearance?
+
+answer:
+  status: answered
+  message: 2 of 4 claims verified; 2 dropped.
+
+  claims (2):
+    - APOE ε4 has been linked to impaired β-amyloid clearance, as one of several mechanisms in
+      Alzheimer's pathophysiology; this is a review-level statement, not a direct kinetic measurement. [1]
+    - A review proposes that apoE4 has reduced stability and is more prone to proteolytic cleavage,
+      producing neurotoxic fragments. [2]
+
+  references (2):
+    - [1] Shi, R. et al. Clinical utility of plasma APOE proteotyping for Alzheimer's disease risk and
+      prognosis. medRxiv (2026).
+      https://doi.org/10.64898/2026.10.08.26364972
+    - [2] Orellana, P. et al. Association of apolipoprotein E variants on Alzheimer's disease in Latin
+      America: A systematic review and meta-analysis. Alzheimer's & Dementia (2026).
+      https://doi.org/10.1002/alz.71224
+
+  dropped (2):
+    - In littermate-controlled mice, APOE3/4 animals showed increased amyloid-β deposition, ...
+      dropped: support check did not confirm that the evidence supports the statement
+```
+
+Dropped claims are the citation guard doing its job: the agent only keeps what its sources support.
+
+### Options
+
 Run any command with `--help` to see its options. Options shared by every command go **before** the agent name:
 
 | Option | Effect |
 |---|---|
-| `--json` | Print the full result as JSON, for scripts |
-| `--quiet` | Hide the step-by-step log |
+| `-v` | Also print each step as it happens: tool calls, model calls, timings. `-vv` adds debug logging |
+| `--json` | Print the complete result as JSON, including internal ids, for scripts |
+| `--quiet` | Print only the result, without the progress line |
 | `--log-file run.jsonl` | Also save the step log |
+| `--env-file PATH` | Use a different `.env` (default: the repo's own, so commands work from any folder) |
 | `--no-curate` | (after the agent name) Don't write the findings into the gene dossier |
+
+Every run is also saved in the database (`runs` and `run_steps` tables) with its steps and token usage, whatever you print.
 
 To see everything the system has collected on a gene:
 
