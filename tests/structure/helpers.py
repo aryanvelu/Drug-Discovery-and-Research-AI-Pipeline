@@ -151,12 +151,30 @@ def sifts_segment(
     }
 
 
-def pdbe_mappings(pdb_id: str, accession: str, segments: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    """A PDBe REST v2 `/mappings/uniprot/{pdb_id}` document."""
+def pdbe_mappings(
+    pdb_id: str,
+    accession: str | Mapping[str, Sequence[dict[str, Any]]],
+    segments: Sequence[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """A PDBe REST v2 `/mappings/uniprot/{pdb_id}` document, for one protein or for several.
+
+    One protein: `pdbe_mappings("1ogs", "P04062", segments)`. A multi-protein entry (any complex, which
+    is the common case for APP, TREM2 and LRRK2): `pdbe_mappings("1ogs", {"P04062": segments,
+    "P05067": other_segments})`. The second form is what makes the accession filter of `_mapping_blocks`
+    testable at all: with one accession in the document, dropping the filter changes nothing.
+    """
+    proteins: Mapping[str, Sequence[dict[str, Any]]] = (
+        accession if isinstance(accession, Mapping) else {accession: segments or []}
+    )
     return {
         pdb_id.lower(): {
             "UniProt": {
-                accession.upper(): {"identifier": "TEST_HUMAN", "name": "TEST_HUMAN", "mappings": list(segments)}
+                acc.upper(): {
+                    "identifier": f"{acc.upper()}_HUMAN",
+                    "name": f"{acc.upper()}_HUMAN",
+                    "mappings": list(acc_segments),
+                }
+                for acc, acc_segments in proteins.items()
             }
         }
     }

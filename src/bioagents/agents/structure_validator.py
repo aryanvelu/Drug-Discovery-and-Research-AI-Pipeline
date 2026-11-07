@@ -798,9 +798,26 @@ def _confidence_failure(statement: str, output: dict[str, Any]) -> str | None:
     )
 
 
+# Keys of a tool result that carry a number the model itself chose, so a number found only in one of
+# them was never measured by anything: `evaluate_claim` returns the whole `Claim` (its free-text
+# `claim_statement` included), the claim as tested and the support ids it was handed. Checking a
+# statement's numbers against those would let the model back its own invention with its own argument --
+# "within 4.2 A at pLDDT 99 in 7 copies" passed with every number invented until this was excluded.
+# `wording` is built by code but quotes `claimed_distance_a` ("...the claim that the distance is less
+# than 8 A", verdict.py:243), so it smuggled one model-chosen float per call: with
+# claimed_distance_a=99.0 a statement saying "pLDDT 99" was accepted against a real pLDDT of 95 and 92.
+# The claimed threshold still reaches the report in that same code-built sentence and in
+# `VerdictRecord.claim_as_tested`, so excluding it here costs the reader nothing: the model simply may
+# not retype it as if it were a measurement. Measured numbers live in `measured_range_a`,
+# `measured_range_counted_a`, `measurements` and `structure_confidence`, all still checked.
+_ECHOED_KEYS = frozenset(
+    {"provenance", "claim", "claim_as_tested", "independent_support", "wording"}
+)
+
+
 def _backing_failures(item: ToolStatement, output: dict[str, Any]) -> list[str]:
     """Why one recorded result does not back this statement: numbers, confidence or the verdict word."""
-    body = {key: value for key, value in output.items() if key != "provenance"}
+    body = {key: value for key, value in output.items() if key not in _ECHOED_KEYS}
     text = json.dumps(body, default=str)
     failures: list[str] = []
     numbers = _numbers(item.statement)

@@ -42,6 +42,7 @@ from bioagents.structure.sources import (
     Protein,
     StructureHit,
     StructureHttp,
+    afdb_entry_accession,
     afdb_predictions,
     fetch_protein,
     fetch_structure_file,
@@ -85,6 +86,7 @@ ConfidenceMetric = Literal["plddt", "b_factor"]
 GeometryStatus = Literal[
     "ok",
     "numbering_failed",
+    "frame_mismatch",
     "residue_not_in_structure",
     "residue_mismatch",
     "not_observed",
@@ -696,6 +698,47 @@ def _numbering_guard(
     return checks, failures
 
 
+# An AlphaFold DB entry id names the exact sequence the model was built from: AF-P10636-F1 is the 758-aa
+# canonical tau, AF-P10636-8-F1 the 441-aa 2N4R isoform (both verified live, 2026-11-07). The numbering
+# frame the guard checked is the one `fetch_protein` returned, isoform suffix included, so the entry id
+# has to agree with it or the distance is measured in a frame nobody checked. The entry id is read by
+# `sources.afdb_entry_accession`, the one place that does it, so `find_structures` and this check cannot
+# disagree about what a model is numbered on.
+def _frame_mismatch(protein: Protein, hit: StructureHit) -> str | None:
+    """Why these coordinates are not numbered in the frame the guard checked, or None when they agree."""
+    accession, isoform = split_accession(protein.uniprot_id)
+    if hit.kind == "experimental":
+        if isoform is None:
+            return None
+        # SIFTS (`/mappings/uniprot/{pdb_id}`) maps author numbering onto the *canonical* sequence only.
+        # Contract 14.1 names `/mappings/all_isoforms/{accession}` for the isoform mapping, and nothing in
+        # this code base calls it yet, so an isoform position cannot be placed in a PDB entry at all.
+        return (
+            f"the numbering guard checked {protein.uniprot_id}, an isoform frame, but the SIFTS mapping of "
+            f"experimental entry {hit.identifier} is against canonical {accession}, so nothing here can "
+            f"place an isoform position in it (PDBe /mappings/all_isoforms/{accession} is not used in this "
+            f"version). Ask again with the canonical accession {accession} and its canonical position, or "
+            f"measure the isoform in its own AlphaFold DB model"
+        )
+    modelled = afdb_entry_accession(hit.identifier)
+    if modelled is None or modelled == protein.uniprot_id.upper():
+        # Not an AlphaFold DB entry id (so it says nothing about a frame), or the same frame: nothing here.
+        return None
+    try:
+        modelled_accession, _modelled_isoform = split_accession(modelled)
+    except ValueError:
+        return None  # an entry id that is not a UniProt accession at all tells us nothing either
+    if modelled_accession != accession:
+        return None  # another protein entirely; `_structure_warnings` already flags that
+    return (
+        f"the numbering guard checked {protein.uniprot_id} ({len(protein.sequence)} residues) but the "
+        f"coordinates come from {hit.identifier}, which models {modelled}: AlphaFold DB serves one model "
+        "per isoform and two isoforms do not share a residue numbering, so nothing was measured. Name the "
+        f"model of the frame that was checked (for {protein.uniprot_id} that is AF-{protein.uniprot_id}-F1, "
+        "which find_structures lists for that accession)"
+    )
+
+
 def _pair_chains(
     sites_a: Sequence[ResidueSite], sites_b: Sequence[ResidueSite],
     target_a: ResidueTarget, target_b: ResidueTarget,
@@ -751,13 +794,23 @@ def measure_geometry(
         )
 
     hit, path = store.resolve(kind, identifier, uniprot_id=protein.uniprot_id)
-    structure = load_structure(path)
-    is_prediction = hit.kind == "predicted"
-    warnings = list(_structure_warnings(hit, structure, protein))
     base |= {
         "identifier": hit.identifier, "kind": hit.kind,
         "file_format": hit.file_format, "version": hit.version,
     }
+    # The guard ran in the frame of `uniprot_id`; the coordinates are whatever entry was named. If those
+    # are two different frames, every residue letter that happens to agree is a coincidence, so refuse
+    # before parsing anything (contract 14.1: the frame must be the checked one).
+    if (reason := _frame_mismatch(protein, hit)) is not None:
+        logger.warning("numbering frame mismatch for %s: %s", protein.uniprot_id, reason)
+        return GeometryReport(
+            status="frame_mismatch", forces_inconclusive=True, reasons=[reason],
+            confidence=_confidence_summary(hit, []), **base,
+        )
+
+    structure = load_structure(path)
+    is_prediction = hit.kind == "predicted"
+    warnings = list(_structure_warnings(hit, structure, protein))
 
     if is_prediction:
         chains = protein_chain_names(structure[0])
