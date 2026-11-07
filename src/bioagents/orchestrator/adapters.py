@@ -10,7 +10,11 @@ carries into ledger entries:
 - a literature claim's metadata citation -> `metadata` (`document:<id>#<field>`), tier `literature`;
 - a statement about a tool result tiered `database` -> `metadata`, tier `database`;
 - a statement, verdict or score tiered `computational_prediction` (or with no tier of its own: agent 9's
-  cell-type claims, agent 10's score claims, agent 12's assessments) -> `computation`.
+  cell-type claims, agent 10's score claims, agent 12's assessments) -> `computation`;
+- agent 17's plan numbers (its checked statements, the sample size, the effect size) -> `computation` on the
+  design tool result each rests on;
+- agent 18's critique items -> `critique` (unverified: the ledger has no code check for them yet). The critic
+  adds no facts, so its counter-evidence is not ledgered; its verdict and blockers go on the AgentResult.
 
 Every entry is verified in code at once (`ledger.verify`) and stays in the ledger either way; the
 orchestrator cites only verified ones. Raw tool outputs the reports also carry (agent 9 and 11 `results`,
@@ -20,8 +24,9 @@ statement about them is, and only after the specialist's guard accepted it.
 Runs: the specialist logs into the orchestrator's run (its steps are relayed to the orchestrator's step
 logger, so they land under that run id in order), its findings carry that run id, and they go to agent 4
 through the CLI's `curate_findings`, as every CLI run does (19's rule: specialists' findings still go
-through agent 4). A refusal is a normal `AgentResult`. `cost_usd` is always None: no token prices exist in
-code or configuration; the token counts are recorded in the adapter's step instead.
+through agent 4). A refusal is a normal `AgentResult`. Its `usage` holds the specialist's token counts per
+model, and `cost_usd` an estimate from them at `Settings.model_prices_usd_per_mtok` (None when the specialist
+made no model call, or used a model with no price).
 """
 from __future__ import annotations
 
@@ -49,7 +54,13 @@ from bioagents.cli import (
     structure_finding_protein,
 )
 from bioagents.orchestrator import ledger
-from bioagents.orchestrator.models import AgentResult, NewLedgerEntry, SpecialistName, SpecialistTask
+from bioagents.orchestrator.models import (
+    AgentResult,
+    NewLedgerEntry,
+    SpecialistName,
+    SpecialistTask,
+    estimate_cost,
+)
 from bioagents.steplog import MemorySink, StepLogger, StepRecord
 
 logger = logging.getLogger(__name__)
@@ -103,16 +114,35 @@ class _RelaySink:
                          duration_ms=record.duration_ms, meta=record.meta)
 
 
+_USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
+
+
+def _add_usage(total: dict[str, int], usage: Any) -> None:
+    if isinstance(usage, dict):
+        for key in _USAGE_KEYS:
+            value = usage.get(key)
+            total[key] += value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
 def _usage(records: Sequence[StepRecord]) -> dict[str, int]:
     """Token counts summed over the specialist's model calls (from each llm step's meta)."""
-    total = {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0}
+    total = dict.fromkeys(_USAGE_KEYS, 0)
     for record in records:
-        usage = record.meta.get("usage") if record.kind == "llm" else None
-        if isinstance(usage, dict):
-            for key in total:
-                value = usage.get(key)
-                total[key] += value if isinstance(value, int) else 0
+        if record.kind == "llm":
+            _add_usage(total, record.meta.get("usage"))
     return total
+
+
+def usage_by_model(records: Sequence[StepRecord]) -> dict[str, dict[str, int]]:
+    """Token counts per model id over the specialist's model calls (the loop names each llm step by its model)."""
+    totals: dict[str, dict[str, int]] = {}
+    for record in records:
+        if record.kind != "llm":
+            continue
+        model = record.meta.get("model")
+        model = model if isinstance(model, str) and model else record.name
+        _add_usage(totals.setdefault(model, dict.fromkeys(_USAGE_KEYS, 0)), record.meta.get("usage"))
+    return totals
 
 
 def _ran_tools(records: Sequence[StepRecord]) -> frozenset[str]:
@@ -277,6 +307,26 @@ def _call_trials(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> A
     deps = env.deps
     return analyse_trials(env.llm, env.conn_factory, env.embedder, ctgov_http_client(cache=_http_cache(deps, "ctgov")),
                           task.question, settings=deps.settings, session=_session(), logger=log)
+
+
+# Agents 17 and 18 have no CLI subcommand yet, so these two are built from their entry points' own defaults.
+
+
+def _call_design(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> Any:
+    from bioagents.agents.experiment_designer import design_experiment
+
+    return design_experiment(env.llm, env.conn_factory, env.embedder, task.question, gene=task.gene,
+                             settings=env.deps.settings, session=_session(), logger=log)
+
+
+def _call_critique(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> Any:
+    from bioagents.agents.hypothesis_critic import critique
+
+    # A report (statements with citations) when the task carries statements, else `question` is the claim.
+    target: Any = ([s.model_dump() for s in task.statements] if task.statements else task.question)
+    # critic_http=None: agent 18 builds its Crossref + Europe PMC client from settings (mailto = NCBI_EMAIL).
+    return critique(env.llm, env.conn_factory, env.embedder, target, settings=env.deps.settings,
+                    session=_session(), logger=log, critic_http=None)
 
 
 # --------------------------------------------------------------------- report -> ledger entries
@@ -445,6 +495,64 @@ def _extract_trials(report: Any, producer: str) -> list[NewLedgerEntry]:
     return entries
 
 
+def _extract_design(report: Any, producer: str) -> list[NewLedgerEntry]:
+    """Agent 17: literature claims, plus the plan's numbers as computations on the design tool that produced them.
+
+    The plan's statements were checked by agent 17 against one tool result each (row-scoped, 17.6); the sample
+    size sentence is written here from the plan's own checked fields, so its numbers are exactly the plan's.
+    """
+    entries = _claim_entries(report, producer)
+    plan = getattr(report, "plan", None)
+    if plan is None:
+        return entries
+    tools = {result.result_id: result.tool for result in getattr(report, "results", None) or ()}
+    sample_text = (f"Proposed sample size (computational prediction, nothing has been run): n_biological "
+                   f"{plan.n_biological} and n_technical {plan.n_technical}, from {plan.sample_size_tool} result "
+                   f"{plan.sample_size_result_id}.")
+    candidates = [(sample_text, plan.sample_size_tool, plan.sample_size_result_id)]
+    effect = plan.effect_size
+    if effect.effect_size_result_id and effect.effect_size_result_id in tools:
+        candidates.append((effect.statement, tools[effect.effect_size_result_id], effect.effect_size_result_id))
+    else:
+        candidates.append((effect.statement, plan.sample_size_tool, plan.sample_size_result_id))
+    for statement in plan.statements or ():
+        tool = tools.get(statement.result_ref)
+        if tool is None:
+            logger.warning("agent 17 statement names result %r, which is not among its results; not ledgered",
+                           statement.result_ref)
+            continue
+        candidates.append((statement.statement, tool, statement.result_ref))
+    for text, tool, result_id in candidates:
+        if not any(ch.isalnum() for ch in text or ""):
+            continue
+        entry = _tool_entry(text, tool, result_id, _PREDICTION, producer)
+        if entry is not None:
+            entries.append(entry)
+    return entries
+
+
+def _critique_source_ref(item: Any) -> str:
+    return f"agent18:statement:{item.statement_index}:{item.check}:{item.severity}:{item.origin}"
+
+
+def _extract_critique(report: Any, producer: str) -> list[NewLedgerEntry]:
+    """Agent 18: one `critique` entry per item. The critic adds no facts, so its counter-evidence is not ledgered."""
+    entries = []
+    for item in getattr(report, "items", None) or ():
+        text = item.finding.strip() or f"{item.check} check, severity {item.severity}"
+        if item.required_fix.strip():
+            text += f" Required fix: {item.required_fix.strip()}"
+        entries.append(NewLedgerEntry(kind="critique", source_ref=_critique_source_ref(item),
+                                      claim_text=_clip(text, 3900), evidence_tier=_PREDICTION, produced_by=producer))
+    return entries
+
+
+def critique_blockers(report: Any) -> list[str]:
+    """Every blocker item of an agent 18 result, as `statement <i> (<check>): <finding>`."""
+    return [f"statement {item.statement_index} ({item.check}): {_clip(item.finding, _SUMMARY_CHARS)}"
+            for item in getattr(report, "items", None) or () if item.severity == "blocker"]
+
+
 _Call = Callable[[SpecialistEnv, SpecialistTask, StepLogger], Any]
 _Extract = Callable[[Any, str], list[NewLedgerEntry]]
 
@@ -460,6 +568,8 @@ ADAPTERS: dict[str, tuple[_Call, _Extract]] = {
     "targets": (_call_targets, _extract_targets),
     "pathways": (_call_pathways, _extract_pathways),
     "trials": (_call_trials, _extract_trials),
+    "design": (_call_design, _extract_design),
+    "critique": (_call_critique, _extract_critique),
 }
 
 
@@ -559,9 +669,17 @@ def run_specialist(env: SpecialistEnv, task: SpecialistTask) -> AgentResult:
     child = StepLogger(run_id=env.step_logger.run_id, sinks=[memory, _RelaySink(env.step_logger)])
     with env.step_logger.timed("guard", f"specialist:{agent}", _task_inputs(task)) as step:
         result = _run(env, task, call, extract, child, memory)
+        result = _with_usage(env, result, memory.records)
         step.set_output({"status": result.status, "ledger_ids": result.ledger_ids, "steps": result.steps,
-                         "error": result.error, "usage": _usage(memory.records)})
+                         "error": result.error, "usage": _usage(memory.records), "cost_usd": result.cost_usd})
     return result
+
+
+def _with_usage(env: SpecialistEnv, result: AgentResult, records: Sequence[StepRecord]) -> AgentResult:
+    """The result with its per-model token usage, and a cost estimate when the specialist made a model call."""
+    by_model = usage_by_model(records)
+    cost = estimate_cost(by_model, env.deps.settings.model_prices_usd_per_mtok) if by_model else None
+    return result.model_copy(update={"usage": by_model, "cost_usd": cost})
 
 
 def _run(env: SpecialistEnv, task: SpecialistTask, call: _Call, extract: _Extract, child: StepLogger,
@@ -586,8 +704,11 @@ def _run(env: SpecialistEnv, task: SpecialistTask, call: _Call, extract: _Extrac
         logger.warning("ledger write for %s failed: %s", agent, type(exc).__name__)
         error = f"ledger write failed ({_detail(exc)})"
     _curate(env, task, report)
+    verdict = getattr(report, "verdict", None) if agent == "critique" else None
+    blockers = critique_blockers(report) if agent == "critique" else []
     return AgentResult(agent=agent, status=status, summary=_summary(agent, report, len(ids), passed),
-                       ledger_ids=ids, cost_usd=None, steps=_llm_steps(memory.records), error=error)
+                       ledger_ids=ids, cost_usd=None, steps=_llm_steps(memory.records), error=error,
+                       verdict=verdict, blockers=blockers)
 
 
 def _llm_steps(records: Sequence[StepRecord]) -> int:

@@ -1,11 +1,15 @@
 """Data models for agent 19's ledger and specialist adapters (contract 19.3)."""
 from __future__ import annotations
 
+import math
 import re
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from bioagents.agents.claims import Citation
 
 LedgerKind = Literal["chunk_ref", "computation", "metadata", "critique"]
 EvidenceTier = Literal["literature", "database", "computational_prediction"]
@@ -24,7 +28,15 @@ SpecialistName = Literal[
     "targets",        # agent 12
     "pathways",       # agent 13
     "trials",         # agent 14
+    "design",         # agent 17 (no CLI subcommand yet; named for the one it would get)
+    "critique",       # agent 18 (no CLI subcommand yet); agent 19 runs it on its own draft, never as a planned task
 ]
+
+# Cache tokens priced conservatively (an upper bound), since CLAUDE.md gives input/output rates only: a cache
+# read at the full input price (the API charges a fraction of it), a cache write at twice the input price (the
+# API charges 1.25x for a 5-minute write and 2x for a 1-hour one).
+CACHE_READ_INPUT_MULTIPLIER = 1.0
+CACHE_WRITE_INPUT_MULTIPLIER = 2.0
 
 CHUNK_REF_PATTERN = re.compile(r"^chunk:([1-9][0-9]*)$")
 DOCUMENT_REF_PATTERN = re.compile(r"^document:([1-9][0-9]*)#(title|journal|pub_year|doi|pmid|pmcid)$")
@@ -126,14 +138,42 @@ class LedgerEntry(BaseModel):
     created_at: datetime
 
 
+def call_cost_usd(model: str, usage: Mapping[str, int], prices: Mapping[str, tuple[float, float]]) -> float | None:
+    """Estimated USD for one model's token usage at `prices` (USD per million tokens); None if the model has no price."""
+    price = prices.get(model)
+    if price is None:
+        return None
+    input_price, output_price = price
+    tokens_in = (usage.get("input_tokens", 0)
+                 + CACHE_READ_INPUT_MULTIPLIER * usage.get("cache_read_tokens", 0)
+                 + CACHE_WRITE_INPUT_MULTIPLIER * usage.get("cache_write_tokens", 0))
+    cost = (tokens_in * input_price + usage.get("output_tokens", 0) * output_price) / 1_000_000
+    return cost if math.isfinite(cost) and cost >= 0 else None
+
+
+def estimate_cost(usage_by_model: Mapping[str, Mapping[str, int]],
+                  prices: Mapping[str, tuple[float, float]]) -> float | None:
+    """Estimated USD over every model's usage; None (unknown) when any model that was used has no price."""
+    total = 0.0
+    for model, usage in usage_by_model.items():
+        cost = call_cost_usd(model, usage, prices)
+        if cost is None:
+            return None
+        total += cost
+    return total
+
+
 class AgentResult(BaseModel):
     """What one specialist call returns to the orchestrator (contract 19.3).
 
     `status` is the specialist's own status (`ok`, `answered`, `not_found`, `refused`, ...); a refusal is a
     normal result. `error` is set only when the adapter could not run the specialist or record its ledger
-    entries, or when the specialist itself reported `error`. `cost_usd` is None: no token prices exist in
-    code or configuration, so no dollar figure is computed (token counts are in the step log). `steps` is the
-    number of model calls the specialist made.
+    entries, or when the specialist itself reported `error`. `steps` is the number of model calls the
+    specialist made and `usage` their token counts per model id. `cost_usd` is an estimate from `usage` at
+    `Settings.model_prices_usd_per_mtok` (prices from CLAUDE.md, check against current pricing); it is None when
+    the specialist made no model call or used a model with no price. `verdict` and `blockers` are set by agent
+    18's adapter only (its overall verdict and every blocker item), so agent 19 sees a blocker even if the
+    critique's ledger entries could not be written.
     """
 
     agent: SpecialistName
@@ -143,12 +183,33 @@ class AgentResult(BaseModel):
     cost_usd: float | None = None
     steps: int = 0
     error: str | None = None
+    usage: dict[str, dict[str, int]] = {}
+    verdict: str | None = None
+    blockers: list[str] = []
+
+
+class ReportStatement(BaseModel):
+    """One statement of a report for agent 18 to critique: its text, its tier, and its literature citations."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    text: str = Field(min_length=1, max_length=1000)
+    evidence_tier: EvidenceTier = "literature"
+    citations: list[Citation] = Field(default=[], max_length=5)
+
+    @field_validator("text")
+    @classmethod
+    def _text_has_text(cls, value: str) -> str:
+        if not _has_text(value):
+            raise ValueError("text must contain text")
+        return value
 
 
 class SpecialistTask(BaseModel):
     """The arguments one specialist call takes, checked before anything runs (rule 4).
 
-    `question` is the request text every specialist needs (agent 7's query, agent 11's request, ...).
+    `question` is the request text every specialist needs (agent 7's query, agent 11's request, agent 17's
+    hypothesis, agent 18's claim when `statements` is empty or the report's scope note when it is not).
     The other fields apply to some agents only; `adapters.run_specialist` refuses a task that sets a field
     its agent does not take, or misses one it needs.
     """
@@ -163,6 +224,7 @@ class SpecialistTask(BaseModel):
     sites: list[str] = Field(default=[], max_length=10)
     smiles: list[str] = Field(default=[], max_length=200)
     confirm_as: str | None = Field(default=None, min_length=1, max_length=120)
+    statements: list[ReportStatement] = Field(default=[], max_length=25)  # agent 18's report mode
 
     @field_validator("question")
     @classmethod
@@ -193,7 +255,7 @@ class SpecialistTask(BaseModel):
         for name in ("gene", "hgnc_id", "uniprot_id", "confirm_as"):
             if getattr(self, name) is not None and name not in allowed:
                 raise ValueError(f"{self.agent} does not take {name}")
-        for name in ("sites", "smiles"):
+        for name in ("sites", "smiles", "statements"):
             if getattr(self, name) and name not in allowed:
                 raise ValueError(f"{self.agent} does not take {name}")
         if self.agent in _GENE_REQUIRED and self.gene is None:
@@ -214,5 +276,7 @@ _TASK_FIELDS: dict[str, frozenset[str]] = {
     "targets": frozenset(),
     "pathways": frozenset(),
     "trials": frozenset(),
+    "design": frozenset({"gene"}),  # the hypothesis is `question`; the gene is optional and passed as given
+    "critique": frozenset({"statements"}),
 }
 _GENE_REQUIRED = frozenset({"genomics", "transcripts"})
