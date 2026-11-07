@@ -73,7 +73,8 @@ MAX_DUPLICATE_GROUPS = 30
 # ------------------------------------------------------------------------------- the caveats (18.7, 18.0)
 
 DEDUP_CAVEAT = (
-    "Two registry records that share a secondary identifier (an EudraCT number, a protocol number, "
+    "The same NCT id arriving more than once is counted once. Two registry records that share a secondary "
+    "identifier (an EudraCT number, a protocol number, "
     "another registry's id) are counted as one trial. The status shown for such a trial is the one on the "
     "lowest NCT id, any record in the group carrying posted results makes the trial count as carrying "
     "them, and every merge is listed in duplicate_groups with the identifiers that caused it. A trial "
@@ -547,7 +548,11 @@ class Dedup(BaseModel):
     records: tuple[TrialRecord, ...] = ()
     groups: tuple[DuplicateGroup, ...] = ()
     n_records_read: int = 0
+    #: Both kinds of duplicate: repeated NCT ids plus records merged on a shared secondary identifier, so
+    #: `n_records_read - n_duplicates_removed == len(records)` always holds.
     n_duplicates_removed: int = 0
+    #: The subset that was the same NCT id arriving more than once.
+    n_repeated_ids_removed: int = 0
 
 
 class _Union:
@@ -575,6 +580,11 @@ def deduplicate_by_secondary_ids(studies: Sequence[Study]) -> Dedup:
     not depend on which record happens to carry results: picking the record *with* results would push
     `percent_with_results` up by construction. A group counts as carrying results when any of its records
     does, and a status disagreement inside a group is flagged rather than averaged away.
+
+    Two kinds of duplicate are removed and BOTH are counted in `n_duplicates_removed`: the same NCT id
+    arriving twice, and two NCT ids sharing a secondary identifier. Counting only the second kind left
+    `n_records_read - n_duplicates_removed` not equal to the number of trials, which is a count that
+    invites the reader to check it and find it wrong.
     """
     unique_studies: list[Study] = []
     seen: set[str] = set()
@@ -583,6 +593,7 @@ def deduplicate_by_secondary_ids(studies: Sequence[Study]) -> Dedup:
             continue
         seen.add(study.nct_id.upper())
         unique_studies.append(study)
+    repeated = len(studies) - len(unique_studies)
 
     union = _Union(len(unique_studies))
     by_id: dict[str, int] = {}
@@ -634,13 +645,17 @@ def deduplicate_by_secondary_ids(studies: Sequence[Study]) -> Dedup:
                 status_conflict=conflict,
             )
         )
-    if removed:
-        logger.info("de-duplicated %d ClinicalTrials.gov record(s) by shared secondary id", removed)
+    if removed or repeated:
+        logger.info(
+            "de-duplicated %d ClinicalTrials.gov record(s) by shared secondary id and %d repeated NCT id(s)",
+            removed, repeated,
+        )
     return Dedup(
         records=tuple(records),
         groups=tuple(groups[:MAX_DUPLICATE_GROUPS]),
         n_records_read=len(studies),
-        n_duplicates_removed=removed,
+        n_duplicates_removed=removed + repeated,
+        n_repeated_ids_removed=repeated,
     )
 
 
@@ -676,6 +691,7 @@ class Landscape(BaseModel):
 
     n_records_read: int = Field(default=0, ge=0)
     n_trials: int = Field(default=0, ge=0)  # after de-duplication: the denominator for every count below
+    #: Repeated NCT ids plus records merged on a shared secondary id, so the three numbers above add up.
     n_duplicates_removed: int = Field(default=0, ge=0)
     duplicate_groups: tuple[DuplicateGroup, ...] = ()
     by_phase: tuple[Count, ...] = ()
@@ -773,8 +789,9 @@ def _count_statement(dedup: Dedup, data_timestamp: str, provenance: CtProvenance
     )
     return checked_statement(
         f"{dedup.n_records_read} ClinicalTrials.gov record(s) were read and count as "
-        f"{len(dedup.records)} distinct trial(s) after merging {dedup.n_duplicates_removed} "
-        f"cross-registered record(s) by shared secondary identifier. Every count below is over those "
+        f"{len(dedup.records)} distinct trial(s) after merging {dedup.n_duplicates_removed} duplicate "
+        f"record(s) ({dedup.n_repeated_ids_removed} the same NCT id more than once, the rest sharing a "
+        f"secondary identifier). Every count below is over those "
         f"{len(dedup.records)} trial(s), as of the snapshot dated {data_timestamp or 'not reported'}."
         f"{total}{more}"
     )
