@@ -86,6 +86,17 @@ GUARD_NO_COMPOSITION = (
     "Composition could not be tested for this cell type in this file, so a difference here cannot be separated "
     "from a change in how many of these cells were sampled."
 )
+# The word a DE claim must contain whenever composition did not clear it (contract 17.8 item 2). Every suggested
+# wording below contains it, so following the suggestion is always accepted.
+COMPOSITION_CAVEAT_WORD = "composition"
+CAVEAT_ABSENT = "composition was not tested for this cell type in this file"
+CAVEAT_EXPLORATORY = "the composition test was exploratory (too few donors per group for a p-value)"
+CAVEAT_NO_P_VALUE = "the composition test gave no p-value for this cell type"
+CAVEAT_MOVED = "this cell type's donor fraction (composition) also differs between the groups"
+COMPUTED_WORDING = (
+    "These are our own computed statistics (a re-analysis of the deposited counts; evidence tier "
+    "computational_prediction): call them computed, never predicted, and never established fact."
+)
 PSEUDOBULK_METHOD = (
     "Raw integer counts of QC-passing cells summed per donor over all genes (pseudobulk), for one author cell "
     "type, using every cell of each donor before any down-sampling; PyDESeq2 Wald test case versus control with "
@@ -110,6 +121,9 @@ class PseudobulkCounts(BaseModel):
     donor_cells: dict[str, int]  # QC-passing cells summed per kept donor
     donor_disease: dict[str, str]  # verbatim CELLxGENE label per kept donor
     covariates: dict[str, dict[str, str]] = Field(default_factory=dict)  # field -> donor -> value
+    # Each kept donor's development_stage exactly as stated ("" when missing or inconsistent across its cells), so a
+    # dropped age covariate can say which labels could not be read (contract 17.8 item 5).
+    stage_labels: dict[str, str] = Field(default_factory=dict)
     excluded_too_few_cells: dict[str, int] = Field(default_factory=dict)
     excluded_mixed_labels: list[str] = Field(default_factory=list)
     n_cells_selected: int
@@ -269,12 +283,14 @@ def pseudobulk_counts(path: Path, *, cell_type: str, dataset_id: str, settings: 
         gene_ids = [str(g).split(".", 1)[0] for g in source_var.index]
         symbols = symbols_var["feature_name"].astype(str).tolist() if "feature_name" in symbols_var.columns else []
         covariates: dict[str, dict[str, str]] = {}
+        stage_labels: dict[str, str] = {}
         notes: list[str] = []
         for field, name in COVARIATE_FIELDS.items():
             if field in obs.columns:
                 values = _column_as_str(obs, field)[rows]
                 per_donor = {d: _donor_value(values, donors_all, d) for d in donors}
                 if field == "development_stage":
+                    stage_labels = dict(per_donor)
                     per_donor, age_notes = _age_bands(per_donor)
                     notes.extend(age_notes)
                 covariates[name] = per_donor
@@ -293,6 +309,7 @@ def pseudobulk_counts(path: Path, *, cell_type: str, dataset_id: str, settings: 
         donor_cells={d: int(kept_counts[d]) for d in donors},
         donor_disease={d: groups[d] for d in donors},
         covariates=covariates,
+        stage_labels=stage_labels,
         excluded_too_few_cells=small,
         excluded_mixed_labels=mixed,
         n_cells_selected=int(len(rows)),
@@ -363,30 +380,101 @@ def pseudobulk_de(
         notes=list(pb.notes),
     )
     result = de_rnaseq_counts(matrix, assignment, genes=gene_ids, alpha=ALPHA, top_n=top_n)
+    skipped = [_explained_skip(item, pb, assignment.samples) for item in result.covariates_skipped]
+    if skipped != result.covariates_skipped:
+        result = result.model_copy(update={"covariates_skipped": skipped})
     return result, assignment
+
+
+_AGE_COVARIATE = COVARIATE_FIELDS["development_stage"]
+_MAX_STAGE_LABELS_SHOWN = 5
+
+
+def _explained_skip(item: str, pb: PseudobulkCounts, samples: Sequence[str]) -> str:
+    """A dropped age covariate's reason, extended with how many donors had no age band and which labels they had.
+
+    genomics.stats only knows that a value was blank; the labels behind the blanks live here. Nothing is imputed.
+    """
+    if not item.startswith(f"{_AGE_COVARIATE}:"):
+        return item
+    bands = pb.covariates.get(_AGE_COVARIATE, {})
+    blank = [d for d in samples if not bands.get(d, "")]
+    if not blank:
+        return item
+    by_label: dict[str, int] = {}
+    for donor in blank:
+        label = pb.stage_labels.get(donor, "")
+        by_label[label] = by_label.get(label, 0) + 1
+    parts: list[str] = []
+    for label, count in sorted(by_label.items(), key=lambda kv: (-kv[1], kv[0]))[:_MAX_STAGE_LABELS_SHOWN]:
+        shown = repr(label[:60]) if label else "no single stage (missing or inconsistent across its cells)"
+        parts.append(f"{count} donor(s) with {shown}")
+    more = len(by_label) - _MAX_STAGE_LABELS_SHOWN
+    tail = f"; and {more} more label(s)" if more > 0 else ""
+    return (f"{item}: {len(blank)} of {len(samples)} donors had a development_stage that gives no age band, "
+            f"so age was not used rather than imputed: {'; '.join(parts)}{tail}")
+
+
+def composition_caveat_reason(*, available: bool, exploratory: bool, moved: bool, tested: bool) -> str:
+    """Why a DE claim about this cell type must carry a composition caveat, or '' when composition cleared it.
+
+    Only a non-exploratory composition test that gave a p-value and found no shift lifts the caveat (contract 17.8
+    item 2): absent (for example a single-cell-type file), exploratory (below the composition donor floor, which is
+    higher than pseudobulk's), no p-value, or moved all require it.
+    """
+    if not available:
+        return CAVEAT_ABSENT
+    if exploratory:
+        return CAVEAT_EXPLORATORY
+    if not tested:
+        return CAVEAT_NO_P_VALUE
+    if moved:
+        return CAVEAT_MOVED
+    return ""
+
+
+def caveat_example(reason: str) -> str:
+    """An accepted wording for a composition caveat with this reason (always contains 'composition')."""
+    return f"{reason}, so the difference {GUARD_BOTH_MOVE}"
 
 
 def composition_guard(
     de: DEResult, cell_type: str, composition: CompositionResult | None, unavailable_reason: str = ""
 ) -> dict[str, Any]:
-    """The biology guard: the composition row for this cell type beside the DE result, and the wording when both move."""
+    """The biology guard: the composition row for this cell type beside the DE result, and the caveat it demands.
+
+    `genes` names the genes that differ while composition also moved (they need the exact GUARD_BOTH_MOVE wording);
+    `caveat_required` says whether every DE claim about this cell type needs a composition caveat at all.
+    """
     row = composition.row_for(cell_type) if composition is not None else None
     if row is None:
         reason = unavailable_reason or "this cell type has no composition row"
-        return {"composition_available": False, "reason": reason, "note": GUARD_NO_COMPOSITION, "genes": {}}
+        caveat = composition_caveat_reason(available=False, exploratory=False, moved=False, tested=False)
+        return {"composition_available": False, "reason": reason, "note": GUARD_NO_COMPOSITION, "genes": {},
+                "composition_exploratory": False, "composition_tested": False, "composition_moved": False,
+                "caveat_required": True, "caveat_reason": caveat, "caveat_wording": caveat_example(caveat)}
+    tested = (not row.exploratory) and row.fdr is not None
+    caveat = composition_caveat_reason(available=True, exploratory=row.exploratory, moved=row.moved, tested=tested)
     genes = {
         gene.row_id or gene.symbol: (GUARD_BOTH_MOVE if gene.significant and row.moved else "")
         for gene in de.genes if gene.measured
     }
+    if row.moved:
+        note = f"A gene that differs while this cell type's donor fraction also differs {GUARD_BOTH_MOVE}."
+    elif caveat:
+        note = f"Composition did not clear this cell type: {caveat}. A DE claim must carry a composition caveat."
+    else:
+        note = "This cell type's donor fraction was tested and did not differ at the FDR level used."
     return {
         "composition_available": True,
         "cell_type": cell_type,
         "composition_row": row.model_dump(),
         "composition_moved": row.moved,
         "composition_exploratory": row.exploratory,
+        "composition_tested": tested,
         "genes": {k: v for k, v in genes.items() if v},
-        "note": (
-            f"A gene that differs while this cell type's donor fraction also differs {GUARD_BOTH_MOVE}."
-            if row.moved else "This cell type's donor fraction did not differ at the FDR level used, or was not tested."
-        ),
+        "caveat_required": bool(caveat),
+        "caveat_reason": caveat,
+        "caveat_wording": caveat_example(caveat) if caveat else "",
+        "note": note,
     }
