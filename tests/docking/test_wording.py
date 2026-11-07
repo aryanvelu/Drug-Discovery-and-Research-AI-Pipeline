@@ -114,6 +114,18 @@ def test_a_fixed_disclaimer_may_name_what_it_denies(note: str) -> None:
     assert assert_no_overclaim(note) == note
 
 
+def test_the_redock_threshold_says_it_is_not_calibrated() -> None:
+    """2.0 A is the field's convention, not a number measured on this setup (CLAUDE.md's uncalibrated list).
+
+    It was labelled uncalibrated only at its definition in `Settings`, while the sentences that travel with
+    a result called it "the 2 A limit" as though it were a settled project rule. Agent 12 carries the same
+    honesty for its equally uncalibrated weights in every ranking it emits; this is agent 10's copy.
+    """
+    assert "not calibrated on this setup" in REDOCK_NOTE
+    assert "conventional figure" in REDOCK_NOTE
+    assert "2.0" in REDOCK_NOTE
+
+
 def test_a_disclaimer_is_exempt_only_as_a_whole_string() -> None:
     """A fragment of a note plus a real claim must still raise, so the exemption cannot be abused."""
     fragment = SCORE_NOTE[:60]

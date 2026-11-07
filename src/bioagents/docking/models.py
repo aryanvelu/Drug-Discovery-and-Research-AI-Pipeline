@@ -61,7 +61,8 @@ NO_HYDROGENS_NOTE = (
 )
 REDOCK_NOTE = (
     "The redocking control re-docks the co-crystallised ligand into the same box and reports the RMSD "
-    "to its crystal pose. A box that cannot reproduce a known pose cannot rank unknown compounds."
+    "to its crystal pose. A box that cannot reproduce a known pose cannot rank unknown compounds. "
+    "2.0 Å is the field's conventional figure and is not calibrated on this setup."
 )
 NO_TOXICITY_NOTE = (
     "Nothing here ranks, filters or optimises for toxicity, and no option to do so exists."

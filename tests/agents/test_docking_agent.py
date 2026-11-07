@@ -22,7 +22,7 @@ from bioagents.agents import docking_agent
 from bioagents.agents.docking_agent import DockingReport, SOURCE_AGENT, run_docking_screen
 from bioagents.config import Settings
 from bioagents.docking import screen as screen_module
-from bioagents.docking.models import is_overclaim
+from bioagents.docking.models import DockingBox, is_overclaim
 from bioagents.llm.fake import FakeLLMClient
 from bioagents.retrieval.embedder import FakeEmbedder
 from bioagents.retrieval.session import RetrievalSession
@@ -709,6 +709,310 @@ class TestNumbersAndIdentity:
         assert len(run.report.claims) == 1
 
 
+# ====================================================== a literature claim is a claim too (16.0, 16.14)
+#
+# `submit_report` wording- and number-checks the message and every score claim. Until this section it did
+# neither to `args.claims`, so the whole forbidden vocabulary plus any number at all was sayable by
+# putting the sentence in a literature claim: the statement below was accepted with status ok and kept
+# verbatim in `DockingReport.claims`. The accepted twins matter as much as the refusals: the same words
+# inside a *verified* quote are the paper's, not ours, and an over-wide guard that refused them would make
+# agent 10 look useless instead of wrong (contract 18.32).
+
+OVERCLAIMING_CLAIM = (
+    "Published work shows this compound is a potent, selective inhibitor that binds the active site "
+    "with an IC50 of 3 nM in 97% of 4,812 assays, and is safe in humans."
+)
+# Verbatim in CHUNK_TEXT, so the model can quote the paper calling the ligand an inhibitor in its own
+# voice. Every word the wording guard bans is in here; none of it is agent 10 making a claim.
+PAPER_QUOTE = "The inhibitor occupies the pocket formed by residues 273 to 280"
+
+
+def literature_run(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    statement: str,
+    *,
+    citations: list[dict[str, Any]] | None = None,
+) -> Run:
+    """A screened run whose report carries one literature claim and one honest score claim."""
+    return screened_run(
+        monkeypatch,
+        tmp_path,
+        score_claims=[score_claim(SCORE_ONLY)],
+        claims=[{"statement": statement, "citations": citations or [quote_cite(1)]}],
+    )
+
+
+class TestLiteratureClaimWording:
+    def test_the_forbidden_vocabulary_is_not_sayable_in_a_literature_claim(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        run = literature_run(monkeypatch, tmp_path, OVERCLAIMING_CLAIM)
+        failures = " ".join(rejection(run.blocks()[-1]))
+        assert "may not be used in your own voice" in failures
+        assert run.report.status == "error"
+        assert run.report.claims == []
+
+    @pytest.mark.parametrize(
+        "word", ["binds", "active", "potent", "selective", "safe", "inhibitor", "affinity", "validated"]
+    )
+    def test_each_banned_word_is_caught_in_a_literature_claim(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, word: str
+    ) -> None:
+        run = literature_run(
+            monkeypatch, tmp_path, f"Published work reports that this compound {word} in that pocket."
+        )
+        assert "may not be used in your own voice" in " ".join(rejection(run.blocks()[-1]))
+
+    def test_quotation_marks_the_model_invented_are_not_a_quote(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Contract 16.14: a quoted span is data only when it is verbatim in a verified quote."""
+        run = literature_run(
+            monkeypatch,
+            tmp_path,
+            'Published work calls it "a potent, selective inhibitor of this protein".',
+        )
+        assert "may not be used in your own voice" in " ".join(rejection(run.blocks()[-1]))
+
+    def test_the_papers_own_wording_inside_a_verified_quote_is_accepted(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The accepted twin. A paper that says "inhibitor" must stay quotable, or the guard is over-wide."""
+        run = literature_run(
+            monkeypatch,
+            tmp_path,
+            f'Published work describes that pocket: "{PAPER_QUOTE}". The box is centred there.',
+            citations=[quote_cite(1, PAPER_QUOTE)],
+        )
+        accepted(run.blocks()[-1])
+        assert run.report.status == "ok"
+        assert len(run.report.claims) == 1
+        assert "inhibitor" in run.report.claims[0].statement
+
+
+class TestLiteratureClaimNumbers:
+    def test_a_number_in_no_verified_quote_is_rejected(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        run = literature_run(
+            monkeypatch, tmp_path, "Published work places that pocket at residues 273 to 281."
+        )
+        failures = " ".join(rejection(run.blocks()[-1]))
+        assert "appear in none of this claim's" in failures
+        assert "281" in failures
+
+    def test_the_numbers_of_the_quote_the_claim_cites_are_accepted(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The accepted twin: the claim may state the numbers its own verified quote contains."""
+        run = literature_run(
+            monkeypatch,
+            tmp_path,
+            "Published work places that pocket at residues 273 to 280.",
+            citations=[quote_cite(1, QUOTE)],
+        )
+        accepted(run.blocks()[-1])
+        assert run.report.status == "ok"
+
+    def test_an_identifier_in_the_statement_is_a_name_and_not_a_number(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A PDB entry id and an accession must not be read as digits, or an honest claim is refused."""
+        run = literature_run(
+            monkeypatch,
+            tmp_path,
+            "Published work describes that pocket in PDB 1TUP, the structure of UniProt P04637.",
+            citations=[quote_cite(1, QUOTE)],
+        )
+        accepted(run.blocks()[-1])
+
+    def test_a_number_inside_a_verified_quote_needs_no_other_support(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        run = literature_run(
+            monkeypatch,
+            tmp_path,
+            f'The paper states: "{PAPER_QUOTE}".',
+            citations=[quote_cite(1, PAPER_QUOTE)],
+        )
+        accepted(run.blocks()[-1])
+
+
+# =========================================== a score belongs to one compound (16.0, 16.6)
+#
+# The allowed numbers of a screen used to be pooled once and handed to every ranked row, so a claim about
+# compound A was checked against the scores of every other compound in the screen: the screen's minimum
+# and maximum, the control's medians and best reference, and every per-compound row of `controls`. A
+# compound that really scored -11.0 could therefore report a reference compound's -9.8, and a mid-ranked
+# compound could report the screen's best score, with no ranking word anywhere for the position check to
+# catch. Each row now carries its own score, its own position and the run-level numbers only.
+
+REFTWO_KEY = KEYS["c1ccccc1N"]      # a reference compound, scored -9.8, ranked 3rd of 10
+MIDDLE_KEY = KEYS["CCCCO"]          # a library compound, scored -8.5, ranked 6th of 10
+
+
+class TestAScoreBelongsToOneCompound:
+    def test_a_compound_may_not_report_a_reference_compounds_score(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        run = screened_run(
+            monkeypatch,
+            tmp_path,
+            score_claims=[
+                score_claim(
+                    "This compound scores -9.8 kcal/mol under AutoDock Vina in this screen.",
+                    inchikey=LIB_TOP_KEY,
+                )
+            ],
+        )
+        failures = " ".join(rejection(run.blocks()[-1]))
+        assert "-9.8" in failures and "are not numbers this run's results reported" in failures
+        assert run.report.status == "error"
+
+    def test_a_mid_ranked_compound_may_not_report_the_screens_best_score(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        run = screened_run(
+            monkeypatch,
+            tmp_path,
+            score_claims=[
+                score_claim(
+                    "This compound scores -11.0 kcal/mol under AutoDock Vina in this screen.",
+                    inchikey=MIDDLE_KEY,
+                )
+            ],
+        )
+        failures = " ".join(rejection(run.blocks()[-1]))
+        assert "-11.0" in failures and "are not numbers this run's results reported" in failures
+
+    def test_each_compound_may_report_its_own_score(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The accepted twin: the reference compound's -9.8 is sayable in the record that owns it."""
+        run = screened_run(
+            monkeypatch,
+            tmp_path,
+            score_claims=[
+                score_claim(
+                    "This compound scores -9.8 kcal/mol under AutoDock Vina in this screen.",
+                    inchikey=REFTWO_KEY,
+                ),
+                score_claim(
+                    "This compound scores -8.5 kcal/mol under AutoDock Vina in this screen.",
+                    inchikey=MIDDLE_KEY,
+                ),
+            ],
+        )
+        accepted(run.blocks()[-1])
+        assert run.report.status == "ok"
+        assert len(run.report.score_claims) == 2
+
+    def test_the_runs_own_counts_seed_and_exhaustiveness_are_still_allowed(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        run = screened_run(
+            monkeypatch,
+            tmp_path,
+            score_claims=[
+                score_claim(
+                    "This compound scores -11.0 kcal/mol at exhaustiveness 8 with seed 0, in a screen "
+                    "that scored 10 compounds."
+                )
+            ],
+        )
+        accepted(run.blocks()[-1])
+
+    def test_the_spread_of_the_screen_cannot_be_quoted_inside_one_compounds_claim(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The deliberate consequence: an aggregate is not a fact about the compound the claim is about.
+
+        The spread and the control are not lost - code reports both in `DockingReport.screens`, where no
+        model prose can reshape them - and each reference compound's own score is sayable in its own claim.
+        """
+        run = screened_run(
+            monkeypatch,
+            tmp_path,
+            score_claims=[
+                score_claim(
+                    "This compound scores -11.0 kcal/mol, while the reference compounds scored between "
+                    "-10.0 and -9.6 kcal/mol."
+                )
+            ],
+        )
+        failures = " ".join(rejection(run.blocks()[-1]))
+        assert "are not numbers this run's results reported" in failures
+
+    def test_the_screen_view_still_reports_the_spread_and_the_control(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        run = screened_run(monkeypatch, tmp_path, score_claims=[score_claim(SCORE_ONLY)])
+        view = run.report.screens[0]
+        assert view["score_distribution"]["min_kcal_mol"] == -11.0
+        assert view["score_distribution"]["max_kcal_mol"] == -5.0
+        assert view["control"]["best_reference"] == -10.0
+        assert view["control"]["median_reference"] == -9.8
+
+    def test_a_whole_number_must_equal_the_value_it_reports(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Contract 17.6: "-9" does not report -9.137. Rounding needs decimal places to say how far."""
+        run = screened_run(
+            monkeypatch,
+            tmp_path,
+            lib=ROUNDING_LIB,
+            score_claims=[
+                score_claim(
+                    "This compound scores -9 kcal/mol under AutoDock Vina.", inchikey=LIB_TOP_KEY
+                )
+            ],
+        )
+        assert "not numbers this run's results reported" in " ".join(rejection(run.blocks()[-1]))
+
+
+# The box reference is free text naming a co-crystallised ligand, so the pool reads it: "E20" is a ligand
+# code and its digits are not a number this run measured, while "residue 2001" is.
+def _setup_with_reference(reference: str) -> Any:
+    box = DockingBox(
+        center=(11.0, 21.0, 31.0), size=(16.0, 16.0, 16.0), origin="ligand",
+        reference=reference, padding_a=4.0,
+    )
+    return ok_setup(RECEPTOR).model_copy(update={"box": box})
+
+
+class TestIdentifiersDoNotDonateNumbersToThePool:
+    def test_a_ligand_codes_digits_are_not_a_number_this_run_reported(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        run = screened_run(
+            monkeypatch,
+            tmp_path,
+            setup=_setup_with_reference("co-crystallised ligand E20 chain A"),
+            score_claims=[
+                score_claim("This compound scores -11.0 kcal/mol in this screen of 20 compounds.")
+            ],
+        )
+        failures = " ".join(rejection(run.blocks()[-1]))
+        assert "20" in failures and "are not numbers this run's results reported" in failures
+
+    def test_a_residue_number_in_the_box_reference_is_still_a_number(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The accepted twin: the box's own residue number is data, and must stay reportable."""
+        run = screened_run(
+            monkeypatch,
+            tmp_path,
+            setup=_setup_with_reference("co-crystallised ligand at residue 2001 chain A"),
+            score_claims=[
+                score_claim(
+                    "This compound scores -11.0 kcal/mol in a box built on the ligand at residue 2001."
+                )
+            ],
+        )
+        accepted(run.blocks()[-1])
+
+
 # ============================================================================== wording (16.0, 16.10)
 
 
@@ -876,6 +1180,190 @@ class TestFindings:
         )
         assert run.report.findings == []
         assert run.report.screens[0]["status"] == "refused"
+
+
+# ================================================== the gene-filing gate (16.6, 16.14, 16.15)
+#
+# The model picks the receptor, so the caller's `hgnc_id` proves nothing on its own: a run for APP whose
+# model prepares p53's 1TUP would otherwise compound a p53 docking score into APP's gene dossier, where it
+# would be indistinguishable from work on APP for as long as the dossier exists. A score is filed only
+# when this run tied the receptor to the accession the caller named - SIFTS chains for an experimental
+# entry, the model's own identifier for a predicted one - and everything else is reported in
+# `unfiled_scores` with the reason, never dropped and never filed on trust.
+
+P53 = "P04637"   # TP53, the protein of 1TUP: the wrong gene for an APP run
+APP = "P05067"   # the accession `Run` passes by default, and the one `ok_setup` carries
+
+
+def filing_run(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    setup: Any,
+    receptor: str = RECEPTOR,
+    kind: str = "experimental",
+    uniprot_id: str | None = APP,
+    hgnc_id: str | None = GENE,
+) -> Run:
+    """Retrieve, screen one receptor, report one honest score claim about the screen's best compound."""
+    return Run(
+        [
+            turn(search()),
+            turn(call("screen_library", kind=kind, identifier=receptor, target_chembl_id=TARGET_ID)),
+            turn(submit("ok", score_claims=[score_claim(SCORE_ONLY, receptor=receptor)])),
+            done(),
+        ],
+        monkeypatch=monkeypatch,
+        tmp_path=tmp_path,
+        setup=setup,
+        uniprot_id=uniprot_id,
+        hgnc_id=hgnc_id,
+    )
+
+
+class TestReceptorIsTheGenesProtein:
+    """The predicate itself, in isolation: it is the only thing between a score and the wrong dossier."""
+
+    def test_an_experimental_entry_counts_when_sifts_maps_the_accession_to_a_chain(self) -> None:
+        setup = ok_setup(RECEPTOR, uniprot_id=APP, uniprot_chains=("A", "B"))
+        assert docking_agent.receptor_is_the_genes_protein(setup, APP) is True
+
+    def test_an_experimental_entry_of_another_protein_does_not_count(self) -> None:
+        setup = ok_setup(RECEPTOR, uniprot_id=P53, uniprot_chains=("A",))
+        assert docking_agent.receptor_is_the_genes_protein(setup, APP) is False
+
+    def test_an_experimental_entry_with_no_mapped_chain_does_not_count(self) -> None:
+        """The accession alone is not a tie: SIFTS has to put it on a chain in this entry."""
+        setup = ok_setup(RECEPTOR, uniprot_id=APP, uniprot_chains=())
+        assert docking_agent.receptor_is_the_genes_protein(setup, APP) is False
+
+    def test_a_predicted_model_counts_only_when_its_own_identifier_is_the_accession(self) -> None:
+        mine = ok_setup("AF-P05067-F1", kind="predicted", uniprot_id=None, uniprot_chains=())
+        theirs = ok_setup("AF-P04637-F1", kind="predicted", uniprot_id=None, uniprot_chains=())
+        assert docking_agent.receptor_is_the_genes_protein(mine, APP) is True
+        assert docking_agent.receptor_is_the_genes_protein(theirs, APP) is False
+
+    def test_an_isoform_suffix_still_names_the_same_protein(self) -> None:
+        setup = ok_setup(RECEPTOR, uniprot_id="P05067-8", uniprot_chains=("A",))
+        assert docking_agent.receptor_is_the_genes_protein(setup, APP) is True
+
+    @pytest.mark.parametrize("accession", ["", "not-an-accession"])
+    def test_without_a_usable_accession_nothing_is_tied(self, accession: str) -> None:
+        setup = ok_setup(RECEPTOR, uniprot_id=APP, uniprot_chains=("A",))
+        assert docking_agent.receptor_is_the_genes_protein(setup, accession) is False
+
+    def test_tied_receptors_names_only_the_receptors_this_run_tied(self) -> None:
+        workspace = StubWorkspace({}, setup=ok_setup(RECEPTOR, uniprot_id=APP))
+        assert docking_agent.tied_receptors(workspace, [RECEPTOR, "9XYZ"], APP) == {RECEPTOR}
+        assert docking_agent.tied_receptors(workspace, [RECEPTOR], P53) == set()
+        assert docking_agent.tied_receptors(workspace, [RECEPTOR], None) == set()
+
+
+class TestOnlyATiedScoreIsFiled:
+    def test_a_score_against_another_genes_protein_is_not_filed(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        run = filing_run(
+            monkeypatch, tmp_path, setup=ok_setup(RECEPTOR, uniprot_id=P53, uniprot_chains=("A",))
+        )
+        accepted(run.blocks()[-1])
+        assert run.report.status == "ok", "the score stands; only the filing is refused"
+        assert run.report.findings == [], "a p53 score must never compound into APP's dossier"
+        assert run.report.unfiled_scores, "and it must not vanish either"
+        reasons = " ".join(str(item["reason"]) for item in run.report.unfiled_scores)
+        assert APP in reasons and "not filed under this gene" in reasons
+        assert {item["receptor"] for item in run.report.unfiled_scores} == {RECEPTOR}
+
+    def test_a_score_against_the_genes_own_protein_is_filed(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The accepted twin: the gate must still let the run it exists for through."""
+        run = filing_run(monkeypatch, tmp_path, setup=ok_setup(RECEPTOR, uniprot_id=APP))
+        assert run.report.status == "ok"
+        assert run.report.findings and {f.hgnc_id for f in run.report.findings} == {GENE}
+        assert run.report.unfiled_scores == []
+
+    def test_an_experimental_entry_with_no_mapped_chain_files_nothing(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        run = filing_run(
+            monkeypatch, tmp_path, setup=ok_setup(RECEPTOR, uniprot_id=APP, uniprot_chains=())
+        )
+        assert run.report.findings == []
+        assert run.report.unfiled_scores
+
+    def test_a_predicted_model_of_the_genes_protein_is_filed(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        run = filing_run(
+            monkeypatch,
+            tmp_path,
+            setup=ok_setup("AF-P05067-F1", kind="predicted", uniprot_id=None, uniprot_chains=()),
+            receptor="AF-P05067-F1",
+            kind="predicted",
+        )
+        assert run.report.findings and run.report.unfiled_scores == []
+
+    def test_a_predicted_model_of_another_protein_is_not_filed(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        run = filing_run(
+            monkeypatch,
+            tmp_path,
+            setup=ok_setup("AF-P04637-F1", kind="predicted", uniprot_id=None, uniprot_chains=()),
+            receptor="AF-P04637-F1",
+            kind="predicted",
+        )
+        assert run.report.findings == []
+        assert run.report.unfiled_scores
+
+    def test_a_gene_with_no_accession_files_nothing_and_the_reason_says_why(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        run = filing_run(monkeypatch, tmp_path, setup=ok_setup(RECEPTOR), uniprot_id=None)
+        assert run.report.findings == []
+        reasons = " ".join(str(item["reason"]) for item in run.report.unfiled_scores)
+        assert "no uniprot_id was given" in reasons
+
+    def test_with_no_gene_at_all_there_is_nothing_to_file_or_to_report_unfiled(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        run = filing_run(monkeypatch, tmp_path, setup=ok_setup(RECEPTOR), hgnc_id=None)
+        assert run.report.status == "ok"
+        assert run.report.findings == [] and run.report.unfiled_scores == []
+
+
+# ================================================== the three time limits (16.14 decision 2, 16.15)
+
+
+class TestTheTimeLimitsAgree:
+    def test_the_ordering_the_contract_states_is_asserted_in_code(self) -> None:
+        assert screen_module.MAX_SCREEN_BUDGET_S < screen_module.SCREEN_TOOL_TIMEOUT_S
+        assert screen_module.SCREEN_TOOL_TIMEOUT_S < docking_agent._MAX_WALL_S
+        assert (screen_module.MAX_SCREEN_BUDGET_S, screen_module.SCREEN_TOOL_TIMEOUT_S) == (35_880.0, 36_000.0)
+        assert docking_agent._MAX_WALL_S == 39_600.0
+
+    def test_the_loop_is_given_a_wall_clock_that_can_hold_a_whole_screen(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Read off the `LoopConfig` the agent really builds. With the 900 s default a ten-hour screen is
+        discarded at fifteen minutes, which is the regression 16.14 decision 2 fixed."""
+        seen: list[Any] = []
+        real = docking_agent.run_agent
+
+        def capture(llm: Any, registry: Any, task: Any, config: Any, ctx: Any, **kwargs: Any) -> Any:
+            seen.append(config)
+            return real(llm, registry, task, config, ctx, **kwargs)
+
+        monkeypatch.setattr(docking_agent, "run_agent", capture)
+        screened_run(monkeypatch, tmp_path, score_claims=[score_claim(SCORE_ONLY)])
+
+        assert len(seen) == 1
+        config = seen[0]
+        assert config.max_wall_s == docking_agent._MAX_WALL_S
+        assert config.max_wall_s > screen_module.SCREEN_TOOL_TIMEOUT_S > screen_module.MAX_SCREEN_BUDGET_S
+        assert config.max_steps == docking_agent._MAX_STEPS
+        assert config.llm_timeout_s == Settings().llm_timeout_s
 
 
 # ============================================================================== rule 4 at the boundary

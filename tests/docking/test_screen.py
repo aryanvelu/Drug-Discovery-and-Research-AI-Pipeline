@@ -33,6 +33,9 @@ from bioagents.docking.models import (
 )
 from bioagents.docking.screen import (
     BACKGROUND_FROM_LIBRARY_NOTE,
+    MAX_SCREEN_BUDGET_S,
+    SCREEN_BUDGET_MARGIN_S,
+    SCREEN_TOOL_TIMEOUT_S,
     MIN_BACKGROUND_COMPOUNDS,
     MIN_REFERENCE_COMPOUNDS,
     MIN_REFERENCE_PCHEMBL,
@@ -481,6 +484,52 @@ class TestScreenLibraryTool:
             "max_compounds",
             "exhaustiveness",
         }
+
+
+# ============================================================== the time budget (16.14 decision 2, 16.15)
+
+
+class TestTheBudgetFitsInsideTheToolTimeout:
+    """Three limits have to agree, or a screen that ran for hours is thrown away by the limit above it.
+
+    The ordering is clamped budget < this tool's timeout < agent 10's wall clock. Unclamping the budget
+    leaves every other test in this file passing, which is how it stayed untested: the screens here are
+    seconds long, so nothing notices a budget that can never be spent.
+    """
+
+    def test_the_ordering_holds(self) -> None:
+        assert MAX_SCREEN_BUDGET_S < SCREEN_TOOL_TIMEOUT_S
+        assert SCREEN_TOOL_TIMEOUT_S - MAX_SCREEN_BUDGET_S == SCREEN_BUDGET_MARGIN_S
+
+    def test_a_configured_budget_longer_than_the_timeout_is_clamped(self) -> None:
+        support = ScreenSupport(
+            StubWorkspace(table(), setup=ok_setup(RECEPTOR)), library=LIB_SMILES, settings=Settings()
+        )
+        settings = Settings()
+        assert settings.screen_total_budget_s > MAX_SCREEN_BUDGET_S, "the configured budget is the one 16.8 sets"
+        _cap, budget = support.limits(ToolContext(run_id="direct", settings=settings), None)
+        assert budget == MAX_SCREEN_BUDGET_S
+        assert budget < SCREEN_TOOL_TIMEOUT_S, "a budget the timeout kills mid-run loses the whole screen"
+
+    def test_a_shorter_configured_budget_is_left_alone(self) -> None:
+        support = ScreenSupport(
+            StubWorkspace(table(), setup=ok_setup(RECEPTOR)), library=LIB_SMILES, settings=Settings()
+        )
+        settings = Settings(screen_total_budget_s=600.0)
+        _cap, budget = support.limits(ToolContext(run_id="direct", settings=settings), None)
+        assert budget == 600.0
+
+    def test_the_tool_is_registered_with_the_timeout_the_ordering_names(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from bioagents.docking import screen as screen_module
+
+        monkeypatch.setattr(screen_module, "fetch_reference_compounds", lambda *a, **k: references())
+        support = ScreenSupport(
+            StubWorkspace(table(), setup=ok_setup(RECEPTOR)), library=LIB_SMILES, settings=Settings()
+        )
+        tool = next(item for item in make_screen_tools(support) if item.name == "screen_library")
+        assert tool.timeout_s == SCREEN_TOOL_TIMEOUT_S
 
 
 # ============================================================================== wording and logging

@@ -111,6 +111,13 @@ MAX_SETUP_WARNINGS = 8        # of the setup's own warnings, copied into every s
 SCREEN_TOOL_TIMEOUT_S = 36_000.0
 SCREEN_BUDGET_MARGIN_S = 120.0
 MAX_SCREEN_BUDGET_S = SCREEN_TOOL_TIMEOUT_S - SCREEN_BUDGET_MARGIN_S
+# Asserted here as well as commented (contract 16.15), and on import, so a margin edited to zero or a
+# timeout lowered below the budget cannot pass unnoticed. Agent 10 asserts the third limit of the ordering
+# (its own wall clock) against these two.
+assert MAX_SCREEN_BUDGET_S < SCREEN_TOOL_TIMEOUT_S, (
+    "a screen must stop on its own budget before this tool's timeout kills it and its results are lost: "
+    f"{MAX_SCREEN_BUDGET_S} < {SCREEN_TOOL_TIMEOUT_S} does not hold"
+)
 MAX_OUTPUT_CHARS = MAX_CONTENT_CHARS - 1_000
 _MAX_REASONS = 10
 _MAX_REASON_CHARS = 400
