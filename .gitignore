@@ -3,6 +3,7 @@
 .env.*
 !.env.example
 __pycache__/
+*.egg-info/
 .pytest_cache/
 *.pyc
 # Claude Code: per-subagent git worktrees and personal permission approvals
