@@ -1722,3 +1722,11 @@ Question asked: the six open items of the 2026-11-07 summary (relevance floor, u
 4. **Uncalibrated values** (`min_literature_documents`, `redock_rmsd_max_a`, `target_rank_weights`). Investigated and explained to the owner; nothing changes until the owner answers.
 5. **Tier of a count: HELD, not applied.** The owner answered "database" to a question that named agents 8 and 14 together. This contradicts the ruling 17.9's superseded note attributes to the owner via session fa (agent 8's transcript count and GTEx dominant-tissue count become `computational_prediction`). Per 18.39, neither is applied by this session until the owner confirms which stands, having seen both.
 6. **Agent 4.** The live dossier holds 9 findings after 32 runs. Diagnosed first (which agents emit findings, which are refused and why), then fixed under this contract.
+
+### 18.41 The tier of a count: settled (owner, 2026-11-07, recorded by session d4214fd8)
+
+Supersedes 17.9's superseded-note and 18.40 item 5. Question asked, with both prior records shown side by side: "Two sessions recorded opposite answers from you on counts. You told this session \"database\". Another session recorded you saying agent 8's Ensembl transcript count and GTEx dominant-tissue count should be computational_prediction (MANE UTR/CDS lengths stay database). Which should apply to counts in agents 8 and 14?" Owner's choice, verbatim: **"Database for all counts"**, whose stated meaning was: "Counts read off curated records (agent 8's transcript/tissue counts, agent 14's trial counts) are filed as database facts. Our own classifications, such as agent 14 sorting why a trial stopped, stay computational_prediction."
+
+- **Agent 8:** its three dossier findings stay `database`, as built. No code change; any change toward `computational_prediction` for them is reverted.
+- **Agent 14 (piece 8.3):** counts over registry records (`ct_landscape_counts`: by phase, status, sponsor class; counts in `ct_stop_reasons`) become `database`. Our stop-reason **class** (`stop_class`, `unclear` default) stays `computational_prediction` — it is a class we assign, which 18.0 keeps as ours. `TOOL_TIERS` and any per-field tiers follow.
+- Unchanged: statistics (percentiles, enrichment, DE, docking scores) are `computational_prediction` and are not written to the dossier as database facts.
