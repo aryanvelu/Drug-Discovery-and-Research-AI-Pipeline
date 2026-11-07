@@ -39,10 +39,12 @@ from tests.trials.helpers import (
 RUN_ID = "9c2d1b70-0000-4000-8000-00000000014f"
 QUESTION = "What does ClinicalTrials.gov record about anti-amyloid trials in Alzheimer disease?"
 
-#: The tools stamp their provenance with the wall clock, and `_backing_failures` checks a statement's
-#: numbers against the WHOLE tool result, provenance included (contract 17.5 excludes provenance; see
-#: `test_trials_analyst.py::TestProvenanceIsNotEvidence`). So "40" really can be backed by a run that
-#: happened at 04:40, which made one test here flaky before the clock was pinned.
+#: The tools stamp their provenance with the wall clock. That used to reach the number check -- it ran over
+#: the WHOLE tool result, provenance included -- so "40" could be backed by a run that happened at 04:40,
+#: which made one test here flaky before the clock was pinned. Fixed on 2026-11-06: `_candidate_numbers`
+#: skips `provenance` at every depth and `_RunEvidence` records results without it (contract 17.5; see
+#: `test_trials_analyst.py::TestProvenanceIsNotEvidence`). The clock stays pinned anyway -- a test whose
+#: result depends on the time of day is worth nothing.
 FIXED_NOW = datetime(2026, 11, 6, 9, 0, tzinfo=UTC)
 
 PD_CONDITION = "Parkinson Disease"
