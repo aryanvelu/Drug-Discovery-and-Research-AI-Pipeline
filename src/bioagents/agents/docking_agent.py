@@ -47,7 +47,14 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from bioagents.agent import AgentResult, LoopConfig, run_agent
-from bioagents.agents.claims import Citation, Claim, Edge, Entity, Finding, Provenance
+from bioagents.agents.citation import (
+    ClaimDatabase,
+    ConnectionSource,
+    citation_failure,
+    claim_citation_failures,
+    verified_quotes,
+)
+from bioagents.agents.claims import Claim, Edge, Entity, Finding, Provenance
 from bioagents.compounds.models import INCHIKEY_PATTERN, blank_verified_quotes
 from bioagents.compounds.tools import make_compound_tools
 from bioagents.config import Settings
@@ -79,12 +86,9 @@ from bioagents.genomics.cache import GenomicsHTTPClient
 from bioagents.retrieval import (
     Embedder,
     RetrievalSession,
-    check_cited_documents,
-    check_cited_ids,
     make_document_metadata_tool,
     make_get_chunk_tool,
     make_vector_search_tool,
-    verify_quote,
 )
 from bioagents.steplog import MemorySink, StepLogger
 from bioagents.structure.geometry import StructureFileStore
@@ -517,43 +521,9 @@ class DockingReport(BaseModel):
     run_id: str = ""
 
 
-def _citation_failure(citation: Citation, session: RetrievalSession) -> str | None:
-    """Why one citation fails the 12.4 checks against what this run retrieved, or None if it passes."""
-    if citation.kind == "metadata":
-        if check_cited_documents([citation.document_id], session.retrieved_document_ids).ok:
-            return None
-        return f"document_id {citation.document_id} was not returned by any tool in this run"
-    if not check_cited_ids([citation.chunk_id], session.retrieved_ids).ok:
-        return f"chunk_id {citation.chunk_id} was not retrieved in this run"
-    chunk = session.get(citation.chunk_id)  # type: ignore[arg-type]  # a quote citation always has chunk_id
-    if chunk is None:
-        return f"chunk_id {citation.chunk_id} was not retrieved in this run"
-    check = verify_quote(citation.quote or "", chunk.text, max_words=_MAX_QUOTE_WORDS)
-    if check.ok:
-        return None
-    return f"quote for chunk_id {citation.chunk_id} failed: {check.reason} ({check.word_count} words)"
-
-
-def _citations_failures(prefix: str, citations: Sequence[Citation], session: RetrievalSession) -> list[str]:
-    """Every failing citation of one claim, named by position."""
-    failures: list[str] = []
-    for index, citation in enumerate(citations):
-        failure = _citation_failure(citation, session)
-        if failure is not None:
-            failures.append(f"{prefix}.citations[{index}]: {failure}")
-    return failures
-
-
-def _verified_quotes(citations: Sequence[Citation], session: RetrievalSession) -> list[str]:
-    """The quotes of one claim that passed the citation check: the only spans a guard may treat as data."""
-    return [
-        citation.quote or ""
-        for citation in citations
-        if citation.kind == "quote" and _citation_failure(citation, session) is None
-    ]
-
-
-def _claim_failures(index: int, claim: Claim, session: RetrievalSession) -> list[str]:
+def _claim_failures(
+    index: int, claim: Claim, session: RetrievalSession, db: ConnectionSource | None = None
+) -> list[str]:
     """Everything wrong with one literature claim: its citations, its wording and its numbers.
 
     Before this existed, `args.claims` was checked for citations only, while the message and every score
@@ -571,8 +541,8 @@ def _claim_failures(index: int, claim: Claim, session: RetrievalSession) -> list
     not tool text, and a docking tool's output is not what a literature claim rests on.
     """
     prefix = f"claims[{index}]"
-    failures = _citations_failures(prefix, claim.citations, session)
-    verbatim = _verified_quotes(claim.citations, session)
+    failures = claim_citation_failures(claim, session, db, prefix=prefix)  # the shared check (contract 19.6)
+    verbatim = verified_quotes(claim.citations, session)
     word = is_overclaim(blank_verified_quotes(claim.statement, verbatim))
     if word is not None:
         failures.append(
@@ -583,7 +553,7 @@ def _claim_failures(index: int, claim: Claim, session: RetrievalSession) -> list
     for text in verbatim:
         candidates.extend(_numbers_in(text))
     for citation in claim.citations:
-        if citation.kind == "metadata" and _citation_failure(citation, session) is None:
+        if citation.kind == "metadata" and citation_failure(citation, session, db) is None:
             candidates.extend(_numbers_in(citation.value))
     # The model's own identifiers are not numbers: a PDB entry id (1TUP) or an accession (P05067) in a
     # sentence is a name, and checking its digits would refuse an honest claim (contract 18.32's lesson).
@@ -786,7 +756,11 @@ def _status_failures(args: SubmitReportInput, state: _RunState, searched: Callab
 
 
 def _submission_failures(
-    args: SubmitReportInput, state: _RunState, session: RetrievalSession, searched: Callable[[], bool]
+    args: SubmitReportInput,
+    state: _RunState,
+    session: RetrievalSession,
+    searched: Callable[[], bool],
+    db: ConnectionSource | None = None,
 ) -> list[str]:
     """All reasons a submission cannot be stored; an empty list means it passes."""
     failures = _status_failures(args, state, searched)
@@ -795,7 +769,7 @@ def _submission_failures(
         failures.append(f"message: the word {word!r} may not be used about a docking score (contract 16.0)")
     records = state.records()
     for index, claim in enumerate(args.claims):
-        failures.extend(_claim_failures(index, claim, session))
+        failures.extend(_claim_failures(index, claim, session, db))
     for index, claim in enumerate(args.score_claims):
         failures.extend(_score_claim_failures(index, claim, records))
     return [failure[:_MAX_FAILURE_CHARS] for failure in failures]
@@ -807,13 +781,18 @@ def make_submit_report_tool(
     sink: list[SubmitReportInput],
     *,
     search_ran: Callable[[], bool] | None = None,
+    conn_factory: Callable[[], Any] | None = None,
 ) -> Tool:
     """Build `submit_report`: run the guard, store a passing submission (last one wins), return any failures."""
     searched = search_ran if search_ran is not None else lambda: bool(session.retrieved_ids)
 
     def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
         assert isinstance(args, SubmitReportInput)
-        failures = _submission_failures(args, state, session, searched)
+        db = ClaimDatabase(conn_factory)  # metadata values are compared with the document record (19.6)
+        try:
+            failures = _submission_failures(args, state, session, searched, db)
+        finally:
+            db.close()
         if failures:
             return {
                 "accepted": False,
@@ -1250,7 +1229,9 @@ def run_docking_screen(
     registry.register(make_document_metadata_tool(conn_factory, session))
     # Read-only prior work (12.9): it records nothing in the session, so a finding can never be cited.
     registry.register(make_dossier_lookup_tool(conn_factory))
-    registry.register(make_submit_report_tool(state, session, sink, search_ran=searched.is_set))
+    registry.register(
+        make_submit_report_tool(state, session, sink, search_ran=searched.is_set, conn_factory=conn_factory)
+    )
 
     config = LoopConfig(
         model=settings.agent_model, system=SYSTEM_PROMPT, max_steps=_MAX_STEPS,

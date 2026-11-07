@@ -48,6 +48,13 @@ from typing import Any, Final, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from bioagents.agent import AgentResult, LoopConfig, run_agent
+from bioagents.agents.citation import (
+    ClaimDatabase,
+    ConnectionSource,
+    citations_failures,
+    claim_citation_failures,
+)
+from bioagents.agents.citation import verified_quotes as shared_verified_quotes
 from bioagents.agents.claims import Citation, Claim, Edge, Entity, Finding, Provenance
 from bioagents.compounds.models import (
     CENSORED_NOTE,
@@ -76,11 +83,8 @@ from bioagents.llm.errors import LLMError
 from bioagents.retrieval import (
     Embedder,
     RetrievalSession,
-    check_cited_documents,
-    check_cited_ids,
     make_get_chunk_tool,
     make_vector_search_tool,
-    verify_quote,
 )
 from bioagents.steplog import MemorySink, StepLogger
 from bioagents.steplog.record import utcnow
@@ -91,7 +95,6 @@ _log = logging.getLogger(__name__)
 SOURCE_AGENT: Final = "medchem"
 TOOL_VERSION: Final = "bioagents.agents.medchem/0.1"
 MAX_STEPS: Final = 14  # contract 16.5
-_MAX_QUOTE_WORDS: Final = 40
 _MAX_CLAIMS: Final = 20
 _MAX_COMPOUND_CLAIMS: Final = 20
 _MAX_MESSAGE_CHARS: Final = 2000
@@ -473,33 +476,6 @@ def _run_evidence(state: _RunState) -> list[str]:
     return texts
 
 
-def _citation_failure(citation: Citation, session: RetrievalSession) -> str | None:
-    """Why one citation fails the 12.4 checks against what this run retrieved, or None if it passes."""
-    if citation.kind == "metadata":
-        if check_cited_documents([citation.document_id], session.retrieved_document_ids).ok:
-            return None
-        return f"document_id {citation.document_id} was not returned by any tool in this run"
-    if not check_cited_ids([citation.chunk_id], session.retrieved_ids).ok:
-        return f"chunk_id {citation.chunk_id} was not retrieved in this run"
-    chunk = session.get(citation.chunk_id)  # type: ignore[arg-type]  # a quote citation always has chunk_id
-    if chunk is None:
-        return f"chunk_id {citation.chunk_id} was not retrieved in this run"
-    check = verify_quote(citation.quote or "", chunk.text, max_words=_MAX_QUOTE_WORDS)
-    if check.ok:
-        return None
-    return f"quote for chunk_id {citation.chunk_id} failed: {check.reason} ({check.word_count} words)"
-
-
-def _citations_failures(prefix: str, citations: list[Citation], session: RetrievalSession) -> list[str]:
-    """Every failing citation of one claim, named by position."""
-    out: list[str] = []
-    for index, citation in enumerate(citations):
-        failure = _citation_failure(citation, session)
-        if failure is not None:
-            out.append(f"{prefix}.citations[{index}]: {failure}")
-    return out
-
-
 def _wording_failures(prefix: str, statement: str, evidence: Sequence[str] = ()) -> list[str]:
     """The banned words a statement the model wrote uses, reported so the model can rewrite it."""
     found = banned_wording_in_model_text(statement, evidence)
@@ -590,15 +566,12 @@ def _compound_claim_failures(
     session: RetrievalSession,
     state: _RunState,
     run_evidence: Sequence[str] = (),
+    db: ConnectionSource | None = None,
 ) -> list[str]:
     """Everything wrong with one compound claim: the tool result, the pairing, the citations, the wording."""
     prefix = f"compound_claims[{index}]"
-    failures = _citations_failures(prefix, claim.citations, session)
-    verified_quotes = [
-        c.quote or ""
-        for c in claim.citations
-        if c.kind == "quote" and _citation_failure(c, session) is None
-    ]
+    failures = citations_failures(prefix, claim.citations, session, db)  # the shared check (contract 19.6)
+    verified_quotes = shared_verified_quotes(claim.citations, session)
     # What a quoted span in this claim may be exempted against: the run's tool results and the claim's
     # own quotes, both already checked. Nothing else.
     verbatim = [*run_evidence, *verified_quotes]
@@ -657,7 +630,11 @@ def _compound_claim_failures(
 
 
 def _submission_failures(
-    args: SubmitReportInput, session: RetrievalSession, state: _RunState, search_ran: Callable[[], bool]
+    args: SubmitReportInput,
+    session: RetrievalSession,
+    state: _RunState,
+    search_ran: Callable[[], bool],
+    db: ConnectionSource | None = None,
 ) -> list[str]:
     """All the reasons a submission cannot be stored; an empty list means it passes."""
     failures: list[str] = []
@@ -679,17 +656,14 @@ def _submission_failures(
     elif not args.claims and not args.compound_claims:
         failures.append("ok needs at least one claim or compound_claim")
     for index, claim in enumerate(args.claims):
-        verified_quotes = [
-            c.quote or ""
-            for c in claim.citations
-            if c.kind == "quote" and _citation_failure(c, session) is None
-        ]
+        verified_quotes = shared_verified_quotes(claim.citations, session)
         failures.extend(
             _wording_failures(f"claims[{index}]", claim.statement, [*run_evidence, *verified_quotes])
         )
-        failures.extend(_citations_failures(f"claims[{index}]", claim.citations, session))
+        # The shared check (contract 19.6).
+        failures.extend(claim_citation_failures(claim, session, db, prefix=f"claims[{index}]"))
     for index, compound_claim in enumerate(args.compound_claims):
-        failures.extend(_compound_claim_failures(index, compound_claim, session, state, run_evidence))
+        failures.extend(_compound_claim_failures(index, compound_claim, session, state, run_evidence, db))
     return [failure[:_MAX_FAILURE_CHARS] for failure in failures]
 
 
@@ -699,6 +673,7 @@ def make_submit_report_tool(
     sink: list[SubmitReportInput],
     *,
     search_ran: Callable[[], bool] | None = None,
+    conn_factory: Callable[[], Any] | None = None,
 ) -> Tool:
     """Build `submit_report`: run the guard, store a passing submission (last one wins), return any failures."""
     has_searched = search_ran if search_ran is not None else lambda: bool(session.retrieved_ids)
@@ -706,7 +681,11 @@ def make_submit_report_tool(
     def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
         assert isinstance(args, SubmitReportInput)
         # Failures are returned, not raised: the registry cuts exception text at 500 characters.
-        failures = _submission_failures(args, session, state, has_searched)
+        db = ClaimDatabase(conn_factory)  # metadata values are compared with the document record (19.6)
+        try:
+            failures = _submission_failures(args, session, state, has_searched, db)
+        finally:
+            db.close()
         if failures:
             return {
                 "accepted": False,
@@ -1265,7 +1244,9 @@ def analyse_compound(
     registry.register(make_get_chunk_tool(conn_factory, session))
     # Read-only prior work (contract 12.9): it records nothing in the session, so a finding can never be cited.
     registry.register(make_dossier_lookup_tool(conn_factory))
-    registry.register(make_submit_report_tool(session, state, sink, search_ran=searched.is_set))
+    registry.register(
+        make_submit_report_tool(session, state, sink, search_ran=searched.is_set, conn_factory=conn_factory)
+    )
 
     config = LoopConfig(
         model=settings.agent_model, system=SYSTEM_PROMPT, max_steps=MAX_STEPS, llm_timeout_s=settings.llm_timeout_s

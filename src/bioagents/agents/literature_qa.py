@@ -10,18 +10,16 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from bioagents.agent import AgentResult, LoopConfig, run_agent
-from bioagents.agents.claims import Citation, Claim
+from bioagents.agents.citation import ClaimDatabase, ConnectionSource, claim_citation_failures
+from bioagents.agents.claims import Claim
 from bioagents.config import Settings
 from bioagents.dossier.tools import make_dossier_lookup_tool
 from bioagents.retrieval import (
     Embedder,
     RetrievalSession,
-    check_cited_documents,
-    check_cited_ids,
     make_document_metadata_tool,
     make_get_chunk_tool,
     make_vector_search_tool,
-    verify_quote,
 )
 from bioagents.steplog import StepLogger
 from bioagents.tools import Tool, ToolContext, ToolRegistry
@@ -29,7 +27,6 @@ from bioagents.tools import Tool, ToolContext, ToolRegistry
 _log = logging.getLogger(__name__)
 
 _MAX_STEPS = 8
-_MAX_QUOTE_WORDS = 40
 _MAX_CLAIMS = 30  # with 5 citations per claim, the failure list still fits the registry's 20,000 character limit
 _MAX_MESSAGE_CHARS = 2000
 
@@ -81,35 +78,20 @@ class SubmitAnswerInput(BaseModel):
     )
 
 
-def _citation_failure(citation: Citation, session: RetrievalSession) -> str | None:
-    """Why one citation fails the guard, or None if it passes."""
-    if citation.kind == "metadata":
-        if check_cited_documents([citation.document_id], session.retrieved_document_ids).ok:
-            return None
-        return f"document_id {citation.document_id} was not returned by any tool in this run"
-    if not check_cited_ids([citation.chunk_id], session.retrieved_ids).ok:
-        return f"chunk_id {citation.chunk_id} was not retrieved in this run"
-    chunk = session.get(citation.chunk_id)  # type: ignore[arg-type]  # the model validator requires chunk_id on a quote
-    if chunk is None:
-        return f"chunk_id {citation.chunk_id} was not retrieved in this run"
-    check = verify_quote(citation.quote or "", chunk.text, max_words=_MAX_QUOTE_WORDS)
-    if check.ok:
-        return None
-    return f"quote for chunk_id {citation.chunk_id} failed: {check.reason} ({check.word_count} words)"
-
-
-def _claim_failures(claims: list[Claim], session: RetrievalSession) -> list[str]:
-    """Every guard failure across the claims, each naming its claim and citation position (0-based)."""
+def _claim_failures(claims: list[Claim], session: RetrievalSession, db: ConnectionSource | None = None) -> list[str]:
+    """Every shared-check failure across the claims (contract 19.6), each naming its claim and citation (0-based)."""
     failures: list[str] = []
     for claim_index, claim in enumerate(claims):
-        for citation_index, citation in enumerate(claim.citations):
-            failure = _citation_failure(citation, session)
-            if failure is not None:
-                failures.append(f"claims[{claim_index}].citations[{citation_index}]: {failure}")
+        failures.extend(claim_citation_failures(claim, session, db, prefix=f"claims[{claim_index}]"))
     return failures
 
 
-def _submission_failures(args: SubmitAnswerInput, session: RetrievalSession, search_ran: Callable[[], bool]) -> list[str]:
+def _submission_failures(
+    args: SubmitAnswerInput,
+    session: RetrievalSession,
+    search_ran: Callable[[], bool],
+    db: ConnectionSource | None = None,
+) -> list[str]:
     """All the reasons a submission cannot be stored; an empty list means it passes."""
     if args.status == "not_found":
         failures: list[str] = []
@@ -120,11 +102,15 @@ def _submission_failures(args: SubmitAnswerInput, session: RetrievalSession, sea
         return failures
     if not args.claims:
         return ["answered needs at least one claim"]
-    return _claim_failures(args.claims, session)
+    return _claim_failures(args.claims, session, db)
 
 
 def make_submit_answer_tool(
-    session: RetrievalSession, sink: list[QAOutput], *, search_ran: Callable[[], bool] | None = None
+    session: RetrievalSession,
+    sink: list[QAOutput],
+    *,
+    search_ran: Callable[[], bool] | None = None,
+    conn_factory: Callable[[], Any] | None = None,
 ) -> Tool:
     """Build the `submit_answer` tool: run the citation guard, store a passing submission, return any failures.
 
@@ -136,7 +122,11 @@ def make_submit_answer_tool(
     def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
         assert isinstance(args, SubmitAnswerInput)
         # Failures are returned, not raised: the registry cuts exception text at 500 characters.
-        failures = _submission_failures(args, session, has_searched)
+        db = ClaimDatabase(conn_factory)  # metadata values are compared with the document record (19.6)
+        try:
+            failures = _submission_failures(args, session, has_searched, db)
+        finally:
+            db.close()
         if failures:
             return {"accepted": False, "failures": failures, "note": "Nothing was stored. Fix these and submit again."}
         sink.append(QAOutput(status=args.status, message=args.message, claims=args.claims))
@@ -211,7 +201,7 @@ def answer_question(
     registry.register(make_document_metadata_tool(conn_factory, session))
     # Read-only prior work (contract 12.9). It records nothing in the session, so a finding can never be cited.
     registry.register(make_dossier_lookup_tool(conn_factory))
-    registry.register(make_submit_answer_tool(session, sink, search_ran=searched.is_set))
+    registry.register(make_submit_answer_tool(session, sink, search_ran=searched.is_set, conn_factory=conn_factory))
 
     config = LoopConfig(
         model=settings.agent_model, system=SYSTEM_PROMPT, max_steps=_MAX_STEPS, llm_timeout_s=settings.llm_timeout_s

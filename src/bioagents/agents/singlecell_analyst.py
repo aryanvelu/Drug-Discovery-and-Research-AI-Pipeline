@@ -54,7 +54,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from bioagents.agent import AgentResult, LoopConfig, run_agent
-from bioagents.agents.citation import metadata_only_reason, verify_claim
+from bioagents.agents.citation import citation_failure, citations_failures, claim_citation_failures
 from bioagents.agents.claims import Citation, Claim, Edge, Entity, Finding, Provenance
 from bioagents.config import Settings
 from bioagents.dossier.tools import make_dossier_lookup_tool
@@ -63,12 +63,10 @@ from bioagents.llm.errors import LLMError
 from bioagents.retrieval import (
     Embedder,
     RetrievalSession,
-    check_cited_ids,
     make_document_metadata_tool,
     make_get_chunk_tool,
     make_vector_search_tool,
     normalize_text,
-    verify_quote,
 )
 from bioagents.singlecell.tools import (
     CELL_TYPE_LABEL_RE,
@@ -98,7 +96,6 @@ _log = logging.getLogger(__name__)
 
 SOURCE_AGENT = "singlecell_analyst"
 _MAX_STEPS = 16
-_MAX_QUOTE_WORDS = 40
 _MAX_CLAIMS = 15
 _MAX_CELL_TYPE_CLAIMS = 15
 _MAX_MESSAGE_CHARS = 2000
@@ -274,43 +271,11 @@ class _Database:
             self._conn = None
 
 
-def _citation_failure(citation: Citation, session: RetrievalSession, db: _Database) -> str | None:
-    """Why one citation of a cell-type claim fails the 12.4 checks, or None if it passes.
-
-    A metadata citation runs agent 3's `verify_claim` on the cited value alone, so the document must have been
-    returned in this run AND the value must equal its database column (contract 15.12).
-    """
-    if citation.kind == "metadata":
-        conn = db.get()
-        if conn is None:
-            return f"document_id {citation.document_id}: {_NO_DATABASE}"
-        try:
-            probe = Claim(statement=citation.value or "", citations=[citation])
-        except ValueError:
-            return f"metadata citation for document_id {citation.document_id} has no usable value"
-        reason = verify_claim(probe, session, conn)
-        return None if reason is None else f"metadata citation for document_id {citation.document_id} failed: {reason}"
-    if not check_cited_ids([citation.chunk_id], session.retrieved_ids).ok:
-        return f"chunk_id {citation.chunk_id} was not retrieved in this run"
-    chunk = session.get(citation.chunk_id)  # type: ignore[arg-type]  # a quote citation always has chunk_id
-    if chunk is None:
-        return f"chunk_id {citation.chunk_id} was not retrieved in this run"
-    check = verify_quote(citation.quote or "", chunk.text, max_words=_MAX_QUOTE_WORDS)
-    if check.ok:
-        return None
-    return f"quote for chunk_id {citation.chunk_id} failed: {check.reason} ({check.word_count} words)"
-
-
 def _citations_failures(
     prefix: str, citations: list[Citation], session: RetrievalSession, db: _Database
 ) -> list[str]:
     """Every failing citation of one cell-type claim, named by position."""
-    out: list[str] = []
-    for index, citation in enumerate(citations):
-        failure = _citation_failure(citation, session, db)
-        if failure is not None:
-            out.append(f"{prefix}.citations[{index}]: {failure}")
-    return out
+    return citations_failures(prefix, citations, session, db)  # the shared check (contract 19.6)
 
 
 def _names_gene(text: str, names: list[str]) -> bool:
@@ -664,7 +629,7 @@ def _cell_type_claim_failures(
     identity, _ = pick_gene(claim.gene, list(record.genes))
     assert identity is not None
     names = [identity.symbol, *identity.prev_symbols, *identity.aliases]
-    quoted = [c for c in claim.citations if c.kind == "quote" and _citation_failure(c, session, db) is None]
+    quoted = [c for c in claim.citations if c.kind == "quote" and citation_failure(c, session, db) is None]
     if not literature:
         pass  # literature unavailable (infrastructure failure): no quote is required; every other check runs
     elif not quoted:
@@ -686,8 +651,7 @@ def _literature_claim_failures(index: int, claim: Claim, session: RetrievalSessi
     if conn is None:
         failures = [f"{prefix}: {_NO_DATABASE}"]
     else:
-        reason = verify_claim(claim, session, conn) or metadata_only_reason(claim)
-        failures = [f"{prefix}: {reason}"] if reason else []
+        failures = claim_citation_failures(claim, session, db, prefix=prefix)  # contract 19.6
     failures.extend(_banned_and_absence_failures(prefix, claim.statement))
     return failures
 

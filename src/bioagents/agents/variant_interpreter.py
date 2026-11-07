@@ -30,20 +30,17 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from bioagents.agent import AgentResult, LoopConfig, run_agent
-from bioagents.agents.citation import metadata_only_reason, verify_claim
-from bioagents.agents.claims import Citation, Claim, Edge, Entity, Finding, Provenance
+from bioagents.agents.citation import ClaimDatabase, citations_failures, claim_citation_failures
+from bioagents.agents.claims import Claim, Edge, Entity, Finding, Provenance
 from bioagents.config import Settings
 from bioagents.dossier.tools import make_dossier_lookup_tool
 from bioagents.genomics.cache import GenomicsHTTPClient
 from bioagents.retrieval import (
     Embedder,
     RetrievalSession,
-    check_cited_documents,
-    check_cited_ids,
     make_document_metadata_tool,
     make_get_chunk_tool,
     make_vector_search_tool,
-    verify_quote,
 )
 from bioagents.steplog import MemorySink, StepLogger
 from bioagents.structure.sources import StructureHttp
@@ -57,7 +54,6 @@ _log = logging.getLogger(__name__)
 
 SOURCE_AGENT = "variant_interpreter"
 _MAX_STEPS = 14
-_MAX_QUOTE_WORDS = 40
 _MAX_CLAIMS = 30  # with 5 citations each, the failure list still fits the registry's output limit
 _MAX_MESSAGE_CHARS = 2000
 _MAX_QUERY_CHARS = 2000
@@ -201,33 +197,15 @@ def _verification_failures(
         return ["claims cannot be verified: the database connection failed"]
     failures: list[str] = []
     try:
+        db = ClaimDatabase(lambda: conn)  # closed below, with the connection it wraps
         for claim_index, claim in claims:
-            reason = verify_claim(claim, session, conn) or metadata_only_reason(claim)
-            if reason is not None:
-                failures.append(f"claims[{claim_index}]: {reason}")
+            failures.extend(claim_citation_failures(claim, session, db, prefix=f"claims[{claim_index}]"))
     finally:
         try:
             conn.close()
         except Exception:  # noqa: BLE001 - closing must not turn a verdict into a crash
             _log.warning("closing the claim verification connection failed")
     return failures
-
-
-def _citation_failure(citation: Citation, session: RetrievalSession) -> str | None:
-    """Why one citation fails the guard, or None if it passes (12.4 checks 1 and 2)."""
-    if citation.kind == "metadata":
-        if check_cited_documents([citation.document_id], session.retrieved_document_ids).ok:
-            return None
-        return f"document_id {citation.document_id} was not returned by any tool in this run"
-    if not check_cited_ids([citation.chunk_id], session.retrieved_ids).ok:
-        return f"chunk_id {citation.chunk_id} was not retrieved in this run"
-    chunk = session.get(citation.chunk_id)  # type: ignore[arg-type]  # a quote citation always has chunk_id
-    if chunk is None:
-        return f"chunk_id {citation.chunk_id} was not retrieved in this run"
-    check = verify_quote(citation.quote or "", chunk.text, max_words=_MAX_QUOTE_WORDS)
-    if check.ok:
-        return None
-    return f"quote for chunk_id {citation.chunk_id} failed: {check.reason} ({check.word_count} words)"
 
 
 def _claim_failures(
@@ -239,22 +217,22 @@ def _claim_failures(
     whose citations pass the session checks then go through agent 3's `verify_claim` and metadata-only rule."""
     failures: list[str] = []
     to_verify: list[tuple[int, Claim]] = []
-    for claim_index, claim in enumerate(claims):
-        found = banned_words(claim.statement, labels)
-        if found:
-            failures.append(
-                f"claims[{claim_index}].statement uses banned wording {found}; report what the source says, "
-                "attributed, or quote verbatim a label a tool returned in this run "
-                '(e.g. ClinVar: "Pathogenic")'
-            )
-        citation_failures = [
-            f"claims[{claim_index}].citations[{citation_index}]: {failure}"
-            for citation_index, citation in enumerate(claim.citations)
-            if (failure := _citation_failure(citation, session)) is not None
-        ]
-        failures.extend(citation_failures)
-        if not citation_failures:
-            to_verify.append((claim_index, claim))
+    db = ClaimDatabase(conn_factory)  # opened only if a metadata citation needs it (contract 19.6)
+    try:
+        for claim_index, claim in enumerate(claims):
+            found = banned_words(claim.statement, labels)
+            if found:
+                failures.append(
+                    f"claims[{claim_index}].statement uses banned wording {found}; report what the source says, "
+                    "attributed, or quote verbatim a label a tool returned in this run "
+                    '(e.g. ClinVar: "Pathogenic")'
+                )
+            citation_failures = citations_failures(f"claims[{claim_index}]", claim.citations, session, db)
+            failures.extend(citation_failures)
+            if not citation_failures:
+                to_verify.append((claim_index, claim))
+    finally:
+        db.close()
     return failures + _verification_failures(to_verify, session, conn_factory)
 
 
