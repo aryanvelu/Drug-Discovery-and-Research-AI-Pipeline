@@ -133,6 +133,61 @@ def test_the_cache_key_drops_none_parameters_and_is_a_sha256():
     assert len(key) == 64 and all(char in "0123456789abcdef" for char in key)
 
 
+# ------------------------------------------------------------------- repeated query parameters
+# GTEx validates `tissueSiteDetailId` one value at a time and answers HTTP 422 to the comma-joined
+# form (verified live 2026-11-06), so a sequence value must reach the wire as the parameter repeated.
+
+
+def test_a_sequence_parameter_is_sent_repeated_not_comma_joined(make_http):
+    http, router = make_http({"gtexportal.org": json_response({"data": []})})
+    http.get_json(GTEX_URL, {"tissueSiteDetailId": ["Brain_Cortex", "Liver"], "datasetId": "gtex_v10"})
+    sent = router.requests[0].url
+    assert sent.params.get_list("tissueSiteDetailId") == ["Brain_Cortex", "Liver"]
+    assert "," not in sent.query.decode() and "%2C" not in sent.query.decode()
+    assert sent.params["datasetId"] == "gtex_v10"
+
+
+def test_an_empty_sequence_parameter_is_not_sent_at_all(make_http):
+    http, router = make_http({"gtexportal.org": json_response({"data": []})})
+    http.get_json(GTEX_URL, {"tissueSiteDetailId": [], "datasetId": "gtex_v10"})
+    assert router.requests[0].url.query.decode() == "datasetId=gtex_v10"
+    assert cache_key(GTEX_URL, {"tissueSiteDetailId": [], "datasetId": "gtex_v10"}) == cache_key(
+        GTEX_URL, {"datasetId": "gtex_v10"}
+    )
+
+
+def test_the_cache_key_of_a_sequence_parameter_is_the_request_that_was_sent():
+    both = cache_key(GTEX_URL, {"t": ["Brain_Cortex", "Liver"]})
+    # A list and a tuple of the same values are the same request, so one key.
+    assert both == cache_key(GTEX_URL, {"t": ("Brain_Cortex", "Liver")})
+    # Repeated once is exactly the same request as the plain scalar: one key, no duplicate entry.
+    assert cache_key(GTEX_URL, {"t": ["Liver"]}) == cache_key(GTEX_URL, {"t": "Liver"})
+    # Overlapping and subset filters are different requests: they must never share a cached body.
+    assert both != cache_key(GTEX_URL, {"t": ["Brain_Cortex"]})
+    assert both != cache_key(GTEX_URL, {"t": ["Liver"]})
+    assert both != cache_key(GTEX_URL, {"t": ["Brain_Cortex", "Liver", "Lung"]})
+    assert both != cache_key(GTEX_URL, {"t": []})
+    # The comma-joined string is a different (and rejected) request, so it cannot share the key either.
+    assert both != cache_key(GTEX_URL, {"t": "Brain_Cortex,Liver"})
+    # A different value order is a different query string, so a different key: a cache miss at worst,
+    # never two unlike requests on one entry. Callers whose parameter is a set normalise the order.
+    assert both != cache_key(GTEX_URL, {"t": ["Liver", "Brain_Cortex"]})
+    assert all(len(key) == 64 for key in (both, cache_key(GTEX_URL, {"t": ["Liver", "Brain_Cortex"]})))
+
+
+def test_a_sequence_parameter_still_keeps_credentials_out_of_the_cache_key():
+    assert cache_key(ESEARCH_URL, {"id": ["1", "2"]}) == cache_key(
+        ESEARCH_URL, {"id": ["1", "2"], "api_key": FAKE_NCBI_KEY, "email": CONTACT_EMAIL}
+    )
+
+
+def test_a_cached_body_is_reused_for_the_same_sequence_parameter(make_http, cache_dir):
+    http, router = make_http({"gtexportal.org": json_response({"data": [1]})}, cache_dir=cache_dir)
+    params = {"t": ("Brain_Cortex", "Liver"), "datasetId": "gtex_v10"}
+    assert http.get_json(GTEX_URL, params) == http.get_json(GTEX_URL, dict(params))
+    assert len(router.requests) == 1
+
+
 def test_no_api_key_or_contact_address_is_written_beside_a_cached_body(make_http, cache_dir):
     http, router = make_http(
         {"eutils.ncbi.nlm.nih.gov": json_response({"esearchresult": {"idlist": ["1"]}})},

@@ -101,7 +101,14 @@ def test_median_expression_reports_tpm_per_tissue_with_the_donor_label(make_http
     sent = router.params[0]
     assert sent["gencodeId"] == GBA1_GENCODE_V39
     assert sent["datasetId"] == "gtex_v10"
-    assert sent["tissueSiteDetailId"] == "Brain_Cortex,Brain_Substantia_nigra"
+    # GTEx validates this parameter one value at a time: the comma-joined form is HTTP 422 (verified
+    # live 2026-11-06), so each tissue is sent as its own `tissueSiteDetailId`.
+    assert router.requests[0].url.params.get_list("tissueSiteDetailId") == [
+        "Brain_Cortex",
+        "Brain_Substantia_nigra",
+    ]
+    assert "," not in router.requests[0].url.query.decode()
+    assert "%2C" not in router.requests[0].url.query.decode()
 
 
 def test_the_versioned_id_of_the_right_release_is_used(make_http):
@@ -168,7 +175,25 @@ def test_blank_tissue_filters_are_dropped(make_http):
     router = Router({MEDIAN_ROUTE: json_response(gtex_medians())})
     http, _ = make_http(router)
     median_gene_expression(http, GBA1_GENCODE_V39, tissue_site_detail_ids=["  ", "Brain_Cortex", 7])
-    assert router.params[0]["tissueSiteDetailId"] == "Brain_Cortex"
+    assert router.requests[0].url.params.get_list("tissueSiteDetailId") == ["Brain_Cortex"]
+
+
+def test_the_same_tissue_set_makes_the_same_request_whatever_the_order(make_http, cache_dir):
+    """The filter is a set, so it is sorted and deduplicated: one cached body, not one per ordering."""
+    router = Router({MEDIAN_ROUTE: json_response(gtex_medians())})
+    http, _ = make_http(router, cache_dir=cache_dir)
+    first = median_gene_expression(
+        http, GBA1_GENCODE_V39, tissue_site_detail_ids=["Brain_Substantia_nigra", "Brain_Cortex"]
+    )
+    second = median_gene_expression(
+        http, GBA1_GENCODE_V39, tissue_site_detail_ids=["Brain_Cortex", "Brain_Substantia_nigra", "Brain_Cortex"]
+    )
+    assert first == second
+    assert len(router.requests) == 1, "the second call is the same query and comes from the cache"
+    assert router.requests[0].url.params.get_list("tissueSiteDetailId") == [
+        "Brain_Cortex",
+        "Brain_Substantia_nigra",
+    ]
 
 
 def test_no_tissue_filter_means_every_tissue(make_http):

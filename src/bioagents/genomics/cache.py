@@ -74,6 +74,9 @@ MAX_BODY_BYTES = 32 * 1024 * 1024  # these endpoints return metadata; anything l
 
 _API_KEY_IN_TEXT = re.compile(r"(api_key=|apikey=|token=)[^&\s\"']+", re.IGNORECASE)
 
+# One query parameter's value: a single string, or several strings for a parameter sent repeated.
+QueryValue = str | tuple[str, ...]
+
 
 class _CredentialRedactor(logging.Filter):
     """Masks `api_key=...` in log records: httpx logs every request URL at INFO and the key travels in the URL."""
@@ -94,22 +97,40 @@ def protect_credentials_in_logs() -> None:
             target.addFilter(_CredentialRedactor())
 
 
-def _stringify(params: Mapping[str, Any] | None) -> dict[str, str]:
-    """Query parameters as strings, dropping None values."""
+def _stringify(params: Mapping[str, Any] | None) -> dict[str, QueryValue]:
+    """Query parameters as strings, dropping None values.
+
+    A list or tuple value is kept as a tuple of strings, which `httpx` sends as that parameter
+    **repeated** (`t=A&t=B`) rather than as one comma-joined value. GTEx validates
+    `tissueSiteDetailId` one value at a time and answers HTTP 422 to the comma-joined form
+    (verified live 2026-11-06), and the same is true of other enum-per-value parameters. An empty
+    sequence is dropped, exactly as `httpx` drops it, so the key matches what went on the wire.
+    """
     if not params:
         return {}
-    out: dict[str, str] = {}
+    out: dict[str, QueryValue] = {}
     for key, value in params.items():
         if value is None:
+            continue
+        if isinstance(value, (list, tuple)):
+            items = tuple(str(item) for item in value if item is not None)
+            if items:
+                out[str(key)] = items
             continue
         out[str(key)] = str(value)
     return out
 
 
 def cache_key(url: str, params: Mapping[str, Any] | None = None) -> str:
-    """SHA-256 of the request URL with credential/contact parameters removed, so no secret enters the key."""
+    """SHA-256 of the request URL with credential/contact parameters removed, so no secret enters the key.
+
+    Keys are sorted, but the values of a repeated parameter keep the caller's order: the key then
+    hashes exactly the query string that was sent, so two unlike requests can never share a cached
+    body. A caller whose parameter is a set normalises the order itself (see `gtex.py`), which is what
+    makes one logical query reuse one cache entry.
+    """
     safe = {k: v for k, v in sorted(_stringify(params).items()) if k.lower() not in _CREDENTIAL_PARAMS}
-    full = url if not safe else f"{url}?{urlencode(safe)}"
+    full = url if not safe else f"{url}?{urlencode(safe, doseq=True)}"
     return hashlib.sha256(full.encode("utf-8")).hexdigest()
 
 
@@ -305,7 +326,7 @@ class GenomicsHTTPClient:
             raise ValueError(f"host not allowed: {host!r}")
         return host
 
-    def _request_params(self, host: str, params: Mapping[str, Any] | None) -> dict[str, str]:
+    def _request_params(self, host: str, params: Mapping[str, Any] | None) -> dict[str, QueryValue]:
         """Query parameters plus NCBI's required identification (set last, so a caller cannot override it)."""
         full = _stringify(params)
         if host in NCBI_HOSTS:
@@ -316,7 +337,9 @@ class GenomicsHTTPClient:
                 full["api_key"] = self._ncbi_api_key
         return full
 
-    def _get_with_retries(self, host: str, url: str, params: dict[str, str], accept: str | None) -> bytes:
+    def _get_with_retries(
+        self, host: str, url: str, params: dict[str, QueryValue], accept: str | None
+    ) -> bytes:
         """One GET with exponential-backoff retries on transient failures."""
         attempt = 1
         while True:
@@ -344,7 +367,7 @@ class GenomicsHTTPClient:
         self._sleep(delay)
         return attempt + 1
 
-    def _attempt(self, host: str, url: str, params: dict[str, str], accept: str | None) -> bytes:
+    def _attempt(self, host: str, url: str, params: dict[str, QueryValue], accept: str | None) -> bytes:
         """One rate-limited request; maps failures onto the shared error types."""
         self._wait_for_slot(host)
         headers = {"Accept": accept} if accept else None
