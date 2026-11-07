@@ -17,7 +17,11 @@ Code, not the model, gathers everything, each step logged on ONE StepLogger for 
 The tools are run through a `ToolRegistry`, so every argument is validated before a tool body runs (rule 4) and no
 tool exception escapes. A failed step becomes a recorded gap; the profile is always returned.
 
-`summary_lines` are written by code templates from the gathered results. One short narrative loop
+`summary_lines` are written by code templates from the gathered results. External labels (GTEx tissue names,
+CELLxGENE and SEA-AD tissue and cell-type labels) are the source's values, not our wording: a banned word inside one
+is masked as "[...]" in our sentences and findings (the section data and finding payload keep the label unchanged),
+and every masked label, withheld line or left-out finding is recorded as a gap naming the source, the item and the
+reason (contract 17.8, piece 5.14). One short narrative loop
 (`settings.agent_model`, `NARRATIVE_MAX_STEPS`) may add statements, but only through `submit_report`, whose checks are
 code: every statement names a profile section and target whose status is ok, its numbers must match that one
 section (17.6 rounding rule, same sign; numeric fields only, provenance and free text excluded; in a row-shaped
@@ -124,6 +128,8 @@ DISCLAIMER = (
     "here and labelled with its tier; ClinVar classifications are quoted from ClinVar, not made by this agent."
 )
 WITHHELD = "details withheld (the source text used wording this agent may not repeat)"
+MASK = "[...]"  # stands in for a banned word inside an external label (17.8)
+_WITHHELD_REASON = "external text in it used wording this agent may not repeat"
 
 StatementSection = Literal[
     "identity", "body_expression", "tissue_ranking", "variant_evidence", "variant_isoforms", "sea_ad",
@@ -330,6 +336,44 @@ def _json_chars(value: Any) -> int:
 def checked_line(text: str) -> str:
     """A summary line, or the withheld note when external text inside it carries a banned word (15.0)."""
     return text if not banned_words(text) else WITHHELD
+
+
+def masked_label(label: Any) -> tuple[str, bool]:
+    """An external label as our own sentence may repeat it: banned words replaced by MASK; (text, whether masked).
+
+    Contract 17.8 (5.14): a tissue or cell-type name is the source's value, not our wording, so a banned word in it
+    is masked rather than the whole fact dropped. Only the copy inside our sentence changes; the section data and
+    finding payloads keep the source's label unchanged. Model-written text is never passed through here.
+    """
+    text = str(label)
+    found = banned_words(text)
+    for word in found:
+        text = re.sub(rf"(?<!\w){re.escape(word)}(?!\w)", MASK, text, flags=re.IGNORECASE)
+    return text, bool(found)
+
+
+class LabelGuard:
+    """Masks banned wording in external labels before they enter our sentences, and records each drop as a gap."""
+
+    def __init__(self) -> None:
+        self.gaps: list[str] = []
+
+    def _add(self, gap: str) -> None:
+        if gap not in self.gaps:
+            self.gaps.append(gap)
+
+    def label(self, source: str, item: str, value: Any) -> str:
+        """`value` with banned words masked; a masked label is recorded once as a gap naming source and item."""
+        text, masked = masked_label(value)
+        if masked:
+            self._add(f"{source}: {item} has a label with wording this agent may not repeat; this agent's sentences "
+                      f"show it as '{_clip(text, 200)}' (the source's own label is kept unchanged in the section "
+                      "data)")
+        return text
+
+    def dropped(self, source: str, item: str, reason: str) -> None:
+        """Record that a fact from `source` was left out, and why (17.8: no silent drops)."""
+        self._add(f"{source}: {item} was left out: {reason}")
 
 
 def _pct(fraction: Any) -> str:
@@ -719,29 +763,78 @@ def _dossier_lines(symbol: str, section: SectionResult | None) -> list[str]:
             "from earlier runs, not a source for any statement here."]
 
 
-def _atlas_lines(symbol: str, section: SectionResult | None) -> list[str]:
-    """CELLxGENE: top cell types and tissues by fraction of cells expressing."""
+_ATLAS_SOURCE = "CELLxGENE Gene Expression"
+_GTEX_SOURCE = "GTEx tissue ranking"
+_SEA_AD_SOURCE = "SEA-AD"
+
+
+def _atlas_cell_label(guard: LabelGuard, row: dict[str, Any]) -> tuple[str, str]:
+    """(cell type label, tissue label) of a CELLxGENE row, each masked by the guard and named by its ontology ids."""
+    cell = guard.label(_ATLAS_SOURCE, f"cell type {row.get('cell_type_id')} in tissue {row.get('tissue_id')}",
+                       row.get("cell_type_label"))
+    return cell, _atlas_tissue_label(guard, row, row.get("tissue_label"))
+
+
+def _atlas_tissue_label(guard: LabelGuard, row: dict[str, Any], value: Any, position: int | None = None) -> str:
+    """A CELLxGENE tissue label masked by the guard, named by its ontology id (or its list position)."""
+    item = f"tissue {row['tissue_id']}" if row.get("tissue_id") else f"tissue at position {position} of top_tissues"
+    return guard.label(_ATLAS_SOURCE, item, value)
+
+
+def _within_tissue_lines(symbol: str, data: dict[str, Any], guard: LabelGuard) -> list[str]:
+    """CELLxGENE within-tissue view (17.8): each top tissue's top cell types ranked inside that tissue."""
+    lines: list[str] = []
+    for entry in [e for e in (data.get("within_tissue") or []) if isinstance(e, dict)][:SUMMARY_TOP]:
+        rows = [r for r in (entry.get("cell_types") or []) if isinstance(r, dict)]
+        tissue = _atlas_tissue_label(guard, entry, entry.get("tissue_label"))
+        if not rows:
+            reason = _clip(entry.get("note") or entry.get("status"), 200)
+            lines.append(f"Within {tissue} (CELLxGENE), no cell type is listed: {reason}.")
+            continue
+        parts = []
+        for r in rows:
+            cell, _ = _atlas_cell_label(guard, {**r, "tissue_id": entry.get("tissue_id"),
+                                                "tissue_label": entry.get("tissue_label")})
+            parts.append(f"'{cell}' {_pct(r.get('frac_expressing'))} ({_count(r.get('n_expressing'))} of "
+                         f"{_count(r.get('n_cells'))} cells)")
+        n_more = _as_int(entry.get("n_not_shown"))
+        more = f"; {n_more:,} more ranked cell type(s) not shown" if n_more else ""
+        lines.append(f"Within {tissue}, the cell types with the highest fraction of cells expressing {symbol} "
+                     f"(CELLxGENE, ranked within the tissue): {'; '.join(parts)}{more}.")
+    return lines
+
+
+def _atlas_lines(symbol: str, section: SectionResult | None, guard: LabelGuard | None = None) -> list[str]:
+    """CELLxGENE: top cell types and tissues by fraction of cells expressing, then the within-tissue view."""
+    guard = guard if guard is not None else LabelGuard()
     if section is None:
         return []
     if section.status != "ok":
         return [f"CELLxGENE Gene Expression for {symbol}: {section.status} ({_clip(section.message, 200)}); not found "
                 "in a source never means not expressed."]
     data, snapshot = section.data, section.data.get("snapshot_id", "?")
-    lines = [
-        f"{symbol} is expressed in {_pct(r.get('frac_expressing'))} of cells labelled '{r.get('cell_type_label')}' "
-        f"in {r.get('tissue_label')} ({_count(r.get('n_expressing'))} of {_count(r.get('n_cells'))} cells; CELLxGENE Gene "
-        f"Expression snapshot {snapshot}; {ATLAS_DETECTION_RULE})."
-        for r in (data.get("top_cell_types") or [])[:SUMMARY_TOP] if isinstance(r, dict)
-    ]
+    lines: list[str] = []
+    for r in [r for r in (data.get("top_cell_types") or [])[:SUMMARY_TOP] if isinstance(r, dict)]:
+        cell, tissue = _atlas_cell_label(guard, r)
+        lines.append(f"{symbol} is expressed in {_pct(r.get('frac_expressing'))} of cells labelled '{cell}' in {tissue} "
+                     f"({_count(r.get('n_expressing'))} of {_count(r.get('n_cells'))} cells; CELLxGENE Gene Expression "
+                     f"snapshot {snapshot}; {ATLAS_DETECTION_RULE}).")
     tissues = [t for t in (data.get("top_tissues") or [])[:SUMMARY_TOP] if isinstance(t, dict)]
     if tissues:
-        listed = ", ".join(f"{t.get('tissue_label')} {_pct(t.get('frac_expressing'))}" for t in tissues)
+        listed = ", ".join(f"{_atlas_tissue_label(guard, t, t.get('tissue_label'), i)} {_pct(t.get('frac_expressing'))}"
+                           for i, t in enumerate(tissues, start=1))
         lines.append(f"Fraction of all sampled cells expressing {symbol}, highest tissues (CELLxGENE): {listed}.")
-    return lines
+    return lines + _within_tissue_lines(symbol, data, guard)
 
 
-def _gtex_lines(symbol: str, section: SectionResult | None) -> list[str]:
+def _gtex_tissue(guard: LabelGuard, value: Any) -> str:
+    """A GTEx tissue name masked by the guard."""
+    return guard.label(_GTEX_SOURCE, "a GTEx tissue", value)
+
+
+def _gtex_lines(symbol: str, section: SectionResult | None, guard: LabelGuard | None = None) -> list[str]:
     """GTEx: highest median tissues, the top tissue's dominant isoform and the best-ranked brain tissue."""
+    guard = guard if guard is not None else LabelGuard()
     if section is None:
         return []
     if section.status != "ok":
@@ -750,20 +843,22 @@ def _gtex_lines(symbol: str, section: SectionResult | None) -> list[str]:
     rows = [r for r in (data.get("tissues") or []) if isinstance(r, dict)]
     lines: list[str] = []
     if rows:
-        listed = ", ".join(f"{r.get('tissue')} ({_count(r.get('median_tpm'), 'g')} TPM)" for r in rows[:SUMMARY_TOP])
+        listed = ", ".join(f"{_gtex_tissue(guard, r.get('tissue'))} ({_count(r.get('median_tpm'), 'g')} TPM)"
+                           for r in rows[:SUMMARY_TOP])
         lines.append(f"GTEx {data.get('dataset_id')} (healthy post-mortem donors; descriptive, no p-values): highest "
                      f"median {symbol} expression in {listed}.")
         top = rows[0]
         if top.get("dominant_isoform"):
-            lines.append(f"The dominant {symbol} isoform in {top.get('tissue')} is {top.get('dominant_isoform')} "
-                         f"(GTEx median transcript TPM, fraction {top.get('dominant_fraction')}).")
+            lines.append(f"The dominant {symbol} isoform in {_gtex_tissue(guard, top.get('tissue'))} is "
+                         f"{top.get('dominant_isoform')} (GTEx median transcript TPM, fraction "
+                         f"{top.get('dominant_fraction')}).")
     brain = (data.get("ranking_statistics") or {}).get("brain_ranks") or {}
     ranked = ({t: r for t, r in brain.items() if isinstance(r, (int, float)) and not isinstance(r, bool)}
               if isinstance(brain, dict) else {})  # a tissue with no rank is a missing value, skipped
     if ranked:
         tissue, rank = min(ranked.items(), key=lambda kv: (kv[1], kv[0]))
-        lines.append(f"Best-ranked brain tissue for {symbol} in GTEx: {tissue}, computed rank {rank} of "
-                     f"{data.get('n_tissues')}.")
+        lines.append(f"Best-ranked brain tissue for {symbol} in GTEx: {_gtex_tissue(guard, tissue)}, computed rank "
+                     f"{rank} of {data.get('n_tissues')}.")
     return lines
 
 
@@ -802,8 +897,9 @@ def _variant_lines(symbol: str, variant: VariantProfile) -> list[str]:
     return lines
 
 
-def _sea_ad_lines(symbol: str, section: SectionResult | None) -> list[str]:
+def _sea_ad_lines(symbol: str, section: SectionResult | None, guard: LabelGuard | None = None) -> list[str]:
     """SEA-AD: top covered cell types by median fraction expressing across donors."""
+    guard = guard if guard is not None else LabelGuard()
     if section is None or section.status == "skipped":
         reason = section.message if section is not None else "not requested"
         return [f"SEA-AD brain cell-type comparison not run ({_clip(reason, 200)})."]
@@ -814,8 +910,9 @@ def _sea_ad_lines(symbol: str, section: SectionResult | None) -> list[str]:
     for gene in data.get("expression") or []:
         for row in [r for r in gene.get("cell_types") or [] if r.get("rank") is not None][:SUMMARY_TOP]:
             overall = row.get("overall") or {}
+            cell = guard.label(_SEA_AD_SOURCE, f"the covered cell type ranked {row.get('rank')}", row.get("cell_type"))
             lines.append(f"SEA-AD (covered cell types only): {symbol} is expressed in a median "
-                         f"{_pct(overall.get('median_frac_expressing'))} of cells labelled '{row.get('cell_type')}' "
+                         f"{_pct(overall.get('median_frac_expressing'))} of cells labelled '{cell}' "
                          f"across {overall.get('n_donors')} donors ({SEA_AD_DETECTION_RULE}).")
     if data.get("expression_truncated"):
         lines.append(f"SEA-AD expression rows were shortened to fit the tool output "
@@ -831,18 +928,41 @@ def _sea_ad_lines(symbol: str, section: SectionResult | None) -> list[str]:
 
 def summary_lines_for(profile: GeneProfile) -> list[str]:
     """Deterministic, descriptive summary lines written by templates from the gathered sections."""
+    return summary_lines_and_gaps(profile)[0]
+
+
+def _withheld(source: str, lines: list[str], guard: LabelGuard) -> list[str]:
+    """`lines` clipped and checked; a line still carrying a banned word is withheld and recorded as a gap."""
+    out = []
+    for line in lines:
+        checked = checked_line(_clip(line, _MAX_LINE_CHARS))
+        if checked == WITHHELD:
+            guard.dropped(source, "a summary line", f"{_WITHHELD_REASON} (the values stay in the section data)")
+        out.append(checked)
+    return out
+
+
+def summary_lines_and_gaps(profile: GeneProfile) -> tuple[list[str], list[str]]:
+    """(summary lines, gaps not yet in `profile.gaps`): external labels masked, every withheld line a gap (17.8).
+
+    Idempotent: called again on a profile whose gaps already hold the returned gaps, it returns the same lines and
+    no new gaps, so `summary_lines_for(profile) == profile.summary_lines` after a run.
+    """
     identity = profile.identity
     if identity is None:
-        return [checked_line(f"{profile.gene_query}: {gap}") for gap in profile.gaps[:3]]
+        return [checked_line(f"{profile.gene_query}: {gap}") for gap in profile.gaps[:3]], []
     symbol = identity.symbol
     sections = profile.sections
+    guard = LabelGuard()
     lines = [f"{symbol} ({identity.hgnc_id}; Ensembl {identity.ensembl_id or 'none listed'}), resolved through HGNC."]
-    lines += _dossier_lines(symbol, sections.dossier)
-    lines += _atlas_lines(symbol, sections.body_expression)
-    lines += _gtex_lines(symbol, sections.tissue_ranking)
+    lines += _withheld("gene dossier", _dossier_lines(symbol, sections.dossier), guard)
+    lines += _withheld(_ATLAS_SOURCE, _atlas_lines(symbol, sections.body_expression, guard), guard)
+    lines += _withheld(_GTEX_SOURCE, _gtex_lines(symbol, sections.tissue_ranking, guard), guard)
     for variant in sections.variants:
-        lines += _variant_lines(symbol, variant)
-    lines += _sea_ad_lines(symbol, sections.sea_ad)
+        lines += _withheld(f"variant {_clip(variant.query, 80)}", _variant_lines(symbol, variant), guard)
+    lines += _withheld(_SEA_AD_SOURCE, _sea_ad_lines(symbol, sections.sea_ad, guard), guard)
+    new_gaps = [gap for gap in guard.gaps if gap not in profile.gaps]
+    n_gaps = len(profile.gaps) + len(new_gaps)
     n_chunks = len(sections.literature.chunks)
     if profile.literature_status == "searched":
         lines.append(f"Literature: {n_chunks} literature chunk(s) retrieved by {len(sections.literature.searches)} "
@@ -855,9 +975,9 @@ def summary_lines_for(profile: GeneProfile) -> list[str]:
         lines.append(f"Literature: {profile.literature_status}"
                      f"{f' ({profile.literature_unavailable_reason})' if profile.literature_unavailable_reason else ''};"
                      " no literature statement is made.")
-    if profile.gaps:
-        lines.append(f"{len(profile.gaps)} gap(s) recorded; see gaps.")
-    return [checked_line(_clip(line, _MAX_LINE_CHARS)) for line in lines]
+    if n_gaps:
+        lines.append(f"{n_gaps} gap(s) recorded; see gaps.")
+    return [checked_line(_clip(line, _MAX_LINE_CHARS)) for line in lines], new_gaps
 
 
 # ============================================================================== findings (database tier only)
@@ -875,9 +995,12 @@ def _provenance(section: SectionResult) -> Provenance:
 
 
 def _expression_finding(identity: GeneIdentity, run_id: str, statement: str, payload: dict[str, Any],
-                        section: SectionResult) -> Finding | None:
-    """One database-tier expression finding, or None when external labels put a banned word in the statement."""
+                        section: SectionResult, guard: LabelGuard, source: str, item: str) -> Finding | None:
+    """One database-tier expression finding, or None (recorded as a gap) when the statement still carries a banned
+    word after its labels were masked (other external text, e.g. a release name)."""
     if banned_words(statement):
+        guard.dropped(source, f"the finding for {item}", "its statement used wording this agent may not repeat in external text other than the "
+                      "labels it masks (e.g. a release or snapshot name)")
         return None
     return Finding(
         hgnc_id=identity.hgnc_id, kind="expression_result", evidence_tier=_DATABASE, statement=statement,
@@ -886,50 +1009,66 @@ def _expression_finding(identity: GeneIdentity, run_id: str, statement: str, pay
     )
 
 
-def _gtex_findings(identity: GeneIdentity, run_id: str, section: SectionResult | None) -> list[Finding]:
+def _gtex_findings(identity: GeneIdentity, run_id: str, section: SectionResult | None,
+                   guard: LabelGuard) -> list[Finding]:
     """GTEx median TPM per top tissue (the median is GTEx's; no rank or ratio is written back)."""
     if section is None or section.status != "ok":
         return []
     data = section.data
     found: list[Finding] = []
-    for row in [r for r in data.get("tissues") or [] if isinstance(r, dict)][:TOP_FINDINGS]:
-        statement = (f"GTEx {data.get('dataset_id')} median expression of {identity.symbol} in {row.get('tissue')}: "
-                     f"{row.get('median_tpm')} TPM (gene-level median, healthy post-mortem donors; descriptive).")
+    for position, row in enumerate([r for r in data.get("tissues") or [] if isinstance(r, dict)][:TOP_FINDINGS], 1):
+        statement = (f"GTEx {data.get('dataset_id')} median expression of {identity.symbol} in "
+                     f"{_gtex_tissue(guard, row.get('tissue'))}: {row.get('median_tpm')} TPM (gene-level median, "
+                     "healthy post-mortem donors; descriptive).")
         payload = {"subkind": "gtex_median_tpm", "tissue": row.get("tissue"), "median_tpm": row.get("median_tpm"),
                    "unit": "TPM", "dataset_id": data.get("dataset_id"), "gencode_id": data.get("gencode_id"),
                    "gtex_symbol": data.get("gtex_symbol")}
-        if (finding := _expression_finding(identity, run_id, statement, payload, section)) is not None:
+        finding = _expression_finding(identity, run_id, statement, payload, section, guard, _GTEX_SOURCE,
+                                      f"the GTEx tissue at position {position}")
+        if finding is not None:
             found.append(finding)
     return found
 
 
-def _atlas_findings(identity: GeneIdentity, run_id: str, section: SectionResult | None) -> list[Finding]:
+def _atlas_findings(identity: GeneIdentity, run_id: str, section: SectionResult | None,
+                    guard: LabelGuard) -> list[Finding]:
     """CELLxGENE fraction of cells expressing per top cell type."""
     if section is None or section.status != "ok":
         return []
     snapshot = section.data.get("snapshot_id")
     found: list[Finding] = []
     for row in [r for r in section.data.get("top_cell_types") or [] if isinstance(r, dict)][:TOP_FINDINGS]:
+        cell, tissue = _atlas_cell_label(guard, row)
         statement = (f"CELLxGENE Gene Expression (snapshot {snapshot}): {identity.symbol} is expressed in "
-                     f"{_pct(row.get('frac_expressing'))} of cells labelled '{row.get('cell_type_label')}' in "
-                     f"{row.get('tissue_label')} ({_count(row.get('n_expressing'))} of {_count(row.get('n_cells'))} cells).")
+                     f"{_pct(row.get('frac_expressing'))} of cells labelled '{cell}' in {tissue} "
+                     f"({_count(row.get('n_expressing'))} of {_count(row.get('n_cells'))} cells).")
         payload = {"subkind": "cellxgene_fraction_expressing", "snapshot_id": snapshot,
                    "detection_rule": ATLAS_DETECTION_RULE,
                    **{k: row.get(k) for k in ("tissue_id", "tissue_label", "cell_type_id", "cell_type_label",
                                               "frac_expressing", "api_pc", "denominator_mismatch", "n_expressing",
                                               "n_cells")}}
-        if (finding := _expression_finding(identity, run_id, statement, payload, section)) is not None:
+        finding = _expression_finding(identity, run_id, statement, payload, section, guard, _ATLAS_SOURCE,
+                                      f"cell type {row.get('cell_type_id')} in tissue {row.get('tissue_id')}")
+        if finding is not None:
             found.append(finding)
     return found
 
 
 def findings_for_profile(
     identity: GeneIdentity, run_id: str, sections: ProfileSections, evidence: Sequence[VariantEvidence],
+    gaps: list[str] | None = None,
 ) -> list[Finding]:
     """Database-tier findings from the gathered results: ClinVar, gnomAD and VEP consequence templates per variant,
-    GTEx median TPM per top tissue and CELLxGENE fraction expressing per top cell type. Never a statistic."""
-    found = _atlas_findings(identity, run_id, sections.body_expression)
-    found += _gtex_findings(identity, run_id, sections.tissue_ranking)
+    GTEx median TPM per top tissue and CELLxGENE fraction expressing per top cell type. Never a statistic.
+
+    External labels with banned wording are masked in the statement (the payload keeps the source's label); a
+    masked label, or a finding still left out, is appended to `gaps` when a list is given (17.8: no silent drops).
+    """
+    guard = LabelGuard()
+    found = _atlas_findings(identity, run_id, sections.body_expression, guard)
+    found += _gtex_findings(identity, run_id, sections.tissue_ranking, guard)
+    if gaps is not None:
+        gaps.extend([gap for gap in guard.gaps if gap not in gaps])
     for item in evidence:
         if item.variant.gene_hgnc_id != identity.hgnc_id:
             continue  # a variant placed in another gene is never filed under this one
@@ -994,7 +1133,8 @@ _NON_DATA_KEYS = frozenset({
 # Row-shaped parts of a section: a list of rows at this key path, each named by its label field. A number in a
 # statement that comes from a row must come from ONE row whose label the statement names (contract 15.12).
 _ROW_LISTS: dict[str, dict[tuple[str, ...], str]] = {
-    "body_expression": {("top_cell_types",): "cell_type_label", ("top_tissues",): "tissue_label"},
+    "body_expression": {("top_cell_types",): "cell_type_label", ("top_tissues",): "tissue_label",
+                        ("within_tissue", "cell_types"): "cell_type_label"},
     "tissue_ranking": {("tissues",): "tissue"},
     "sea_ad": {("expression", "cell_types"): "cell_type"},
     "variant_isoforms": {("isoforms",): "transcript_id", ("tissue_usage",): "tissue"},
@@ -1513,10 +1653,12 @@ def build_gene_profile(
         literature_unavailable_reason=reason,
     )
     try:
-        profile.findings = findings_for_profile(identity, run_logger.run_id, sections, gatherer.matched_evidence)
+        profile.findings = findings_for_profile(identity, run_logger.run_id, sections, gatherer.matched_evidence,
+                                                gaps=profile.gaps)
     except ValueError as exc:  # a finding failed validation; the profile stands without findings
         profile.gaps.append(f"findings could not be built ({type(exc).__name__})")
-    profile.summary_lines = summary_lines_for(profile)
+    profile.summary_lines, summary_gaps = summary_lines_and_gaps(profile)
+    profile.gaps.extend(summary_gaps)
     run_logger.log("guard", "gene_profile_summary", {"gene": identity.hgnc_id},
                    output={"summary_lines": profile.summary_lines, "gaps": profile.gaps,
                            "literature_status": profile.literature_status, "findings": len(profile.findings)})
