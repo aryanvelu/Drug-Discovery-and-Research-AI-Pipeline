@@ -160,6 +160,9 @@ or a document_id with a metadata field and value. A dossier_lookup finding is pr
 means absent or not expressed.
 - GTEx is healthy post-mortem donors and descriptive (no p-values); it says nothing about disease.
 - For a variant say it "falls in" an isoform and "is predicted to change" the protein; never "causes".
+- protein_length_aa is Ensembl's protein length of the current transcript version. To relate a transcript to a \
+literature isoform name (APP695, APP751, APP770), say only that its length matches that name's length, citing a \
+source for the name; tools never assign such names.
 - literature_status: "searched" after a completed vector_search. Only if vector_search failed with an error, send \
 "unavailable" and no claims (tool-backed results are still allowed).
 - If submit_report returns accepted false, fix the failures and call it again; if accepted true, end your turn.

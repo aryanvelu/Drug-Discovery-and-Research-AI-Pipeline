@@ -67,6 +67,15 @@ def _protein_id(record: dict[str, Any]) -> str | None:
     return f"{translation['id']}.{version}" if isinstance(version, int) else translation["id"]
 
 
+def _protein_length(record: dict[str, Any]) -> int | None:
+    """Ensembl's translation length in amino acids (stop not counted), or None for a non-coding transcript."""
+    translation = record.get("Translation")
+    if not isinstance(translation, dict):
+        return None
+    length = translation.get("length")
+    return length if isinstance(length, int) and not isinstance(length, bool) and length > 0 else None
+
+
 def _mane_match(record: dict[str, Any], mane: dict[str, ManeRecord]) -> ManeRecord | None:
     """The MANE row naming exactly this transcript version, or None."""
     row = mane.get(str(record.get("id", "")))
@@ -88,7 +97,27 @@ def transcript_from_record(record: dict[str, Any], mane: dict[str, ManeRecord]) 
         length_nt=_int(record.get("length")),
         cds_length_nt=cds_length_from_record(record),
         protein_id=_protein_id(record),
+        protein_length_aa=_protein_length(record),
     )
+
+
+def list_transcripts_with_gene(
+    http: GenomicsHTTPClient, identity: GeneIdentity
+) -> tuple[list[Transcript], dict[str, Any] | None]:
+    """`list_transcripts` plus the raw Ensembl gene record it was built from (None when Ensembl does not list it).
+
+    The record carries each transcript's exons, which contract 17.8 compares with GTEx's exon models.
+    """
+    if not identity.ensembl_id:
+        raise TranscriptError(f"HGNC lists no Ensembl gene id for {identity.hgnc_id}; transcripts cannot be looked up")
+    gene = lookup_gene(http, identity.ensembl_id)
+    if gene is None:
+        return [], None
+    mane = records_by_transcript(fetch_summary(http))
+    records = [t for t in gene.get("Transcript") or [] if isinstance(t, dict) and isinstance(t.get("id"), str)]
+    transcripts = [transcript_from_record(record, mane) for record in records]
+    transcripts.sort(key=lambda t: (not t.is_mane_select, not t.is_canonical, t.transcript_id))
+    return transcripts, gene
 
 
 def list_transcripts(http: GenomicsHTTPClient, identity: GeneIdentity) -> list[Transcript]:
@@ -96,16 +125,7 @@ def list_transcripts(http: GenomicsHTTPClient, identity: GeneIdentity) -> list[T
 
     Call `gene_model_version(http)` (or `ensembl_release`) first, so a release-keyed cache serves this release.
     """
-    if not identity.ensembl_id:
-        raise TranscriptError(f"HGNC lists no Ensembl gene id for {identity.hgnc_id}; transcripts cannot be looked up")
-    gene = lookup_gene(http, identity.ensembl_id)
-    if gene is None:
-        return []
-    mane = records_by_transcript(fetch_summary(http))
-    records = [t for t in gene.get("Transcript") or [] if isinstance(t, dict) and isinstance(t.get("id"), str)]
-    transcripts = [transcript_from_record(record, mane) for record in records]
-    transcripts.sort(key=lambda t: (not t.is_mane_select, not t.is_canonical, t.transcript_id))
-    return transcripts
+    return list_transcripts_with_gene(http, identity)[0]
 
 
 def _sequence(http: GenomicsHTTPClient, stable_id: str, seq_type: str, expected_version: int) -> dict[str, Any]:
