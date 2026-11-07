@@ -1092,7 +1092,9 @@ def _structure_statements(site: ProteinSite, hits: list[StructureHit] | None, er
             + " (exact local sequence match, not a shared-exon claim)."
         )
     if hits is None:
-        statements.append(f"The structure search failed ({error}); nothing is concluded about available structures.")
+        statements.append(
+            f"The structure search failed ({masked_foreign(error)}); nothing is concluded about available structures."
+        )
         return statements
     experimental = sum(1 for h in hits if h.kind == "experimental")
     predicted = len(hits) - experimental
