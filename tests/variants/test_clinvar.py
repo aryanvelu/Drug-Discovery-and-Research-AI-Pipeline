@@ -18,6 +18,7 @@ from bioagents.variants import (
     is_limited_review,
     stars_for,
 )
+from bioagents.variants.models import banned_words
 
 from . import payloads as p
 from .conftest import EUTILS, CONTACT
@@ -170,7 +171,9 @@ def test_tool_quotes_the_classification_with_stars_and_release(env):
     assert record["stars"] == 2
     assert record["review_label"] is None
     statement = record["statement"]
-    assert statement.startswith('ClinVar: "Pathogenic".')
+    # Contract 17.8 item 3: one shared ClinVar sentence (evidence.clinvar_record_statement).
+    assert statement.startswith('ClinVar classification: "Pathogenic"; ')
+    assert '"Pathogenic"' in statement and statement.count('"') == 4  # label and review status, each one quote
     assert "(2 stars)" in statement
     assert "not a classification made by this agent" in statement
     assert "limited review" not in statement.lower()
@@ -221,7 +224,12 @@ def test_tool_quotes_a_label_with_embedded_quotes_without_breaking_the_attributi
     env.api.esummary[p.V717I_CLINVAR] = p.clinvar_doc(p.V717I_CLINVAR, classification='Pathogenic"; benign')
     _result, out = env.run("get_clinvar_record", {"variant": p.V717I_C})
     assert out["status"] == "ok"
-    assert out["records"][0]["statement"].startswith('ClinVar: "Pathogenic\'; benign".')
+    statement = out["records"][0]["statement"]
+    # The embedded double quote becomes a single quote, so the label stays inside one attributed quote and the
+    # word after it cannot escape into our own text (contract 17.8 item 3 wording).
+    assert statement.startswith('ClinVar classification: "Pathogenic\'; benign"; ')
+    assert statement.count('"') == 4
+    assert banned_words(statement) == [], statement
 
 
 def test_tool_not_found_is_not_evidence_either_way(env):
