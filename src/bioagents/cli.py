@@ -788,7 +788,8 @@ def cmd_ask(args: argparse.Namespace, deps: Deps) -> int:
 def cmd_variant(args: argparse.Namespace, deps: Deps) -> int:
     """Agent 7: a variant's evidence summary. ClinVar's own classification is quoted, never ours."""
     from bioagents.agents.variant_interpreter import interpret_variant
-    from bioagents.variants.gnomad import GnomadHTTPClient
+    from bioagents.variants.gnomad import gnomad_http_client
+    from bioagents.variants.normalise import variant_http_client
 
     conn_factory, embedder = _conn_factory(deps.settings), _embedder(deps.settings)
     _, code = _run_recorded(
@@ -797,8 +798,11 @@ def cmd_variant(args: argparse.Namespace, deps: Deps) -> int:
             _llm(deps.settings),
             conn_factory,
             embedder,
-            _genomics_http(deps),
-            GnomadHTTPClient(cache=_http_cache(deps, "gnomad")),
+            # Agent 7's own clients, as orchestrator/adapters.py builds them: the variant client reaches the
+            # normalisers, ClinVar, Ensembl and dbSNP, and gnomAD's client is spaced by
+            # Settings.gnomad_min_interval_s, which the variant tools check before they are built.
+            variant_http_client(deps.settings, _http_cache(deps, "variants")),
+            gnomad_http_client(deps.settings, _http_cache(deps, "gnomad")),
             args.query,
             settings=deps.settings,
             session=_session(),
@@ -812,6 +816,7 @@ def cmd_variant(args: argparse.Namespace, deps: Deps) -> int:
 def cmd_transcripts(args: argparse.Namespace, deps: Deps) -> int:
     """Agent 8: UTRs, isoforms, codon usage, RNA folding, tissue isoform usage."""
     from bioagents.agents.transcript_analyst import analyse_transcripts
+    from bioagents.transcripts.ensembl import make_transcripts_client
 
     conn_factory, embedder = _conn_factory(deps.settings), _embedder(deps.settings)
     _, code = _run_recorded(
@@ -820,10 +825,12 @@ def cmd_transcripts(args: argparse.Namespace, deps: Deps) -> int:
             _llm(deps.settings),
             conn_factory,
             embedder,
-            _genomics_http(deps),
+            # Agent 8's transcripts client (Ensembl REST, NCBI FTP, GTEx); the generic genomics client cannot
+            # reach Ensembl. Its cache is kept apart from the agent's own background directory.
+            make_transcripts_client(deps.cache_dir / "transcripts_http"),
             _identity_http(deps),
             args.question,
-            args.gene,
+            gene=args.gene,  # keyword-only in analyse_transcripts; positional raised TypeError
             settings=deps.settings,
             session=_session(),
             cache_dir=deps.cache_dir / "transcripts",
@@ -837,6 +844,7 @@ def cmd_transcripts(args: argparse.Namespace, deps: Deps) -> int:
 def cmd_singlecell(args: argparse.Namespace, deps: Deps) -> int:
     """Agent 9: per-cell-type expression and composition, using the dataset authors' own labels."""
     from bioagents.agents.singlecell_analyst import analyse_single_cell
+    from bioagents.singlecell.catalogue import make_cellxgene_client
 
     conn_factory, embedder = _conn_factory(deps.settings), _embedder(deps.settings)
     _, code = _run_recorded(
@@ -845,8 +853,9 @@ def cmd_singlecell(args: argparse.Namespace, deps: Deps) -> int:
             _llm(deps.settings),
             conn_factory,
             embedder,
-            _genomics_http(deps),
-            _genomics_http(deps, "cellxgene"),
+            _genomics_http(deps),  # HGNC and GTEx
+            # The CELLxGENE curation API, which the generic genomics client's host list lacks.
+            make_cellxgene_client(deps.cache_dir / "cellxgene"),
             args.query,
             settings=deps.settings,
             session=_session(),
