@@ -13,7 +13,14 @@ Pinned here:
 * the real registries of agents 1, 2, 7, 8 and 9 (built with fake dependencies, through their real agent
   entry points) fit the budget with their submit/finish tool strict;
 * agents 8 and 9 reject a call missing any field that 15.13 made required, and each such field's description
-  states the default the model should send.
+  states the default the model should send;
+* **agents 5 and 6** (the section at the end): their measured grammar surface (65 and 74 properties, both
+  over the ceiling of 60), the exact set of tools each one therefore sends non-strict, that a
+  compiled-grammar refusal is recovered from and bounded by MAX_GRAMMAR_DOWNGRADES, that the run still
+  reaches a terminal status, and that `submit_report` is critical and survives every downgrade -- proved
+  non-vacuous by rebuilding each registry with `critical=True` removed and watching it lose the race;
+* every agent module that runs the shared loop is covered by this file, so agent 13 or 14 landing without
+  a case here is a test failure rather than a hole.
 
 No network, no database, no real LLM: FakeLLMClient, FakeEmbedder, fake connection factories, MockTransport.
 """
@@ -21,27 +28,46 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from pydantic import BaseModel, ConfigDict, Field, create_model
 
+import bioagents.agents
+from bioagents.agent.loop import GRAMMAR_TOO_LARGE_TEXT, MAX_GRAMMAR_DOWNGRADES
+from bioagents.agents import genomic_analyst as ga
 from bioagents.agents import singlecell_analyst as sa
+from bioagents.agents import structure_validator as sv
 from bioagents.agents import transcript_analyst as ta
 from bioagents.config import Settings
-from bioagents.llm.types import ToolSpec
+from bioagents.genomics.cache import GenomicsHTTPClient
+from bioagents.genomics.ids import GeneIdentity
+from bioagents.genomics.ledger import AnalysisLedger
+from bioagents.llm.errors import LLMBadRequestError
+from bioagents.llm.fake import FakeLLMClient, text_response
+from bioagents.llm.types import LLMRequest, ToolSpec
+from bioagents.retrieval.embedder import FakeEmbedder
 from bioagents.retrieval.session import RetrievalSession
 from bioagents.singlecell.tools import ResultLedger, SingleCellSupport, make_singlecell_tools
+from bioagents.steplog import MemorySink, StepLogger
+from bioagents.structure import StructureHttp
+from bioagents.structure.geometry import DEFAULT_THRESHOLDS
+from bioagents.structure.tools import make_geometry_tools, make_structure_tools
 from bioagents.tools import Tool, ToolContext, ToolRegistry
 from bioagents.tools.registry import (
     STRICT_MAX_OPTIONAL,
+    STRICT_MAX_PROPERTIES,
     STRICT_MAX_TOOLS,
     STRICT_MAX_UNION,
+    property_cost,
     schema_cost,
     strict_budget,
 )
 from bioagents.transcripts.tools import make_transcript_tools
+from tests.genomics.helpers import GBA1_HGNC_ROUTES, Router
 
 REGISTRY_LOGGER = "bioagents.tools.registry"
 CTX = ToolContext(run_id="strict-budget")
@@ -377,6 +403,8 @@ def _agent9_requests(tmp_path: Path) -> list[Any]:
         (_agent8_requests, "submit_report", 10),
         (_agent9_requests, "submit_report", 10),
     ],
+    # Agents 5 and 6 are in the section at the end of this file: their registries are over the
+    # compiled-grammar ceiling, so they need the downgrade assertions, not only this one.
     ids=["agent1_ingestion", "agent2_literature_qa", "agent7_variants", "agent8_transcripts", "agent9_singlecell"],
 )
 def test_each_real_agent_registry_fits_with_its_submit_tool_strict(tmp_path, requests_of, submit, at_least):
@@ -542,4 +570,536 @@ def test_wave6_agents_send_submit_report_strict(monkeypatch, tmp_path, requests_
         assert budget.fits, (budget.strict_tools, budget.optional, budget.union, budget.non_strict)
         assert strict_map(specs)["submit_report"] is True, (
             "submit_report must be strict: mark its Tool critical=True so specs() keeps it first"
+        )
+
+
+# ------------------------------------------------ agents 5 and 6 (contract 18.13, 18.14, 18.24 - 18.26)
+# Agents 5 and 6 landed after this file was written and were missing from it, the same hole that let
+# three wave-6 agents ship `submit_report` non-strict.
+#
+# What the limit is (contract 18.26, measured against the live API on 2026-11-05): the API refuses a
+# request with HTTP 400 "The compiled grammar is too large" on the TOTAL NUMBER OF PROPERTIES over every
+# strict tool, counted at every object level with $refs expanded per use. Not tool count, not bytes:
+# 20 tools at 2,040 bytes pass, 9 tools at 3,726 bytes fail, one tool with 20 properties is fine. The
+# boundary sits between 60 (accepted) and 64 (refused), so STRICT_MAX_PROPERTIES is 60.
+#
+# NEITHER agent fits that ceiling, which is why the assertion here is not `budget.fits` on an
+# all-strict registry: measured, agent 6 is at 74 properties and sends six tools non-strict on every
+# call, and agent 5 is at 65 and sends EIGHT (including vector_search and get_chunk). That is the
+# designed pre-filter of contract 18.25, not a defect. So what is asserted is: the measured totals, the
+# exact downgrade set, that the downgrade is bounded, that the run still reaches a terminal status, and
+# above all that `submit_report` is critical and is never the tool that gets downgraded.
+#
+# The numbers below are the measured ones. They are asserted so a schema change that silently inflates
+# the grammar surface fails here instead of at the first live call.
+
+
+def no_database() -> Any:
+    """The conn_factory for these tests: no tool body runs, so nothing may ever open a connection."""
+    raise AssertionError("a strict-budget test must not open a database connection")
+
+
+def deny_network(request: httpx.Request) -> httpx.Response:
+    """Transport handler: a strict-budget test builds tools, it never calls one."""
+    raise AssertionError(f"a strict-budget test must not reach the network: {request.url}")
+
+
+def structure_http() -> StructureHttp:
+    """Agent 6's structure client (UniProt, PDBe, RCSB, AlphaFold DB) wired to a refusing transport."""
+    return StructureHttp(
+        "tester@example.org", transport=httpx.MockTransport(deny_network), min_interval_s=0.0
+    )
+
+
+def genomics_http() -> GenomicsHTTPClient:
+    """Agent 5's HTTP client. Only the HGNC/MyGene routes answer: that is all `analyse_genomics` needs
+    before the loop, and no tool body runs afterwards."""
+    return GenomicsHTTPClient(
+        None,
+        contact_email="tester@example.org",
+        transport=httpx.MockTransport(Router(GBA1_HGNC_ROUTES)),
+        min_interval_s=0.0,
+        sleep=lambda _seconds: None,
+    )
+
+
+AGENT5_GENE = "GBA1"
+AGENT5_QUESTION = "Is GBA1 expression different in Parkinson's disease brain RNA-seq series?"
+AGENT6_QUESTION = "Does the paper's claim that N409 is within 5 A of F370 in GBA1 (P04062) hold?"
+AGENT5_IDENTITY = GeneIdentity(hgnc_id="HGNC:4177", symbol="GBA1", ensembl_id="ENSG00000177628")
+
+# Agent 5's fourteen own tools (six from contract 13.1, seven statistics tools from 13.2, plus the
+# reasoning-model method choice), and agent 6's nine (five source tools from 14.1, four geometry tools
+# from 14.2). The shared RAG and dossier tools and submit_report are checked separately.
+AGENT5_OWN_TOOLS = (
+    "resolve_gene", "search_geo_series", "inspect_geo_series", "propose_groups", "gtex_expression",
+    "gdc_cohort_summary", "run_qc", "de_rnaseq_counts", "de_rank_test", "correlate",
+    "tcga_tumor_vs_normal", "combine_results", "show_ledger", "choose_statistics_method",
+)
+AGENT6_OWN_TOOLS = (
+    "resolve_protein", "check_residue_numbering", "find_structures", "map_residue", "fetch_structure",
+    "measure_geometry", "interface_contacts", "get_confidence", "evaluate_claim",
+)
+# Registered by every agentic layer and checked in tests/retrieval and tests/dossier, not here.
+SHARED_TOOLS = ("vector_search", "get_chunk", "get_document_metadata", "dossier_lookup")
+
+# Measured property counts over EVERY advertised tool of each agent (strict or not), so the number does
+# not move when the budget changes which tools are strict. Both are over STRICT_MAX_PROPERTIES (60), so
+# neither agent could send all its tools strict.
+AGENT5_PROPERTIES = 65
+AGENT6_PROPERTIES = 74
+# Measured (tools, optional, union, properties) of each agent if nothing were downgraded, against the
+# margins (20, 22, 14) and the ceiling 60. Pinned so any schema change shows up as a number here.
+#   agent 5: 31 optional and 65 properties are both over (22 and 60).
+#   agent 6: 28 optional, 18 union and 74 properties are all over (22, 14 and 60).
+AGENT5_IF_ALL_STRICT = (19, 31, 11, AGENT5_PROPERTIES)
+AGENT6_IF_ALL_STRICT = (14, 28, 18, AGENT6_PROPERTIES)
+# The six tools agent 6 sends non-strict on every call, in registration order (contract 18.25).
+AGENT6_NON_STRICT = [
+    "interface_contacts", "get_confidence", "evaluate_claim",
+    "vector_search", "get_document_metadata", "dossier_lookup",
+]
+# Agent 5's own measured downgrade set, in registration order: eight tools, not six.
+AGENT5_NON_STRICT = [
+    "correlate", "tcga_tumor_vs_normal", "combine_results", "choose_statistics_method",
+    "vector_search", "get_chunk", "get_document_metadata", "dossier_lookup",
+]
+
+GRAMMAR_REFUSAL_MESSAGE = (
+    f"invalid_request_error: The {GRAMMAR_TOO_LARGE_TEXT}, which would cause performance issues. "
+    "Simplify your tool schemas or reduce the number of strict tools."
+)
+
+
+def grammar_refusal() -> LLMBadRequestError:
+    """The API's compiled-grammar refusal, worded as `is_grammar_too_large` matches it."""
+    return LLMBadRequestError(GRAMMAR_REFUSAL_MESSAGE)
+
+
+# ---------------------------------------------------------------- the real runs, through the real entry points
+
+
+def agent5_run(tmp_path: Path, script: list[Any]) -> tuple[FakeLLMClient, Any]:
+    """Run agent 5 end to end on a scripted fake LLM; no network beyond HGNC, no database, no real key."""
+    llm = FakeLLMClient(list(script))
+    http = genomics_http()
+    cache = tmp_path / "genomics-cache"
+    cache.mkdir(exist_ok=True)
+    try:
+        report = ga.analyse_genomics(
+            llm, no_database, FakeEmbedder(), http, AGENT5_QUESTION,
+            gene=AGENT5_GENE, settings=Settings(), session=RetrievalSession(), cache_dir=cache,
+            logger=StepLogger("strict-budget-agent5", [MemorySink()]),
+        )
+    finally:
+        http.close()
+    return llm, report
+
+
+def agent6_run(tmp_path: Path, script: list[Any]) -> tuple[FakeLLMClient, Any]:
+    """Run agent 6 end to end on a scripted fake LLM. No sites are handed over, so the pre-loop
+    numbering guard has nothing to check and no structure request is ever made."""
+    llm = FakeLLMClient(list(script))
+    http = structure_http()
+    cache = tmp_path / "structure-cache"
+    cache.mkdir(exist_ok=True)
+    try:
+        report = sv.validate_structural_claim(
+            llm, no_database, FakeEmbedder(), http, AGENT6_QUESTION,
+            settings=Settings(), session=RetrievalSession(), cache_dir=cache,
+            logger=StepLogger("strict-budget-agent6", [MemorySink()]),
+        )
+    finally:
+        http.close()
+    return llm, report
+
+
+def _agent5_requests(tmp_path: Path) -> list[LLMRequest]:
+    return agent5_run(tmp_path, [text_response("stopping here")])[0].requests
+
+
+def _agent6_requests(tmp_path: Path) -> list[LLMRequest]:
+    return agent6_run(tmp_path, [text_response("stopping here")])[0].requests
+
+
+def specs_of(requests: list[LLMRequest]) -> list[ToolSpec]:
+    """The tool specs of the one LLM call these runs make."""
+    assert len(requests) == 1, f"expected one LLM call, got {len(requests)}"
+    return list(requests[0].tools)
+
+
+def total_properties(specs: list[ToolSpec]) -> int:
+    """The grammar surface of every advertised tool, strict or not."""
+    return sum(property_cost(spec.input_schema) for spec in specs)
+
+
+def all_strict(specs: list[ToolSpec]) -> list[ToolSpec]:
+    return [spec.model_copy(update={"strict": True}) for spec in specs]
+
+
+@pytest.mark.parametrize(
+    "requests_of, submit, at_least",
+    [(_agent5_requests, "submit_report", 19), (_agent6_requests, "submit_report", 14)],
+    ids=["agent5_genomics", "agent6_structure"],
+)
+def test_each_real_agent_registry_fits_with_its_submit_tool_strict_5_and_6(
+    tmp_path, requests_of, submit, at_least
+):
+    """The same per-agent check the agents above get: what the loop actually sends fits the limits (after
+    the downgrades below), and the submit tool is strict in every request."""
+    requests = requests_of(tmp_path)
+    assert requests, "the agent made no LLM call"
+    for request in requests:
+        specs = list(request.tools)
+        assert len(specs) >= at_least, [spec.name for spec in specs]
+        budget = strict_budget(specs)
+        assert budget.fits, (budget.strict_tools, budget.optional, budget.union, budget.properties)
+        assert strict_map(specs)[submit] is True, f"{submit} must be strict (critical)"
+
+
+# ------------------------------------------------- agent 5: over the ceiling by eight tools (measured)
+
+
+def test_agent5_registry_tools_are_the_expected_ones(tmp_path):
+    specs = specs_of(_agent5_requests(tmp_path))
+    assert [spec.name for spec in specs] == [*AGENT5_OWN_TOOLS, *SHARED_TOOLS, "submit_report"]
+
+
+def test_agent5_property_count_is_the_measured_one(tmp_path):
+    """Measured: agent 5's grammar surface is 65 properties, over the 60 ceiling, so it does NOT fit
+    either and specs() downgrades the tools listed in AGENT5_NON_STRICT. Never `submit_report`."""
+    specs = specs_of(_agent5_requests(tmp_path))
+    assert total_properties(specs) == AGENT5_PROPERTIES
+    would_be = strict_budget(all_strict(specs))
+    assert (would_be.strict_tools, would_be.optional, would_be.union,
+            would_be.properties) == AGENT5_IF_ALL_STRICT
+    assert would_be.properties > STRICT_MAX_PROPERTIES, "agent 5 is expected to overflow the ceiling"
+    assert would_be.fits is False
+    budget = strict_budget(specs)
+    assert budget.non_strict == AGENT5_NON_STRICT
+    assert "submit_report" not in budget.non_strict
+    assert budget.properties <= STRICT_MAX_PROPERTIES
+    assert budget.fits, (budget.strict_tools, budget.optional, budget.union, budget.properties)
+    assert strict_map(specs)["submit_report"] is True
+
+
+# --------------------------------------------------- agent 6: over the ceiling by exactly six tools
+
+
+def test_agent6_registry_tools_are_the_expected_ones(tmp_path):
+    specs = specs_of(_agent6_requests(tmp_path))
+    assert [spec.name for spec in specs] == [*AGENT6_OWN_TOOLS, *SHARED_TOOLS, "submit_report"]
+
+
+def test_agent6_exceeds_the_property_ceiling_and_downgrades_exactly_six_tools(tmp_path):
+    """Contract 18.25: agent 6's grammar surface is over the ceiling, so specs() sends the six largest
+    non-critical tools non-strict. `submit_report` is critical and is never one of them."""
+    specs = specs_of(_agent6_requests(tmp_path))
+    assert total_properties(specs) == AGENT6_PROPERTIES
+    # Were nothing downgraded, the request would be refused: this is the measurement that matters.
+    would_be = strict_budget(all_strict(specs))
+    assert (would_be.strict_tools, would_be.optional, would_be.union,
+            would_be.properties) == AGENT6_IF_ALL_STRICT
+    assert would_be.properties > STRICT_MAX_PROPERTIES, "agent 6 is expected to overflow the ceiling"
+    assert would_be.fits is False
+    budget = strict_budget(specs)
+    assert budget.non_strict == AGENT6_NON_STRICT
+    assert "submit_report" not in budget.non_strict
+    assert budget.properties <= STRICT_MAX_PROPERTIES
+    assert budget.fits, (budget.strict_tools, budget.optional, budget.union, budget.properties)
+    assert strict_map(specs)["submit_report"] is True
+
+
+def test_agent6_grammar_refusals_are_bounded_and_never_cost_submit_report(tmp_path):
+    """Every retry drops one more non-critical tool, at most MAX_GRAMMAR_DOWNGRADES times, and
+    submit_report stays strict in every request the loop actually sends (contract 18.25)."""
+    llm, report = agent6_run(tmp_path, [grammar_refusal() for _ in range(MAX_GRAMMAR_DOWNGRADES + 3)])
+    assert len(llm.requests) == MAX_GRAMMAR_DOWNGRADES + 1  # bounded: it does not retry for ever
+    non_strict = [[spec.name for spec in request.tools if not spec.strict] for request in llm.requests]
+    assert [len(names) for names in non_strict] == [
+        len(AGENT6_NON_STRICT) + attempt for attempt in range(MAX_GRAMMAR_DOWNGRADES + 1)
+    ]
+    assert non_strict[0] == AGENT6_NON_STRICT
+    for names, request in zip(non_strict, llm.requests, strict=True):
+        assert "submit_report" not in names
+        assert strict_map(list(request.tools))["submit_report"] is True
+    assert report.status == "error"  # terminal, and the refusal is reported rather than raised
+    assert GRAMMAR_TOO_LARGE_TEXT in report.message
+
+
+def test_agent6_recovers_from_a_grammar_refusal_and_reaches_a_terminal_status(tmp_path):
+    """Two refusals, then the model answers: the run goes on and ends with a real status, not a crash."""
+    refusal = text_response("I cannot help with that.", stop_reason="refusal")
+    llm, report = agent6_run(tmp_path, [grammar_refusal(), grammar_refusal(), refusal])
+    assert len(llm.requests) == 3
+    assert report.status == "refused"
+    assert strict_map(list(llm.requests[-1].tools))["submit_report"] is True
+
+
+# ---------------------------------------------------------------- submit_report: critical, and never downgraded
+
+
+@pytest.fixture
+def submit_tools_5_and_6() -> dict[str, Tool]:
+    """The real submit_report tools of agents 5 and 6, built with fake dependencies."""
+    agent5 = ga.make_submit_report_tool(
+        RetrievalSession(), ga.ToolOutputs(), AGENT5_IDENTITY, threading.Event(), [], no_database,
+        ga.SearchFailures(),
+    )
+    agent6 = sv.make_submit_report_tool(
+        sv.NumberingGate(structure_http()), sv.ToolOutputs(), threading.Event(), [], RetrievalSession(),
+        no_database,
+    )
+    return {"agent5": agent5, "agent6": agent6}
+
+
+@pytest.mark.parametrize("agent", ["agent5", "agent6"])
+def test_the_submit_report_tool_is_critical_and_advertised_strict(submit_tools_5_and_6, agent):
+    """Rule 5's guard lives in this tool, so it is the one tool whose schema the API must enforce."""
+    tool = submit_tools_5_and_6[agent]
+    assert tool.critical is True, "mark submit_report critical=True so specs() keeps it strict first"
+    (advertised,) = registry_of(tool).specs()
+    assert advertised.name == "submit_report"
+    assert advertised.strict is True
+
+
+def agent5_registry(tmp_path: Path) -> ToolRegistry:
+    """Agent 5's real registry, built by the agent's own `_registry` with fake dependencies."""
+    http = genomics_http()
+    cache = tmp_path / "genomics-registry"
+    cache.mkdir(exist_ok=True)
+    return ga._registry(
+        FakeLLMClient([]), http, cache, no_database, FakeEmbedder(), RetrievalSession(), Settings(),
+        AGENT5_IDENTITY, ga.ToolOutputs(), ga.ProposalStore(), AnalysisLedger(), threading.Event(), [],
+        ga.SearchFailures(), StepLogger("strict-budget-agent5", [MemorySink()]), time.monotonic,
+    )
+
+
+def agent6_registry(tmp_path: Path) -> ToolRegistry:
+    """Agent 6's real registry, built by the agent's own `_registry` with fake dependencies."""
+    http = structure_http()
+    cache = tmp_path / "structure-registry"
+    cache.mkdir(exist_ok=True)
+    tools = [
+        *make_structure_tools(http, cache),
+        *make_geometry_tools(http, cache, thresholds=DEFAULT_THRESHOLDS),
+    ]
+    return sv._registry(
+        tools, gate=sv.NumberingGate(http), outputs=sv.ToolOutputs(), searched=threading.Event(),
+        sink=[], conn_factory=no_database, embedder=FakeEmbedder(), session=RetrievalSession(),
+        settings=Settings(), monotonic=time.monotonic,
+    )
+
+
+@pytest.mark.parametrize("registry_of_agent", [agent5_registry, agent6_registry],
+                         ids=["agent5_genomics", "agent6_structure"])
+def test_submit_report_survives_every_downgrade_step(tmp_path, registry_of_agent):
+    """`next_downgrade` is what the loop drops next. Walk it to exhaustion: submit_report is never
+    offered up, and it is still strict when only critical tools are left strict."""
+    registry = registry_of_agent(tmp_path)
+    forced: list[str] = []
+    for _ in range(50):
+        drop = registry.next_downgrade(forced)
+        if drop is None:
+            break
+        assert drop.name != "submit_report", "the grammar fallback must never drop the critical tool"
+        forced.append(drop.name)
+        assert strict_map(registry.specs(forced))["submit_report"] is True
+    else:
+        pytest.fail("next_downgrade never ran out of non-critical tools")
+    assert forced, "nothing could be downgraded at all"
+    final = registry.specs(forced)
+    assert strict_map(final)["submit_report"] is True
+    # Only critical tools are strict now, and submit_report is the only critical one.
+    assert [spec.name for spec in final if spec.strict] == ["submit_report"]
+
+
+@pytest.mark.parametrize("registry_of_agent", [agent5_registry, agent6_registry],
+                         ids=["agent5_genomics", "agent6_structure"])
+def test_the_critical_flag_is_what_keeps_submit_report_strict(tmp_path, registry_of_agent):
+    """Proof the assertion above is not free: rebuild the same registry with `critical=False` on
+    submit_report and the budget race drops exactly the tool that runs the citation guard. This is the
+    wave-6 bug (three agents shipped submit_report non-strict) reproduced on purpose."""
+    registry = registry_of_agent(tmp_path)
+    tools = [registry.get(spec.name) for spec in registry.specs()]
+    mutated = registry_of(*[
+        tool.model_copy(update={"critical": False}) if tool.name == "submit_report" else tool
+        for tool in tools
+    ])
+    assert strict_map(mutated.specs())["submit_report"] is False
+    # It does not even reach the grammar fallback: it has already lost the budget race, so the API never
+    # enforces its schema and `next_downgrade` (which only ever picks a strict tool) cannot save it.
+    assert "submit_report" not in [spec.name for spec in mutated.specs() if spec.strict]
+    forced: list[str] = []
+    while (drop := mutated.next_downgrade(forced)) is not None:
+        forced.append(drop.name)
+    assert "submit_report" not in forced
+    assert [spec.name for spec in mutated.specs(forced) if spec.strict] == []  # nothing left strict
+
+
+@pytest.mark.parametrize(
+    ("module", "requests_of"), [(ga, _agent5_requests), (sv, _agent6_requests)],
+    ids=["agent5_genomics", "agent6_structure"],
+)
+def test_without_critical_the_live_request_would_send_submit_report_non_strict(
+    monkeypatch, tmp_path, module, requests_of
+):
+    """The same proof through the real entry point: with `critical=True` removed from the factory, the
+    request the loop actually sends carries submit_report NON-strict. So the assertions above are
+    measuring the thing that broke in wave 6, not a margin that happens to be comfortable."""
+    real = module.make_submit_report_tool
+    monkeypatch.setattr(
+        module, "make_submit_report_tool",
+        lambda *args, **kwargs: real(*args, **kwargs).model_copy(update={"critical": False}),
+    )
+    specs = specs_of(requests_of(tmp_path))
+    assert strict_map(specs)["submit_report"] is False
+
+
+def test_a_critical_submit_report_cannot_be_forced_non_strict_by_name(tmp_path, caplog):
+    """Defence in depth (registry._forced_names): even asked directly, a critical tool stays strict."""
+    for registry_of_agent in (agent5_registry, agent6_registry):
+        registry = registry_of_agent(tmp_path)
+        with caplog.at_level(logging.WARNING, logger=REGISTRY_LOGGER):
+            specs = registry.specs(["submit_report"])
+        assert strict_map(specs)["submit_report"] is True
+        assert any("submit_report" in record.getMessage() for record in caplog.records)
+
+
+# ---------------------------------------------------------------- full calls against the real schemas
+
+
+AGENT5_FULL_CALLS: dict[str, dict[str, Any]] = {
+    "resolve_gene": {"gene": "GBA1"},
+    "search_geo_series": {"query": "GBA1 Parkinson substantia nigra", "max_results": 10, "min_samples": 6},
+    "inspect_geo_series": {"accession": "GSE7621"},
+    "propose_groups": {
+        "accession": "GSE7621", "case_label": "Parkinson", "case_field": "characteristic_1",
+        "case_values": ["Parkinson's Disease"], "control_label": "normal",
+        "control_field": "characteristic_1", "control_values": ["Old Control"], "covariates": ["age"],
+    },
+    "gtex_expression": {"gene": "GBA1", "dataset_id": "gtex_v10", "brain_only": True},
+    "gdc_cohort_summary": {"project_id": "TCGA-GBM", "gene": "GBA1"},
+    "run_qc": {"proposal_id": "gse7621-1", "batch_field": "scan_date"},
+    "de_rnaseq_counts": {"proposal_id": "gse7621-1", "genes": ["GBA1"], "alpha": 0.05},
+    "de_rank_test": {"proposal_id": "gse7621-1", "genes": ["GBA1"], "alpha": 0.05},
+    "tcga_tumor_vs_normal": {"proposal_id": "tcga-gbm-1", "genes": ["GBA1"], "alpha": 0.05},
+    "correlate": {"proposal_id": "gse7621-1", "gene_a": "GBA1", "gene_b": "SNCA", "sample_field": "",
+                  "method": "spearman"},
+    "combine_results": {"gene": "GBA1", "alpha": 0.05},
+    "show_ledger": {"gene": "GBA1"},
+    "choose_statistics_method": {"proposal_id": "gse7621-1"},
+    "submit_report": {"status": "not_found", "message": "", "results": [], "claims": [],
+                      "literature_status": "searched"},
+}
+AGENT6_FULL_CALLS: dict[str, dict[str, Any]] = {
+    "resolve_protein": {"uniprot_id": "P04062"},
+    "check_residue_numbering": {"uniprot_id": "P04062", "wild_type": "N", "position": 409,
+                                "isoform": None},
+    "find_structures": {"uniprot_id": "P04062", "include_predicted": True, "max_results": 5},
+    "map_residue": {"pdb_id": "1OGS", "uniprot_id": "P04062", "uniprot_position": 409},
+    "fetch_structure": {"kind": "experimental", "identifier": "1OGS", "uniprot_id": "P04062"},
+    "measure_geometry": {
+        "kind": "experimental", "identifier": "1OGS", "uniprot_id": "P04062", "wild_type_a": "N",
+        "position_a": 409, "chain_a": "A", "wild_type_b": "F", "position_b": 370, "chain_b": "A",
+        "distance_type": "closest_heavy_atom",
+    },
+    "interface_contacts": {"kind": "experimental", "identifier": "1OGS", "chain_a": "A", "chain_b": "B",
+                           "cutoff_a": 4.5},
+    "get_confidence": {"kind": "predicted", "identifier": "AF-P04062-F1", "chain": "A"},
+    "evaluate_claim": {
+        "kind": "experimental", "identifier": "1OGS", "uniprot_id": "P04062", "wild_type_a": "N",
+        "position_a": 409, "chain_a": "A", "wild_type_b": "F", "position_b": 370, "chain_b": "A",
+        "distance_type": "closest_heavy_atom",
+        "claim_statement": "N409 lies within 5 A of F370.", "relation": "less_than",
+        "claimed_distance_a": 5.0, "tolerance_a": 0.5, "compares_wild_type_and_mutant": False,
+        "independent_support": ["PMID:12345678"],
+    },
+    "submit_report": {"status": "refused", "message": "", "results": [], "claims": [],
+                      "predicted_instead_of_experimental_because": ""},
+}
+FULL_CALLS_BY_AGENT = {"agent5": AGENT5_FULL_CALLS, "agent6": AGENT6_FULL_CALLS}
+
+
+def _registered(registry: ToolRegistry) -> dict[str, Tool]:
+    """Every tool a registry advertises, by name."""
+    return {spec.name: registry.get(spec.name) for spec in registry.specs()}  # type: ignore[misc]
+
+
+@pytest.fixture
+def tools_5_and_6(tmp_path) -> dict[str, dict[str, Tool]]:
+    """Every registered tool of agents 5 and 6, by agent and name."""
+    return {
+        "agent5": _registered(agent5_registry(tmp_path)),
+        "agent6": _registered(agent6_registry(tmp_path)),
+    }
+
+
+@pytest.mark.parametrize(
+    ("agent", "name"),
+    [(agent, name) for agent, calls in FULL_CALLS_BY_AGENT.items() for name in sorted(calls)],
+    ids=[f"{agent}-{name}" for agent, calls in FULL_CALLS_BY_AGENT.items() for name in sorted(calls)],
+)
+def test_the_full_calls_of_agents_5_and_6_are_valid(tools_5_and_6, agent, name):
+    """Every field 15.13 made required can actually be supplied, and nothing else is needed."""
+    tool = tools_5_and_6[agent][name]
+    tool.input_model.model_validate(FULL_CALLS_BY_AGENT[agent][name], strict=True)
+
+
+@pytest.mark.parametrize(
+    ("agent", "own"), [("agent5", AGENT5_OWN_TOOLS), ("agent6", AGENT6_OWN_TOOLS)]
+)
+def test_every_own_tool_of_agents_5_and_6_has_a_full_call(tools_5_and_6, agent, own):
+    """A tool added to either agent fails here until a full call for it is written."""
+    registered = set(tools_5_and_6[agent])
+    assert set(own) | {"submit_report"} | set(SHARED_TOOLS) == registered
+    assert set(FULL_CALLS_BY_AGENT[agent]) == set(own) | {"submit_report"}
+
+
+# ---------------------------------------------------------------- the hole itself: an uncovered agent
+
+
+# Every agent module with an agentic layer must be checked by this file. Agent 13 or 14 landing without
+# being added here is the hole that let agents 5, 6, 10, 11 and 12 slip through, so it is a test failure.
+AGENTS_COVERED_HERE = {
+    "ingestion", "literature_qa", "genomic_analyst", "structure_validator", "variant_interpreter",
+    "transcript_analyst", "singlecell_analyst", "docking_agent", "medchem", "target_prioritiser",
+}
+# Looping modules deliberately checked elsewhere, with the reason. Not a place to park a fleet agent.
+AGENTS_COVERED_ELSEWHERE = {
+    # Not a fleet agent: a code-driven chain of agents 7-9 whose one narrative loop and its critical
+    # submit_report are checked against 15.13 in tests/agents/test_gene_profile.py.
+    "gene_profile",
+}
+
+
+def _agent_modules_with_a_loop() -> set[str]:
+    """Agent modules that run the shared loop, read from the source rather than from a list here."""
+    package = Path(bioagents.agents.__file__).parent
+    return {
+        path.stem for path in sorted(package.glob("*.py"))
+        if "run_agent(" in path.read_text(encoding="utf-8")
+    }
+
+
+def test_every_agent_with_an_agentic_layer_is_covered_by_this_file():
+    with_a_loop = _agent_modules_with_a_loop()
+    assert len(with_a_loop) >= 10, f"the probe found too few looping agents: {sorted(with_a_loop)}"
+    uncovered = with_a_loop - AGENTS_COVERED_HERE - AGENTS_COVERED_ELSEWHERE
+    assert not uncovered, (
+        f"these agents run the loop but no test in tests/tools/test_strict_budget.py checks their "
+        f"strict-tool budget: {sorted(uncovered)}. Add a per-agent case (and its measured property "
+        "count) here; do not add them to AGENTS_COVERED_ELSEWHERE without a reason."
+    )
+    stale = (AGENTS_COVERED_HERE | AGENTS_COVERED_ELSEWHERE) - with_a_loop
+    assert not stale, f"these modules no longer run the loop: {sorted(stale)}"
+
+
+def test_each_covered_agent_is_actually_exercised_here():
+    """Guard against the list above drifting into a promise: each covered agent must be named by a
+    helper or an import in this file, not only inside AGENTS_COVERED_HERE."""
+    source = Path(__file__).read_text(encoding="utf-8")
+    for module in sorted(AGENTS_COVERED_HERE):
+        assert source.count(module) >= 2, (
+            f"{module} is listed as covered but appears only in the list: add a per-agent case"
         )
