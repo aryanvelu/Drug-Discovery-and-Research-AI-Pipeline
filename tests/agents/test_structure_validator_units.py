@@ -104,15 +104,6 @@ def test_a_mutation_asserted_to_change_a_structure_is_refused(text):
     assert banned_wording(text) is not None
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "DEFECT (reported, not fixed): _MUTANT_EFFECT_RE only matches mutation-word -> verb -> "
-        "structure-noun. The passive, structure-noun-first phrasing of the same forbidden claim is "
-        "not caught, although the module docstring says the rule holds 'in either word order'. "
-        "If this starts passing, the guard was widened: drop the xfail."
-    ),
-)
 @pytest.mark.parametrize(
     "text",
     [
@@ -242,16 +233,6 @@ def test_a_number_is_found_only_as_a_whole_token_with_the_same_sign(number, hays
     assert _number_in(number, haystack) is found
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "DEFECT (reported, not fixed): the confidence check only asks whether SOME confidence word "
-        "appears next to the number -- pLDDT, PAE, ipTM, resolution or B-factor -- never whether that "
-        "metric is the one the structure carries. So a pLDDT taken from an AlphaFold model may be "
-        "reported as a 'B-factor', which the system prompt itself forbids ('B-factors are not pLDDT'), "
-        "and a resolution may be claimed for a predicted model. If this starts passing, drop the xfail."
-    ),
-)
 def test_the_confidence_named_must_be_the_metric_the_structure_carries():
     item = ToolStatement(
         tool="measure_geometry",
@@ -265,15 +246,6 @@ def test_the_confidence_named_must_be_the_metric_the_structure_carries():
     assert _backing_failures(item, predicted) != []
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "DEFECT (reported, not fixed): _number_in matches the digits after a hyphen inside an "
-        "identifier, so the isoform id 'P10636-8' that resolve_protein returns backs the number 8 in "
-        "a statement. The sign heuristic decides '-' after a word character is not a minus and then "
-        "matches the bare digits as a token of their own. If this starts passing, drop the xfail."
-    ),
-)
 def test_a_number_is_not_taken_from_inside_an_identifier():
     assert _number_in("8", '{"isoforms":["P10636-8"]}') is False
     assert _number_in("6", '{"gene":"IL-6"}') is False
