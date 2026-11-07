@@ -9,14 +9,22 @@ only through pytest or a hand-written harness. This module is the wiring, in one
 What it does NOT do: it never changes what an agent decides. Every guard, refusal and citation check
 lives in the agent and its tools. This is a front door, not a shortcut past them.
 
+Since contract 18.42 it also records the run and hands findings to the curator: every agent run gets a
+`runs` row (a UUID from `create_run`), its steps go to `run_steps` through a `PostgresSink` as well as to
+`--log-file`, the row is always finished with the run's real status, and the findings agents 5-13 build
+are passed to agent 4 (`curate`) inside a logged `guard:curate` step unless `--no-curate` is given. `ask`
+does the same through the pipeline, which creates its own run and curates (12.6). If the database cannot
+record the run, the agent still runs, and stderr says its steps are not stored and nothing is curated.
+
 Run `python -m bioagents --help` for the list, or `python -m bioagents <agent> --help` for one agent.
-Every run prints the step log (tool, inputs, duration, result -- project rule 6) unless `--quiet`, and
-writes the same steps as JSON lines to `--log-file` when asked.
+Every run keeps the step log (tool, inputs, duration, result -- project rule 6) and writes the same
+steps as JSON lines to `--log-file` when asked.
 
 Exit codes, so a scripted run can tell what happened: 0 when the agent answered (including an honest
 "nothing relevant found"), 1 when the run did not deliver -- refused by a guard, outside the vetted
 menu, out of steps, or failed -- 2 for a configuration or argument problem, and 130 on Ctrl-C. The
-classification lives in `_exit_code` below.
+classification lives in `_exit_code` below. The agent's status alone decides it: curation rejections
+and a failed curation are printed, never fatal, and never turn a failed run into a success.
 """
 
 from __future__ import annotations
@@ -52,18 +60,22 @@ class Deps:
     work_dir: Path
 
 
-def _utcnow_id() -> str:
-    return uuid.uuid4().hex[:12]
+def _build_logger(run_id: str, log_file: str | None, conn_factory: Callable[[], Any] | None = None) -> tuple[Any, Any]:
+    """A StepLogger on `run_id` writing to memory, to a JSONL file when one is named, and to Postgres when a
+    connection factory is given; returns (logger, the PostgresSink or None) so the caller can close the sink.
 
-
-def _build_logger(run_id: str, log_file: str | None, quiet: bool) -> Any:
-    """A StepLogger writing to stdout (unless quiet) and to a JSONL file when one is named."""
-    from bioagents.steplog import JsonlSink, MemorySink, StepLogger
+    Each sink is written on its own and `StepLogger` swallows one sink's failure without skipping the others,
+    so a database that drops out never takes `--log-file` down with it.
+    """
+    from bioagents.steplog import JsonlSink, MemorySink, PostgresSink, StepLogger
 
     sinks: list[Any] = [MemorySink()]
     if log_file:
         sinks.append(JsonlSink(Path(log_file)))
-    return StepLogger(run_id=run_id, sinks=sinks)
+    postgres = PostgresSink(conn_factory) if conn_factory is not None else None
+    if postgres is not None:
+        sinks.append(postgres)
+    return StepLogger(run_id=run_id, sinks=sinks), postgres
 
 
 def _conn_factory(settings: Settings) -> Callable[[], Any]:
@@ -329,31 +341,218 @@ def _exit_code(result: Any) -> int:
     return EXIT_FAILED
 
 
+# ------------------------------------------------------- recording the run, and handing findings to agent 4
+#
+# Contract 18.42. Every CLI run used to log only to memory under a 12-hex-character id that was not a UUID
+# and had no `runs` row, so it left nothing in `runs` / `run_steps` (rule 6), and agent 4 would have refused
+# every finding as `invalid run id` -- had anything handed it one. Nothing did: `curate()` had one caller,
+# `ask`, so the findings agents 5-13 build were printed and thrown away. Now a run is created before the
+# agent starts, every step is written to Postgres on that run id, the runs row is always finished, and the
+# report's findings go to the curator. None of this changes what the agent decided or the exit code.
+
+_REFUSED_STATUSES = frozenset({"refused", "unsupported"})
+_STATEMENT_CHARS = 160  # a rejected statement is shown clipped; its reason is always shown whole
+
+
+def _final_run_status(result: Any) -> str:
+    """The runs row's final status, from the report: how the run ended, not whether something was found."""
+    status = getattr(result, "status", None)
+    if status in _STATUS_OK or status in _STATUS_NOTHING:
+        return "ok"  # an honest "nothing found" is a run that worked (rule 5)
+    if status in _REFUSED_STATUSES:
+        return "refused"
+    if status == "max_steps":
+        return "max_steps"
+    return "error"
+
+
+def _close_quietly(conn: Any) -> None:
+    """Close a connection; a failure to close must not undo work that already committed."""
+    try:
+        conn.close()
+    except Exception as exc:  # noqa: BLE001 - the type only, so the DSN cannot leak
+        logger.warning("closing a database connection failed: %s", type(exc).__name__)
+
+
+def _open_run(conn_factory: Callable[[], Any], settings: Settings, agent: str,
+              inputs: dict[str, Any]) -> str | None:
+    """Create the runs row and return its UUID, or None when the database cannot record it.
+
+    A run that cannot be recorded still runs -- the agent decides for itself whether it can work without
+    the database -- but the user is told on stderr that its steps are not stored and nothing is curated.
+    Only the exception's type is shown: a driver message can carry the DSN and so the password.
+    """
+    from bioagents.steplog import create_run
+
+    try:
+        conn = conn_factory()
+        try:
+            return create_run(conn, agent, settings.agent_model, {"entry": "cli"}, inputs)
+        finally:
+            _close_quietly(conn)
+    except Exception as exc:  # noqa: BLE001 - reported, and the run goes on unrecorded
+        print(f"note: this run could not be recorded in the database ({type(exc).__name__}); its steps are "
+              f"not stored there and its findings will not be curated.", file=sys.stderr)
+        return None
+
+
+def _close_run(conn_factory: Callable[[], Any], run_id: str, status: str, output: dict[str, Any]) -> None:
+    """Finish the runs row on a fresh connection. A failure is reported (type only), never raised over the result."""
+    from bioagents.steplog import finish_run
+
+    try:
+        conn = conn_factory()
+        try:
+            finish_run(conn, run_id, status, output)  # type: ignore[arg-type]
+        finally:
+            _close_quietly(conn)
+    except Exception as exc:  # noqa: BLE001 - the agent's result is already printed; do not hide it
+        logger.warning("could not finish run %s: %s", run_id, type(exc).__name__)
+        print(f"note: the run row {run_id} could not be finished ({type(exc).__name__}).", file=sys.stderr)
+
+
+def _curation_summary(result: Any) -> dict[str, Any]:
+    """Counts and reasons for the runs row and the step log; never whole statements."""
+    return {
+        "accepted": len(result.accepted),
+        "rejected": [reason for _, reason in result.rejected],
+        "edges": result.edges,
+        "chunks": result.chunks,
+    }
+
+
+def curate_findings(conn_factory: Callable[[], Any], embedder: Any, findings: Sequence[Any],
+                    step_logger: Any) -> Any:
+    """Hand findings to agent 4 inside one logged `guard:curate` step; the CurationResult, or None if it failed.
+
+    The curator decides what is appended and why anything is refused; this only calls it. A failure is
+    recorded on the step (the logger redacts it) and logged by type, so it can never hide the agent's result.
+    """
+    from bioagents.agents.curator import curate
+
+    try:
+        conn = conn_factory()
+        try:
+            with step_logger.timed("guard", "curate", {"findings": len(findings)}) as step:
+                result = curate(conn, embedder, list(findings))
+                step.set_output(_curation_summary(result))
+            return result
+        finally:
+            _close_quietly(conn)
+    except Exception as exc:  # noqa: BLE001 - the agent's result stands even if the write-back does not
+        logger.warning("curation failed: %s", type(exc).__name__)
+        return None
+
+
+def print_curation(result: Any, stream: Any = None) -> None:
+    """Accepted and rejected counts, then every rejection with its reason and the statement it refused."""
+    out = stream if stream is not None else sys.stdout
+    print(f"\ncuration (agent 4): {len(result.accepted)} accepted, {len(result.rejected)} rejected", file=out)
+    for finding, reason in result.rejected:
+        statement = " ".join(str(getattr(finding, "statement", "")).split())
+        if len(statement) > _STATEMENT_CHARS:
+            statement = statement[: _STATEMENT_CHARS - 3] + "..."
+        print(f"  rejected [{getattr(finding, 'kind', '?')}] {getattr(finding, 'hgnc_id', '?')}: {reason}", file=out)
+        print(f"    {statement}", file=out)
+
+
+def _curate_report(args: argparse.Namespace, conn_factory: Callable[[], Any], embedder: Any, result: Any,
+                   run_id: str | None, step_logger: Any) -> Any:
+    """Curate the report's findings unless opted out or unrecorded, and print what happened; the CurationResult or None."""
+    findings = getattr(result, "findings", None)
+    if findings is None:
+        return None  # agents 1 and 14 emit no findings, by design (18.42)
+    out = sys.stderr if args.json else sys.stdout  # `--json` stdout stays exactly the model dump
+    if not findings:
+        print("\ncuration (agent 4): the report carries no findings", file=out)
+        return None
+    if getattr(args, "no_curate", False):
+        print(f"\ncuration (agent 4): skipped by --no-curate; {len(findings)} finding(s) not filed", file=out)
+        return None
+    if run_id is None:
+        print(f"\ncuration (agent 4): skipped, this run has no database row; {len(findings)} finding(s) "
+              f"not filed", file=out)
+        return None
+    curation = curate_findings(conn_factory, embedder, findings, step_logger)
+    if curation is None:
+        print(f"\ncuration (agent 4): failed; {len(findings)} finding(s) not filed (see the step log)", file=out)
+        return None
+    print_curation(curation, out)
+    return curation
+
+
+def _run_recorded(args: argparse.Namespace, deps: Deps, agent: str, inputs: dict[str, Any],
+                  conn_factory: Callable[[], Any], embedder: Any,
+                  call: Callable[[Any], Any]) -> tuple[Any, int]:
+    """Run one agent as a recorded run: runs row, Postgres + `--log-file` step log, result, curation, finish.
+
+    `call(step_logger)` runs the agent. Returns (the agent's report, the exit code). The exit code is the
+    agent's own status (`_exit_code`), decided before curation: curation rejections and curation failures
+    are reported, never fatal, and cannot turn a failed run into a success either. The runs row is finished
+    in a `finally`, so a crash or Ctrl-C still closes it, as `error`.
+    """
+    run_id = _open_run(conn_factory, deps.settings, agent, inputs)
+    step_logger, postgres = _build_logger(
+        run_id or str(uuid.uuid4()), args.log_file, conn_factory if run_id else None
+    )
+    status: str = "error"
+    output: dict[str, Any] = {"status": "error", "message": "the agent did not return a report"}
+    try:
+        result = call(step_logger)
+        status = _final_run_status(result)
+        output = {"status": getattr(result, "status", None),
+                  "findings": len(getattr(result, "findings", None) or [])}
+        _print_result(result, args.json)
+        code = _exit_code(result)
+        curation = _curate_report(args, conn_factory, embedder, result, run_id, step_logger)
+        if curation is not None:
+            output["curation"] = _curation_summary(curation)
+        return result, code
+    finally:
+        if postgres is not None:
+            postgres.close()
+        if run_id is not None:
+            _close_run(conn_factory, run_id, status, output)
+
+
 # --------------------------------------------------------------------------------- the subcommands
 
 
 def cmd_ask(args: argparse.Namespace, deps: Deps) -> int:
-    """Agents 1-4: ingest literature if thin, retrieve, answer with citations, curate findings."""
+    """Agents 1-4: ingest literature if thin, retrieve, answer with citations, curate findings.
+
+    The pipeline creates and finishes its own runs row and calls the curator itself (contract 12.6), and it
+    re-points a caller's logger at that row. So the CLI's part is the logger: it carries the Postgres sink
+    (and `--log-file`), and the CLI closes that sink when the pipeline returns.
+    """
     from bioagents.agents.pipeline import ask
     from bioagents.literature.ncbi import NCBIClient
 
     if not deps.settings.ncbi_email:
         print("NCBI_EMAIL must be set in .env (NCBI requires a contact address).", file=sys.stderr)
         return 2
-    run_id = _utcnow_id()
-    step_logger = _build_logger(run_id, args.log_file, args.quiet)
-    result = ask(
-        _llm(deps.settings),
-        _conn_factory(deps.settings),
-        NCBIClient(deps.settings.ncbi_email),
-        _embedder(deps.settings),
-        args.question,
-        settings=deps.settings,
-        gene=args.gene,
-        ingest_if_thin=args.ingest,
-        logger=step_logger,
-    )
+    conn_factory = _conn_factory(deps.settings)
+    # A placeholder UUID: the pipeline replaces it with the id `create_run` gives it, before any step.
+    step_logger, postgres = _build_logger(str(uuid.uuid4()), args.log_file, conn_factory)
+    try:
+        result = ask(
+            _llm(deps.settings),
+            conn_factory,
+            NCBIClient(deps.settings.ncbi_email),
+            _embedder(deps.settings),
+            args.question,
+            settings=deps.settings,
+            gene=args.gene,
+            ingest_if_thin=args.ingest,
+            logger=step_logger,
+        )
+    finally:
+        if postgres is not None:
+            postgres.close()
     _print_result(result, args.json)
+    curation = getattr(result, "curation", None)
+    if curation is not None:
+        print_curation(curation, sys.stderr if args.json else sys.stdout)
     return _exit_code(result)
 
 
@@ -362,62 +561,71 @@ def cmd_variant(args: argparse.Namespace, deps: Deps) -> int:
     from bioagents.agents.variant_interpreter import interpret_variant
     from bioagents.variants.gnomad import GnomadHTTPClient
 
-    result = interpret_variant(
-        _llm(deps.settings),
-        _conn_factory(deps.settings),
-        _embedder(deps.settings),
-        _genomics_http(deps),
-        GnomadHTTPClient(cache=_http_cache(deps, "gnomad")),
-        args.query,
-        settings=deps.settings,
-        session=_session(),
-        logger=_build_logger(_utcnow_id(), args.log_file, args.quiet),
-        structure_http=_structure_http(deps),
+    conn_factory, embedder = _conn_factory(deps.settings), _embedder(deps.settings)
+    _, code = _run_recorded(
+        args, deps, "variant", {"query": args.query}, conn_factory, embedder,
+        lambda step_logger: interpret_variant(
+            _llm(deps.settings),
+            conn_factory,
+            embedder,
+            _genomics_http(deps),
+            GnomadHTTPClient(cache=_http_cache(deps, "gnomad")),
+            args.query,
+            settings=deps.settings,
+            session=_session(),
+            logger=step_logger,
+            structure_http=_structure_http(deps),
+        ),
     )
-    _print_result(result, args.json)
-    return _exit_code(result)
+    return code
 
 
 def cmd_transcripts(args: argparse.Namespace, deps: Deps) -> int:
     """Agent 8: UTRs, isoforms, codon usage, RNA folding, tissue isoform usage."""
     from bioagents.agents.transcript_analyst import analyse_transcripts
 
-    result = analyse_transcripts(
-        _llm(deps.settings),
-        _conn_factory(deps.settings),
-        _embedder(deps.settings),
-        _genomics_http(deps),
-        _identity_http(deps),
-        args.question,
-        args.gene,
-        settings=deps.settings,
-        session=_session(),
-        cache_dir=deps.cache_dir / "transcripts",
-        structure_http=_structure_http(deps),
-        logger=_build_logger(_utcnow_id(), args.log_file, args.quiet),
+    conn_factory, embedder = _conn_factory(deps.settings), _embedder(deps.settings)
+    _, code = _run_recorded(
+        args, deps, "transcripts", {"gene": args.gene, "question": args.question}, conn_factory, embedder,
+        lambda step_logger: analyse_transcripts(
+            _llm(deps.settings),
+            conn_factory,
+            embedder,
+            _genomics_http(deps),
+            _identity_http(deps),
+            args.question,
+            args.gene,
+            settings=deps.settings,
+            session=_session(),
+            cache_dir=deps.cache_dir / "transcripts",
+            structure_http=_structure_http(deps),
+            logger=step_logger,
+        ),
     )
-    _print_result(result, args.json)
-    return _exit_code(result)
+    return code
 
 
 def cmd_singlecell(args: argparse.Namespace, deps: Deps) -> int:
     """Agent 9: per-cell-type expression and composition, using the dataset authors' own labels."""
     from bioagents.agents.singlecell_analyst import analyse_single_cell
 
-    result = analyse_single_cell(
-        _llm(deps.settings),
-        _conn_factory(deps.settings),
-        _embedder(deps.settings),
-        _genomics_http(deps),
-        _genomics_http(deps, "cellxgene"),
-        args.query,
-        settings=deps.settings,
-        session=_session(),
-        cache_dir=deps.cache_dir / "singlecell",
-        logger=_build_logger(_utcnow_id(), args.log_file, args.quiet),
+    conn_factory, embedder = _conn_factory(deps.settings), _embedder(deps.settings)
+    _, code = _run_recorded(
+        args, deps, "singlecell", {"query": args.query}, conn_factory, embedder,
+        lambda step_logger: analyse_single_cell(
+            _llm(deps.settings),
+            conn_factory,
+            embedder,
+            _genomics_http(deps),
+            _genomics_http(deps, "cellxgene"),
+            args.query,
+            settings=deps.settings,
+            session=_session(),
+            cache_dir=deps.cache_dir / "singlecell",
+            logger=step_logger,
+        ),
     )
-    _print_result(result, args.json)
-    return _exit_code(result)
+    return code
 
 
 def cmd_genomics(args: argparse.Namespace, deps: Deps) -> int:
@@ -436,27 +644,32 @@ def cmd_genomics(args: argparse.Namespace, deps: Deps) -> int:
         print(f"\n  confirming group split {getattr(proposal, 'proposal_id', '?')} as {args.confirm_as!r}")
         return str(args.confirm_as)
 
-    result = analyse_genomics(
-        _llm(deps.settings),
-        _conn_factory(deps.settings),
-        _embedder(deps.settings),
-        _genomics_http(deps),
-        args.question,
-        gene=args.gene,
-        settings=deps.settings,
-        session=_session(),
-        cache_dir=deps.cache_dir / "genomics",
-        confirm=confirm,
-        logger=_build_logger(_utcnow_id(), args.log_file, args.quiet),
+    conn_factory, embedder = _conn_factory(deps.settings), _embedder(deps.settings)
+    result, code = _run_recorded(
+        args, deps, "genomics",
+        {"gene": args.gene, "question": args.question, "confirm_as": args.confirm_as},
+        conn_factory, embedder,
+        lambda step_logger: analyse_genomics(
+            _llm(deps.settings),
+            conn_factory,
+            embedder,
+            _genomics_http(deps),
+            args.question,
+            gene=args.gene,
+            settings=deps.settings,
+            session=_session(),
+            cache_dir=deps.cache_dir / "genomics",
+            confirm=confirm,
+            logger=step_logger,
+        ),
     )
-    _print_result(result, args.json)
     proposals = getattr(result, "proposals", None)
     if proposals and not args.confirm_as:
         print("\n  group splits proposed but NOT confirmed, so no statistics ran:")
         for proposal in proposals:
             print(f"    {getattr(proposal, 'proposal_id', proposal)}")
         print("  re-run with --confirm-as 'Your Name' to take responsibility for a split.")
-    return _exit_code(result)
+    return code
 
 
 def cmd_structure(args: argparse.Namespace, deps: Deps) -> int:
@@ -481,23 +694,28 @@ def cmd_structure(args: argparse.Namespace, deps: Deps) -> int:
             kwargs["numbering_frame"] = parts[2]
         sites.append(ClaimSite(**kwargs))
 
-    result = validate_structural_claim(
-        _llm(deps.settings),
-        _conn_factory(deps.settings),
-        _embedder(deps.settings),
-        _structure_http(deps),
-        args.question,
-        settings=deps.settings,
-        session=_session(),
-        cache_dir=deps.cache_dir / "structure",
-        sites=tuple(sites),
-        hgnc_id=args.hgnc_id,
-        logger=_build_logger(_utcnow_id(), args.log_file, args.quiet),
-    )
-    _print_result(result, args.json)
+    conn_factory, embedder = _conn_factory(deps.settings), _embedder(deps.settings)
     # The `numbering_checks` records used to be echoed here because the printer's hardcoded field list
     # hid them; it prints every field of the report now, so the echo would only repeat them as reprs.
-    return _exit_code(result)
+    _, code = _run_recorded(
+        args, deps, "structure",
+        {"question": args.question, "sites": list(args.site or ()), "hgnc_id": args.hgnc_id},
+        conn_factory, embedder,
+        lambda step_logger: validate_structural_claim(
+            _llm(deps.settings),
+            conn_factory,
+            embedder,
+            _structure_http(deps),
+            args.question,
+            settings=deps.settings,
+            session=_session(),
+            cache_dir=deps.cache_dir / "structure",
+            sites=tuple(sites),
+            hgnc_id=args.hgnc_id,
+            logger=step_logger,
+        ),
+    )
+    return code
 
 
 def cmd_dock(args: argparse.Namespace, deps: Deps) -> int:
@@ -508,23 +726,29 @@ def cmd_dock(args: argparse.Namespace, deps: Deps) -> int:
     if deps.settings.vina_binary is None:
         print("VINA_BINARY is not set in .env; every docking tool will refuse.", file=sys.stderr)
         return 2
-    result = run_docking_screen(
-        _llm(deps.settings),
-        _conn_factory(deps.settings),
-        _embedder(deps.settings),
-        _structure_http(deps),
-        compounds_http_client(deps.settings, cache=_http_cache(deps, "chembl")),
-        args.query,
-        settings=deps.settings,
-        session=_session(),
-        work_dir=deps.work_dir / "docking",
-        library=tuple(args.smiles or ()),
-        hgnc_id=args.hgnc_id,
-        uniprot_id=args.uniprot_id,
-        logger=_build_logger(_utcnow_id(), args.log_file, args.quiet),
+    conn_factory, embedder = _conn_factory(deps.settings), _embedder(deps.settings)
+    _, code = _run_recorded(
+        args, deps, "dock",
+        {"query": args.query, "smiles": list(args.smiles or ()), "hgnc_id": args.hgnc_id,
+         "uniprot_id": args.uniprot_id},
+        conn_factory, embedder,
+        lambda step_logger: run_docking_screen(
+            _llm(deps.settings),
+            conn_factory,
+            embedder,
+            _structure_http(deps),
+            compounds_http_client(deps.settings, cache=_http_cache(deps, "chembl")),
+            args.query,
+            settings=deps.settings,
+            session=_session(),
+            work_dir=deps.work_dir / "docking",
+            library=tuple(args.smiles or ()),
+            hgnc_id=args.hgnc_id,
+            uniprot_id=args.uniprot_id,
+            logger=step_logger,
+        ),
     )
-    _print_result(result, args.json)
-    return _exit_code(result)
+    return code
 
 
 def cmd_compound(args: argparse.Namespace, deps: Deps) -> int:
@@ -532,21 +756,26 @@ def cmd_compound(args: argparse.Namespace, deps: Deps) -> int:
     from bioagents.agents.medchem import analyse_compound
     from bioagents.compounds.chembl import compounds_http_client
 
-    result = analyse_compound(
-        _llm(deps.settings),
-        _conn_factory(deps.settings),
-        _embedder(deps.settings),
-        compounds_http_client(deps.settings, cache=_http_cache(deps, "chembl")),
-        args.request,
-        settings=deps.settings,
-        session=_session(),
-        gene_hgnc_id=args.hgnc_id,
-        gene_uniprot_id=args.uniprot_id,
-        identity_http=_identity_http(deps),
-        logger=_build_logger(_utcnow_id(), args.log_file, args.quiet),
+    conn_factory, embedder = _conn_factory(deps.settings), _embedder(deps.settings)
+    _, code = _run_recorded(
+        args, deps, "compound",
+        {"request": args.request, "hgnc_id": args.hgnc_id, "uniprot_id": args.uniprot_id},
+        conn_factory, embedder,
+        lambda step_logger: analyse_compound(
+            _llm(deps.settings),
+            conn_factory,
+            embedder,
+            compounds_http_client(deps.settings, cache=_http_cache(deps, "chembl")),
+            args.request,
+            settings=deps.settings,
+            session=_session(),
+            gene_hgnc_id=args.hgnc_id,
+            gene_uniprot_id=args.uniprot_id,
+            identity_http=_identity_http(deps),
+            logger=step_logger,
+        ),
     )
-    _print_result(result, args.json)
-    return _exit_code(result)
+    return code
 
 
 def cmd_targets(args: argparse.Namespace, deps: Deps) -> int:
@@ -555,20 +784,23 @@ def cmd_targets(args: argparse.Namespace, deps: Deps) -> int:
     from bioagents.compounds.chembl import compounds_http_client
     from bioagents.targets.opentargets import opentargets_http_client
 
-    result = prioritise_targets(
-        _llm(deps.settings),
-        _conn_factory(deps.settings),
-        _embedder(deps.settings),
-        opentargets_http_client(cache=_http_cache(deps, "opentargets")),
-        _identity_http(deps),
-        args.query,
-        settings=deps.settings,
-        session=_session(),
-        logger=_build_logger(_utcnow_id(), args.log_file, args.quiet),
-        chembl_http=compounds_http_client(deps.settings, cache=_http_cache(deps, "chembl")),
+    conn_factory, embedder = _conn_factory(deps.settings), _embedder(deps.settings)
+    _, code = _run_recorded(
+        args, deps, "targets", {"query": args.query}, conn_factory, embedder,
+        lambda step_logger: prioritise_targets(
+            _llm(deps.settings),
+            conn_factory,
+            embedder,
+            opentargets_http_client(cache=_http_cache(deps, "opentargets")),
+            _identity_http(deps),
+            args.query,
+            settings=deps.settings,
+            session=_session(),
+            logger=step_logger,
+            chembl_http=compounds_http_client(deps.settings, cache=_http_cache(deps, "chembl")),
+        ),
     )
-    _print_result(result, args.json)
-    return _exit_code(result)
+    return code
 
 
 def cmd_pathways(args: argparse.Namespace, deps: Deps) -> int:
@@ -584,20 +816,23 @@ def cmd_pathways(args: argparse.Namespace, deps: Deps) -> int:
     from bioagents.pathways.enrich import reactome_analysis_client
     from bioagents.pathways.string_db import string_http_client
 
-    result = analyse_pathways(
-        _llm(deps.settings),
-        _conn_factory(deps.settings),
-        _embedder(deps.settings),
-        reactome_analysis_client(cache=_http_cache(deps, "reactome")),
-        string_http_client(cache=_http_cache(deps, "string")),
-        _identity_http(deps),
-        args.query,
-        settings=deps.settings,
-        session=_session(),
-        logger=_build_logger(_utcnow_id(), args.log_file, args.quiet),
+    conn_factory, embedder = _conn_factory(deps.settings), _embedder(deps.settings)
+    _, code = _run_recorded(
+        args, deps, "pathways", {"query": args.query}, conn_factory, embedder,
+        lambda step_logger: analyse_pathways(
+            _llm(deps.settings),
+            conn_factory,
+            embedder,
+            reactome_analysis_client(cache=_http_cache(deps, "reactome")),
+            string_http_client(cache=_http_cache(deps, "string")),
+            _identity_http(deps),
+            args.query,
+            settings=deps.settings,
+            session=_session(),
+            logger=step_logger,
+        ),
     )
-    _print_result(result, args.json)
-    return _exit_code(result)
+    return code
 
 
 def cmd_trials(args: argparse.Namespace, deps: Deps) -> int:
@@ -609,23 +844,27 @@ def cmd_trials(args: argparse.Namespace, deps: Deps) -> int:
 
     Remember what this answers: a registry record is what a sponsor entered, never a result. A
     terminated trial is reported with its `whyStopped` text as recorded, and an uninformative reason
-    classifies as `unclear` -- never as a drug that failed.
+    classifies as `unclear` -- never as a drug that failed. Agent 14 files no dossier findings, so this
+    is a recorded run with nothing to curate.
     """
     from bioagents.agents.trials_analyst import analyse_trials
     from bioagents.trials.ctgov import ctgov_http_client
 
-    result = analyse_trials(
-        _llm(deps.settings),
-        _conn_factory(deps.settings),
-        _embedder(deps.settings),
-        ctgov_http_client(cache=_http_cache(deps, "ctgov")),
-        args.question,
-        settings=deps.settings,
-        session=_session(),
-        logger=_build_logger(_utcnow_id(), args.log_file, args.quiet),
+    conn_factory, embedder = _conn_factory(deps.settings), _embedder(deps.settings)
+    _, code = _run_recorded(
+        args, deps, "trials", {"question": args.question}, conn_factory, embedder,
+        lambda step_logger: analyse_trials(
+            _llm(deps.settings),
+            conn_factory,
+            embedder,
+            ctgov_http_client(cache=_http_cache(deps, "ctgov")),
+            args.question,
+            settings=deps.settings,
+            session=_session(),
+            logger=step_logger,
+        ),
     )
-    _print_result(result, args.json)
-    return _exit_code(result)
+    return code
 
 
 def cmd_tools(args: argparse.Namespace, deps: Deps) -> int:
@@ -784,6 +1023,12 @@ def cmd_doctor(args: argparse.Namespace, deps: Deps) -> int:
 # --------------------------------------------------------------------------------- argument parsing
 
 
+def _add_no_curate(parser: argparse.ArgumentParser) -> None:
+    """`--no-curate` on a subcommand whose agent builds dossier findings (agents 5-13)."""
+    parser.add_argument("--no-curate", action="store_true",
+                        help="print the report's findings but do not hand them to the curator (agent 4)")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m bioagents",
@@ -818,15 +1063,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     variant = subs.add_parser("variant", help="agent 7: a variant's evidence summary")
     variant.add_argument("query", help='e.g. "What is known about APOE C130R?"')
+    _add_no_curate(variant)
     variant.set_defaults(func=cmd_variant)
 
     transcripts = subs.add_parser("transcripts", help="agent 8: isoforms, UTRs, codon usage, folding")
     transcripts.add_argument("gene")
     transcripts.add_argument("question")
+    _add_no_curate(transcripts)
     transcripts.set_defaults(func=cmd_transcripts)
 
     singlecell = subs.add_parser("singlecell", help="agent 9: per-cell-type expression and composition")
     singlecell.add_argument("query")
+    _add_no_curate(singlecell)
     singlecell.set_defaults(func=cmd_singlecell)
 
     genomics = subs.add_parser("genomics", help="agent 5: differential expression on public data")
@@ -835,6 +1083,7 @@ def build_parser() -> argparse.ArgumentParser:
     genomics.add_argument("--confirm-as", default=None, metavar="NAME",
                           help="confirm the proposed case/control split as this person; without it no "
                                "statistics run and the proposals come back for a human to check")
+    _add_no_curate(genomics)
     genomics.set_defaults(func=cmd_genomics)
 
     structure = subs.add_parser("structure", help="agent 6: check a paper's structural claim")
@@ -843,28 +1092,39 @@ def build_parser() -> argparse.ArgumentParser:
                            help="a residue the claim is about, in CANONICAL numbering, e.g. P04062:N409 "
                                 "(repeatable). Add the frame the paper's own name used as a third part. "
                                 "A legacy position is refused by the numbering guard, not silently read.")
-    structure.add_argument("--hgnc-id", default=None, help="needed only to write dossier findings")
+    structure.add_argument("--hgnc-id", default=None,
+                           help="the gene (e.g. HGNC:4177) the verdicts are filed under. Without it the agent "
+                                "still checks the claim but files no dossier finding, so nothing is curated")
+    _add_no_curate(structure)
     structure.set_defaults(func=cmd_structure)
 
     dock = subs.add_parser("dock", help="agent 10: dock a library into a box on a real structure")
     dock.add_argument("query")
     dock.add_argument("--smiles", action="append", help="a compound to screen (repeatable)")
-    dock.add_argument("--hgnc-id", default=None)
-    dock.add_argument("--uniprot-id", default=None)
+    dock.add_argument("--hgnc-id", default=None,
+                      help="the gene the scores are filed under. Without it no score is filed (nothing is "
+                           "curated); with it, a score is filed only where the gene-filing gate passes (16.15)")
+    dock.add_argument("--uniprot-id", default=None, help="the gene's protein")
+    _add_no_curate(dock)
     dock.set_defaults(func=cmd_dock)
 
     compound = subs.add_parser("compound", help="agent 11: ChEMBL bioactivity and property rules")
     compound.add_argument("request", help='e.g. "What does ChEMBL record for donepezil?"')
-    compound.add_argument("--hgnc-id", default=None, help="gene for a compound-target pairing")
+    compound.add_argument("--hgnc-id", default=None,
+                          help="gene for a compound-target pairing. Findings are filed only with --hgnc-id AND "
+                               "--uniprot-id, and only when HGNC and UniProt verify that exact pair")
     compound.add_argument("--uniprot-id", default=None, help="its protein; the pair is verified first")
+    _add_no_curate(compound)
     compound.set_defaults(func=cmd_compound)
 
     targets = subs.add_parser("targets", help="agent 12: Open Targets evidence ranking")
     targets.add_argument("query")
+    _add_no_curate(targets)
     targets.set_defaults(func=cmd_targets)
 
     pathways = subs.add_parser("pathways", help="agent 13: Reactome membership and STRING network context")
     pathways.add_argument("query")
+    _add_no_curate(pathways)
     pathways.set_defaults(func=cmd_pathways)
 
     trials = subs.add_parser("trials", help="agent 14: the ClinicalTrials.gov landscape for a condition")

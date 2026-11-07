@@ -35,8 +35,9 @@ Retrieval runs in code, before the narrative loop: `vector_search` (CLAUDE.md's 
 `get_profile_section` instead of calling them itself. The dossier is prior work, read-only, never a source.
 
 Findings are database tier only (ClinVar, gnomAD and VEP-consequence template statements; GTEx median TPM per top
-tissue; CELLxGENE fraction expressing per top cell type), each with the gene's HGNC id and provenance. `curate` is
-never called here: the caller decides.
+tissue; CELLxGENE fraction expressing per top cell type), each with the gene's HGNC id and provenance.
+`build_gene_profile` never calls `curate`: the caller decides. The command-line `main` is such a caller and hands
+the findings to agent 4 unless `--no-curate` (contract 18.42).
 """
 from __future__ import annotations
 
@@ -1731,7 +1732,7 @@ def format_profile(profile: GeneProfile) -> str:
               + (f" ({profile.literature_unavailable_reason})" if profile.literature_unavailable_reason else "")]
     if profile.gaps:
         lines += ["", "gaps:", *(f"  - {gap}" for gap in profile.gaps)]
-    lines += ["", f"findings (database tier, not written; the caller decides): {len(profile.findings)}"]
+    lines += ["", f"findings (database tier; filed only through the curator, agent 4): {len(profile.findings)}"]
     lines += [f"  - [{f.kind}] {_clip(f.statement, 240)}" for f in profile.findings]
     lines += ["", profile.disclaimer]
     return "\n".join(lines) + "\n"
@@ -1747,7 +1748,35 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--sea-ad", action="store_true", help="also run the SEA-AD brain cell-type comparison (large downloads)")
     parser.add_argument("--json", type=Path, default=None, help="write the full profile as JSON to this file")
     parser.add_argument("--cache-dir", type=Path, default=Path("data/cache"), help="cache directory (default data/cache)")
+    parser.add_argument("--no-curate", action="store_true",
+                        help="print the findings but do not hand them to the curator (agent 4)")
     return parser
+
+
+def _curate_profile(args: argparse.Namespace, recorded: bool, conn_factory: Any, embedder: Any,
+                    profile: GeneProfile, step_logger: StepLogger) -> Any:
+    """Hand the profile's findings to agent 4 unless --no-curate or the run has no runs row (contract 18.42).
+
+    Uses the CLI's one curation helper, so the `guard:curate` step and the printed summary match agents 5-13.
+    Returns the CurationResult, or None when nothing was curated. A failure is reported, never raised.
+    """
+    from bioagents.cli import curate_findings, print_curation
+
+    if not profile.findings:
+        return None
+    count = len(profile.findings)
+    if args.no_curate:
+        sys.stdout.write(f"curation (agent 4): skipped by --no-curate; {count} finding(s) not filed\n")
+        return None
+    if not recorded:
+        sys.stdout.write(f"curation (agent 4): skipped, this run has no database row; {count} finding(s) not filed\n")
+        return None
+    curation = curate_findings(conn_factory, embedder, profile.findings, step_logger)
+    if curation is None:
+        sys.stdout.write(f"curation (agent 4): failed; {count} finding(s) not filed (see the step log)\n")
+        return None
+    print_curation(curation, sys.stdout)
+    return curation
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1766,6 +1795,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     embedder = make_embedder(settings)  # Settings.embedder picks local or openai (contract 18.12 / 18.18)
     conn_factory = lambda: connect(settings)  # noqa: E731
     run_id: str | None = None
+    recorded = False  # True only when the runs row exists, so the curator can accept this run's findings
     sinks: list[Any] = []
     try:
         conn = conn_factory()
@@ -1776,25 +1806,38 @@ def main(argv: Sequence[str] | None = None) -> int:
         finally:
             conn.close()
         sinks.append(PostgresSink(conn_factory))
+        recorded = True
     except Exception as exc:  # noqa: BLE001 - the type only, so the DSN cannot leak; steps go to a local file
         _log.warning("no run row in the database (%s); logging steps to a local file", type(exc).__name__)
         run_id = str(uuid.uuid4())
         sinks.append(JsonlSink(args.cache_dir / "gene_profile_steps.jsonl"))
     step_logger = StepLogger(run_id, sinks)
-    profile = build_gene_profile(
-        llm, conn_factory, embedder, make_profile_clients(settings, args.cache_dir), args.gene, args.variant,
-        settings=settings, session=RetrievalSession(), cache_dir=args.cache_dir, include_sea_ad=args.sea_ad,
-        logger=step_logger,
-    )
-    for sink in sinks:
-        if isinstance(sink, PostgresSink):
-            sink.close()
+    status: Any = "error"
+    output: dict[str, Any] = {"status": "error", "message": "the profile was not built"}
+    try:
+        profile = build_gene_profile(
+            llm, conn_factory, embedder, make_profile_clients(settings, args.cache_dir), args.gene, args.variant,
+            settings=settings, session=RetrievalSession(), cache_dir=args.cache_dir, include_sea_ad=args.sea_ad,
+            logger=step_logger,
+        )
+        status = "ok" if profile.status == "ok" else "error"
+        output = {"status": profile.status, "narrative_status": profile.narrative_status,
+                  "gaps": len(profile.gaps), "findings": len(profile.findings)}
+        # Printed before the profile, which is written below; the exit code stays the profile's own status.
+        curation = _curate_profile(args, recorded, conn_factory, embedder, profile, step_logger)
+        if curation is not None:
+            output["curation"] = {"accepted": len(curation.accepted),
+                                  "rejected": [reason for _, reason in curation.rejected]}
+    finally:
+        # Always: a crash or Ctrl-C still closes the sink and finishes the runs row, as `error`.
+        for sink in sinks:
+            if isinstance(sink, PostgresSink):
+                sink.close()
+        if recorded:
             try:
                 conn = conn_factory()
                 try:
-                    finish_run(conn, run_id, "ok" if profile.status == "ok" else "error",
-                               {"status": profile.status, "narrative_status": profile.narrative_status,
-                                "gaps": len(profile.gaps), "findings": len(profile.findings)})
+                    finish_run(conn, run_id, status, output)
                 finally:
                     conn.close()
             except Exception as exc:  # noqa: BLE001 - the type only, so the DSN cannot leak

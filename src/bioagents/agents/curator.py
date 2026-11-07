@@ -1,6 +1,7 @@
 """Agent 4, the dossier curator: code, no LLM, and the only writer of the dossier (docs/CONTRACT.md section 12.5)."""
 from __future__ import annotations
 
+import json
 import logging
 import math
 import re
@@ -18,6 +19,7 @@ from bioagents.agents.claims import CitedAnswer, Edge, Entity, Finding, Provenan
 from bioagents.config import EMBEDDING_DIM
 from bioagents.dossier.store import insert_edges, insert_finding, resolve_gene
 from bioagents.retrieval.embedder import Embedder
+from bioagents.tools.evidence import QUOTED_SPAN_RE, span_is_evidence
 
 logger = logging.getLogger(__name__)
 
@@ -58,10 +60,48 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
-def _forbidden_word(statement: str) -> str | None:
-    """The first banned word in a statement; invisible characters and look-alikes cannot hide it."""
-    visible = "".join(ch for ch in statement if unicodedata.category(ch) != "Cf")
-    match = _FORBIDDEN_CLAIM_RE.search(unicodedata.normalize("NFKC", visible))
+def _visible(text: str) -> str:
+    """The text with invisible format characters removed and look-alikes folded (NFKC)."""
+    return unicodedata.normalize("NFKC", "".join(ch for ch in text if unicodedata.category(ch) != "Cf"))
+
+
+def _is_word_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def _blank_source_labels(statement: str, payload: Any) -> str:
+    """The statement with each double-quoted span that is a whole payload string value blanked (contract 18.42.3).
+
+    A verbatim source label (a Reactome pathway name, a ClinVar classification) is the source's wording, not ours.
+    The span must EQUAL a string value the producer recorded in the payload, by the one rule of 18.38
+    (`span_is_evidence`): no substring, no partial value, provenance and echoed arguments excluded. A quote glued
+    to a letter on either side is not blanked, so `"Establish"ed` cannot smuggle `Established` past the check.
+    """
+    try:
+        evidence = [json.dumps(payload, default=str)]
+    except (TypeError, ValueError):
+        return statement  # an unreadable payload exempts nothing
+
+    def replace(match: re.Match[str]) -> str:
+        before = statement[match.start() - 1] if match.start() > 0 else ""
+        after = statement[match.end()] if match.end() < len(statement) else ""
+        if (before and _is_word_char(before)) or (after and _is_word_char(after)):
+            return match.group(0)
+        return " " if span_is_evidence(match.group(0)[1:-1], evidence) else match.group(0)
+
+    return QUOTED_SPAN_RE.sub(replace, statement)
+
+
+def _forbidden_word(statement: str, *, source_payload: Any = None) -> str | None:
+    """The first banned word in a statement; invisible characters and look-alikes cannot hide it.
+
+    With `source_payload` (database tier only), a quoted span that is a whole string value of that payload is not
+    read as our wording; everything outside such a span is checked as before.
+    """
+    visible = _visible(statement)
+    if source_payload is not None:
+        visible = _blank_source_labels(visible, source_payload)
+    match = _FORBIDDEN_CLAIM_RE.search(visible)
     return match.group(0) if match else None
 
 
@@ -169,7 +209,9 @@ def _content_problem(finding: Finding) -> str | None:
     if finding.evidence_tier == "literature" and not finding.citation_ids:
         return "literature finding without citation ids"
     if finding.evidence_tier in _UNPROVEN_TIERS:
-        word = _forbidden_word(finding.statement)
+        # Only a database fact quotes a source's own label; a prediction's statement is ours throughout (12.7).
+        payload = finding.payload if finding.evidence_tier == "database" else None
+        word = _forbidden_word(finding.statement, source_payload=payload)
         if word is not None:
             return f"{finding.evidence_tier} finding uses forbidden wording: {word!r}"
     if finding.kind == "structure":
