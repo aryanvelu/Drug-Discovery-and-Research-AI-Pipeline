@@ -15,6 +15,8 @@ Since contract 18.42 it also records the run and hands findings to the curator: 
 are passed to agent 4 (`curate`) inside a logged `guard:curate` step unless `--no-curate` is given. `ask`
 does the same through the pipeline, which creates its own run and curates (12.6). If the database cannot
 record the run, the agent still runs, and stderr says its steps are not stored and nothing is curated.
+Since contract 18.43.4, a finding's gene that the gene table does not hold is first looked up in HGNC by
+its HGNC id and, when HGNC verifies it, registered insert-only by the curator before curating.
 
 Run `python -m bioagents --help` for the list, or `python -m bioagents <agent> --help` for one agent.
 Every run keeps the step log (tool, inputs, duration, result -- project rule 6) and writes the same
@@ -421,20 +423,94 @@ def _curation_summary(result: Any) -> dict[str, Any]:
     }
 
 
+def _hgnc_verified_gene(http: Any, hgnc_id: str) -> Any:
+    """HGNC's own record for one HGNC id as a `VerifiedGene`, or a sentence saying why there is none.
+
+    A deterministic lookup by id through the existing identity client, with no dossier fallback: only an
+    answer from HGNC itself may register a gene (contract 18.43.4). The returned id must equal the one asked.
+    """
+    from pydantic import ValidationError
+
+    from bioagents.agents.curator import VerifiedGene
+    from bioagents.genomics.ids import resolve_gene_identity
+
+    try:
+        identity = resolve_gene_identity(http, hgnc_id)
+    except Exception as exc:  # noqa: BLE001 - the type only; the gene simply stays unregistered
+        return f"HGNC could not be read ({type(exc).__name__})"
+    if identity is None:
+        return f"HGNC holds no gene {hgnc_id}"
+    if identity.hgnc_id != hgnc_id:
+        return f"HGNC answered {identity.hgnc_id} when asked for {hgnc_id}"
+    if not identity.ensembl_id:
+        return "HGNC lists no Ensembl gene id for it, and the gene table requires one"
+    try:
+        return VerifiedGene(
+            source="hgnc", hgnc_id=identity.hgnc_id, symbol=identity.symbol, ensembl_id=identity.ensembl_id,
+            uniprot_ids=list(identity.uniprot_ids), aliases=list(identity.aliases),
+        )
+    except ValidationError as exc:
+        fields = sorted({str(err["loc"][0]) for err in exc.errors() if err.get("loc")})
+        return f"HGNC's record for it does not fit the gene table ({', '.join(fields) or 'invalid'})"
+
+
+def _verify_unregistered_genes(conn: Any, findings: Sequence[Any], identity_http: Callable[[], Any],
+                               step_logger: Any) -> dict[str, Any]:
+    """For each finding's gene that the gene table does not hold: HGNC's verified record, or why there is none.
+
+    Genes already registered cost no lookup. Each lookup is one logged `tool:hgnc_identity` step (rule 6).
+    """
+    from bioagents.dossier.store import resolve_gene
+
+    ids = sorted({f.hgnc_id for f in findings if isinstance(getattr(f, "hgnc_id", None), str)})
+    unknown = []
+    for hgnc_id in ids:
+        row = resolve_gene(conn, hgnc_id)
+        if row is None or row["hgnc_id"] != hgnc_id:
+            unknown.append(hgnc_id)
+    conn.rollback()  # end the read transaction; the curator commits its own work
+    if not unknown:
+        return {}
+    http = identity_http()
+    genes: dict[str, Any] = {}
+    for hgnc_id in unknown:
+        with step_logger.timed("tool", "hgnc_identity", {"hgnc_id": hgnc_id}) as step:
+            verified = _hgnc_verified_gene(http, hgnc_id)
+            genes[hgnc_id] = verified
+            if isinstance(verified, str):
+                step.set_output({"outcome": "unverified", "reason": verified})
+            else:
+                step.set_output({"outcome": "verified", "symbol": verified.symbol,
+                                 "ensembl_id": verified.ensembl_id})
+    return genes
+
+
 def curate_findings(conn_factory: Callable[[], Any], embedder: Any, findings: Sequence[Any],
-                    step_logger: Any) -> Any:
+                    step_logger: Any, *, identity_http: Callable[[], Any] | None = None) -> Any:
     """Hand findings to agent 4 inside one logged `guard:curate` step; the CurationResult, or None if it failed.
 
     The curator decides what is appended and why anything is refused; this only calls it. A failure is
     recorded on the step (the logger redacts it) and logged by type, so it can never hide the agent's result.
+
+    With `identity_http` (a factory for the HGNC identity client, called only if needed), each finding's gene
+    the gene table does not yet hold is looked up in HGNC by its id and offered to the curator, which
+    registers it insert-only before curating (contract 18.43.4). Without it, unknown genes stay refused.
     """
     from bioagents.agents.curator import curate
 
     try:
         conn = conn_factory()
         try:
+            genes = None
+            if identity_http is not None:
+                try:
+                    genes = _verify_unregistered_genes(conn, findings, identity_http, step_logger)
+                except Exception as exc:  # noqa: BLE001 - unknown genes then stay refused, with a reason
+                    logger.warning("verifying unregistered genes failed: %s", type(exc).__name__)
+                    conn.rollback()
+                    genes = {}
             with step_logger.timed("guard", "curate", {"findings": len(findings)}) as step:
-                result = curate(conn, embedder, list(findings))
+                result = curate(conn, embedder, list(findings), genes=genes, step_logger=step_logger)
                 step.set_output(_curation_summary(result))
             return result
         finally:
@@ -457,7 +533,8 @@ def print_curation(result: Any, stream: Any = None) -> None:
 
 
 def _curate_report(args: argparse.Namespace, conn_factory: Callable[[], Any], embedder: Any, result: Any,
-                   run_id: str | None, step_logger: Any) -> Any:
+                   run_id: str | None, step_logger: Any,
+                   identity_http: Callable[[], Any] | None = None) -> Any:
     """Curate the report's findings unless opted out or unrecorded, and print what happened; the CurationResult or None."""
     findings = getattr(result, "findings", None)
     if findings is None:
@@ -473,7 +550,7 @@ def _curate_report(args: argparse.Namespace, conn_factory: Callable[[], Any], em
         print(f"\ncuration (agent 4): skipped, this run has no database row; {len(findings)} finding(s) "
               f"not filed", file=out)
         return None
-    curation = curate_findings(conn_factory, embedder, findings, step_logger)
+    curation = curate_findings(conn_factory, embedder, findings, step_logger, identity_http=identity_http)
     if curation is None:
         print(f"\ncuration (agent 4): failed; {len(findings)} finding(s) not filed (see the step log)", file=out)
         return None
@@ -504,7 +581,8 @@ def _run_recorded(args: argparse.Namespace, deps: Deps, agent: str, inputs: dict
                   "findings": len(getattr(result, "findings", None) or [])}
         _print_result(result, args.json)
         code = _exit_code(result)
-        curation = _curate_report(args, conn_factory, embedder, result, run_id, step_logger)
+        curation = _curate_report(args, conn_factory, embedder, result, run_id, step_logger,
+                                  identity_http=lambda: _identity_http(deps))
         if curation is not None:
             output["curation"] = _curation_summary(curation)
         return result, code
