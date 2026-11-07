@@ -24,9 +24,11 @@ from tests.agents.structure6_fakes import (  # noqa: F401  (_no_real_network is 
     SITE_N409,
     Run,
     _no_real_network,
+    call,
     check_numbering,
     done,
     evaluate,
+    fetch,
     find,
     measure,
     resolve,
@@ -396,11 +398,17 @@ def test_a_failed_guard_step_records_the_reason_as_its_error(tmp_path):
 
 
 def test_the_tool_check_also_reports_the_mismatch_and_does_not_unlock_measuring(tmp_path):
+    """The model's own failed check stops the run by itself (contract 18.44 item 4).
+
+    The measurement after it names residues that are both correct (N409, F370), so only the stop set by
+    the in-loop check can refuse it. An earlier version measured N370 here, which tripped the gate on its
+    own and hid that the in-loop check never reached the gate.
+    """
     run = Run(
         [
             _turn(search()),
             _turn(check_numbering(position=370)),
-            _turn(measure(residue_b="N370")),
+            _turn(measure()),  # N409 and F370: the guard would pass these on their own
             _turn(submit(status="refused", message="the numbering check failed")),
             done(),
         ],
@@ -408,8 +416,98 @@ def test_the_tool_check_also_reports_the_mismatch_and_does_not_unlock_measuring(
     )
     checked = run.last_result_for("check_residue_numbering")
     assert (checked["ok"], checked["may_measure"], checked["stop"]) == (False, False, True)
-    assert run.last_result_for("measure_geometry")["status"] == "numbering_failed"
+    assert run.last_result_for("measure_geometry")["status"] == "stopped"
     assert run.fetched_coordinates() == []
+    assert run.last_result_for("submit_report")["accepted"] is True
+    assert run.report.status == "refused"
+
+
+def test_a_failed_in_loop_check_alone_lets_the_model_report_the_refusal(tmp_path):
+    """Live run 2026-11-07: E340 failed in the loop and seven refused submissions were rejected."""
+    run = Run(
+        [
+            _turn(search()),
+            _turn(check_numbering(position=370)),  # canonical P04062 370 is F
+            _turn(submit(status="refused", message="N370 is not that residue in canonical P04062.")),
+            done(),
+        ],
+        tmp_path=tmp_path,
+    )
+    assert run.last_result_for("submit_report")["accepted"] is True
+    assert run.report.status == "refused"
+    assert "N370 does not match P04062" in run.report.message
+    assert run.report.results == [] and run.report.verdicts == [] and run.report.findings == []
+    in_loop = run.report.numbering_checks[-1]
+    assert (in_loop.wild_type, in_loop.position, in_loop.ok, in_loop.reason) == ("N", 370, False, "mismatch")
+
+
+def test_a_failed_in_loop_check_stops_every_later_structure_tool(tmp_path):
+    """stop=true from the model's own check is honoured run-wide: no lookup, no coordinate file."""
+    run = Run(
+        [
+            _turn(search()),
+            _turn(check_numbering(position=370)),
+            _turn(find()),
+            _turn(fetch("1OGS")),
+            done(),
+        ],
+        tmp_path=tmp_path,
+    )
+    assert run.last_result_for("find_structures")["status"] == "stopped"
+    assert run.last_result_for("fetch_structure")["status"] == "stopped"
+    assert run.fetched_coordinates() == []
+    assert run.report.status == "refused"
+
+
+def test_a_passing_in_loop_check_leaves_the_run_open_and_it_really_measures(tmp_path):
+    """Accepted twin: the model checking the correct residue N409 itself must not stop anything."""
+    run = Run(
+        [
+            _turn(search()),
+            _turn(resolve()),
+            _turn(check_numbering(position=409)),
+            _turn(find()),
+            _turn(evaluate()),
+            _turn(search()),
+            _turn(
+                submit(
+                    results=[
+                        statement("resolve_protein", RESOLVE_STATEMENT),
+                        statement("evaluate_claim", EVALUATE_STATEMENT),
+                    ],
+                    because=PRIORITY_REASON,
+                )
+            ),
+            done(),
+        ],
+        tmp_path=tmp_path,
+    )
+    assert run.report.status == "ok", run.report.message
+    assert run.last_result_for("check_residue_numbering")["ok"] is True
+    assert run.last_result_for("find_structures").get("status") != "stopped"
+    assert run.fetched_coordinates(), "no coordinate file was read, so nothing was measured"
+    assert run.last_result_for("evaluate_claim")["verdict"] == "consistent_with"
+    positions = [(r.wild_type, r.position, r.ok) for r in run.report.numbering_checks]
+    assert positions == [("N", 409, True), ("N", 409, True), ("N", 409, True), ("F", 370, True)]
+
+
+def test_an_in_loop_check_that_cannot_reach_uniprot_does_not_stop_the_run(tmp_path):
+    """An unreachable entry is not a numbering mismatch: later structure tools still answer."""
+    run = Run(
+        [
+            _turn(search()),
+            _turn(call("check_residue_numbering", uniprot_id="P99999", wild_type="N", position=409)),
+            _turn(resolve()),
+            _turn(find()),
+            _turn(submit(results=[statement("resolve_protein", RESOLVE_STATEMENT)])),
+            done(),
+        ],
+        tmp_path=tmp_path,
+    )
+    assert run.last_result_for("find_structures").get("status") != "stopped"
+    assert run.last_result_for("submit_report")["accepted"] is True
+    assert run.report.status == "ok", run.report.message
+    assert [record.reason for record in run.report.numbering_checks] == ["ok", "guard_unavailable"]
 
 
 def test_the_guard_refuses_arguments_that_are_not_a_standard_residue(tmp_path):
