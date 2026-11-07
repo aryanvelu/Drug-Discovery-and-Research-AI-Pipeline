@@ -41,7 +41,11 @@ Verified live on 2026-11-05 (not from memory), against the API, its source code 
   Gene Expression values; each underlying dataset keeps its own terms. Recorded as found, `commercial_use_ok=False`.
 
 Ranking is by fraction expressing, never by mean alone (single-cell means are noisy), with a floor on `n`, the number
-of expressing cells (`ATLAS_MIN_CELLS`). Everything here is `database` tier and worded descriptively ("detected in
+of expressing cells (`ATLAS_MIN_CELLS`). Besides the body-wide (tissue, cell type) list, the result carries a
+within-tissue view (contract 17.8, piece 5.14): for each of the top `ATLAS_WITHIN_TISSUES` tissues, its top
+`ATLAS_WITHIN_CELL_TYPES` cell types ranked inside that tissue, with the same floor and the same annotated-cell-type
+check, so niche cell types with a high fraction no longer crowd the main tissues out. Annotation answers are fetched
+once per tissue and shared by both views, inside the one `ATLAS_MAX_FILTER_CALLS` budget. Everything here is `database` tier and worded descriptively ("detected in
 X% of cells labelled ..."), never as function or regulation.
 """
 from __future__ import annotations
@@ -52,7 +56,7 @@ import math
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from pydantic import BaseModel, Field
@@ -82,7 +86,9 @@ TISSUE_STATS_KEY = "tissue_stats"
 # Thresholds (module constants for the coordinator to move into Settings; contract 17.2 names atlas_min_cells).
 ATLAS_MIN_CELLS = 200  # floor on n, the number of cells EXPRESSING the gene (not the total) in a row
 ATLAS_MAX_TOP_N = 25
-ATLAS_MAX_FILTER_CALLS = 15  # tissues whose annotated cell types are checked, in rank order
+ATLAS_MAX_FILTER_CALLS = 15  # tissues whose annotated cell types are checked, in rank order (both views together)
+ATLAS_WITHIN_TISSUES = 5  # top tissues given a within-tissue cell-type ranking
+ATLAS_WITHIN_CELL_TYPES = 3  # cell types listed per tissue in that ranking
 MISMATCH_REL_TOL = 0.01  # api_pc vs n / n_cells, relative
 ATLAS_CACHE_TTL_S = 7 * 24 * 3600.0  # a snapshot changes rarely; the snapshot id is checked on every answer
 
@@ -111,6 +117,12 @@ RANKING_NOTE = (
     "Ranked by fraction of cells expressing, never by mean alone; rows with fewer than {floor} expressing cells "
     "(n_expressing) are left out of the ranking and counted. Tissue fractions depend on which cells the datasets "
     "sampled, so they are not tissue-level expression."
+)
+WITHIN_TISSUE_NOTE = (
+    "within_tissue: for each of the top {tissues} tissues (tissue ranking above), its top {cell_types} cell types "
+    "ranked inside that tissue by the same rule (fraction of cells expressing, the lower of frac_expressing and "
+    "api_pc; at least {floor} expressing cells; annotated in that tissue). n_not_shown counts ranked rows of the "
+    "tissue that are not listed; a cell type not listed is not found in this view, never 'not expressed'."
 )
 WORDING_NOTE = (
     "Descriptive only: 'detected in X% of cells labelled ...'. This says where transcripts were detected, not what "
@@ -160,6 +172,33 @@ class AtlasCellType(BaseModel):
         return min(self.frac_expressing, self.api_pc)
 
 
+class AtlasWithinTissueRow(BaseModel):
+    """One cell type ranked inside its tissue (the tissue is named by the enclosing AtlasTissueCellTypes)."""
+
+    cell_type_id: str
+    cell_type_label: str
+    label_resolved: bool
+    frac_expressing: float  # n_expressing / n_cells, computed here
+    api_pc: float
+    denominator_mismatch: bool
+    n_expressing: int
+    n_cells: int
+
+
+class AtlasTissueCellTypes(BaseModel):
+    """The top cell types of one top tissue, ranked within that tissue (same floor, same annotation check)."""
+
+    tissue_id: str
+    tissue_label: str
+    tissue_rank: int  # 1-based position in the tissue ranking
+    status: Literal["ok", "none_above_floor", "not_checked"]
+    cell_types: list[AtlasWithinTissueRow] = Field(default_factory=list)
+    n_ranked_in_tissue: int  # rows of this tissue at or above the floor, before the annotation check
+    n_rollup_only_dropped: int = 0  # rows walked past because the tissue's datasets do not annotate them
+    n_not_shown: int = 0  # ranked rows of this tissue not listed (beyond the limit, or never checked)
+    note: str = ""
+
+
 class AtlasResult(BaseModel):
     """Where one gene is detected across the body, ranked; database tier, aggregated public data."""
 
@@ -175,6 +214,7 @@ class AtlasResult(BaseModel):
     min_expressing_cells: int = ATLAS_MIN_CELLS
     top_tissues: list[AtlasTissue] = Field(default_factory=list)
     top_cell_types: list[AtlasCellType] = Field(default_factory=list)
+    within_tissue: list[AtlasTissueCellTypes] = Field(default_factory=list)
     statements: list[str] = Field(default_factory=list)
     counts: dict[str, int] = Field(default_factory=dict)
     tissues_checked_for_annotation: list[str] = Field(default_factory=list)
@@ -505,13 +545,96 @@ def keep_annotated(
     return kept, list(checked), dropped, False
 
 
+def _within_row(row: AtlasCellType) -> AtlasWithinTissueRow:
+    """The within-tissue view of a ranked row (the tissue fields live on the enclosing entry)."""
+    return AtlasWithinTissueRow(
+        cell_type_id=row.cell_type_id, cell_type_label=row.cell_type_label, label_resolved=row.label_resolved,
+        frac_expressing=row.frac_expressing, api_pc=row.api_pc, denominator_mismatch=row.denominator_mismatch,
+        n_expressing=row.n_expressing, n_cells=row.n_cells,
+    )
+
+
+def _top_annotated(entry: AtlasTissueCellTypes, rows: list[AtlasCellType], annotated: set[str], limit: int) -> None:
+    """Fill `entry` with the first `limit` annotated rows, counting rollup-only rows passed and rows never reached."""
+    walked = 0
+    for row in rows:
+        if len(entry.cell_types) >= limit:
+            break
+        walked += 1
+        if row.cell_type_id in annotated:
+            entry.cell_types.append(_within_row(row))
+        else:
+            entry.n_rollup_only_dropped += 1
+    entry.n_not_shown = len(rows) - walked
+    if entry.n_not_shown:
+        entry.note = f"{entry.n_not_shown} more ranked cell type row(s) of this tissue not shown (limit {limit})"
+    elif not entry.cell_types:
+        entry.note = "no ranked cell type of this tissue is annotated by its datasets (rollup-only terms only)"
+
+
+def rank_within_tissues(
+    ranked: list[AtlasCellType],
+    tissues: list[AtlasTissue],
+    per_tissue: int,
+    annotations: dict[str, set[str]],
+    annotated_in: Callable[[str], set[str]],
+    max_tissues: int,
+) -> list[AtlasTissueCellTypes]:
+    """For each given tissue (in rank order), its top `per_tissue` annotated cell types ranked within that tissue.
+
+    `ranked` is already floored and sorted, so filtering it by tissue ranks the rows inside the tissue by the same
+    key. `annotations` holds the answers already fetched (tissue -> annotated cell type ids); `annotated_in` fetches
+    and records a new one. A tissue not yet fetched is fetched only while fewer than `max_tissues` tissues have
+    been; otherwise it is "not_checked" and lists nothing (fail closed, and said so on the entry).
+    """
+    out: list[AtlasTissueCellTypes] = []
+    for rank, tissue in enumerate(tissues, start=1):
+        rows = [r for r in ranked if r.tissue_id == tissue.tissue_id]
+        entry = AtlasTissueCellTypes(tissue_id=tissue.tissue_id, tissue_label=tissue.tissue_label, tissue_rank=rank,
+                                     status="ok", n_ranked_in_tissue=len(rows))
+        if not rows:
+            entry.status = "none_above_floor"
+            entry.note = "no cell type of this tissue has enough expressing cells to be ranked"
+        elif tissue.tissue_id not in annotations and len(annotations) >= max_tissues:
+            entry.status = "not_checked"
+            entry.n_not_shown = len(rows)
+            entry.note = (f"not listed: the annotation check is limited to {max_tissues} tissues per call and this "
+                          "tissue was not reached; unchecked rows are never listed")
+        else:
+            _top_annotated(entry, rows, annotated_in(tissue.tissue_id), per_tissue)
+        out.append(entry)
+    return out
+
+
 def _pct(fraction: float) -> str:
     """A fraction as a percentage with one decimal."""
     return f"{100.0 * fraction:.1f}%"
 
 
-def statements_for(symbol: str, tissues: list[AtlasTissue], cell_types: list[AtlasCellType], snapshot: str) -> list[str]:
-    """Fixed descriptive sentences built from the numbers (never 'functions in' or 'regulates')."""
+def _within_statement(symbol: str, entry: AtlasTissueCellTypes, snapshot: str) -> str:
+    """One sentence listing a tissue's top cell types, ranked within that tissue."""
+    listed = "; ".join(
+        f"'{r.cell_type_label}'{'' if r.label_resolved else ' (an ontology id; CELLxGENE gave no name)'} "
+        f"{_pct(r.frac_expressing)} ({r.n_expressing:,} of {r.n_cells:,} cells)"
+        for r in entry.cell_types
+    )
+    more = f"; {entry.n_not_shown} more ranked row(s) not shown" if entry.n_not_shown else ""
+    return (f"{symbol} is detected in these cell types of {entry.tissue_label} (tissue rank {entry.tissue_rank}), "
+            f"ranked within that tissue by fraction of cells expressing: {listed}{more} (CELLxGENE Gene Expression "
+            f"snapshot {snapshot}).")
+
+
+def statements_for(
+    symbol: str,
+    tissues: list[AtlasTissue],
+    cell_types: list[AtlasCellType],
+    snapshot: str,
+    within_tissue: list[AtlasTissueCellTypes] | None = None,
+) -> list[str]:
+    """Fixed descriptive sentences built from the numbers (never 'functions in' or 'regulates').
+
+    Body-wide cell types first, then tissues, then one sentence per within-tissue entry that lists a cell type.
+    """
     out = [
         f"{symbol} is detected in {_pct(r.frac_expressing)} of cells labelled '{r.cell_type_label}'"
         f"{'' if r.label_resolved else ' (an ontology id; CELLxGENE gave no name)'} in {r.tissue_label} "
@@ -523,6 +646,7 @@ def statements_for(symbol: str, tissues: list[AtlasTissue], cell_types: list[Atl
         f"({t.n_expressing:,} expressing cells; CELLxGENE Gene Expression snapshot {snapshot})."
         for t in tissues
     )
+    out.extend(_within_statement(symbol, e, snapshot) for e in within_tissue or [] if e.cell_types)
     return out
 
 
@@ -582,12 +706,30 @@ def _expression_from(
     tissues, tissues_below = rank_tissues(parsed_tissues, min_cells)
     rows, unlabelled = parse_cell_types(section, labels)
     ranked, rows_below = rank_cell_types(rows, min_cells)
-    kept, checked, rollup_only, stopped = keep_annotated(
-        ranked, top_n, lambda tissue: fetch_annotated_cell_types(http, ensembl_id, tissue, snapshot), max_filter_calls
-    )
+    annotations: dict[str, set[str]] = {}  # fetched once per tissue, shared by both views (one call budget)
+
+    def annotated_in(tissue: str) -> set[str]:
+        if tissue not in annotations:
+            annotations[tissue] = fetch_annotated_cell_types(http, ensembl_id, tissue, snapshot)
+        return annotations[tissue]
+
+    kept, _, rollup_only, stopped = keep_annotated(ranked, top_n, annotated_in, max_filter_calls)
     result.top_tissues = tissues[:top_n]
     result.top_cell_types = kept
-    result.tissues_checked_for_annotation = checked
+    within_tissues = result.top_tissues[:ATLAS_WITHIN_TISSUES]
+    result.within_tissue = rank_within_tissues(ranked, within_tissues, ATLAS_WITHIN_CELL_TYPES, annotations,
+                                               annotated_in, max_filter_calls)
+    result.tissues_checked_for_annotation = list(annotations)
+    result.notes.append(WITHIN_TISSUE_NOTE.format(tissues=ATLAS_WITHIN_TISSUES, cell_types=ATLAS_WITHIN_CELL_TYPES,
+                                                  floor=min_cells))
+    if len(tissues) > len(within_tissues):
+        result.notes.append(f"The within-tissue view covers the top {len(within_tissues)} of {len(tissues)} ranked "
+                            "tissues only; the other tissues are not broken down by cell type there.")
+    unchecked = [e.tissue_label for e in result.within_tissue if e.status == "not_checked"]
+    if unchecked:
+        result.reasons.append(f"The within-tissue view lists no cell types for {', '.join(unchecked)}: the annotation "
+                              f"check is limited to {max_filter_calls} tissues per call and unchecked rows are never "
+                              "listed.")
     result.counts = {
         "tissues_listed": len(section),
         "tissues_ranked": len(tissues),
@@ -603,7 +745,7 @@ def _expression_from(
                               f"{max_filter_calls} tissues per call and unchecked rows are never listed.")
     if source_symbol and source_symbol != gene.symbol:
         result.notes.append(f"CELLxGENE names this gene '{source_symbol}'; HGNC's approved symbol is '{gene.symbol}'.")
-    result.statements = statements_for(gene.symbol, result.top_tissues, kept, snapshot)
-    logger.info("Gene Expression for %s: %d tissues ranked, %d cell-type rows kept (snapshot %s)",
-                gene.symbol, len(tissues), len(kept), snapshot)
+    result.statements = statements_for(gene.symbol, result.top_tissues, kept, snapshot, result.within_tissue)
+    logger.info("Gene Expression for %s: %d tissues ranked, %d cell-type rows kept, %d tissues broken down "
+                "(snapshot %s)", gene.symbol, len(tissues), len(kept), len(result.within_tissue), snapshot)
     return result
