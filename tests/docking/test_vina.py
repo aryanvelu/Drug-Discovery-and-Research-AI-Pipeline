@@ -409,12 +409,21 @@ def test_the_rmsd_is_the_shift_we_applied(tmp_path: Path) -> None:
 def test_the_redocking_control_reports_the_rmsd_to_the_crystal_pose(
     binary: Path, receptor_file: Path, tmp_path: Path
 ) -> None:
+    """Contract 18.44 item 2: a `RedockControl` (not a float), one docking per seed, seed and seed+1."""
     fake = h.FakeVina(rmsd_offset=0.75)
-    rmsd = redock_control(
-        binary, receptor_file, h.LIGAND_RESNAME, dest_dir=tmp_path / "control", runner=fake
+    control = redock_control(
+        binary, receptor_file, h.LIGAND_RESNAME, dest_dir=tmp_path / "control", seed=7, runner=fake
     )
-    assert rmsd == pytest.approx(0.75, abs=0.01)
-    assert fake.docked_ligands == [f"redock_{h.LIGAND_RESNAME}.pdbqt"]
+    assert control.rmsd_a == pytest.approx(0.75, abs=0.01)
+    assert control.rmsds_a == pytest.approx([0.75, 0.75], abs=0.01)
+    assert control.seeds == [7, 8]
+    assert control.ligand == h.LIGAND_RESNAME
+    assert (control.chain, control.seq_id, control.n_copies) == ("A", h.LIGAND_SEQ, 1)
+    # Two dockings, one per seed, each in its own seed_<n>/ directory so the second never overwrites the first.
+    assert fake.docked_ligands == [f"redock_{h.LIGAND_RESNAME}.pdbqt"] * 2
+    ligand_dirs = [Path(fake.argument_value("--ligand", index=i)).parent.name for i in range(2)]
+    assert ligand_dirs == ["seed_7", "seed_8"]
+    assert [fake.argument_value("--seed", index=i) for i in range(2)] == ["7", "8"]
 
 
 def test_a_redocking_control_that_produced_no_pose_refuses(
