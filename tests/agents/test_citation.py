@@ -341,19 +341,40 @@ class TestMetadataMustMatchTheDatabase:
 
 
 class TestAgentWrittenDocumentsAreNeverCited:
-    """Contract 12.1: `source='agent'` documents hold agent output, so the system cannot cite itself."""
+    """Contract 12.1: `source='agent'` documents hold agent output, so the system cannot cite itself.
+
+    The check exists **twice** -- once in `verify_claim`'s metadata check, once in the storage preparation --
+    which is defence in depth and exactly the shape CLAUDE.md warns about (18.19, 18.27, 18.34): a guard
+    duplicated across call sites gets fixed in one place and left wrong in the other. Asserting only the
+    substring through `cite` pinned neither copy, because either one produces that message. The tests below
+    drive each copy on its own and assert its exact reason text.
+    """
+
+    REASON = "document 101 is an agent-written document, not literature"
+
+    def test_verify_claim_itself_refuses_a_metadata_citation_of_an_agent_document(self) -> None:
+        # Copy 1, inside verify_claim's metadata check. verify_claim never reaches the storage preparation,
+        # so nothing else can produce this reason here.
+        db = FakeDB({101: document_row(source="agent", title="Gene dossier: TREM2 (HGNC:17761)")})
+        reason = verify_claim(claim("The paper was published in 2023.", metadata_citation()), session_with(), db.conn)
+        assert reason == self.REASON
 
     def test_metadata_citation_of_an_agent_document_is_dropped(self) -> None:
         db = FakeDB({101: document_row(source="agent", title="Gene dossier: TREM2 (HGNC:17761)")})
         answer, llm = run_cite(db, [claim("The paper was published in 2023.", metadata_citation())], script=())
-        assert "agent-written document" in only_reason(answer)
+        assert only_reason(answer) == self.REASON
         assert llm.requests == []
         assert db.inserts == []
 
     def test_quote_from_a_chunk_on_an_agent_document_is_dropped(self) -> None:
+        # Copy 2, inside the storage preparation: the code checks pass a quote claim (they do not look at
+        # the quoted chunk's document source), so this path is the only thing standing between an
+        # agent-written document and a stored citation.
         db = FakeDB({101: document_row(source="agent")})
-        answer, _ = run_cite(db, [claim()], script=())
-        assert "agent-written document" in only_reason(answer)
+        quote_claim = claim()
+        assert verify_claim(quote_claim, session_with(), db.conn) is None
+        answer, _ = run_cite(db, [quote_claim], script=())
+        assert only_reason(answer) == self.REASON
         assert db.inserts == []
 
     def test_chunk_whose_document_differs_from_the_retrieved_one_is_dropped(self) -> None:

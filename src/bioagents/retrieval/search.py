@@ -10,7 +10,7 @@ from psycopg import Connection
 from pydantic import BaseModel
 
 from bioagents.config import EMBEDDING_DIM, MIN_PUB_YEAR
-from bioagents.retrieval.embedder import Embedder
+from bioagents.retrieval.embedder import Embedder, QueryEmbedder
 
 ALLOWED_TIERS = frozenset({"literature", "database", "computational_prediction"})
 MAX_K = 20
@@ -94,6 +94,21 @@ def _validate_embedding(query_embedding: Sequence[float]) -> None:
         raise ValueError(f"query_embedding must have {EMBEDDING_DIM} values, got {len(query_embedding)}")
     if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in query_embedding):
         raise ValueError("query_embedding must contain only finite numbers")
+
+
+def _embed_query(embedder: Embedder | QueryEmbedder, query: str) -> list[float]:
+    """Embed a search query on the embedder's own query path when it has one, else on the document path.
+
+    bge-style retrieval models are asymmetric: the query side expects an instruction prefix and the document
+    side must have none, and mixing the two degrades retrieval with no visible symptom (contract 18.12), so
+    `LocalEmbedder` offers `embed_query`. `OpenAIEmbedder` and `FakeEmbedder` are symmetric and have only
+    `embed`. Stored chunks are embedded through `embed` either way, so this is a query-side choice alone and
+    nothing in the index needs re-embedding.
+    """
+    query_path = getattr(embedder, "embed_query", None)
+    if callable(query_path):
+        return query_path(query)
+    return embedder.embed([query])[0]
 
 
 def _validate_query(query: str) -> str:
@@ -215,7 +230,7 @@ def hybrid_search(
     _, params = _validate_filters(k, evidence_tiers, min_year, gene_id, document_id)
     _validate_min_score(min_score)
     _validate_query(query)
-    embedding = embedder.embed([query])[0]
+    embedding = _embed_query(embedder, query)
     _validate_embedding(embedding)
     pool = _HYBRID_POOL_FACTOR * k
     vector_hits = _above_floor(_run_vector(conn, embedding, pool, params), min_score)

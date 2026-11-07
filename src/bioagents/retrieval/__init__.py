@@ -1,7 +1,13 @@
 """Retrieval over the shared knowledge base plus the citation guard (project rule 5)."""
 from __future__ import annotations
 
-from bioagents.retrieval.embedder import Embedder, FakeEmbedder, OpenAIEmbedder, make_embedder
+from bioagents.retrieval.embedder import (
+    Embedder,
+    FakeEmbedder,
+    OpenAIEmbedder,
+    QueryEmbedder,
+    make_embedder,
+)
 from bioagents.retrieval.guard import (
     IdCheck,
     QuoteCheck,
@@ -28,6 +34,7 @@ __all__ = [
     "FakeEmbedder",
     "IdCheck",
     "OpenAIEmbedder",
+    "QueryEmbedder",
     "QuoteCheck",
     "RetrievalSession",
     "RetrievedChunk",

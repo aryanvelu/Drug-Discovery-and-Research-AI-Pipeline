@@ -312,6 +312,93 @@ def test_abbreviations_and_initials_do_not_end_a_sentence() -> None:
     assert verify_quote("approx. five percent", drafts[0].text).ok
 
 
+# ================================================== the embedder's token limit decides the size (18.18)
+
+
+class TokenLimitedEmbedder:
+    """An embedder that counts tokens with its own tokenizer and reports a hard limit, like `LocalEmbedder`.
+
+    Deliberately nothing like `ESTIMATED_TOKENS_PER_WORD`: four tokens per word against a 40-token window,
+    so a chunk sized by the word estimate is ten times over the limit and only a real `count_tokens` call
+    can keep a chunk inside it. `embed` refuses over-long text the way the local bge embedder does
+    (contract 18.12) instead of silently embedding a truncated prefix.
+    """
+
+    TOKENS_PER_WORD = 4
+
+    def __init__(self, max_tokens: int = 40, dim: int = 8) -> None:
+        self.dim = dim
+        self._max_tokens = max_tokens
+        self.counted: list[str] = []
+
+    @property
+    def max_tokens(self) -> int:
+        return self._max_tokens
+
+    def count_tokens(self, text: str) -> int:
+        self.counted.append(text)
+        return len(WORD_RE.findall(text)) * self.TOKENS_PER_WORD
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        for index, text in enumerate(texts):
+            count = self.count_tokens(text)
+            if count > self._max_tokens:
+                raise ValueError(f"texts[{index}] is {count} tokens, over the {self._max_tokens}-token limit")
+        return [[0.0] * self.dim for _ in texts]
+
+
+def test_every_chunk_is_measured_with_the_embedders_own_tokenizer_and_fits_its_limit() -> None:
+    """Contract 18.18: with an embedder present, the size is its tokenizer's answer, not a words-per-token guess.
+
+    bge's window is 512 tokens, a sixteenth of OpenAI's, and `LocalEmbedder` refuses an over-long chunk
+    rather than embedding its first 512 tokens, so a producer that sized chunks by the 1.7 estimate would
+    hand the embedder text it rejects: the paper fails, the index stays empty, and nothing looks broken.
+    """
+    embedder = TokenLimitedEmbedder()
+    section = uniform_section(20, 12)  # 240 words: at 4 tokens each, 24 times the 40-token window
+    drafts = chunk_sections([section], embedder=embedder)
+    assert len(drafts) > 1, "the embedder's limit must force a split the word sizes would not"
+    assert embedder.counted, "the chunker must ask the embedder's tokenizer, not estimate"
+    for draft in drafts:
+        assert draft.token_count == embedder.count_tokens(draft.text), "the count stored is the tokenizer's own"
+        assert draft.token_count <= embedder.max_tokens, f"chunk {draft.chunk_index} would be refused"
+
+
+def test_no_chunk_is_produced_that_the_embedder_would_refuse() -> None:
+    embedder = TokenLimitedEmbedder()
+    drafts = chunk_sections([Section(name="results", text=HOSTILE)], embedder=embedder)
+    assert embedder.embed([d.text for d in drafts])  # raises if any chunk is over the limit
+
+
+def test_an_over_long_span_is_split_into_pieces_covering_its_words_exactly_once() -> None:
+    """A forced split may not drop or duplicate a word: the chunk text is still an exact slice of the source."""
+    embedder = TokenLimitedEmbedder()
+    section = uniform_section(1, 60)  # one 60-word sentence = 240 tokens, six times the window
+    drafts = chunk_sections([section], embedder=embedder, target_words=240, overlap_words=0, max_words=280)
+    assert len(drafts) > 1, "one span over the token limit must become several chunks"
+    words, spans = spans_of(section, drafts)
+    assert [w for draft in drafts for w in draft.text.split(" ")] == words  # every word once, in order
+    assert spans[0][0] == 0 and spans[-1][1] == len(words)
+    assert all(draft.token_count <= embedder.max_tokens for draft in drafts)
+    for draft in drafts:
+        assert verify_quote(draft.text, section.text).ok
+
+
+def test_a_single_word_over_the_token_limit_raises_and_names_the_word() -> None:
+    """Splitting a word would break the text it came from, so the run stops instead of losing it."""
+    embedder = TokenLimitedEmbedder(max_tokens=3)  # one word is 4 tokens: no split can help
+    with pytest.raises(ValueError) as exc:
+        chunk_sections([Section(name="results", text="Hippocampal neurodegeneration advanced.")], embedder=embedder)
+    message = str(exc.value)
+    assert "Hippocampal" in message  # the owner can find the offending text
+    assert "4 tokens" in message and "3-token" in message
+
+
+def test_passing_both_an_embedder_and_a_counter_is_refused() -> None:
+    with pytest.raises(ValueError, match="not both"):
+        chunk_sections([Section(name="results", text="Some text.")], embedder=TokenLimitedEmbedder(), max_tokens=40)
+
+
 # ============================================================================== edge cases and validation
 
 
