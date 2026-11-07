@@ -55,7 +55,7 @@ def test_hgncs_record_for_myh7_becomes_a_verified_gene() -> None:
     assert isinstance(gene, VerifiedGene)
     assert gene.model_dump() == {
         "source": "hgnc", "hgnc_id": MYH7, "symbol": "MYH7", "ensembl_id": MYH7_ENSEMBL,
-        "uniprot_ids": ["P12883"], "name": "", "aliases": ["CMH1", "MPD1"],
+        "uniprot_ids": ["P12883"], "name": "",  # HGNC's aliases CMH1/MPD1 are not carried (18.45.1)
     }
     # a deterministic lookup by id: exactly one HGNC fetch, by hgnc_id
     assert http.urls == ["https://rest.genenames.org/fetch/hgnc_id/HGNC%3A7577"]
@@ -65,7 +65,72 @@ def test_hgnc_4177_registers_as_gba1_never_the_previous_symbol_gba() -> None:
     gene = cli._hgnc_verified_gene(hgnc_for(GBA1_DOC), GBA1)
     assert isinstance(gene, VerifiedGene)
     assert gene.symbol == "GBA1" and gene.ensembl_id == GBA1_ENSEMBL
-    assert "GBA" not in gene.aliases  # prev_symbol is not copied into aliases
+    dumped = gene.model_dump()
+    assert "aliases" not in dumped  # symbol only: neither prev_symbol GBA nor alias GLUC is carried
+    assert "GBA" not in dumped.values() and "GLUC" not in str(dumped)
+
+
+# ----------------------------------------------------- contract 18.45: exact HGNC id only, no fallback
+
+_EXACT_ID_ONLY_URL = "https://rest.genenames.org/fetch/hgnc_id/"
+
+
+@pytest.mark.parametrize("bad", [
+    pytest.param("HGNC:", id="no-digits"),
+    pytest.param("hgnc:613x", id="lower-case-and-trailing-letter"),
+    pytest.param("hgnc:613", id="lower-case-prefix"),
+    pytest.param("613", id="bare-number"),
+    pytest.param("HGNC:613 ", id="trailing-space-not-stripped"),
+    pytest.param(" HGNC:613", id="leading-space-not-stripped"),
+    pytest.param("HGNC:613\n", id="trailing-newline"),
+    pytest.param("HGNC:613x", id="trailing-letter"),
+    pytest.param("HGNC: 613", id="inner-space"),
+    pytest.param("APOE", id="a-symbol"),
+    pytest.param("ENSG00000130203", id="an-ensembl-id"),
+    pytest.param("", id="empty"),
+])
+def test_a_malformed_hgnc_id_is_refused_before_any_http_call(bad: str) -> None:
+    http = hgnc_for({**MYH7_DOC, "hgnc_id": "HGNC:613", "symbol": "APOE"})
+    reason = cli._hgnc_verified_gene(http, bad)
+    assert reason == f"{bad!r} is not an HGNC id such as HGNC:620"
+    assert http.urls == []
+
+
+@pytest.mark.parametrize("bad", [None, 613, ["HGNC:613"]])
+def test_a_non_string_hgnc_id_is_refused_before_any_http_call(bad: Any) -> None:
+    http = FakeHgncHttp()
+    assert cli._hgnc_verified_gene(http, bad) == f"{bad!r} is not an HGNC id such as HGNC:620"
+    assert http.urls == []
+
+
+def test_twin_a_well_formed_hgnc_id_is_accepted_and_fetched_by_id() -> None:
+    """Accepted twin of the malformed ids above: exactly "HGNC:<digits>"."""
+    apoe_doc = {"hgnc_id": "HGNC:613", "symbol": "APOE", "ensembl_gene_id": "ENSG00000130203",
+                "alias_symbol": ["AD2"], "prev_symbol": [], "uniprot_ids": ["P02649"], "entrez_id": "348"}
+    http = hgnc_for(apoe_doc)
+    gene = cli._hgnc_verified_gene(http, "HGNC:613")
+    assert isinstance(gene, VerifiedGene) and gene.hgnc_id == "HGNC:613" and gene.symbol == "APOE"
+    assert http.urls == [_EXACT_ID_ONLY_URL + "HGNC%3A613"]
+
+
+def test_an_id_hgnc_does_not_hold_never_falls_back_to_a_symbol_or_alias_search() -> None:
+    """resolve_gene_identity would go on to fetch/symbol and search/prev_symbol, search/alias_symbol; this does not."""
+    http = FakeHgncHttp({
+        # documents a symbol, previous-symbol or alias lookup WOULD find, were one made
+        ("symbol", "HGNC%3A7577"): [MYH7_DOC],
+        ("prev_symbol", "HGNC%3A7577"): [MYH7_DOC],
+        ("alias_symbol", "HGNC%3A7577"): [MYH7_DOC],
+    })
+    assert cli._hgnc_verified_gene(http, MYH7) == f"HGNC holds no gene {MYH7}"
+    assert http.urls == [_EXACT_ID_ONLY_URL + "HGNC%3A7577"]
+    assert not any("/search/" in url or "/fetch/symbol" in url for url in http.urls)
+
+
+def test_every_lookup_is_by_exact_id_even_when_the_record_is_found() -> None:
+    for doc, hgnc_id in ((MYH7_DOC, MYH7), (GBA1_DOC, GBA1)):
+        http = hgnc_for(doc)
+        assert isinstance(cli._hgnc_verified_gene(http, hgnc_id), VerifiedGene)
+        assert http.urls == [_EXACT_ID_ONLY_URL + hgnc_id.replace(":", "%3A")]
 
 
 def test_hgnc_answering_a_different_id_is_refused() -> None:

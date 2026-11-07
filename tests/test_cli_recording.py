@@ -752,11 +752,22 @@ def test_a_failed_verify_phase_still_curates_with_no_identities(failure: str, re
 
 def test_a_failed_verify_phase_leaves_the_real_curator_refusing_the_unknown_gene_with_a_reason(
         rec: Recorder, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: Any) -> None:
-    """End to end through the real curator: the gene table lacks APOE and HGNC cannot be reached."""
+    """End to end through the real curator: the gene table lacks APOE and HGNC cannot be reached.
+
+    The run has its runs row, so the findings pass the content and run checks and registration is attempted
+    (contract 18.45); with no identity it is refused, and that reason reaches each finding.
+    """
     baseline = _identity_calls_with_no_curate("pathways", rec, monkeypatch, tmp_path)
     capsys.readouterr()
     db = GeneRegistryDB()
     del db.genes[APOE]
+
+    def create_run(conn: Any, agent: str, model: str, config: dict[str, Any], input: dict[str, Any]) -> str:  # noqa: A002
+        run_id = rec.create_run(conn, agent, model, config, input)
+        db.runs.append(run_id)  # the curator checks that the finding's run exists
+        return run_id
+
+    monkeypatch.setattr(steplog, "create_run", create_run)
     rec.make_conn = lambda: GeneRegistryConn(db)
     rec.identity_error = RuntimeError("HGNC client could not be built")
     rec.identity_error_from_call = baseline + 1
@@ -777,6 +788,34 @@ def test_a_failed_verify_phase_leaves_the_real_curator_refusing_the_unknown_gene
                                         "reason": "no HGNC-verified identity was supplied for it"}
     curate_step = next(r for r in records if r.name == "curate")
     assert curate_step.output["accepted"] == 0 and len(curate_step.output["rejected"]) == 2
+
+
+def test_with_no_runs_row_the_unknown_gene_is_not_registered_and_each_finding_says_unknown_run(
+        rec: Recorder, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: Any) -> None:
+    """Contract 18.45: no finding can pass the run check, so no registration is attempted at all."""
+    baseline = _identity_calls_with_no_curate("pathways", rec, monkeypatch, tmp_path)
+    capsys.readouterr()
+    db = GeneRegistryDB()
+    del db.genes[APOE]
+    rec.make_conn = lambda: GeneRegistryConn(db)
+    rec.identity_error = RuntimeError("HGNC client could not be built")
+    rec.identity_error_from_call = baseline + 1
+    monkeypatch.setattr(curator_module, "curate", REAL_CURATE)
+
+    code = _run("pathways", _agent("pathways", n_findings=2), rec, monkeypatch, tmp_path)
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert "curation (agent 4): 0 accepted, 2 rejected" in out
+    assert out.count(f"{APOE}: unknown run: ") == 2
+    assert "unknown gene" not in out
+    assert db.findings == {} and APOE not in db.genes
+    records = rec.sinks[-1].records
+    # no VerifiedGene was offered (HGNC unreachable), so the skip is logged but not as a register_gene step
+    assert [r for r in records if (r.kind, r.name) == ("guard", "register_gene")] == []
+    curate_step = next(r for r in records if r.name == "curate")
+    assert curate_step.output["accepted"] == 0
+    assert [reason.split(":")[0] for reason in curate_step.output["rejected"]] == ["unknown run", "unknown run"]
 
 
 def test_an_unregistered_gene_verified_by_hgnc_is_registered_and_its_findings_filed(
@@ -850,18 +889,31 @@ class _Profile:
 def test_gene_profile_no_curate_skips_and_counts(rec: Recorder, capsys: Any) -> None:
     from bioagents.agents.gene_profile import _curate_profile
 
-    logger = steplog.StepLogger(str(uuid.uuid4()), [steplog.MemorySink()])
-    assert _curate_profile(_profile_args(True), True, rec.conn_factory, None, _Profile(4), logger) is None
+    sink = steplog.MemorySink()
+    logger = steplog.StepLogger(str(uuid.uuid4()), [sink])
+    outcome = _curate_profile(_profile_args(True), True, rec.conn_factory, None, _Profile(4), logger)
+    assert outcome == "skipped (--no-curate)"
     assert "skipped by --no-curate; 4 finding(s) not filed" in capsys.readouterr().out
-    assert rec.curate_calls == []
+    assert rec.curate_calls == [] and sink.records == []
 
 
 def test_gene_profile_unrecorded_run_curates_nothing(rec: Recorder, capsys: Any) -> None:
     from bioagents.agents.gene_profile import _curate_profile
 
-    logger = steplog.StepLogger(str(uuid.uuid4()), [steplog.MemorySink()])
-    assert _curate_profile(_profile_args(False), False, rec.conn_factory, None, _Profile(2), logger) is None
+    sink = steplog.MemorySink()
+    logger = steplog.StepLogger(str(uuid.uuid4()), [sink])
+    outcome = _curate_profile(_profile_args(False), False, rec.conn_factory, None, _Profile(2), logger)
+    assert outcome == "skipped (no run row)"
     assert "no database row; 2 finding(s) not filed" in capsys.readouterr().out
+    assert rec.curate_calls == [] and sink.records == []
+
+
+def test_gene_profile_with_no_findings_returns_none_and_prints_nothing(rec: Recorder, capsys: Any) -> None:
+    from bioagents.agents.gene_profile import _curate_profile
+
+    logger = steplog.StepLogger(str(uuid.uuid4()), [steplog.MemorySink()])
+    assert _curate_profile(_profile_args(False), True, rec.conn_factory, None, _Profile(0), logger) is None
+    assert capsys.readouterr().out == ""
     assert rec.curate_calls == []
 
 
@@ -871,8 +923,10 @@ def test_gene_profile_recorded_run_is_curated_in_a_guard_step(rec: Recorder, cap
     sink = steplog.MemorySink()
     logger = steplog.StepLogger(str(uuid.uuid4()), [sink])
     profile = _Profile(2)
-    result = _curate_profile(_profile_args(False), True, rec.conn_factory, None, profile, logger)
-    assert result is not None and len(result.accepted) == 2
+    outcome = _curate_profile(_profile_args(False), True, rec.conn_factory, None, profile, logger)
+    assert isinstance(outcome, dict) and outcome["accepted"] == 2
+    assert outcome["rejected"] == []
+    assert set(outcome) == {"accepted", "rejected", "edges", "chunks"}  # cli._curation_summary's shape
     assert rec.curate_calls == [profile.findings]
     assert [(r.kind, r.name) for r in sink.records] == [("guard", "curate")]
     assert "2 accepted, 0 rejected" in capsys.readouterr().out
@@ -883,7 +937,7 @@ def test_gene_profile_curator_crash_is_reported_not_raised(rec: Recorder, capsys
 
     rec.curate_error = RuntimeError(f"boom {FAKE_DSN}")
     logger = steplog.StepLogger(str(uuid.uuid4()), [steplog.MemorySink()])
-    assert _curate_profile(_profile_args(False), True, rec.conn_factory, None, _Profile(1), logger) is None
+    assert _curate_profile(_profile_args(False), True, rec.conn_factory, None, _Profile(1), logger) == "failed"
     out = capsys.readouterr().out
     assert "failed; 1 finding(s) not filed" in out
     assert FAKE_PASSWORD not in out
