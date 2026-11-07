@@ -32,11 +32,11 @@ SpecialistName = Literal[
     "critique",       # agent 18 (no CLI subcommand yet); agent 19 runs it on its own draft, never as a planned task
 ]
 
-# Cache tokens priced conservatively (an upper bound), since CLAUDE.md gives input/output rates only: a cache
-# read at the full input price (the API charges a fraction of it), a cache write at twice the input price (the
-# API charges 1.25x for a 5-minute write and 2x for a 1-hour one).
-CACHE_READ_INPUT_MULTIPLIER = 1.0
-CACHE_WRITE_INPUT_MULTIPLIER = 2.0
+# Cache token rates as multiples of the input price (contract 19.10), from Anthropic's prompt-caching
+# documentation (checked 2026-11-07): a read costs about 0.1x the input price (0.05x on claude-opus-5-5, so 0.1x
+# is an upper bound there) and a 5-minute write 1.25x. The client sends only 5-minute writes (no 1-hour TTL, 2x).
+CACHE_READ_INPUT_MULTIPLIER = 0.1
+CACHE_WRITE_INPUT_MULTIPLIER = 1.25
 
 CHUNK_REF_PATTERN = re.compile(r"^chunk:([1-9][0-9]*)$")
 DOCUMENT_REF_PATTERN = re.compile(r"^document:([1-9][0-9]*)#(title|journal|pub_year|doi|pmid|pmcid)$")

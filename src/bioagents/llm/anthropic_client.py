@@ -92,6 +92,10 @@ class AnthropicClient:
             ]
         if request.effort is not None:
             params["output_config"] = {"effort": request.effort}
+        if request.cache:
+            # Automatic caching (contract 19.10): the API puts the breakpoint on the last cacheable block and moves
+            # it forward as a loop's conversation grows. A prefix under the model's minimum is simply not cached.
+            params["cache_control"] = {"type": "ephemeral"}
 
         try:
             message = self._client.messages.create(**params)

@@ -73,8 +73,8 @@ class Settings(BaseModel):
     report_review_reserve_steps: int = Field(default=12, ge=0)
     # USD per million tokens, (input, output), keyed by model id. FROM CLAUDE.md, CHECK AGAINST CURRENT PRICING
     # before relying on a dollar figure. A model id missing here makes the cost unknown, and agent 19 treats an
-    # unknown cost as the budget exceeded (fail closed). Cache tokens are priced conservatively in code (reads at
-    # the full input price, writes at twice it), because CLAUDE.md gives no cache rates.
+    # unknown cost as the budget exceeded (fail closed). Cache tokens are priced in code from Anthropic's caching
+    # docs (orchestrator.models: reads 0.1x the input price, 5-minute writes 1.25x; contract 19.10).
     model_prices_usd_per_mtok: dict[str, tuple[float, float]] = Field(
         default_factory=lambda: {
             "claude-haiku-5-5": (0.10, 0.50),

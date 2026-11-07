@@ -43,6 +43,9 @@ class LLMRequest(BaseModel):
     max_tokens: int = Field(default=16000, ge=1, le=16000)  # non-streaming only in v1
     effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
     timeout_s: float = Field(default=120.0, gt=0)
+    # Automatic prompt caching (contract 19.10, owner 2026-11-07): the Claude client sends a top-level
+    # `cache_control` (5-minute TTL), so a tool loop's later calls read the earlier prefix at the cache-read rate.
+    cache: bool = True
 
 
 class LLMResponse(BaseModel):
