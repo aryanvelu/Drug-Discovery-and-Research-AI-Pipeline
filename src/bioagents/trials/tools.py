@@ -692,6 +692,29 @@ def _status_tokens(value: str) -> list[str]:
     return [token for token in re.split(r"[|,;]", value or "") if token.strip()]
 
 
+#: Used when `coverage_statement` cannot be written for a query. Coverage is unconditional (contract 18.0),
+#: so it is stated in full rather than omitted.
+COVERAGE_FALLBACK = (
+    "Coverage could not be stated from this query's own values, so it is stated in full here instead. "
+    + COVERAGE_NOTE
+)
+
+
+def _coverage(provenance: CtProvenance) -> str:
+    """The coverage sentence for one query; never raises (contract 18.0, and the defect of 18.21 item 2).
+
+    `coverage_statement` quotes the echoed query values precisely so that a legitimate disease name holding
+    a banned stem -- "Heart Failure" -- cannot make the mandatory sentence raise. That bug happened once and
+    cost a whole answer its coverage, so this wrapper exists as well: if the sentence cannot be written, the
+    fixed note is used and the failure is logged. Coverage is never simply absent.
+    """
+    try:
+        return coverage_statement(provenance)
+    except ValueError:
+        logger.warning("a coverage sentence could not be written for a ClinicalTrials.gov query")
+        return COVERAGE_FALLBACK
+
+
 # ---------------------------------------------------------------- ct_data_version
 
 
@@ -741,7 +764,7 @@ def make_ct_data_version_tool(support: _Support) -> Tool:
 def _search_statements(record: SearchRecord) -> list[str]:
     """The sentences every search answer carries: coverage first, then what the rows are and are not."""
     page = record.page
-    statements = [coverage_statement(page.provenance)]  # mandatory (contract 18.0)
+    statements = [_coverage(page.provenance)]  # mandatory (contract 18.0)
     if page.studies:
         statements.append(
             checked_statement(
@@ -956,7 +979,7 @@ def make_ct_landscape_counts_tool(support: _Support) -> Tool:
                 "not_found",
                 f"Search {quoted(record.search_id)} read no record, so there is nothing to count.",
                 provenance=support.provenance(parameters, tool_version=LANDSCAPE_TOOL_VERSION, ct=record.provenance),
-                statements=[coverage_statement(record.provenance)],
+                statements=[_coverage(record.provenance)],
                 notes=[*CTGOV_NOTES, NOT_FOUND_NOTE],
                 body={"search_id": record.search_id, "n_trials": 0},
                 data_timestamp=record.provenance.data_timestamp,
@@ -982,7 +1005,7 @@ def make_ct_landscape_counts_tool(support: _Support) -> Tool:
             f"Counts over the {landscape.n_trials} distinct trial(s) of search {quoted(record.search_id)}, "
             f"as of the snapshot dated {landscape.data_timestamp}.",
             provenance=support.provenance(parameters, tool_version=LANDSCAPE_TOOL_VERSION, ct=record.provenance),
-            statements=[coverage_statement(record.provenance), *landscape.statements],
+            statements=[_coverage(record.provenance), *landscape.statements],
             notes=[*CTGOV_NOTES, *LANDSCAPE_CAVEATS],
             # The counts are our aggregation over database fields, so the result's tier is the aggregate's
             # (contract 18.0: `database` for fields, `computational_prediction` for anything we compute).
@@ -1056,7 +1079,7 @@ def make_ct_stop_reasons_tool(support: _Support) -> Tool:
                 f"No record of search {quoted(record.search_id)} carries a whyStopped text or a stopped "
                 "registry status.",
                 provenance=full_provenance,
-                statements=[coverage_statement(ct)],
+                statements=[_coverage(ct)],
                 notes=[*CTGOV_NOTES, NOT_FOUND_NOTE, STOP_CLASS_CAVEAT],
                 body={"search_id": record.search_id, "stop_reasons_shown": 0, "stop_reasons": []},
                 data_timestamp=ct.data_timestamp,
@@ -1083,7 +1106,7 @@ def make_ct_stop_reasons_tool(support: _Support) -> Tool:
             f"whyStopped texts of search {quoted(record.search_id)}, each quoted verbatim with the class "
             "this agent's rules assign to it.",
             provenance=full_provenance,
-            statements=[coverage_statement(ct), summary],
+            statements=[_coverage(ct), summary],
             notes=[*CTGOV_NOTES, STOP_CLASS_CAVEAT],
             evidence_tier=PREDICTION_TIER,  # the class is ours; `why_stopped_tier` marks the text as database
             body={

@@ -76,7 +76,7 @@ from bioagents.trials.landscape import (
     Landscape,
     StopReason,
 )
-from bioagents.trials.tools import TrialsLedger, make_trials_tools
+from bioagents.trials.tools import COVERAGE_FALLBACK, TrialsLedger, make_trials_tools
 
 _log = logging.getLogger(__name__)
 
@@ -97,10 +97,6 @@ NO_FINDINGS_NOTE = (
     "Nothing from this run is written to the gene dossier. A ClinicalTrials.gov record is what a sponsor "
     "entered about a trial, not a fact about a gene, so registry text does not compound into the gene "
     "knowledge base (contract 18.9)."
-)
-COVERAGE_FALLBACK = (
-    "Coverage could not be stated from this run's query values, so it is stated in full here instead. "
-    + COVERAGE_NOTE
 )
 
 ToolName = Literal[
