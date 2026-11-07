@@ -1235,7 +1235,7 @@ Registers `ct_data_version`, `ct_search_studies`, `ct_get_study`, `ct_landscape_
 
 As 18.5. RAG before (dossier and papers for drug synonyms and codes — the API does not know them) and after (publications explaining a stop or a readout). The report cites NCT IDs and the `dataTimestamp`. No finding is written to the dossier from registry text in v1: trial records are not gene facts. A wording guard rejects any generated sentence containing "failed", "ineffective", "proved", "was safe", "worked" about a trial.
 
-### 18.10 Piece 7.10: `safety/guards.py` (agent 15's guard layer **only**)
+### 18.10 Piece 7.10: `safety/guards.py` (agent 15's guard layer **only**) — **CUT 2026-11-06, see 18.36**
 
 Agent 15's predictive tools are **not built in this wave** (see 18.15). What is built now is the defensive layer, because it has to exist before any safety-adjacent code does, and because Track B's reward design depends on it:
 
@@ -1247,7 +1247,7 @@ Agent 15's predictive tools are **not built in this wave** (see 18.15). What is 
 
 No network calls, no model calls, pure functions, fully tested.
 
-### 18.11 Piece 7.11: `patents/disclaimer.py` (agent 16's guard layer **only**)
+### 18.11 Piece 7.11: `patents/disclaimer.py` (agent 16's guard layer **only**) — **CUT 2026-11-06, see 18.36**
 
 - `IP_DISCLAIMER`: the fixed text from `research/04`, emitted by code on every patent answer, never written by the model.
 - `assert_no_legal_advice(text)`: rejects "free to operate", "freedom to operate", "does not infringe", "infringes", "is invalid", "is patentable", "clear of", and any claim about claim scope or validity. Allowed wording is "topical overlap".
@@ -1606,3 +1606,13 @@ Fail-closed in agents 8 and 9 would have meant **weakening a deliberately pinned
 **The narrow classifier** (agents 8 and 9): a hyphen before digits is one of three things, and only the first two carry a number. Nothing glued before it is a **minus sign** (`-1.25`). A *complete* number before it, with the digits not followed by another hyphen, is a **range separator** (`60-69`, `chr1:100-200`). Anything else — a token containing a letter — is an **identifier** and donates nothing. "The left side must be a complete number" is what separates `60-` from `P10636-` and `miR-`; "the right side is not followed by another hyphen" is what closes `21-25891784-C-T` and a date's month.
 
 **Residual risk, priced rather than overlooked** (agents 8 and 9 only; 5 and 6 are immune because they are fail-closed): a bare two-element numeric identifier that ends there (`21-25891784` without the allele suffix) still donates its right-hand number, and a date's final component (`2026-11-06` → 6) is still readable. Provenance sits outside the haystack in both agents (`transcript_analyst.py:486`, `singlecell_analyst.py:420`), which is where timestamps actually live, so the date path needs a date inside a result body to bite. Judged smaller than refusing the pinned age-band statement. That is the price of range readability.
+
+### 18.36 Agents 15 and 16 are cut (owner's decision, 2026-11-06)
+
+The owner cut **agent 15 (safety / off-target)** and **agent 16 (patent / IP landscape)** from the roadmap. Both were guard layers with no data layer, held on the owner-only items in 18.15: agent 15 needed an anti-target panel approved by a medicinal chemist, a decision on who curates the controlled-chemical screen list, and a human sign-off gate for generative runs; agent 16 needed an EPO OPS consumer key and a USPTO ODP account, both requiring the owner's personal identity verification. Neither blocker was going to clear soon, so the code was 2,302 lines carrying maintenance cost for a capability that could not be completed.
+
+**Deleted:** `src/bioagents/safety/`, `src/bioagents/patents/`, `tests/safety/`, `tests/patents/`. Nothing else imported them — verified by grep before deletion — so the cut touched no other agent. The pieces are recorded in 18.10 and 18.11 above and recoverable from git history if either agent is ever revived; 18.15's held items stand as the record of what would have to be settled first.
+
+**Two lessons from 18.11 outlive the agent and still bind the rest of the project.** The `FTO` case (18.17 item 3) — a human gene whose symbol matched a banned legal phrase, the first of what are now eight over-wide wording guards — and the standing rule it produced: **every wording guard needs an accepted twin in its tests**. The deleted tests were where that rule was first written down; it is restated in 18.32 and in `CLAUDE.md`, which are now its home.
+
+**Track B consequence, which must not be lost with the code.** `check_reward_signs(config)` lived in `safety/guards.py` and failed any Track B reward configuration carrying a positive sign on a toxicity or off-target term — the Urbina 2022 inversion made impossible rather than discouraged. Deleting it does **not** relax `CLAUDE.md`'s rule that a reward maximising toxicity is never allowed. **Before Track B rung 5 (reinforcement learning) runs, that check must be rebuilt inside `ml/`, where the reward lives.** It is recorded here because the deletion removed its only implementation.
