@@ -35,6 +35,7 @@ import argparse
 import dataclasses
 import json
 import logging
+import os
 import re
 import sys
 import uuid
@@ -159,7 +160,10 @@ def _llm(settings: Settings) -> Any:
     from bioagents.llm.anthropic_client import AnthropicClient
     from bioagents.llm.retry import RetryingClient
 
-    return RetryingClient(AnthropicClient())
+    # The key comes from the CLI's own settings (the repo's .env or --env-file). `AnthropicClient()` alone
+    # re-reads ".env" relative to the current directory, so a run from any other directory had no key.
+    secret = settings.anthropic_api_key
+    return RetryingClient(AnthropicClient(api_key=secret.get_secret_value() if secret is not None else None))
 
 
 # --------------------------------------------------------------- printing a report, and the exit code
@@ -177,12 +181,13 @@ def _llm(settings: Settings) -> Any:
 # the body first, as before, then the rest in the model's order.
 _HEAD_FIELDS = ("status", "message")
 _QUALIFIER_FIELDS = ("reasons", "caveats", "notes", "warnings")
+# Printed last, after the answer and its references: what the citation guard removed, and why.
+_TRAILING_FIELDS = ("dropped",)
 # These models are large (a trials landscape or a docking screen is deeply nested), so the default
 # output caps how much of one field it shows and points at `--json`, which stays the exact output.
 _MAX_ITEMS = 10          # list entries shown per field
 _MAX_LINES = 14          # lines shown per entry, and per nested blob
 _MAX_DEPTH = 2           # how deep a nested model is expanded field by field before it is dumped
-_ONE_LINE_CHARS = 100    # a small dict or model is shown as compact JSON on one line, not pretty-printed
 
 
 def _field_names(value: Any) -> list[str]:
@@ -207,17 +212,94 @@ def _is_empty(value: Any) -> bool:
     return False
 
 
+# Readable output (contract 19.16). The default output is for a person, so records are written as
+# sentences and `key: value` lines, never as JSON: a verified claim reads "statement [1][2]", a dropped
+# claim shows its statement and why it was dropped, a reference reads "[1] Author et al. ... url". Nothing
+# is hidden except the internal ids a claim carries for the citation guard (they are in `--json`, which
+# stays the exact, complete output). Model-written text has control characters removed before it is
+# printed, so an escape sequence inside a finding cannot drive the terminal.
+_CLAIM_INTERNAL_KEYS = frozenset({"citation_ids", "document_ids", "gene_ids", "ref_numbers"})
+
+
+def _safe(text: Any) -> str:
+    """Model or source text for the terminal: printable characters, newlines and tabs only."""
+    return "".join(ch for ch in str(text) if ch.isprintable() or ch in "\n\t")
+
+
+def _plain(value: Any) -> Any:
+    """A pydantic model or dataclass as dicts and lists; anything else unchanged."""
+    if hasattr(value, "model_dump") and not isinstance(value, type):
+        try:
+            return value.model_dump(mode="json")
+        except Exception:  # noqa: BLE001 - a model_construct()ed sentinel may not serialise; show what we can
+            return {name: _plain(getattr(value, name, None)) for name in _field_names(value)}
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {f.name: _plain(getattr(value, f.name)) for f in dataclasses.fields(value)}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_plain(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _plain(item) for key, item in value.items()}
+    return value
+
+
+def _key_values(data: dict[str, Any], indent: int = 0) -> list[str]:
+    """A dict as `key: value` lines; nested dicts and lists of records indented beneath their key."""
+    pad = " " * indent
+    lines: list[str] = []
+    for key, value in data.items():
+        if _is_empty(value):
+            continue
+        if isinstance(value, dict):
+            lines.append(f"{pad}{_safe(key)}:")
+            lines += _key_values(value, indent + 2)
+        elif isinstance(value, list):
+            if all(not isinstance(item, (dict, list)) for item in value):
+                lines.append(f"{pad}{_safe(key)}: {', '.join(_safe(item) for item in value)}")
+            else:
+                lines.append(f"{pad}{_safe(key)}:")
+                for item in value:
+                    sub = _readable_lines(item)
+                    lines.append(f"{pad}  - {sub[0] if sub else ''}")
+                    lines += [f"{pad}    {line}" for line in sub[1:]]
+        else:
+            lines.append(f"{pad}{_safe(key)}: {_safe(value)}")
+    return lines
+
+
+def _readable_lines(value: Any) -> list[str]:
+    """One record as lines a person can read: claims, dropped claims and references get their own form."""
+    data = _plain(value)
+    if isinstance(data, dict):
+        claim = data.get("claim")
+        if isinstance(claim, dict) and isinstance(claim.get("statement"), str) and "reason" in data:
+            return [_safe(claim["statement"]), f"dropped: {_safe(data['reason'])}"]
+        if isinstance(data.get("statement"), str):
+            refs = data.get("ref_numbers") or []
+            marks = "".join(f"[{_safe(n)}]" for n in refs) if isinstance(refs, list) else ""
+            head = _safe(data["statement"]) + (f" {marks}" if marks else "")
+            rest = {k: v for k, v in data.items() if k != "statement" and k not in _CLAIM_INTERNAL_KEYS}
+            return [head, *_key_values(rest)]
+        if "number" in data and isinstance(data.get("text"), str):
+            lines = [f"[{_safe(data['number'])}] {_safe(data['text'])}"]
+            if data.get("url"):
+                lines.append(_safe(data["url"]))
+            return lines
+        return _key_values(data) or ["(empty)"]
+    if isinstance(data, list):
+        lines = []
+        for item in data:
+            sub = _readable_lines(item)
+            lines.append(f"- {sub[0] if sub else ''}")
+            lines += [f"  {line}" for line in sub[1:]]
+        return lines
+    return _safe(data).splitlines() or [""]
+
+
 def _as_text(value: Any) -> str:
-    """A string, or JSON: compact while it fits on a line, pretty-printed when it does not."""
+    """A string as it is (control characters removed), anything else as readable lines, never JSON."""
     if isinstance(value, str):
-        return value
-    dump = value.model_dump(mode="json") if hasattr(value, "model_dump") else value
-    if isinstance(dump, (str, int, float, bool)) or dump is None:
-        return str(value)
-    compact = json.dumps(dump, default=str)
-    if len(compact) <= _ONE_LINE_CHARS:
-        return compact
-    return json.dumps(dump, indent=2, default=str)
+        return _safe(value)
+    return "\n".join(_readable_lines(value))
 
 
 def _clip(text: str, max_lines: int | None, pad: str = "") -> str:
@@ -248,7 +330,8 @@ def _needs_block(value: Any, depth: int) -> bool:
     return "\n" in _as_text(value)
 
 
-def _print_field(name: str, value: Any, depth: int = 0, max_lines: int | None = _MAX_LINES) -> None:
+def _print_field(name: str, value: Any, depth: int = 0, max_lines: int | None = _MAX_LINES,
+                 parent: Any = None) -> None:
     if _is_empty(value):
         return
     pad = "  " * depth
@@ -262,8 +345,12 @@ def _print_field(name: str, value: Any, depth: int = 0, max_lines: int | None = 
         return
     if depth < _MAX_DEPTH and _field_names(value):
         # A nested report (an answer, a pair check): print it like a small report, not as one blob.
+        # A field the enclosing report already printed with the same value (the question, the run id) is
+        # not repeated; when the values differ, both are printed.
+        repeated = frozenset(n for n in _field_names(value) if n not in _HEAD_FIELDS
+                             and n in _field_names(parent) and getattr(value, n, None) == getattr(parent, n, None))
         print(f"\n{pad}{name}:")
-        _print_fields(value, depth + 1)
+        _print_fields(value, depth + 1, skip=repeated)
         return
     text = _as_text(value)
     if "\n" in text:
@@ -284,11 +371,12 @@ def _print_fields(result: Any, depth: int = 0, skip: frozenset[str] = frozenset(
     inline = [n for n in head + rest if not _needs_block(values[n], depth)]
     blocks = [n for n in head if n not in inline]
     blocks += [n for n in _QUALIFIER_FIELDS if n in rest and n not in inline]
-    blocks += [n for n in rest if n not in inline and n not in blocks]
+    blocks += [n for n in rest if n not in inline and n not in blocks and n not in _TRAILING_FIELDS]
+    blocks += [n for n in _TRAILING_FIELDS if n in rest and n not in inline]
     for name in inline + blocks:
         # The head fields are never clipped: the explanation of a failed run is the whole output.
         max_lines = None if name in _HEAD_FIELDS else _MAX_LINES
-        _print_field(name, values[name], depth, max_lines)
+        _print_field(name, values[name], depth, max_lines, parent=result)
 
 
 def _print_result(result: Any, as_json: bool, skip: frozenset[str] = frozenset()) -> None:
@@ -309,7 +397,7 @@ def _print_result(result: Any, as_json: bool, skip: frozenset[str] = frozenset()
     status = getattr(result, "status", None)
     if status is not None:
         print(f"\nstatus: {status}")
-    print(_indent(result))
+    print(_indent(_as_text(result)))
 
 
 def _indent(value: Any, width: int = 2) -> str:
@@ -1496,8 +1584,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--work-dir", default=None, help="scratch for docking files (default: .work/)")
     parser.add_argument("--log-file", default=None, help="also write the step log as JSON lines here")
     parser.add_argument("--json", action="store_true", help="print the full result as JSON")
-    parser.add_argument("--quiet", action="store_true", help="do not print step lines as they happen")
-    parser.add_argument("-v", "--verbose", action="store_true", help="debug logging")
+    parser.add_argument("--quiet", action="store_true",
+                        help="print only the result (no progress note, warnings and errors still shown)")
+    parser.add_argument("-v", "--verbose", action="count", default=0,
+                        help="-v prints each step as it happens (tool, model call, timing); -vv adds debug logging")
     subs = parser.add_subparsers(dest="command", required=True)
 
     doctor = subs.add_parser("doctor", help="check keys, database, migrations, embedder, Vina")
@@ -1615,13 +1705,29 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+# Commands that answer at once and print their own lines; every agent command gets a one-line progress note.
+_NO_PROGRESS_NOTE = frozenset({"doctor", "tools"})
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    verbosity = int(args.verbose or 0)
+    # The default output is for a person (contract 19.16): the result, not the step log. Step lines and
+    # library chatter (HTTP requests, model loading, progress bars) appear with -v; -vv adds debug.
     logging.basicConfig(
-        level=logging.DEBUG if args.verbose else (logging.WARNING if args.quiet else logging.INFO),
+        level=logging.DEBUG if verbosity >= 2 else (logging.INFO if verbosity == 1 else logging.WARNING),
         format="%(levelname)s %(name)s: %(message)s",
     )
+    if verbosity == 0:
+        # Read by the libraries when they load, which is after this point (every agent import is lazy).
+        for name, value in (("TQDM_DISABLE", "1"), ("HF_HUB_DISABLE_PROGRESS_BARS", "1"),
+                            ("TRANSFORMERS_VERBOSITY", "error"), ("TORCH_CPP_LOG_LEVEL", "ERROR")):
+            os.environ.setdefault(name, value)
+        # torch prints "Redirects are currently not supported in MacOs" through its own logger at WARNING.
+        logging.getLogger("torch.distributed.elastic.multiprocessing.redirects").setLevel(logging.ERROR)
+    if args.command not in _NO_PROGRESS_NOTE and not args.quiet and verbosity == 0:
+        print(f"running {args.command} ... (this can take a minute; -v shows each step)", file=sys.stderr)
     # `load_settings` defaults to a bare ".env", i.e. relative to the current directory. The CLI must
     # work from anywhere, so resolve the repo's own .env explicitly; passing None would disable it and
     # silently report every key as missing.
