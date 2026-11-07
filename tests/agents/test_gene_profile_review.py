@@ -73,7 +73,7 @@ def _not_found_gtex(world: World) -> None:
 
 @pytest.mark.parametrize("break_it, section, target, text, status", [
     (_refused_isoforms, "variant_isoforms", V1, "rs7412 falls in 3 of 7 Ensembl transcripts.", "refused"),
-    (_error_atlas, "body_expression", HGNC, "APOE is expressed in 81.2% of cells labelled 'astrocyte'.", "error"),
+    (_error_atlas, "body_expression", HGNC, "APOE is expressed in 81.2% of cells labelled 'astrocyte' in brain.", "error"),
     (_not_found_gtex, "tissue_ranking", HGNC, "GTEx lists 54 tissues for APOE.", "not_found"),
 ])
 def test_a_statement_about_a_section_that_is_not_ok_is_rejected(monkeypatch, tmp_path, break_it, section, target,
@@ -102,7 +102,7 @@ def test_the_same_statement_is_accepted_when_the_section_is_ok(run):
     ("8,120 of 10,000", False),    # whole number not equal
 ])
 def test_17_6_rounding_on_one_named_row(run, written, accepted):
-    found = failures_of(run, stmt("body_expression", HGNC, f"APOE is expressed in {written} cells labelled 'astrocyte'."))
+    found = failures_of(run, stmt("body_expression", HGNC, f"APOE is expressed in {written} cells labelled 'astrocyte' in brain."))
     assert (found == []) is accepted, found
 
 
@@ -113,7 +113,7 @@ def test_17_6_rounding_on_one_named_row(run, written, accepted):
     ("81.23", False),     # fraction x 100 without a percent sign
 ])
 def test_a_percent_matches_the_fraction_times_100_only(run, written, accepted):
-    found = failures_of(run, stmt("body_expression", HGNC, f"APOE is expressed in {written} of cells labelled 'astrocyte'."))
+    found = failures_of(run, stmt("body_expression", HGNC, f"APOE is expressed in {written} of cells labelled 'astrocyte' in brain."))
     assert (found == []) is accepted, found
 
 
@@ -122,18 +122,18 @@ def test_a_percent_matches_the_fraction_times_100_only(run, written, accepted):
 
 def test_a_number_from_a_row_the_statement_does_not_name_is_refused(run):
     # 64.57% is the microglial cell row; the statement names only astrocyte
-    found = failures_of(run, stmt("body_expression", HGNC, "APOE is expressed in 64.57% of cells labelled 'astrocyte'."))
+    found = failures_of(run, stmt("body_expression", HGNC, "APOE is expressed in 64.57% of cells labelled 'astrocyte' in brain."))
     assert any("64.57" in f and "not all in one body_expression row" in f for f in found), found
 
 
 def test_numbers_from_two_different_named_rows_are_refused(run):
-    text = "APOE is expressed in 81.23% of cells labelled 'astrocyte' and in 2,583 cells labelled 'microglial cell'."
+    text = "APOE is expressed in 81.23% of cells labelled 'astrocyte' in brain and in 2,583 cells labelled 'microglial cell' in brain."
     found = failures_of(run, stmt("body_expression", HGNC, text))
     assert any("not all in one body_expression row" in f and "81.23" in f and "2583" in f for f in found), found
 
 
 def test_every_number_from_one_named_row_is_accepted(run):
-    text = "APOE is expressed in 81.23% of cells labelled 'astrocyte' (8,123 of 10,000 cells)."
+    text = "APOE is expressed in 81.23% of cells labelled 'astrocyte' in brain (8,123 of 10,000 cells)."
     assert failures_of(run, stmt("body_expression", HGNC, text)) == []
 
 
@@ -169,11 +169,12 @@ def test_the_same_number_in_a_numeric_field_is_accepted(monkeypatch, tmp_path):
 
 def test_section_number_groups_skip_free_text_and_non_data_keys():
     data = {"n": 5, "message": "7 things", "notes": [{"k": 8}], "licence": "v9", "provenance": {"x": 10},
-            "top_cell_types": [{"cell_type_label": "astrocyte", "frac_expressing": 0.5},
-                               {"cell_type_label": "", "frac_expressing": 0.6}]}
+            "top_cell_types": [{"cell_type_label": "astrocyte", "tissue_label": "brain", "frac_expressing": 0.5},
+                               {"cell_type_label": "", "tissue_label": "brain", "frac_expressing": 0.6}]}
     top, rows = gp.section_number_groups("body_expression", data)
     assert [str(v) for _p, v in top] == ["5"]
     assert [(label, [str(v) for _p, v in numbers]) for label, numbers in rows] == [("astrocyte", ["0.5"])]
+    assert rows[0][0].names() == ("astrocyte", "brain")  # a body-wide cell-type row is named with its tissue
 
 
 # ============================================================================== literature tiers

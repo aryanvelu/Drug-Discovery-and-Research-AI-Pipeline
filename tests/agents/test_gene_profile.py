@@ -793,7 +793,7 @@ def test_a_good_statement_is_accepted(run):
 
 def test_a_passing_submission_is_stored_and_a_failing_one_is_not(run):
     sink: list[Any] = []
-    ok = submit(run, [stmt("body_expression", HGNC, "APOE is expressed in 81.2% of astrocytes.")], sink=sink)
+    ok = submit(run, [stmt("body_expression", HGNC, "APOE is expressed in 81.2% of astrocytes in brain.")], sink=sink)
     assert ok.data["accepted"] is True and len(sink) == 1
     bad = submit(run, [stmt("body_expression", HGNC, "APOE expression proves a role in astrocytes.")], sink=sink)
     assert bad.data["accepted"] is False and len(sink) == 1
@@ -806,7 +806,7 @@ def test_banned_words_in_a_statement_are_refused(run, word):
 
 
 def test_banned_words_in_the_message_are_refused(run):
-    result = submit(run, [stmt("body_expression", HGNC, "APOE is expressed in 81.2% of astrocytes.")],
+    result = submit(run, [stmt("body_expression", HGNC, "APOE is expressed in 81.2% of astrocytes in brain.")],
                     message="This confirms APOE biology.")
     assert result.data["accepted"] is False
     assert any(f.startswith("message: banned wording") for f in result.data["failures"])
@@ -854,13 +854,13 @@ def test_sections_that_are_database_only_refuse_the_prediction_tier(run, section
 
 @pytest.mark.parametrize("target", ["HGNC:999", "MAPT", "ENSG00000130203", V1])
 def test_a_gene_section_target_that_is_not_this_gene_is_refused(run, target):
-    found = failures_of(run, stmt("body_expression", target, "APOE is expressed in 81.2% of astrocytes."))
+    found = failures_of(run, stmt("body_expression", target, "APOE is expressed in 81.2% of astrocytes in brain."))
     assert any("target of body_expression" in f for f in found), found
 
 
 @pytest.mark.parametrize("target", ["APOE", "apoe", "hgnc:613", " HGNC:613 "])
 def test_a_gene_section_accepts_the_symbol_or_hgnc_id_in_any_case(run, target):
-    assert failures_of(run, stmt("body_expression", target, "APOE is expressed in 81.2% of astrocytes.")) == []
+    assert failures_of(run, stmt("body_expression", target, "APOE is expressed in 81.2% of astrocytes in brain.")) == []
 
 
 @pytest.mark.parametrize("target", [V1, G1, C1, P1])
@@ -898,18 +898,18 @@ def test_numbers_from_the_evidence_section_are_refused_against_the_isoform_secti
 
 
 def test_a_percent_may_match_a_fraction_times_100(run):
-    assert failures_of(run, stmt("body_expression", HGNC, "APOE is expressed in 64.57% of microglial cells.")) == []
+    assert failures_of(run, stmt("body_expression", HGNC, "APOE is expressed in 64.57% of microglial cells in brain.")) == []
 
 
 def test_a_percent_sign_on_a_raw_fraction_is_refused(run):
     """frac_expressing 0.8123 is 81.23% of cells. "0.8123%" reports it 100 times too small; the percent rule
     (fraction x 100) exists so a percent is read as a percent. Beyond the literal text of 17.5/17.6: a judgment."""
-    found = failures_of(run, stmt("body_expression", HGNC, "APOE is expressed in 0.8123% of astrocytes."))
+    found = failures_of(run, stmt("body_expression", HGNC, "APOE is expressed in 0.8123% of astrocytes in brain."))
     assert any("0.8123" in f for f in found), found
 
 
 def test_a_bare_number_never_matches_a_fraction_times_100(run):
-    found = failures_of(run, stmt("body_expression", HGNC, "APOE is expressed in 81.2 of astrocytes."))
+    found = failures_of(run, stmt("body_expression", HGNC, "APOE is expressed in 81.2 of astrocytes in brain."))
     assert any("81.2" in f for f in found), found
 
 
@@ -950,7 +950,7 @@ def test_the_sign_of_a_number_is_respected(run, written, accepted):
 
 
 def test_a_negative_percent_of_a_positive_fraction_is_refused(run):
-    found = failures_of(run, stmt("body_expression", HGNC, "APOE is expressed in -81.2% of astrocytes."))
+    found = failures_of(run, stmt("body_expression", HGNC, "APOE is expressed in -81.2% of astrocytes in brain."))
     assert any("-81.2" in f for f in found), found
 
 
@@ -966,7 +966,7 @@ def test_hgvs_names_and_the_hgnc_id_are_not_read_as_numbers(run):
 
 def test_thousands_separators_are_normalised(run):
     assert failures_of(run, stmt("body_expression", HGNC,
-                                 "APOE is expressed in 8,123 of 10,000 cells labelled 'astrocyte'.")) == []
+                                 "APOE is expressed in 8,123 of 10,000 cells labelled 'astrocyte' in brain.")) == []
 
 
 # ---------------------------------------------------------------- rounding, contract 17.6
@@ -974,7 +974,7 @@ def test_thousands_separators_are_normalised(run):
 
 def test_17_6_a_whole_number_percent_must_equal_the_value(run):
     """81.23% is not 81%: under 17.6 a whole number matches only an equal value."""
-    found = failures_of(run, stmt("body_expression", HGNC, "APOE is expressed in 81% of astrocytes."))
+    found = failures_of(run, stmt("body_expression", HGNC, "APOE is expressed in 81% of astrocytes in brain."))
     assert any("81" in f and "do not appear" in f for f in found), found
 
 
@@ -984,7 +984,7 @@ def test_17_6_a_whole_number_tpm_must_equal_the_value(run):
 
 
 def test_17_6_a_one_significant_digit_decimal_does_not_match_a_rounded_value(run):
-    found = failures_of(run, stmt("body_expression", HGNC, "APOE is expressed in a fraction 0.8 of astrocytes."))
+    found = failures_of(run, stmt("body_expression", HGNC, "APOE is expressed in a fraction 0.8 of astrocytes in brain."))
     assert any("0.8" in f for f in found), found
 
 
@@ -1019,7 +1019,7 @@ def test_17_6_number_matches_refuses_loose_roundings(written, value):
 
 
 def test_nothing_to_report_with_statements_is_refused(run):
-    result = submit(run, [stmt("body_expression", HGNC, "APOE is expressed in 81.2% of astrocytes.")],
+    result = submit(run, [stmt("body_expression", HGNC, "APOE is expressed in 81.2% of astrocytes in brain.")],
                     status="nothing_to_report")
     assert result.data["accepted"] is False
     assert "nothing_to_report must not carry statements or claims" in result.data["failures"]
@@ -1049,7 +1049,7 @@ def test_malformed_statements_are_rejected_by_the_registry_before_the_check(run,
 
 
 def test_more_than_twenty_statements_are_rejected_by_the_registry(run):
-    many = [stmt("body_expression", HGNC, "APOE is expressed in 81.2% of astrocytes.")] * 21
+    many = [stmt("body_expression", HGNC, "APOE is expressed in 81.2% of astrocytes in brain.")] * 21
     result = submit(run, many)
     assert result.ok is False and result.error_kind == "invalid_arguments"
 
@@ -1143,8 +1143,8 @@ def test_with_literature_unavailable_statements_are_still_checked_and_accepted(m
     world = World()
     world.search = LLMAuthError("no credits")
     r = run_profile(monkeypatch, tmp_path, world)
-    assert failures_of(r, stmt("body_expression", HGNC, "APOE is expressed in 81.2% of astrocytes.")) == []
-    found = failures_of(r, stmt("body_expression", HGNC, "APOE is expressed in 99.9% of astrocytes."))
+    assert failures_of(r, stmt("body_expression", HGNC, "APOE is expressed in 81.2% of astrocytes in brain.")) == []
+    found = failures_of(r, stmt("body_expression", HGNC, "APOE is expressed in 99.9% of astrocytes in brain."))
     assert any("99.9" in f for f in found)
 
 
@@ -1171,15 +1171,15 @@ def test_loop_a_passing_submission_becomes_the_narrative(monkeypatch, tmp_path):
 
 
 def test_loop_the_last_passing_submission_wins(monkeypatch, tmp_path):
-    a = _ok_statement("APOE is expressed in 81.2% of astrocytes.")
-    b = _ok_statement("APOE is expressed in 64.57% of microglial cells.")
+    a = _ok_statement("APOE is expressed in 81.2% of astrocytes in brain.")
+    b = _ok_statement("APOE is expressed in 64.57% of microglial cells in brain.")
     script = [tool_call_response(_submit_call(a)), tool_call_response(_submit_call(b)), text_response("Done.")]
     p = run_profile(monkeypatch, tmp_path, llm=FakeLLMClient(script)).profile
     assert [s.statement for s in p.narrative] == [b["statement"]]
 
 
 def test_loop_a_failing_submission_after_a_passing_one_keeps_the_passing_one(monkeypatch, tmp_path):
-    a = _ok_statement("APOE is expressed in 81.2% of astrocytes.")
+    a = _ok_statement("APOE is expressed in 81.2% of astrocytes in brain.")
     bad = _ok_statement("APOE expression proves a role in astrocytes.")
     script = [tool_call_response(_submit_call(a)), tool_call_response(_submit_call(bad)), text_response("Done.")]
     p = run_profile(monkeypatch, tmp_path, llm=FakeLLMClient(script)).profile
@@ -1187,7 +1187,7 @@ def test_loop_a_failing_submission_after_a_passing_one_keeps_the_passing_one(mon
 
 
 def test_loop_a_rejected_submission_returns_the_failures_to_the_model(monkeypatch, tmp_path):
-    bad = _ok_statement("APOE is expressed in 99.9% of astrocytes.")
+    bad = _ok_statement("APOE is expressed in 99.9% of astrocytes in brain.")
     fake = FakeLLMClient([tool_call_response(_submit_call(bad)), tool_call_response(_submit_call(_ok_statement())),
                           text_response("Done.")])
     p = run_profile(monkeypatch, tmp_path, llm=fake).profile

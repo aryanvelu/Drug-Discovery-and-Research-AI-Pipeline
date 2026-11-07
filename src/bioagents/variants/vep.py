@@ -22,7 +22,7 @@ import logging
 from typing import Any
 
 from bioagents.genomics.cache import GenomicsHTTPClient
-from bioagents.variants.models import NormalisedVariant, NotQueryable, VepAnnotation, require_agreement
+from bioagents.variants.models import NormalisedVariant, NotQueryable, VepAnnotation, masked_foreign, require_agreement
 from bioagents.variants.normalise import ENSEMBL_BASE, encode_hgvs
 
 logger = logging.getLogger(__name__)
@@ -76,11 +76,14 @@ def _pick_transcript(
                 if _hgnc_id(item) == variant.gene_hgnc_id:
                     return item, "mane_select", None
         item = mane[0]
-        gene = item.get("gene_symbol") or _hgnc_id(item) or "an unnamed gene"
+        # Our template; only the provider values in it are masked (17.8, 5.13), so the template itself stays
+        # subject to the banned-word check when the tool embeds it.
+        gene = masked_foreign(item.get("gene_symbol") or _hgnc_id(item) or "an unnamed gene")
+        transcript = masked_foreign(_versioned_transcript(item) or "an unnamed transcript")
         warning = (
-            f"VEP's MANE Select consequence on {_versioned_transcript(item) or 'an unnamed transcript'} ({gene}) "
-            f"could not be matched to the normalised transcript ({variant.transcript or 'none'}) or gene "
-            f"({variant.gene_hgnc_id or 'none'}); it may belong to an overlapping gene"
+            f"VEP's MANE Select consequence on {transcript} ({gene}) "
+            f"could not be matched to the normalised transcript ({masked_foreign(variant.transcript or 'none')}) or "
+            f"gene ({masked_foreign(variant.gene_hgnc_id or 'none')}); it may belong to an overlapping gene"
             f"{f' (one of {len(mane)} MANE Select consequences)' if len(mane) > 1 else ''}."
         )
         return item, "mane_select_unmatched", warning

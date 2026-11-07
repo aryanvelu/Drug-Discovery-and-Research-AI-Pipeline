@@ -734,7 +734,8 @@ def make_get_vep_annotation_tool(support: _Support) -> Tool:
             f"{'; protein change ' + annotation.hgvs_p if annotation.hgvs_p else ''}."
         ]
         if kind == "mane_select_unmatched":
-            statements += [_clip(masked_foreign(w), 500) for w in details.get("warnings") or []]
+            # vep.py masks the provider values inside its warning template; the template is ours and is checked.
+            statements += [_clip(w, 500) for w in details.get("warnings") or []]
         elif kind != "mane_select":
             statements.append("No MANE Select transcript consequence was returned; this is not the MANE reading.")
         expected, found = _protein_change(variant.hgvs_p), _protein_change(annotation.hgvs_p)

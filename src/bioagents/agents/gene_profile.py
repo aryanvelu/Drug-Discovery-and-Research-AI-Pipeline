@@ -1142,6 +1142,12 @@ _ROW_LISTS: dict[str, dict[tuple[str, ...], str]] = {
     "sea_ad": {("expression", "cell_types"): "cell_type"},
     "variant_isoforms": {("isoforms",): "transcript_id", ("tissue_usage",): "tissue"},
 }
+# Row lists whose rows are also named by fields of their own: a body-wide cell-type row is one cell type in ONE
+# tissue, so a statement must name both (else lung endothelial cells could back "in brain, X% of endothelial
+# cells"). A row lacking a qualifier field contributes nothing.
+_ROW_QUALIFIERS: dict[str, dict[tuple[str, ...], tuple[str, ...]]] = {
+    "body_expression": {("top_cell_types",): ("tissue_label",)},
+}
 # Rows written as a mapping {label: value}, e.g. GTEx brain ranks {tissue: rank}.
 _ROW_MAPS: dict[str, frozenset[tuple[str, ...]]] = {
     "tissue_ranking": frozenset({("ranking_statistics", "brain_ranks")}),
@@ -1182,10 +1188,12 @@ def section_number_groups(section: str,
 
     Free-text values and the keys in `_NON_DATA_KEYS` are skipped, so a number inside a message, note, statement
     or provenance can never back a statement. A row without a usable label contributes nothing. A sub-row's label
-    carries as qualifiers the labels of the row it sits in.
+    carries as qualifiers the labels of the row it sits in, and a row in `_ROW_QUALIFIERS` also its own qualifier
+    fields (a body-wide cell-type row: its tissue).
     """
     lists = _ROW_LISTS.get(section, {})
     maps = _ROW_MAPS.get(section, frozenset())
+    qualifier_keys = _ROW_QUALIFIERS.get(section, {})
     top: list[NumberAt] = []
     rows: list[tuple[RowLabel, list[NumberAt]]] = []
 
@@ -1205,10 +1213,14 @@ def section_number_groups(section: str,
             if path in lists:
                 label_key = lists[path]
                 outer = row.names() if row is not None else ()
+                own_keys = qualifier_keys.get(path, ())
                 for item in node:
                     label = item.get(label_key) if isinstance(item, dict) else None
+                    own_names = [item.get(k) for k in own_keys] if isinstance(item, dict) else []
+                    if not all(isinstance(q, str) and q.strip() for q in own_names):
+                        continue
                     if isinstance(label, str) and label.strip():
-                        named = RowLabel(label.strip(), outer)
+                        named = RowLabel(label.strip(), (*outer, *(q.strip() for q in own_names)))
                         own = []
                         walk(item, path, own, named)
                         rows.append((named, own))
@@ -1336,8 +1348,8 @@ def statement_failures(item: ProfileStatement, index: _ProfileIndex, labels: dic
     if missing:
         failures.append(f"number(s) {missing[:5]} do not appear in the {item.section} result for {item.target}")
     if not_one_row:
-        failures.append(f"number(s) {not_one_row[:5]} are not all in one {item.section} row (cell type, tissue or "
-                        "transcript) that the statement names: name the row and take every number from it")
+        failures.append(f"number(s) {not_one_row[:5]} are not all in one {item.section} row (cell type with its "
+                        "tissue, tissue or transcript) that the statement names: name the row and take every number from it")
     if statistic_only and item.evidence_tier == _DATABASE:
         failures.append(f"number(s) {statistic_only[:5]} are computed values: use evidence_tier "
                         "computational_prediction and say 'predicted' or 'computed'")

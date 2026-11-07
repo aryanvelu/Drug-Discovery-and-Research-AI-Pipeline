@@ -620,17 +620,20 @@ def test_rows_that_are_all_unreadable_withhold_everything(build, ctx):
     assert all(t["dominant_hit"] is None for t in data["tissue_usage"] if t["tissue"] != "Muscle_Skeletal")
 
 
-@pytest.mark.parametrize("payload", [
-    {"data": gtex_exon_rows({A_OLD: GTEX_EXONS}), "paging_info": None},
-    {"data": [{**gtex_exon_rows({A_OLD: GTEX_EXONS})[0], "start": [9000]}],
-     "paging_info": {"numberOfPages": 1, "page": 0}},
+@pytest.mark.parametrize("payload, cortex_hit", [
+    # A null paging_info is read as one page (coordinator's fix): A.2's rows are readable and its exon at the
+    # variant is identical to the current one, so the hit is stated, exactly as with a well-formed answer.
+    ({"data": gtex_exon_rows({A_OLD: GTEX_EXONS}), "paging_info": None}, True),
+    # An unhashable coordinate leaves A.2 out, so its hit is withheld.
+    ({"data": [{**gtex_exon_rows({A_OLD: GTEX_EXONS})[0], "start": [9000]}],
+      "paging_info": {"numberOfPages": 1, "page": 0}}, None),
 ], ids=["paging-info-null", "start-is-a-list"])
-def test_a_malformed_exon_answer_is_a_withheld_result_never_a_crash(build, ctx, payload):
+def test_a_malformed_exon_answer_is_a_withheld_result_never_a_crash(build, ctx, payload, cortex_hit):
     registry, _ = build(world(exon=json_response(payload)))
     result = registry.execute(MAP, MAP_ARGS, ctx)
     assert result.ok is True, f"the tool crashed instead of withholding: {result.content}"
     usage_rows = {t["tissue"]: t for t in result.data["tissue_usage"]}
-    assert usage_rows["Brain_Cortex"]["dominant_hit"] is None
+    assert usage_rows["Brain_Cortex"]["dominant_hit"] is cortex_hit
 
 
 def test_an_unexpected_exception_type_is_not_swallowed(build, ctx, monkeypatch):

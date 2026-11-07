@@ -39,7 +39,9 @@ Definitions (stated in every result):
   of 17.8 item 1, 2026-11-06; `variant_exon_identical` True): either (a) the variant lies inside an exon of the
   current model and GTEx's model has an exon with exactly the same chromosome, strand, start and end (which then
   also contains it), so it falls in the transcript GTEx measured; or (b) the variant lies outside every exon of
-  BOTH models and VEP reports no hit on the current one (no splice-site hit either), so it does not. When the
+  BOTH models, and outside each exon's 2-base canonical splice window in both (a splice site of GTEx's model is
+  a hit there that VEP, reading only the current model, cannot see), and VEP reports no hit on the current one
+  (no splice-site hit either), so it does not. When the
   full models differ but the variant's exon matches, `exon_model_difference` names what differs. Anything else
   (the variant's exon boundaries differ, it overlaps an exon only partly, no GTEx exon model, a failed fetch):
   `dominant_hit` is None, `dominant_version_differs` says so and `note` states it plainly. A coding consequence
@@ -79,6 +81,7 @@ CODING_TERMS = frozenset({
 })
 SPLICE_SITE_TERMS = frozenset({"splice_donor_variant", "splice_acceptor_variant"})
 HIT_LOCATIONS = frozenset({"cds", "utr5", "utr3", "noncoding_exon", "exon", "splice_site"})
+SPLICE_SITE_WINDOW = 2  # canonical splice donor / acceptor: the 2 intronic bases next to each exon end
 
 GTEX_EXON_URL = f"{GTEX_API_BASE}/reference/exon"
 GTEX_GENOME_BUILD = "GRCh38/hg38"
@@ -120,7 +123,7 @@ class IsoformHit(BaseModel):
     # every exon of both with no hit), False when they do not, None when not compared.
     variant_exon_identical: bool | None = None
     exon_model_difference: str | None = None  # what differs, when the full models differ but the variant exon matches
-    protein_length_aa: int | None = None  # Ensembl translation length of the current version; None: non-coding
+    protein_length_aa: int | None = None  # Ensembl translation length of the current version; None: non-coding or unknown
 
 
 class TissueUse(BaseModel):
@@ -188,8 +191,9 @@ def _build_models(rows: dict[str, list[tuple[Any, Any, Any, Any]]]) -> dict[str,
     for transcript, exons in rows.items():
         chromosomes = {_chromosome(c) for c, _, _, _ in exons}
         strands = {_strand(s) for _, s, _, _ in exons}
-        pairs = {(start, end) for _, _, start, end in exons}
-        readable = all(_int(a) is not None and _int(b) is not None and a <= b for a, b in pairs)
+        # Plain ints only, checked before hashing: a JSON list/object coordinate would make the set raise TypeError.
+        readable = all(_int(a) is not None and _int(b) is not None and a <= b for _, _, a, b in exons)
+        pairs = {(start, end) for _, _, start, end in exons} if readable else set()
         if len(chromosomes) != 1 or len(strands) != 1 or None in chromosomes or None in strands or not readable:
             logger.info("exon model of %s is unreadable or inconsistent; it is not compared", transcript)
             continue
@@ -216,7 +220,8 @@ def gtex_exon_models(http: GenomicsHTTPClient, gencode_id: str, dataset_id: str)
                 continue
             rows.setdefault(transcript, []).append((row.get("chromosome"), row.get("strand"), row.get("start"),
                                                      row.get("end")))
-        pages = payload.get("paging_info", {}).get("numberOfPages") if isinstance(payload, dict) else None
+        paging = payload.get("paging_info") if isinstance(payload, dict) else None
+        pages = paging.get("numberOfPages") if isinstance(paging, dict) else None  # anything else: one page
         if not isinstance(pages, int) or page + 1 >= pages:
             return _build_models(rows)
     raise ValueError(f"GTEx listed more than {EXON_MAX_PAGES} pages of exons for {gencode_id}; refusing to guess")
@@ -271,7 +276,8 @@ def variant_exon_matches(
 ) -> bool | None:
     """Whether the two models agree at the variant (coordinator's amendment of 17.8): True when the current exon
     containing the variant exists with exactly the same chromosome, strand, start and end in GTEx's model (and VEP
-    calls it a hit), or when the variant lies outside every exon of both models and VEP reports no hit; False
+    calls it a hit), or when the variant lies outside every exon of both models, each exon widened by its 2-base
+    canonical splice window (a splice site is a hit, HIT_LOCATIONS), and VEP reports no hit; False
     otherwise; None when a model or the position is missing."""
     if current is None or gtex is None or span is None:
         return None
@@ -281,7 +287,10 @@ def variant_exon_matches(
     containing = [exon for exon in current.exons if exon[0] <= low and high <= exon[1]]
     if containing:
         return current_hit and containing[0] in gtex.exons
-    touches = any(start <= high and low <= end for model in (current, gtex) for start, end in model.exons)
+    window = SPLICE_SITE_WINDOW
+    touches = any(
+        start - window <= high and low <= end + window for model in (current, gtex) for start, end in model.exons
+    )
     return not touches and not current_hit
 
 
@@ -500,10 +509,12 @@ def _version_note(gtex_id: str, current: str, identical: bool | None, row: Isofo
             "from the current Ensembl model only."
         )
     if identical is False:
+        at_variant = ("differs from the current one at the variant"
+                      if row is not None and row.variant_exon_identical is False
+                      else "differs from the current one, and the two could not be compared at the variant")
         return (
             f"The versions differ: GTEx measured {gtex_id}, Ensembl now serves {current}, and GTEx's exon model of "
-            f"{gtex_id} differs from the current one at the variant, so whether the variant falls in the isoform "
-            "GTEx measured is not stated."
+            f"{gtex_id} {at_variant}, so whether the variant falls in the isoform GTEx measured is not stated."
         )
     return (  # not compared: the 17.3 note, unchanged
         f"The versions differ: GTEx measured {gtex_id}, Ensembl now serves {current}. The exon "

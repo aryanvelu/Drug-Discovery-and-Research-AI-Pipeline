@@ -468,12 +468,29 @@ def test_the_number_check_does_not_mutate_the_ledger_record():
     assert record.summary["genes"][1]["log2_fold_change"] == V
 
 
-def test_the_result_view_shows_four_figures_and_the_ledger_keeps_full_precision():
-    record = de_record([APOE_ROW, {**TREM2_ROW, "log2_fold_change": V}])
+def test_the_report_result_view_keeps_full_precision_and_does_not_alias_the_ledger():
+    # Contract 17.8 item 3 rounds what tools show the MODEL; the user-facing report keeps every digit (wave 5c
+    # review: base_mean 123456.7 must not become 123500.0 in the report).
+    record = de_record([APOE_ROW, {**TREM2_ROW, "log2_fold_change": V, "base_mean": 123456.7}])
     view = sa._result_view(record)
-    assert view["summary"]["genes"][1]["log2_fold_change"] == 0.2227
-    assert record.summary["genes"][1]["log2_fold_change"] == V
+    assert view["summary"]["genes"][1]["log2_fold_change"] == V
+    assert view["summary"]["genes"][1]["base_mean"] == 123456.7
     assert view["summary"]["n_case"] == 9 and isinstance(view["summary"]["n_case"], int)
+    view["summary"]["genes"][1]["log2_fold_change"] = 0.0
+    assert record.summary["genes"][1]["log2_fold_change"] == V
+
+
+@pytest.mark.parametrize("written", ["123456.7", "123500", "1.235e5"])  # full, displayed, displayed as e-notation
+def test_the_claim_check_accepts_both_the_full_and_the_displayed_number(written):
+    record = de_record([APOE_ROW, {**TREM2_ROW, "base_mean": 123456.7}])
+    assert failures([record], ct(f"TREM2 had a computed base mean of {written} in microglial cells.",
+                                 gene="TREM2")) == [], written
+
+
+def test_the_claim_check_still_rejects_a_number_that_is_neither():
+    record = de_record([APOE_ROW, {**TREM2_ROW, "base_mean": 123456.7}])
+    assert number_failures(failures([record], ct("TREM2 had a computed base mean of 123600 in microglial cells.",
+                                                 gene="TREM2")))
 
 
 # ================================================================== 4. wording: computed, and predicted not refused
@@ -623,7 +640,7 @@ def test_loop_the_caveat_is_lifted_at_eight_balanced_donors_per_group(tmp_path):
     assert run.report.status == "ok", failures_of(run)
 
 
-def test_loop_report_results_show_four_figures_and_keep_counts_exact(tmp_path):
+def test_loop_report_results_keep_full_precision_and_counts_exact(tmp_path):
     handle = handle_for((APOE_ENSEMBL, TREM2_ENSEMBL))
     script = [turn(search()), turn(load_call(("APOE", "TREM2"))),
               turn(call("gene_by_celltype", handle_id=handle, gene="APOE")),
@@ -632,9 +649,10 @@ def test_loop_report_results_show_four_figures_and_keep_counts_exact(tmp_path):
               turn(submit(cell_type_claims=[ct_claim(handle=handle)])), done()]
     run = Run(tmp_path, script, donors=standard_donors(4, 4, cells={MG: 15, AS: 12}))
     assert run.report.status == "ok", failures_of(run)
+    # The model saw 4 significant figures (17.8 item 3); the user-facing report keeps every digit (wave 5c review).
     for view in run.report.results:
         floats = list(_floats(view["summary"]))
         assert floats, view["tool"]
-        assert all(_four_figures(x) for x in floats), (view["tool"], [x for x in floats if not _four_figures(x)])
+        assert not all(_four_figures(x) for x in floats), (view["tool"], floats)
     de = next(v for v in run.report.results if v["tool"] == "sc_pseudobulk_de")["summary"]
     assert de["n_case"] == 4 and isinstance(de["n_case"], int)

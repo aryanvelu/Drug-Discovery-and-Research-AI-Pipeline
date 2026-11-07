@@ -126,6 +126,7 @@ from bioagents.transcripts.variant_isoforms import (
     gtex_exon_models,
     map_variant,
     vep_all_transcripts,
+    versions_differ,
 )
 from bioagents.variants.models import (
     Licence,
@@ -1421,7 +1422,7 @@ def make_isoform_usage_tool(context: _Context) -> Tool:
             "isoform differs between brain and other tissues. Healthy post-mortem donors; descriptive, no p-values. "
             "GTEx isoform versions are older than Ensembl's: each isoform also carries ensembl_current_id, the id "
             "to pass to the other transcript tools, and protein_length_aa (Ensembl translation length of that "
-            "current version, null if non-coding) for relating an isoform to literature names by length."
+            "current version, null if non-coding or unknown) for relating an isoform to literature names by length."
         ),
         input_model=IsoformUsageInput,
         fn=run,
@@ -1564,11 +1565,14 @@ def _ranking_message(identity: GeneIdentity, ranking: TissueRanking) -> str:
 
 
 def _ranked_row(row: Any, current: dict[str, Transcript] | None) -> dict[str, Any]:
-    """One ranked tissue as output, with the dominant isoform's current Ensembl id and protein length (no empty
-    tie list)."""
+    """One ranked tissue as output, with the dominant isoform's current Ensembl id, that current version's protein
+    length, and whether GTEx's version differs from it (None: no current transcript or no version; no empty tie
+    list)."""
     out = row.model_dump()
-    out["dominant_ensembl_current_id"] = _current_id(current, row.dominant_isoform)
+    current_id = _current_id(current, row.dominant_isoform)
+    out["dominant_ensembl_current_id"] = current_id
     out["dominant_protein_length_aa"] = _protein_length(current, row.dominant_isoform)
+    out["dominant_version_differs"] = versions_differ(current_id, row.dominant_isoform) if current_id else None
     if not out.get("dominant_tied"):
         out.pop("dominant_tied", None)
     return out
@@ -1634,8 +1638,9 @@ def make_tissue_ranking_tool(context: _Context) -> Tool:
         description=(
             "Rank GTEx tissues by a gene's median expression (gene-level median TPM, by HGNC id), highest first, "
             "with the dominant isoform per tissue from GTEx transcript medians, its current Ensembl id and "
-            "dominant_protein_length_aa (Ensembl translation length, null if non-coding) for relating it to "
-            "literature names by length. Medians are database facts; ranks, fraction of the top tissue and tau are "
+            "dominant_protein_length_aa (translation length of the current Ensembl version, null if non-coding or "
+            "unknown) for relating it to literature names by length; dominant_version_differs true means GTEx "
+            "measured an older version, which may encode a different length. Medians are database facts; ranks, fraction of the top tissue and tau are "
             "computed. Healthy post-mortem donors; descriptive, no p-values."
         ),
         input_model=TissueRankingInput,
@@ -1671,7 +1676,7 @@ TISSUE_USE_NOTE = (
     "of it equals the current one (chromosome, strand, every exon start/end); variant_exon_identical true: the "
     "variant lies in an exon identical in both, or outside every exon of both. Either way dominant_hit is stated; "
     "otherwise it is null. Coding consequences use the current model only. protein_length_aa: Ensembl length of the current "
-    "version (null: non-coding); no tool assigns literature isoform names."
+    "version (null: non-coding or unknown); no tool assigns literature isoform names."
 )
 MAP_FIELD_TIERS = {
     "isoforms": DATABASE_TIER,
@@ -1776,7 +1781,7 @@ def _isoform_row(hit: IsoformHit) -> dict[str, Any]:
                 out["variant_exon_identical"] = True  # what differs is named once, in tissue_version_note
     out = {k: v for k, v in out.items() if v is not None and v != []}
     if "protein_length_aa" not in out:
-        out["protein_length_aa"] = None  # stated explicitly: null means non-coding (contract 17.8)
+        out["protein_length_aa"] = None  # stated explicitly: null means non-coding or unknown (contract 17.8)
     return out
 
 
@@ -2154,7 +2159,7 @@ def make_map_variant_tool(context: _Context) -> Tool:
             "Ensembl transcript of its gene with VEP: per isoform whether the variant falls in it, the consequence "
             "terms, exon/intron/UTR position and any predicted protein change; joined with GTEx isoform usage to "
             "show which tissues mainly use the isoforms it falls in and which mainly use isoforms it does not. "
-            "Each transcript carries protein_length_aa (Ensembl translation length, null if non-coding) for "
+            "Each transcript carries protein_length_aa (Ensembl translation length, null if non-coding or unknown) for "
             "relating it to literature isoform names by length; when GTEx measured an older version, "
             "exon_model_identical / variant_exon_identical say whether GTEx's exon model equals the current one, "
             "in full or at the variant. No predictor scores "

@@ -349,12 +349,16 @@ def test_clinvar_tool_reports_a_banned_word_lookup_error_as_an_error_result(rig,
 # =========================================================================== get_vep_annotation unmatched MANE
 
 
-def test_vep_tool_masks_a_banned_word_mane_warning_and_answers_ok(rig, monkeypatch):
+def test_vep_tool_masks_a_banned_word_mane_warning_and_answers_ok(rig):
+    # Wave 5c review: vep.py masks the provider values inside its own warning template (and the tool checks the
+    # template), so the smuggled text enters through VEP's payload, the way it would live.
     rig.api.seed_v717i()
-    warning = (f"VEP's MANE Select consequence on ENST00000999999.1 ({QUOTE_SMUGGLER}) could not be matched; "
-               "it may belong to an overlapping gene.")
-    details = {"transcript_kind": "mane_select_unmatched", "warnings": [warning], "transcript_consequence_count": 2}
-    monkeypatch.setattr(tools_module, "vep_lookup", lambda http, variant: (vep(), details))
+    stranger = p.vep_consequence(transcript_id="ENST00000999999", hgvsc="ENST00000999999.1:c.1A>G", hgvsp=None,
+                                 terms=["missense_variant"], mane_select="NM_999999.1")
+    stranger["gene_symbol"] = QUOTE_SMUGGLER
+    payload = p.vep_v717i()
+    payload[0]["transcript_consequences"] = [stranger]
+    rig.api.vep[p.V717I_G] = payload
     result, out = rig.run("get_vep_annotation", {"variant": p.V717I_C})
     assert result.ok and out["status"] == "ok", out
     masked = [s for s in out["statements"] if "could not be matched" in s]

@@ -31,7 +31,8 @@ composition test, and searches the literature before (which cell types matter, k
 * Numbers in a cell-type claim match a value of the named result when they equal it rounded to the statement's own
   decimal places (95 matches 95.0; 0.2936 matches 0.29358), still whole-token and sign-aware, against the claim's
   row of that one record's summary (provenance excluded), at full precision or as displayed (4 significant figures).
-* Every float the tools and `_result_view` show is rounded to 4 significant figures; the ledger keeps full precision.
+* Every float the tools show the model is rounded to 4 significant figures; the ledger and the report's results
+  (`_result_view`) keep full precision.
 * compare_cell_types (17.1) and expression_across_body (17.2) come with `make_singlecell_tools`. Here they are
   informational: a cell_type_claim may not cite them (source_tool is unchanged) and they are not in the ledger.
 * ONE StepLogger per run, passed to `run_agent` and to the tools through `logger_factory=lambda run_id: logger`
@@ -39,6 +40,7 @@ composition test, and searches the literature before (which cell types matter, k
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import re
@@ -797,7 +799,8 @@ def _result_view(record: ResultRecord) -> dict[str, Any]:
         "genes": [{"symbol": g.symbol, "hgnc_id": g.hgnc_id, "ensembl_id": g.ensembl_id} for g in record.genes],
         "cell_types": list(record.cell_types),
         "disease_labels_as_stated": list(record.disease_labels),
-        "summary": round_for_display(record.summary),  # shown at 4 significant figures; the ledger keeps all
+        # The user-facing report keeps full precision; only what the tools show the MODEL is rounded (17.8 item 3).
+        "summary": copy.deepcopy(record.summary),  # a copy, so the report never aliases the ledger record
         "sha256": record.sha256,
         "timestamp": record.timestamp,
     }
