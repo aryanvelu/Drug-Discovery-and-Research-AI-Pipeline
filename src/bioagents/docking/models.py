@@ -258,6 +258,9 @@ class RedockControl(BaseModel):
 
     ligand: str                                 # the co-crystallised residue name that was re-docked
     copy_label: str = ""                        # which copy of it: chain, residue number, copies in the file
+    chain: str = ""                             # the chain of that copy, so the wording can place it
+    seq_id: int | None = None                   # its author residue number
+    n_copies: int = 1                           # how many copies of this ligand the file holds
     rmsd_a: float                               # the verdict: min over seeds of the symmetry-aware RMSD
     rmsds_a: list[float] = []                   # symmetry-aware RMSD per seed, in seed order
     file_order_rmsds_a: list[float] = []        # the file-order RMSD per seed, in the same order

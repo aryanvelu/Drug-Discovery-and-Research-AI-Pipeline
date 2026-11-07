@@ -704,6 +704,9 @@ def redock_control(
     return RedockControl(
         ligand=candidate.resname,
         copy_label=copy_label,
+        chain=candidate.chain,
+        seq_id=candidate.seq_id,
+        n_copies=n_copies or 1,
         rmsd_a=min(symmetry),
         rmsds_a=symmetry,
         file_order_rmsds_a=file_order,
@@ -1041,7 +1044,13 @@ class DockingWorkspace:
             sentence = "No redocking control was possible on this receptor."
         else:
             sentence = (
-                f"The redocking control re-docked {control.copy_label} and reproduced the known pose to "
+                # The ligand's own code is NOT repeated here: PDB component ids include HIT, which the
+                # wording guard bans in our own voice, and the code is already in the box reference and in
+                # `redock_ligand`. The copy is placed by chain and residue number, which is what 18.44
+                # item 2d needs named.
+                f"The redocking control re-docked the co-crystallised ligand in chain {control.chain} at "
+                f"residue {control.seq_id} ({control.n_copies} copy/copies in the file) and reproduced "
+                "the known pose to "
                 f"{', '.join(f'{value:g}' for value in control.rmsds_a)} A RMSD (symmetry-aware; "
                 f"{', '.join(f'{value:g}' for value in control.file_order_rmsds_a)} A matching atoms in "
                 f"file order) at seeds {', '.join(str(value) for value in control.seeds)}, exhaustiveness "
@@ -1053,8 +1062,9 @@ class DockingWorkspace:
             f"order compounds against each other under exactly this box, seed {self.seed} and "
             f"exhaustiveness {self.exhaustiveness}."
         )
-        # The reference names residues and a ligand code read out of the structure file; it is data, not
-        # our wording, so it is substituted after the check (as `no_score_wording` does with engine text).
+        # The reference and the control's copy label name residues and a ligand code read out of the
+        # structure file; it is data, not our wording, so it is substituted after the check (as
+        # `no_score_wording` does with engine text).
         assert_no_overclaim_all(text)
         return text.replace("<reference>", box.reference)
 
