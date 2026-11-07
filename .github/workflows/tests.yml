@@ -1,18 +1,15 @@
 name: tests
 
-# Runs the suite on every push and pull request. Two Claude Code sessions build in this repo at once,
-# so a red `main` can otherwise sit unnoticed between them: this is the check that catches it.
+# Runs the whole suite on every push and pull request, Postgres tests included. Two Claude Code sessions
+# build in this repo at once, so a red `main` can otherwise sit unnoticed between them: this is the check
+# that catches it.
 #
-# Postgres tests are NOT run here. They are marked `db` and skipped unless RUN_DB_TESTS=1, which the
-# project sets only in the main checkout, because their fixtures issue CREATE/DROP DATABASE and read
-# the repo's .env. Keeping CI to the mocked suite matches that convention and keeps the signal honest:
-# a green badge here means the mocked suite passes, NOT that the database layer was exercised.
+# Postgres tests (marked `db`) run against a throw-away pgvector service container, the same image as
+# docker-compose.yml. Their fixtures issue CREATE/DROP DATABASE, which is safe here because the container
+# lives only for this job. Settings are read from environment variables, which override `.env`
+# (config.load_settings); there is no `.env` in CI and none is needed.
 #
-# Verified in this exact configuration on 2026-11-05 before this file was committed:
-#   with    RUN_DB_TESTS=1 (laptop):  10219 passed,   3 skipped
-#   without RUN_DB_TESTS   (CI here):  9943 passed, 279 skipped
-# So 276 database tests do not run here, and migration tests are among them. Run the full suite in the
-# main checkout before trusting a release.
+# Owner's decision 2026-11-07: CI runs the database tests too (before this, it ran only the mocked suite).
 
 on:
   push:
@@ -27,12 +24,31 @@ concurrency:
 jobs:
   pytest:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          # A password for a container that exists only for this job and listens only on the runner.
+          # It is not a secret and guards nothing; a real secret must never appear in this file.
+          POSTGRES_PASSWORD: ci-throwaway-only
+          POSTGRES_DB: bioagents_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
 
     env:
       # Test-only values. No real key is needed or wanted: every test mocks the LLM and the embedder
-      # (project rule 7) and no test may reach the network. A real secret must never appear here.
+      # (project rule 7) and no test may reach the network.
       NCBI_EMAIL: ci@example.org
+      RUN_DB_TESTS: "1"
+      DATABASE_URL: postgresql://postgres@127.0.0.1:5432/bioagents
+      POSTGRES_PASSWORD: ci-throwaway-only
 
     steps:
       - uses: actions/checkout@v4
@@ -48,6 +64,11 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e . pytest
+
+      - name: Create the main database too
+        # The service creates bioagents_test; a few fixtures derive DSNs from DATABASE_URL (bioagents).
+        run: |
+          PGPASSWORD=ci-throwaway-only psql -h 127.0.0.1 -U postgres -c "CREATE DATABASE bioagents"
 
       - name: Run the suite
         run: pytest -q --maxfail=5
