@@ -505,16 +505,26 @@ def _extract_design(report: Any, producer: str) -> list[NewLedgerEntry]:
     plan = getattr(report, "plan", None)
     if plan is None:
         return entries
-    tools = {result.result_id: result.tool for result in getattr(report, "results", None) or ()}
+    results = getattr(report, "results", None) or ()
+    tools = {result.result_id: result.tool for result in results}
+    outputs = {result.result_id: getattr(result, "output", None) or {} for result in results}
     sample_text = (f"Proposed sample size (computational prediction, nothing has been run): n_biological "
                    f"{plan.n_biological} and n_technical {plan.n_technical}, from {plan.sample_size_tool} result "
                    f"{plan.sample_size_result_id}.")
+    # Per group or in total: the sample-size result says which (power: n_meaning; RNA-seq approximation: per group).
+    sample = outputs.get(plan.sample_size_result_id, {})
+    if sample.get("n_meaning"):
+        sample_text += f" n_biological counts {sample['n_meaning']}"
+        if sample.get("n_biological_total") is not None:
+            sample_text += f"; n_biological_total {sample['n_biological_total']}"
+        sample_text += "."
+    elif sample.get("n_per_group") is not None and sample.get("n_total") is not None:
+        sample_text += f" n_biological counts biological replicates per group; n_total {sample['n_total']}."
     candidates = [(sample_text, plan.sample_size_tool, plan.sample_size_result_id)]
     effect = plan.effect_size
     if effect.effect_size_result_id and effect.effect_size_result_id in tools:
         candidates.append((effect.statement, tools[effect.effect_size_result_id], effect.effect_size_result_id))
-    else:
-        candidates.append((effect.statement, plan.sample_size_tool, plan.sample_size_result_id))
+    # An effect size with no usable result of its own is not ledgered under the sample-size result.
     for statement in plan.statements or ():
         tool = tools.get(statement.result_ref)
         if tool is None:
@@ -697,12 +707,19 @@ def _run(env: SpecialistEnv, task: SpecialistTask, call: _Call, extract: _Extrac
     error = (_clip(getattr(report, "message", ""), _SUMMARY_CHARS) or "error") if status == "error" else None
     ids: list[int] = []
     passed = 0
-    try:
-        entries = extract(report, agent)
-        ids, passed = write_ledger(env.conn_factory, env.step_logger.run_id, entries, _ran_tools(memory.records))
-    except Exception as exc:  # noqa: BLE001 - the specialist's answer stands; its entries are not recorded
-        logger.warning("ledger write for %s failed: %s", agent, type(exc).__name__)
-        error = f"ledger write failed ({_detail(exc)})"
+    run_status = "ok" if status == "answered" else _final_run_status(report)  # "answered" is agent 2's ok
+    if run_status != "ok":
+        # As _curate: an error / max_steps / refused report's claims never become citable ledger entries.
+        env.step_logger.log("guard", "ledger", {"agent": agent},
+                            output={"outcome": "skipped", "reason": f"the run ended {run_status}, not ok"})
+    else:
+        try:
+            entries = extract(report, agent)
+            ids, passed = write_ledger(env.conn_factory, env.step_logger.run_id, entries,
+                                       _ran_tools(memory.records))
+        except Exception as exc:  # noqa: BLE001 - the specialist's answer stands; its entries are not recorded
+            logger.warning("ledger write for %s failed: %s", agent, type(exc).__name__)
+            error = f"ledger write failed ({_detail(exc)})"
     _curate(env, task, report)
     verdict = getattr(report, "verdict", None) if agent == "critique" else None
     blockers = critique_blockers(report) if agent == "critique" else []

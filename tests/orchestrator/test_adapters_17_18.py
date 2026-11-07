@@ -138,11 +138,14 @@ def test_a_statement_naming_a_result_that_does_not_exist_is_not_ledgered(caplog)
     assert "not among its results" in caplog.text
 
 
-def test_an_effect_size_without_its_own_result_rests_on_the_sample_size_result() -> None:
+def test_an_effect_size_without_its_own_result_is_not_ledgered() -> None:
+    """Review fix 13: an effect-size statement with no usable effect_size_convert result is skipped rather than
+    filed under the sample-size result (a different tool result than its source)."""
     for missing in (None, "r42"):
         entries = _extract_design(design_report(effect_result_id=missing, statements=[]), "design")
-        effect = [e for e in entries if e.claim_text.startswith("Assumed effect size")]
-        assert [e.source_ref for e in effect] == ["tool:power_sample_size:r1"]
+        assert not [e for e in entries if e.claim_text.startswith("Assumed effect size")]
+    entries = _extract_design(design_report(statements=[]), "design")
+    assert [e for e in entries if e.claim_text.startswith("Assumed effect size")]  # twin: with its own result
 
 
 def test_a_design_without_a_plan_ledgers_only_its_literature_claims() -> None:

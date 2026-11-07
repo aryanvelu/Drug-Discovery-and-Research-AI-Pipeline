@@ -25,8 +25,10 @@ every factual sentence traces to a verified ledger entry. What code decides, nev
   never a specialist's free text. Every drafted sentence is checked in code: each `[L<id>]` marker must name a
   verified entry of this run; a sentence with a number, a gene-like symbol or a causal verb needs at least
   one marker; each number must match a number in its cited entries (17.6 rule, `gene_profile.number_matches`);
-  each gene-like symbol must appear in them; a sentence citing a computational prediction must say so. A
-  failing sentence is removed and logged.
+  each gene-like symbol must appear in them, and with several markers at least one cited entry must hold all
+  of the sentence's numbers and symbols together; a causal verb needs a cited entry that states causation; an
+  overclaiming word (agent 18's audit pattern, negation-aware) is refused; a sentence citing a computational
+  prediction must say so. A failing sentence is removed and logged.
 * **Review.** Agent 18 critiques the kept sentences with their ledger citations mapped to chunk quotes and
   document facts. Any blocker, or a review that did not complete, means the report is NOT finalised: it is
   saved as BLOCKED with the blockers listed. Otherwise it is written to `<out_dir>/<run_id>.md` with
@@ -56,7 +58,8 @@ from bioagents.agents.citation import format_reference
 from bioagents.agents.experiment_designer import numbers_in
 from bioagents.agents.gene_profile import number_matches
 from bioagents.config import Settings
-from bioagents.critic.audit import CAUSAL_RE, PREDICTION_LABEL_RE
+from bioagents.critic.audit import CAUSAL_RE, PREDICTION_LABEL_RE, AuditStatement, tier_and_wording_audit
+from bioagents.critic.retraction import check_retraction
 from bioagents.llm.types import LLMRequest, LLMResponse, Message, ToolSpec, Usage
 from bioagents.orchestrator import ledger as ledger_store
 from bioagents.orchestrator.adapters import SpecialistEnv, run_specialist
@@ -105,11 +108,12 @@ PlannableAgent = Literal[
 PLANNABLE: frozenset[str] = frozenset(get_args(PlannableAgent))
 assert PLANNABLE <= set(get_args(SpecialistName)) and "critique" not in PLANNABLE
 
-# A task or question needing structure prediction, simulation or any GPU: refused, no cloud GPU exists (19.5).
-# "predicted structure" (AlphaFold DB's precomputed models, which agent 6 reads) is not matched.
+# A task or question needing structure prediction or simulation: refused, no cloud GPU exists (19.5).
+# Not matched: AlphaFold DB / "precomputed AlphaFold" models and "structure prediction" read from them (agent 6
+# reads those locally), and a bare "GPU" without "cloud". The plan's needs_cloud_gpu flag covers anything else.
 CLOUD_GPU_RE = re.compile(
     r"\b(alpha ?fold[- ]?(?:multimer|3)|colab ?fold|rosetta ?fold\w*|boltz-?\d?|chai-1|esm ?fold|open ?fold|"
-    r"cloud[- ]gpus?|gpus?|molecular dynamics|md simulations?|structure prediction|"
+    r"cloud[- ]gpus?|molecular dynamics|md simulations?|run(?:s|ning)?\s+alpha ?fold\d?(?!\s*(?:db|database)\b)|"
     r"predict(?:s|ing)?\s+(?:the\s+|a\s+|an\s+)?(?:\w+\s+){0,2}structures?|fold(?:ing)?\s+the\s+complex)\b",
     re.IGNORECASE,
 )
@@ -536,7 +540,8 @@ Rules, checked in code (a sentence that breaks one is deleted):
 - Any sentence with a number, a gene or protein symbol, or a causal verb (causes, drives, leads to, results in, \
 induces, triggers, determines) ends with one or more markers in exactly this form: [L12] or [L12][L15]. One id \
 per bracket, at most {MAX_MARKERS_PER_SENTENCE} per sentence, naming only entries given to you.
-- Copy every number exactly as it is written in a cited entry. Every symbol you write must appear in a cited entry.
+- Copy every number exactly as it is written in a cited entry. Every symbol you write must appear in a cited entry. \
+With several markers, at least one cited entry must contain all of the sentence's numbers and symbols.
 - Use a causal verb only when a cited entry itself states causation.
 - A sentence citing a computational_prediction entry says "predicted" or "computed" and goes in `computational`. \
 Never state a prediction as an observation.
@@ -584,10 +589,24 @@ def _symbol_in(symbol: str, text: str) -> bool:
     return re.search(rf"(?<![A-Za-z0-9]){re.escape(symbol)}(?![A-Za-z0-9])", text) is not None
 
 
+def _overclaim_words(text: str) -> list[str]:
+    """The certainty words agent 18's wording audit flags in `text` (its pattern and negation handling)."""
+    audit = tier_and_wording_audit([AuditStatement(text=text[:4_000], evidence_tier="literature")])
+    return [word for flag in audit.flags if flag.kind == "overclaim" for word in flag.matched]
+
+
+def _entry_holds(entry: LedgerEntry, numbers: Sequence[str], symbols: Iterable[str]) -> bool:
+    """True when this one entry contains every number and every symbol of the sentence."""
+    text = _entry_text(entry)
+    entry_numbers = numbers_in(text)
+    return (all(_number_supported(n, entry_numbers) for n in numbers)
+            and all(_symbol_in(s, text) for s in symbols))
+
+
 def sentence_failure(text: str, entries: dict[int, LedgerEntry]) -> tuple[str | None, tuple[int, ...]]:
     """(why the sentence must be removed or None, the ledger ids it cites). `entries`: verified, this run."""
-    if not any(ch.isalnum() for ch in text):
-        return "the sentence has no text", ()
+    if not any(ch.isalnum() for ch in _strip_markers(text)):  # a marker-only sentence ("[L2]") has no text
+        return "the sentence has no text", tuple(int(m.group(1)) for m in _MARKER.finditer(text))
     markers = _ANY_MARKER.findall(text)
     ids = tuple(int(m.group(1)) for m in _MARKER.finditer(text))
     if len(ids) != len(markers):
@@ -601,6 +620,9 @@ def sentence_failure(text: str, entries: dict[int, LedgerEntry]) -> tuple[str | 
     numbers = numbers_in(plain)
     symbols = _GENE_LIKE.findall(plain)
     causal = CAUSAL_RE.search(plain)
+    overclaim = _overclaim_words(plain)
+    if overclaim:
+        return f"overclaiming word(s) {', '.join(overclaim[:5])}", ids
     if not ids:
         if numbers or symbols or causal:
             needs = "a number" if numbers else ("a gene-like symbol" if symbols else "a causal verb")
@@ -615,6 +637,11 @@ def sentence_failure(text: str, entries: dict[int, LedgerEntry]) -> tuple[str | 
     absent = [s for s in dict.fromkeys(symbols) if not _symbol_in(s, evidence)]
     if absent:
         return f"symbol(s) {', '.join(absent[:5])} not in the cited entries", ids
+    if len(cited) > 1 and (numbers or symbols) and not any(_entry_holds(e, numbers, dict.fromkeys(symbols))
+                                                         for e in cited):
+        return "no single cited entry holds all of the sentence's numbers and symbols together", ids
+    if causal and not any(CAUSAL_RE.search(_entry_text(e)) for e in cited):
+        return f"causal wording ({causal.group(0)}) but no cited entry states causation", ids
     if any(e.evidence_tier == "computational_prediction" for e in cited) and not PREDICTION_LABEL_RE.search(plain):
         return "cites a computational prediction without saying predicted or computed", ids
     return None, ids
@@ -684,9 +711,16 @@ def _citations_for(entry: LedgerEntry) -> list[dict[str, Any]]:
 
 
 def review_statements(kept: Sequence[KeptSentence], entries: dict[int, LedgerEntry]) -> list[ReportStatement]:
-    """The kept sentences as agent 18's statements: marker-free text, tier from the cited entries, citations."""
+    """The kept sentences that cite ledger entries, as agent 18's statements: marker-free text, tier from the
+    cited entries, citations.
+
+    A kept sentence without markers is not sent: it passed the guard, so it carries no number, gene-like symbol
+    or causal verb, and agent 18 would block it as an uncited literature statement. It stays in the report.
+    """
     statements: list[ReportStatement] = []
     for sentence in kept:
+        if not sentence.ledger_ids:
+            continue
         cited = [entries[i] for i in sentence.ledger_ids]
         tiers = {e.evidence_tier for e in cited}
         if "computational_prediction" in tiers:
@@ -935,6 +969,8 @@ def _note_incomplete(run: _Run, topic: str, result: AgentResult) -> None:
     elif result.status in _INCOMPLETE:
         detail = result.error or result.summary
         run.not_completed.append(f"{topic} ({result.agent}): {result.status} - {_clip(detail, 200)}")
+    elif result.error:  # e.g. status ok but its ledger write failed: its evidence is missing, never silently
+        run.not_completed.append(f"{topic} ({result.agent}): {result.status}, but {_clip(result.error, 200)}")
 
 
 def _verified_entries(run: _Run, ids: Iterable[int]) -> dict[int, LedgerEntry]:
@@ -985,6 +1021,35 @@ def _budget_stop(run: _Run, kept: Sequence[KeptSentence] | None, entries: dict[i
                    summary_fallback="The budget ran out before a summary could be written.")
 
 
+def _retraction_review(run: _Run, kept: Sequence[KeptSentence], entries: dict[int, LedgerEntry]
+                       ) -> tuple[list[str], list[str]]:
+    """(blockers for retracted cited papers, notes for papers whose status is not none_found) - code only.
+
+    The agent-2 route has no agent 18 review, so every cited document's DOI/PMID goes through
+    critic.retraction.check_retraction (Crossref + Europe PMC, no model call). A document with no identifier,
+    or a check that fails, is `unknown` and stated; only `retracted` blocks (owner, contract 19).
+    """
+    cited = [entries[i] for i in sorted({i for s in kept for i in s.ledger_ids})]
+    _, documents = load_reference_documents(run.env.conn_factory, cited)
+    retracted: list[str] = []
+    unconfirmed: list[str] = []
+    for document_id, record in sorted(documents.items()):
+        doi, pmid = record.get("doi"), record.get("pmid")
+        label = f"document {document_id}" + (f" (DOI {doi})" if doi else (f" (PMID {pmid})" if pmid else ""))
+        try:
+            result = check_retraction(doi=doi, pmid=pmid, settings=run.settings)
+            status, message = result.status, result.message
+        except Exception as exc:  # noqa: BLE001 - no usable identifier, or the check failed: unknown, never none_found
+            status, message = "unknown", f"not checked ({type(exc).__name__})"
+        run.log.log("guard", "check_retraction", {"document_id": document_id, "doi": doi, "pmid": pmid},
+                    output={"status": status, "message": _clip(message, 200)})
+        if status == "retracted":
+            retracted.append(f"{label}: retracted ({_clip(message, 200)})")
+        elif status != "none_found":
+            unconfirmed.append(f"{label}: {status}")
+    return retracted, unconfirmed
+
+
 def _literature_route(run: _Run) -> OrchestratorReport:
     """Agent 2 alone: no plan, no synthesis; the report is agent 2's own verified claims."""
     task = SpecialistTask(agent="literature_qa", question=run.question)
@@ -1001,11 +1066,21 @@ def _literature_route(run: _Run) -> OrchestratorReport:
     if result.status in _INCOMPLETE:
         _note_incomplete(run, "Literature", result)
         return run.report("error", f"agent 2 did not complete: {_clip(result.error or result.summary)}")
+    _note_incomplete(run, "Literature", result)
     kept, removed = guard_sentences(listing_sections(list(entries.values()), run.topics), entries, run.log)
     run.removed += removed
+    retracted, unconfirmed = _retraction_review(run, kept, entries)
+    if retracted:
+        run.blockers = retracted
+        banner = (f"BLOCKED: a cited paper is retracted (listed below). This report is not finalised. "
+                  f"{UNREVIEWED_NOTE}")
+        return _finish(run, "blocked", f"not finalised: {len(retracted)} retracted citation(s)", kept, entries,
+                       banner=banner, summary_fallback="Answered by agent 2, but a cited paper is retracted.")
     fallback = ("No relevant, verified answer was found in the indexed literature." if not kept else
                 "Answered directly by agent 2 (literature Q&A) from the indexed literature.")
     banner = f"Answered directly by agent 2 (literature Q&A): no plan and no synthesis. {UNREVIEWED_NOTE}"
+    if unconfirmed:
+        banner += f" Retraction status not confirmed for: {'; '.join(unconfirmed)}."
     return _finish(run, "ok", "answered by agent 2" if kept else "agent 2 found no verified answer", kept, entries,
                    banner=banner, summary_fallback=fallback)
 
@@ -1117,12 +1192,15 @@ def _orchestrate(run: _Run) -> OrchestratorReport:
     run.removed += removed
     if not kept:
         return run.report("error", "every drafted sentence failed the citation guard; nothing could be reported")
+    if not any(s.ledger_ids for s in kept):
+        return run.report("error", "no kept sentence cites a ledger entry; nothing could be reported")
     review = _review(run, kept, entries)
     if review is None:
         run.not_completed.append("Review by agent 18: not started, the budget was reached")
         return _budget_stop(run, kept, entries)
     if run.budget.stop_reason is not None and review.status != "ok":
         run.not_completed.append("Review by agent 18: stopped by the budget during the run")
+        run.blockers = list(review.blockers)  # code blockers found before the stop are listed, not lost
         return _budget_stop(run, kept, entries)
     run.blockers = list(review.blockers)
     if review.status != "ok" or review.verdict == "blocked" or review.blockers:

@@ -73,6 +73,14 @@ def _entry(entry_id: int, kind: str, source_ref: str, claim: str, tier: str, quo
                        verification="checked" if verified else "failed", parent_ids=[], created_at=NOW)
 
 
+@pytest.fixture(autouse=True)
+def no_retraction_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review fix 5 added a code-only retraction check to the agent-2 route; stub it so no test reaches Crossref
+    or Europe PMC. Tests of the check itself live in test_orchestrator_review_fixes.py."""
+    monkeypatch.setattr(orch, "check_retraction",
+                        lambda doi=None, pmid=None, **kw: SimpleNamespace(status="none_found", message="none found"))
+
+
 def lit(entry_id: int, claim: str, chunk: int, quote: str, **kw: Any) -> LedgerEntry:
     return _entry(entry_id, "chunk_ref", f"chunk:{chunk}", claim, "literature", quote, **kw)
 
@@ -710,12 +718,21 @@ def test_more_than_five_markers_twin() -> None:
 @pytest.mark.parametrize("bad, good", [
     ("Carriers had a 2.9-fold higher risk.", "Carriers had a 2.9-fold higher risk [L1]."),
     ("TREM2 is expressed by microglia.", "TREM2 is expressed by microglia [L2]."),
-    ("Microglia drive plaque compaction.", "Microglia drive plaque compaction [L5]."),
-    ("Plaques cause microglial clustering.", "Plaques cause microglial clustering [L5]."),
 ])
 def test_number_symbol_or_causal_verb_needs_a_marker(bad: str, good: str) -> None:
     assert "no [L<id>] marker" in (failure(bad) or "")
     assert failure(good) is None
+
+
+@pytest.mark.parametrize("sentence", ["Microglia drive plaque compaction.", "Plaques cause microglial clustering."])
+def test_a_causal_verb_needs_a_marker_and_a_cited_entry_that_states_causation(sentence: str) -> None:
+    """Review fix 4: a causal sentence needs a marker, and the cited entry must itself state causation. L5
+    ("Microglia cluster around amyloid plaques.") states co-location only, so citing it is refused; an entry
+    stating the causal link is accepted."""
+    assert "no [L<id>] marker" in (failure(sentence) or "")
+    assert failure(sentence.rstrip(".") + " [L5].") is not None
+    causal = {7: lit(7, sentence, 20, sentence.rstrip("."))}
+    assert failure(sentence.rstrip(".") + " [L7].", causal) is None
 
 
 def test_accepted_twin_a_plain_sentence_needs_no_marker() -> None:
