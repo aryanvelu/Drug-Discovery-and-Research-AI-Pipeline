@@ -34,8 +34,16 @@ CHUNK_1 = (
     "Microglial responses were insignificant in controls. Levels rose ... then fell."
 )
 CHUNK_2 = "LRRK2 kinase activity was elevated in Parkinson's disease patients."
-QUOTE_1 = "raise the risk of Alzheimer's disease"
+# Since piece 9.6 a gene symbol in a statement is an identifier its quote must name (contract 19.6 amendment), so
+# the quote of the default claim ("TREM2 variants raise ...") names TREM2 itself.
+QUOTE_1 = "TREM2 variants raise the risk of Alzheimer's disease"
 QUOTE_2 = "LRRK2 kinase activity was elevated"
+LRRK2_STATEMENT = "LRRK2 kinase activity was elevated in patients."
+# A metadata-only claim may state only the cited bibliographic fact (contract 12.8), and its value is compared
+# with the document record (19.6), so these claims state the value the fake database holds.
+YEAR_STATEMENT = "The paper was published in 2023."
+JOURNAL_STATEMENT = "Published in Journal of Tests."
+_AGENT3_DOCUMENT_SQL = "FROM documents WHERE id = %s"
 DOC_1, DOC_2 = 101, 102  # make_row gives chunk N the document 100 + N
 LONG_WORDS = [f"word{i}" for i in range(60)]
 CTX = ToolContext(run_id="direct")
@@ -64,11 +72,25 @@ class Corpus:
         self.stored = {row["chunk_id"]: row for row in [*hits, *stored]}
         self.documents = list(documents)
 
+    def document_records(self) -> dict[int, dict[str, Any]]:
+        """Agent 3's view of each document (its `_DOCUMENT_SQL` columns), for the metadata-value check (19.6)."""
+        records: dict[int, dict[str, Any]] = {}
+        for row in [*self.stored.values(), *self.documents]:
+            records[row["document_id"]] = {
+                "id": row["document_id"], "source": "pubmed", "title": row.get("title"),
+                "authors": row.get("authors", []), "journal": row.get("journal"), "pub_year": row.get("pub_year"),
+                "doi": row.get("doi"), "pmid": row.get("pmid"), "pmcid": row.get("pmcid"),
+            }
+        return records
+
     def __call__(self, sql: str, params: Any) -> list[dict[str, Any]]:
         if "set_config" in sql or "ts_rank" in sql:
             return []
         if "<=>" in sql:
             return [dict(row) for row in self.hits]
+        if _AGENT3_DOCUMENT_SQL in sql and isinstance(params, tuple):
+            record = self.document_records().get(params[0])
+            return [dict(record)] if record else []
         if "chunk_id" in (params or {}):
             row = self.stored.get(params["chunk_id"])
             return [dict(row)] if row else []
@@ -212,7 +234,7 @@ class TestNormalPath:
     def test_several_claims_and_citations(self) -> None:
         output = expect_accepted(
             claim(quote_cite(1), quote_cite(2, QUOTE_2), statement="Two findings."),
-            claim(meta_cite(DOC_2, "journal", "Journal of Tests"), statement="Published there."),
+            claim(meta_cite(DOC_2, "journal", "Journal of Tests"), statement=JOURNAL_STATEMENT),
         )
         assert [len(c.citations) for c in output.claims] == [2, 1]
 
@@ -233,9 +255,9 @@ class TestNormalPath:
         assert all("cures" not in c.statement for c in run.output.claims)
 
     @pytest.mark.parametrize("variant", [
-        "raise   the\nrisk of Alzheimer's disease",  # whitespace is collapsed
-        "raise the risk of Alzheimer’s disease",  # curly apostrophe
-        "“raise the risk of Alzheimer's disease”",  # quote marks around the whole quote
+        "TREM2 variants raise   the\nrisk of Alzheimer's disease",  # whitespace is collapsed
+        "TREM2 variants raise the risk of Alzheimer’s disease",  # curly apostrophe
+        "“TREM2 variants raise the risk of Alzheimer's disease”",  # quote marks around the whole quote
     ])
     def test_normalised_forms_of_a_verbatim_quote_pass(self, variant: str) -> None:
         assert expect_accepted(claim(quote_cite(1, variant))).status == "answered"
@@ -274,7 +296,8 @@ class TestChunkIds:
 
     def test_get_chunk_makes_a_stored_chunk_citable(self) -> None:
         corpus = Corpus(stored=[make_row(2, text=CHUNK_2)])
-        run = Run([turn(call("get_chunk", chunk_id=2)), turn(submit("answered", [claim(quote_cite(2, QUOTE_2))])), done()], corpus)
+        cited = claim(quote_cite(2, QUOTE_2), statement=LRRK2_STATEMENT)
+        run = Run([turn(call("get_chunk", chunk_id=2)), turn(submit("answered", [cited])), done()], corpus)
         assert run.output.status == "answered"
 
     def test_failed_get_chunk_does_not_make_the_id_citable(self) -> None:
@@ -364,7 +387,8 @@ class TestQuotes:
 
     def test_quote_of_exactly_40_words_passes(self) -> None:
         corpus = Corpus(hits=[make_row(1, text=" ".join(LONG_WORDS))])
-        assert expect_accepted(claim(quote_cite(1, " ".join(LONG_WORDS[:40]))), corpus=corpus).status == "answered"
+        cited = claim(quote_cite(1, " ".join(LONG_WORDS[:40])), statement="The passage lists forty words.")
+        assert expect_accepted(cited, corpus=corpus).status == "answered"
 
     @pytest.mark.parametrize("joiner", [" ", " ", "\n"])
     def test_verbatim_quote_of_41_words_is_rejected(self, joiner: str) -> None:
@@ -390,7 +414,8 @@ class TestQuotes:
         """Contract 9.1: tool output is capped at 2000 characters and the session keeps the full text."""
         text = "x" * 2500 + " tail passage kept in the session"
         corpus = Corpus(hits=[make_row(1, text=text)])
-        assert expect_accepted(claim(quote_cite(1, "tail passage kept")), corpus=corpus).status == "answered"
+        cited = claim(quote_cite(1, "tail passage kept"), statement="A tail passage is kept.")
+        assert expect_accepted(cited, corpus=corpus).status == "answered"
 
     def test_quote_copied_with_the_truncation_marker_is_rejected(self) -> None:
         corpus = Corpus(hits=[make_row(1, text="alpha " * 500)])
@@ -407,13 +432,24 @@ class TestDocuments:
         assert "document_id" in failures[0] and "not returned" in failures[0]
 
     def test_document_of_a_retrieved_chunk_is_citable(self) -> None:
-        assert expect_accepted(claim(meta_cite(DOC_1))).status == "answered"
+        assert expect_accepted(claim(meta_cite(DOC_1), statement=YEAR_STATEMENT)).status == "answered"
 
     @pytest.mark.parametrize("lookup", [{"document_id": 777}, {"pmid": "40000777"}])
     def test_document_from_a_metadata_lookup_is_citable(self, lookup: dict[str, Any]) -> None:
         corpus = Corpus(documents=[document_row(777)])
-        run = Run([turn(call("get_document_metadata", **lookup)), turn(submit("answered", [claim(meta_cite(777))])), done()], corpus)
+        cited = claim(meta_cite(777), statement=YEAR_STATEMENT)
+        run = Run([turn(call("get_document_metadata", **lookup)), turn(submit("answered", [cited])), done()], corpus)
         assert run.output.status == "answered"
+
+    def test_metadata_value_that_differs_from_the_document_record_is_rejected(self) -> None:
+        """Contract 19.6: agent 2 now compares a metadata value with the document record (twin of the above)."""
+        failures = expect_rejected(claim(meta_cite(DOC_1, value="2022"), statement="The paper was published in 2022."))
+        assert "does not match" in failures[0]
+
+    def test_metadata_only_claim_that_asserts_a_finding_is_rejected(self) -> None:
+        """Contract 12.8 through agent 2: a publication year is no evidence for a finding."""
+        failures = expect_rejected(claim(meta_cite(DOC_1), statement="TREM2 variants raise risk, as of 2023."))
+        assert "says more than the cited document record" in failures[0]
 
     def test_failed_metadata_lookup_does_not_make_the_document_citable(self) -> None:
         run = Run([turn(call("get_document_metadata", document_id=777)), turn(submit("answered", [claim(meta_cite(777))])), done()], Corpus())
@@ -998,7 +1034,8 @@ class TestMakeSubmitAnswerTool:
 
     def test_quote_is_checked_against_the_sessions_full_text(self) -> None:
         self.session.record([make_chunk(1, text="x" * 2500 + " the tail")])
-        assert self.execute({"status": "answered", "claims": [claim(quote_cite(1, "the tail"))]}).data["accepted"] is True
+        cited = claim(quote_cite(1, "the tail"), statement="The passage has a tail.")
+        assert self.execute({"status": "answered", "claims": [cited]}).data["accepted"] is True
 
     def test_not_found_on_an_empty_session_with_no_search_is_rejected(self) -> None:
         assert self.execute({"status": "not_found"}).data["accepted"] is False

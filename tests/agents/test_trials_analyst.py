@@ -1652,13 +1652,23 @@ class TestArgumentValidation:
         any_rejection(run.blocks()[-1])
 
     def test_a_valid_metadata_citation_is_accepted(self) -> None:
+        # Since contract 19.6 the value is compared with the document record (the fake database holds 2023)
+        # and a metadata-only claim must state the cited value and nothing more (12.8).
         good = {"kind": "metadata", "document_id": 101, "field": "pub_year", "value": "2023"}
-        run = Run(
-            happy(
-                claims=[claim(statement="The cited paper was published in that year.", citations=[good])]
-            )
-        )
+        run = Run(happy(claims=[claim(statement="The paper was published in 2023.", citations=[good])]))
         accepted(run.blocks()[-1])
+
+    def test_a_metadata_citation_that_differs_from_the_document_record_is_rejected(self) -> None:
+        """The refused twin of the above: the record says 2023, the citation says 2021."""
+        bad = {"kind": "metadata", "document_id": 101, "field": "pub_year", "value": "2021"}
+        run = Run(happy(claims=[claim(statement="The paper was published in 2021.", citations=[bad])]))
+        assert any("does not match" in failure for failure in failures_of(run))
+
+    def test_a_metadata_only_claim_that_states_more_than_the_record_is_rejected(self) -> None:
+        good = {"kind": "metadata", "document_id": 101, "field": "pub_year", "value": "2023"}
+        statement = "The paper, published in 2023, reports the programme failed."
+        run = Run(happy(claims=[claim(statement=statement, citations=[good])]))
+        assert any("says more than the cited document record" in f for f in failures_of(run))
 
     def test_every_advertised_schema_forbids_unknown_properties(self) -> None:
         for spec in real_registry().specs():

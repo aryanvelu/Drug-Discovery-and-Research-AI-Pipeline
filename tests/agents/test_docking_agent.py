@@ -815,17 +815,44 @@ class TestLiteratureClaimNumbers:
         accepted(run.blocks()[-1])
         assert run.report.status == "ok"
 
-    def test_an_identifier_in_the_statement_is_a_name_and_not_a_number(
+    IDENTIFIER_STATEMENT = "Published work describes that pocket in PDB 1TUP, the structure of UniProt P04637."
+
+    def test_an_identifier_in_a_literature_claim_must_be_named_by_its_quote(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        """A PDB entry id and an accession must not be read as digits, or an honest claim is refused."""
+        """Contract 19.6 amendment: an identifier mixing letters and digits (1TUP, P04637) is matched, never
+        skipped. A literature claim naming one whose verified quote does not is refused, because nothing the
+        claim cites says the paper is about that entry."""
         run = literature_run(
+            monkeypatch, tmp_path, self.IDENTIFIER_STATEMENT, citations=[quote_cite(1, QUOTE)]
+        )
+        failures = " ".join(rejection(run.blocks()[-1]))
+        assert "statement contains a number that is not in its quotes" in failures
+        assert run.report.claims == []
+
+    def test_an_identifier_named_by_the_quote_is_accepted(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The accepted twin: the same statement passes once the quote names 1TUP and P04637, so the
+        identifiers are read as names (agent 10's own number check skips them) and only matched by 19.6."""
+        chunk = (
+            "The pocket was resolved in PDB 1TUP, the structure of UniProt P04637, and the co-crystallised "
+            "ligand marks that site."
+        )
+        run = screened_run(
             monkeypatch,
             tmp_path,
-            "Published work describes that pocket in PDB 1TUP, the structure of UniProt P04637.",
-            citations=[quote_cite(1, QUOTE)],
+            score_claims=[score_claim(SCORE_ONLY)],
+            claims=[
+                {
+                    "statement": self.IDENTIFIER_STATEMENT,
+                    "citations": [quote_cite(1, "resolved in PDB 1TUP, the structure of UniProt P04637")],
+                }
+            ],
+            rows=[make_row(1, text=chunk)],
         )
         accepted(run.blocks()[-1])
+        assert len(run.report.claims) == 1
 
     def test_a_number_inside_a_verified_quote_needs_no_other_support(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path

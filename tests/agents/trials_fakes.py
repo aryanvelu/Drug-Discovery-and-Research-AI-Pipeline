@@ -282,12 +282,24 @@ def happy(
 
 
 def corpus(rows: list[dict[str, Any]]) -> Any:
-    """A responder for `FakeConnectionFactory`: vector hits for a `<=>` query, one row by chunk_id."""
+    """A responder for `FakeConnectionFactory`: vector hits for a `<=>` query, one row by chunk_id, and the
+    document record of each row's paper for agent 3's metadata-value check (contract 19.6)."""
     stored = {row["chunk_id"]: row for row in rows}
+    documents = {
+        row["document_id"]: {
+            "id": row["document_id"], "source": "pubmed", "title": row.get("title"), "authors": [],
+            "journal": row.get("journal"), "pub_year": row.get("pub_year"), "doi": row.get("doi"),
+            "pmid": row.get("pmid"), "pmcid": row.get("pmcid"),
+        }
+        for row in rows
+    }
 
     def respond(sql: str, params: Any) -> list[dict[str, Any]]:
         if "<=>" in sql:
             return [dict(row) for row in rows]
+        if "FROM documents WHERE id = %s" in sql and isinstance(params, tuple):
+            record = documents.get(params[0])
+            return [dict(record)] if record else []
         if isinstance(params, dict) and "chunk_id" in params:
             row = stored.get(params["chunk_id"])
             return [dict(row)] if row else []
