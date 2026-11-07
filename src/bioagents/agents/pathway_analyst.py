@@ -818,14 +818,12 @@ def membership_findings(
             continue
         findings[key] = Finding(
             hgnc_id=record.hgnc_id,
-            # `FindingKind` has no `pathway` member (migration 0004 added `compound` and `target` only), so
-            # a membership is filed as `other` with its real kind in the payload. Adding a kind is a
-            # migration plus a contract change, which is the owner's call -- see the build report.
-            kind="other",
+            # Contract 18.40 item 1's own kind, which migration 0006 added to `FindingKind` and to the
+            # dossier's CHECK constraint, so "every pathway finding for a gene" is a query.
+            kind="pathway",
             evidence_tier=DATABASE_TIER,
             statement=record.statement,
             payload={
-                "subkind": "pathway_membership",
                 "st_id": record.pathway.st_id,
                 "st_id_version": record.pathway.st_id_version,
                 "pathway_name": record.pathway.display_name,

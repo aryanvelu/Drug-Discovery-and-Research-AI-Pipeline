@@ -30,6 +30,9 @@ from tests.db.test_init_sql import INIT_SQL_HISTORICAL_DIM as PREVIOUS_DIM
 # The `db` marks are applied per class, not per module: the last class needs no database.
 
 VERSION = "0005_embedding_dim"
+# Migrations shipped after 0005 (0006_pathway_kind onwards). An upgrade from 0004 applies 0005 and then these;
+# none of them touches chunks.embedding, which TestWithoutADatabase pins.
+LATER_VERSIONS = sorted(path.stem for path in DEFAULT_MIGRATIONS_DIR.glob("*.sql") if path.stem > VERSION)
 INDEX = "chunks_embedding_hnsw"
 
 
@@ -176,14 +179,14 @@ class TestWhatTheMigrationChanges:
 class TestUpgradingFromTheOldDimension:
     def test_an_empty_table_upgrades(self, pre_0005_conn: psycopg.Connection) -> None:
         assert count(pre_0005_conn, "chunks") == 0
-        assert apply_migrations(pre_0005_conn) == [VERSION]
+        assert apply_migrations(pre_0005_conn) == [VERSION, *LATER_VERSIONS]
         assert column_type(pre_0005_conn) == f"vector({EMBEDDING_DIM})"
 
     def test_rows_with_no_embedding_do_not_block_the_upgrade(self, pre_0005_conn: psycopg.Connection) -> None:
         document = insert_document(pre_0005_conn)
         chunk = insert_chunk(pre_0005_conn, document, text="not embedded yet", embedding=None)
         pre_0005_conn.commit()
-        assert apply_migrations(pre_0005_conn) == [VERSION]
+        assert apply_migrations(pre_0005_conn) == [VERSION, *LATER_VERSIONS]
         row = pre_0005_conn.execute("SELECT text, embedding FROM chunks WHERE id = %s", (chunk,)).fetchone()
         assert row["text"] == "not embedded yet" and row["embedding"] is None
 
@@ -250,7 +253,7 @@ class TestItRefusesWhileAnyEmbeddingIsStored:
         pre_0005_conn.rollback()
         pre_0005_conn.execute("UPDATE chunks SET embedding = NULL WHERE embedding IS NOT NULL")
         pre_0005_conn.commit()
-        assert apply_migrations(pre_0005_conn) == [VERSION]
+        assert apply_migrations(pre_0005_conn) == [VERSION, *LATER_VERSIONS]
         assert column_type(pre_0005_conn) == f"vector({EMBEDDING_DIM})"
         assert count(pre_0005_conn, "chunks") == 2  # the chunks themselves were kept, only the vectors went
 
@@ -282,9 +285,14 @@ class TestWithoutADatabase:
         assert errors.RaiseException.sqlstate == "P0001"
         assert issubclass(errors.RaiseException, psycopg.Error)
 
-    def test_the_migration_ships_and_is_the_last_one(self) -> None:
+    def test_the_migration_ships_and_nothing_after_0005_touches_the_embedding_column(self) -> None:
+        # 0005 used to be pinned as the last migration; 0006_pathway_kind (contract 18.40 item 1) follows it.
+        # What the upgrade tests rely on is that no later migration changes the embedding column again.
         versions = sorted(path.stem for path in DEFAULT_MIGRATIONS_DIR.glob("*.sql"))
-        assert VERSION in versions and versions[-1] == VERSION
+        assert VERSION in versions
+        for later in LATER_VERSIONS:
+            text = (DEFAULT_MIGRATIONS_DIR / f"{later}.sql").read_text(encoding="utf-8")
+            assert "embedding" not in text.lower(), later
 
     def test_the_file_states_the_refusal_the_recovery_and_the_new_dimension(self) -> None:
         text = (DEFAULT_MIGRATIONS_DIR / f"{VERSION}.sql").read_text(encoding="utf-8")
@@ -298,6 +306,6 @@ class TestWithoutADatabase:
         names = sorted(path.stem for path in directory.glob("*.sql"))
         assert names and VERSION not in names
         assert names == sorted(
-            path.stem for path in DEFAULT_MIGRATIONS_DIR.glob("*.sql") if path.stem != VERSION
+            path.stem for path in DEFAULT_MIGRATIONS_DIR.glob("*.sql") if path.stem < VERSION
         )
         assert f"vector({PREVIOUS_DIM})" in (directory / "0001_init.sql").read_text(encoding="utf-8")

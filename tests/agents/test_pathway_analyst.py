@@ -694,8 +694,8 @@ def test_only_database_tier_memberships_become_findings(monkeypatch: pytest.Monk
     findings = run.report.findings
     assert len(findings) == 2
     assert {finding.evidence_tier for finding in findings} == {DATABASE_TIER}
-    assert {finding.kind for finding in findings} == {"other"}
-    assert {finding.payload["subkind"] for finding in findings} == {"pathway_membership"}
+    assert {finding.kind for finding in findings} == {"pathway"}  # contract 18.40 item 1
+    assert all("subkind" not in finding.payload for finding in findings)
     assert {finding.hgnc_id for finding in findings} == {APP_HGNC}
     assert {finding.source_agent for finding in findings} == {SOURCE_AGENT}
     assert {finding.run_id for finding in findings} == {"agent13-run"}
@@ -715,7 +715,7 @@ def test_no_enrichment_term_or_metric_reaches_a_finding(monkeypatch: pytest.Monk
     assert run.report.findings, "no findings at all would make the search below vacuous"
     blob = json.dumps([finding.model_dump() for finding in run.report.findings], default=str)
     # The control: the blob really is the findings, so a token missing from it means something.
-    assert "pathway_membership" in blob and PLATELET_ST_ID in blob
+    assert '"kind": "pathway"' in blob and PLATELET_ST_ID in blob
     for forbidden in ("GO:0061900", "fdr", "local_clustering", "weighted_degree", "enriched",
                       PREDICTION_TIER):
         assert forbidden not in blob, forbidden

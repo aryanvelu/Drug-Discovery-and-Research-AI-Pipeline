@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 MetadataField = Literal["title", "journal", "pub_year", "doi", "pmid", "pmcid"]
 EvidenceTier = Literal["literature", "database", "computational_prediction"]
 FindingKind = Literal[
-    "literature_claim", "expression_result", "structure", "variant", "compound", "target", "other"
+    "literature_claim", "expression_result", "structure", "variant", "compound", "target", "pathway", "other"
 ]
 EntityType = Literal["gene", "disease", "variant", "paper", "dataset", "structure", "compound", "pathway"]
 

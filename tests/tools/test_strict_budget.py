@@ -1098,8 +1098,9 @@ AGENT14_IF_ALL_STRICT = (11, 12, 10, AGENT14_PROPERTIES)
 AGENT13_NON_STRICT = ["dossier_lookup"]
 AGENT14_NON_STRICT: list[str] = []
 # Agent 14's strict schema size against the advisory ceiling of 18.24: pinned so the next tool added trips
-# a test here instead of a live refusal.
-AGENT14_SCHEMA_CHARS = 9_237
+# a test here instead of a live refusal. 9,237 -> 9,247 (contract 18.40 item 1): dossier_lookup's `kinds` enum
+# gained "pathway".
+AGENT14_SCHEMA_CHARS = 9_247
 
 
 def pathway_clients() -> tuple[Any, Any]:
@@ -1234,7 +1235,7 @@ def test_agent14_sends_every_tool_strict(tmp_path):
 
 
 def test_agent14_schema_bytes_against_the_advisory_ceiling(tmp_path):
-    """18.24's byte ceiling is advisory, and agent 14 sits close to it: 9,237 of 10,000. The margin is
+    """18.24's byte ceiling is advisory, and agent 14 sits close to it: 9,247 of 10,000. The margin is
     pinned so the next schema change shows up as a number here."""
     specs = specs_of(_agent14_requests(tmp_path))
     budget = strict_budget(specs)
