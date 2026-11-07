@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from bioagents.agents.structure_validator import banned_wording
+from bioagents.agents.structure_validator import banned_wording, banned_wording_in_claim
 from bioagents.structure.numbering import STOP_MESSAGE
 from bioagents.tools import ToolContext
 from tests.agents.structure6_fakes import (  # noqa: F401  (_no_real_network is an autouse fixture)
@@ -223,6 +223,20 @@ def test_the_shared_dossier_lookup_descriptions_pass_agent_sixs_guard(live):
 
 
 def test_the_guard_used_by_the_sweep_really_bites():
-    """Non-vacuity for the sweep: the old verdict sentence is refused, the new one is its accepted twin."""
-    assert banned_wording("Never report the result as proof or validation.") is not None
+    """Non-vacuity for the sweep: an asserting sentence is refused, two legitimate ones are its accepted twins.
+
+    `banned_wording` is the forgiving of agent 6's two strengths (contract 18.39): it is used on
+    `message` and on our own fixed prose, where a banned word may be *mentioned* inside an
+    instruction frame without being asserted. So the probe has to be an actual assertion. The
+    sweep is still not vacuous -- a tool description that claimed its own result proved something
+    would be refused here, which is the thing this test exists to prove.
+    """
+    assert banned_wording("The distance proves the mutation disrupts the interface.") == "proves"
+    # Accepted twin 1: the verdict instruction the sweep's own descriptions use.
     assert banned_wording("Report the verdict word unchanged and claim nothing stronger than it.") is None
+    # Accepted twin 2: a banned word mentioned in order to forbid it. This sentence WAS refused
+    # before 18.39 -- agent 6's own prompt being refused by its own guard was the defect fixed
+    # there -- so its passing now is the fix, not a regression. The strict strength still refuses
+    # it, which is why claim fields go through `banned_wording_in_claim` instead.
+    assert banned_wording("Never report the result as proof or validation.") is None
+    assert banned_wording_in_claim("Never report the result as proof or validation.") == "proof"

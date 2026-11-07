@@ -23,6 +23,11 @@ keeps every decision that matters in code:
 * **Wording** is "consistent with" / "inconsistent with" / "inconclusive", never "proves", "validated",
   "confirms", "shows" or "demonstrates" (checked on every statement, every claim and the message). The
   verdict itself is decided by `structure.verdict` in code, and this module reports that word unchanged.
+  Two strengths, because a banned word that is *mentioned* is not a banned word that is *used*:
+  `banned_wording_in_claim` has no exemption at all and is what every statement, claim, finding statement
+  and numbering frame goes through, while `banned_wording` forgives a word held inside a prohibition
+  ("Never write \"proves\"", "no tool here measures whether the mutation changes the fold") and is used
+  only on the unverified scope note and on our own fixed text (contract 18.32, 18.37).
 * **A predicted wild-type versus mutant difference is never evidence** of a mutation's effect (CLAUDE.md,
   contract 14.1): such a question is refused before the loop runs, and a statement asserting that a
   mutation changes a distance, contact, fold or stability is rejected.
@@ -161,6 +166,63 @@ _MUTANT_EFFECT_RE = re.compile(
     rf"|\b{_STRUCTURE_NOUN}\b[^.;]{{0,40}}?\b{_EFFECT_PASSIVE}\b[^.;]{{0,80}}?\b{_MUT}\b",
     re.IGNORECASE,
 )
+_WORDING_PATTERNS = (OVERCLAIM_RE, _SHOW_RE, _MUTANT_EFFECT_RE)
+
+# "Mentioned, not used": the single exemption to the wording guard, and why it cannot reach a claim.
+#
+# Three lines of this module's own SYSTEM_PROMPT, and two mandatory caveats in `structure.tools`, have to
+# USE the banned vocabulary in order to BAN it -- `Never write "proves"`, `Never say that a mutation
+# shortens ... or changes a distance`, `never presented as established fact`, `Never restate it as proof`
+# -- and a refusal has to be explainable at all ("no tool here measures whether the mutation changes the
+# fold"). Until this exemption, the guard refused all five: agent 6 was instructed in a vocabulary it was
+# forbidden to use, the line stating the prohibition was itself banned, and a model paraphrasing its own
+# instructions into `message` was refused with no hint why. Contract 18.32 instance 4 (agent 5's prompt
+# used `confirm` five times while its guard banned it) in agent 6.
+#
+# The exemption is deliberately unavailable where it would matter. `banned_wording_in_claim` has NO
+# exemption and is what every `results[].statement`, every `claims[].statement`, every code-built finding
+# statement and every numbering frame goes through, so the worst a defeated exemption can buy is wording
+# in the unverified scope note. The fields that carry claims are protected structurally, not by the
+# regexes below -- which is the lesson of 18.37, where one exemption's hole was the only line of defence.
+#
+# A frame is a negative word plus, within two words, a verb or noun of SAYING or of MEASURING: "never
+# write", "never say", "never presented", "never restate", "no tool ... measures". The verb list is what
+# refuses "It is not the case that the mutation proves the interaction" -- "case" says nothing about
+# wording, so that sentence is still a claim and is still refused.
+_MENTION_FRAME = re.compile(
+    r"\b(?:never|not|no|nor|nothing|none|neither|cannot|can\s?not|must\s+not|may\s+not|do\s+not|"
+    r"does\s+not|don't|doesn't|without)\b(?:\s+\w+){0,2}\s+"
+    r"\b(?:write|writes|writing|written|say|says|saying|said|state|states|stating|stated|restate|"
+    r"restates|restating|restated|claim|claims|claiming|claimed|report|reports|reporting|reported|"
+    r"phrase|phrases|phrasing|phrased|present|presents|presenting|presented|call|calls|called|"
+    r"describe|describes|describing|described|word|words|wording|worded|assert|asserts|asserting|"
+    r"asserted|imply|implies|implied|use|uses|using|used|measure|measures|measuring|measured|"
+    r"predict|predicts|predicting|predicted|tool|tools|evidence|substitute|substitutes)\b",
+    re.IGNORECASE,
+)
+# Where an exempt span ends. A sentence end always ends it; so does a comma-plus-conjunction or a spaced
+# or em dash, because that is where a second, asserting clause starts: "Never write "proves", and the
+# structure proves the contact" must stay refused. A bare hyphen is NOT a break ("wild-type" is one word),
+# The contrastive conjunctions are in `_REASSERTION` as well, where they kill the whole frame rather
+# than just shortening it. Only where a banned span STARTS is tested against a span, so a prohibition
+# whose own match runs across a break stays forgiven ("no tool here predicts a mutant structure, so
+# whether the variant destabilises the fold cannot be answered" begins inside the prohibition) while an
+# assertion bolted on after a break never does, because it begins after it.
+_SENTENCE_END = re.compile(r"[.;!?\n]")
+_CLAUSE_BREAK = re.compile(r",\s*(?:and|but|yet|so|while|although|though|however|whereas)\b|\s[-]+\s|[–—]")
+# What defeats a frame outright: a contrast or a re-assertion after it. This is the refused twin 18.37
+# asks for -- "Never say that this mutation destabilises the fold -- although it does" is prohibition-
+# shaped wrapping around an assertion, and `although` / `it does` is how it gives itself away. The
+# pronoun clause is DO-support only, not every copula: "..., so this was not reported" is a consequence
+# of the prohibition, not a retraction of it, and listing `was` here refused it. A copula clause bolted
+# on after a dash or a comma-conjunction is still cut off by `_CLAUSE_BREAK`.
+_REASSERTION = re.compile(
+    r"\b(?:although|though|but|however|nevertheless|nonetheless|yet|whereas|regardless|anyway|"
+    r"actually|indeed|really|truly|undeniably|clearly|obviously)\b|"
+    r"\bin\s+(?:fact|reality|truth)\b|"
+    r"\b(?:it|this|that|these|those|which|they|we|here)\s+(?:do|does|did)\b",
+    re.IGNORECASE,
+)
 # Confidence words. Which of them a statement MAY use is decided per tool result by `_metrics_carried`:
 # a pLDDT is not a B-factor and a predicted model has no resolution. This union is the fallback for a
 # result that names no metric at all, where all code can ask is whether some confidence was named.
@@ -184,22 +246,25 @@ _VERDICT_PHRASES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("inconclusive", re.compile(r"\binconclusive\b", re.IGNORECASE)),
 )
 
+_MUTATION_EFFECT_REASON = (
+    "the structural effect of a point mutation: a predicted wild-type versus mutant difference is never "
+    "evidence (CLAUDE.md; contract 14.1 - across 1,154 mutations the correlation with stability change "
+    "was near zero), and no tool here predicts a mutant structure"
+)
+
 # Questions agent 6 cannot answer in v1, refused in code before the loop runs.
 UNSUPPORTED: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
             r"\b(ddg|delta\s*delta\s*g)\b|ΔΔG|"
             r"\bstabilit(?:y|ies)\s+(?:change|changes|effect|effects|difference|differences)\b|"
-            r"\b(?:destabilis\w*|destabiliz\w*)\b|"
             r"\bwild[-\s]?type\s+(?:vs\.?|versus|compared\s+(?:with|to))\s+mutant\b|"
             r"\bmutant\s+(?:vs\.?|versus|compared\s+(?:with|to))\s+wild[-\s]?type\b|"
             r"\bpredict\w*\s+(?:the\s+)?(?:effect|impact|consequence)s?\s+of\s+(?:the\s+|this\s+|a\s+)?"
             r"(?:mutation|substitution|variant)\b",
             re.IGNORECASE,
         ),
-        "the structural effect of a point mutation: a predicted wild-type versus mutant difference is never "
-        "evidence (CLAUDE.md; contract 14.1 - across 1,154 mutations the correlation with stability change "
-        "was near zero), and no tool here predicts a mutant structure",
+        _MUTATION_EFFECT_REASON,
     ),
     (
         re.compile(
@@ -214,6 +279,68 @@ UNSUPPORTED: tuple[tuple[re.Pattern[str], str], ...] = (
         "experimental PDB entries and AlphaFold DB's precomputed models only",
     ),
 )
+
+# `destabilis\w*` used to sit bare in UNSUPPORTED above, and it refused agent 6's own job: a question that
+# QUOTES the paper's destabilisation claim and then asks for the measurable distance -- "The paper reports
+# that N409S destabilises the enzyme. Check its structural claim that N409 lies within 4 A of D127 in
+# 1OGS." -- was turned away before the loop ran. Checking a paper's structural claim is what this agent
+# exists to do (CLAUDE.md agent-6 notes), so the word alone cannot refuse the run. What is out of v1 is
+# being ASKED for the destabilisation. The three conditions below are the owner's distinction in code:
+# the destabilisation must be attributed to someone else, something geometry can answer must actually be
+# asked, and no prediction-request verb may sit beside the word.
+_DESTABILIS = r"(?:destabilis\w*|destabiliz\w*)"
+# One sentence at a time, because attribution has to govern the word it attributes: "The paper reports
+# that N409S destabilises the enzyme. Predict how much it destabilises the fold." is still refused.
+_SENTENCE = re.compile(r"[^.;!?\n]+")
+# Attribution: a word of reporting, by anyone other than us. Nouns too ("the paper's claim that ...",
+# "according to the authors"), because the owner's own phrasing of the accepted question is a report verb.
+_ATTRIBUTED = re.compile(
+    r"\b(?:claim|claims|claimed|report|reports|reported|reportedly|state|states|stated|say|says|said|"
+    r"suggest|suggests|suggested|propose|proposes|proposed|describe|describes|described|note|notes|"
+    r"noted|observe|observes|observed|find|finds|found|conclude|concludes|concluded|argue|argues|"
+    r"argued|assertion|conclusion|statement|statements|finding|findings|hypothesis|according|per)\b",
+    re.IGNORECASE,
+)
+# Something geometry can answer, i.e. the question agent 6 is being asked instead. Deliberately a
+# requirement and not a bonus: a question that only asks about the destabilisation ("Does the paper's
+# claim that N409S destabilises hold?") has nothing here to measure and stays refused.
+_GEOMETRIC_ASK = re.compile(
+    r"\bwithin\s+[\d.]+\s*(?:a\b|å|angstroms?\b)|"
+    r"\b[\d.]+\s*(?:a|å|angstroms?)\s+(?:of|from|away)\b|"
+    r"\bdistances?\b|\bcontacts?\b|\binterfaces?\b|\bsalt\s+bridges?\b|\bhydrogen\s+bonds?\b|"
+    r"\bdisulphide\b|\bdisulfide\b|\bhow\s+(?:far|close)\b|\bclose\s+to\b|\bnear\b|\bnearby\b|"
+    r"\badjacent\b|\bburied\b|\bsolvent[-\s]exposed\b|\bactive\s+site\b|\bbinding\s+site\b|"
+    r"\bcatalytic\s+site\b|\bpacking\b|\bgeometry\b|\bresidue\s+numbering\b|\bpLDDT\b|\bPAE\b|"
+    r"\bpdb\b|\balphafold\b|\blies?\s+(?:in|within|inside|on)\b|\bcoordinates?\b",
+    re.IGNORECASE,
+)
+# A request for the destabilisation itself, which overrides attribution: quoting a paper does not buy a
+# ddG. This is the adversarial twin of the exemption above -- "The paper reports that N409S destabilises
+# the enzyme. Predict by how much it destabilises the fold, and give the N409-D127 distance." is refused.
+_EFFECT_REQUEST = re.compile(
+    r"\b(?:predict|predicts|predicted|compute|computes|computed|calculate|calculates|calculated|"
+    r"quantify|quantifies|quantified|estimate|estimates|estimated|simulate|simulates|simulated|"
+    r"score|scores|scored|rank|ranks|ranked|magnitude|how\s+much|how\s+strongly|how\s+far\s+does|"
+    r"by\s+how\s+much|kcal)\b"
+    rf"[^.;!?\n]{{0,60}}?\b{_DESTABILIS}\b",
+    re.IGNORECASE,
+)
+
+
+def _destabilisation_requested(question: str) -> bool:
+    """True when the question ASKS for a mutation's destabilising effect instead of quoting a paper's."""
+    if _EFFECT_REQUEST.search(question) is not None:
+        return True
+    asks_geometry = _GEOMETRIC_ASK.search(question) is not None
+    for sentence in _SENTENCE.finditer(question):
+        text = sentence.group(0)
+        word = re.search(_DESTABILIS, text, re.IGNORECASE)
+        if word is None:
+            continue
+        if not asks_geometry or _ATTRIBUTED.search(text, 0, word.start()) is None:
+            return True
+    return False
+
 
 SYSTEM_PROMPT = """\
 You check one structural claim from a paper against public structures (agent 6). You have no source of \
@@ -620,17 +747,56 @@ def _number_in(number: str, haystack: str) -> bool:
     return False
 
 
-def banned_wording(text: str) -> str | None:
-    """The first banned word in a statement, or None.
+def banned_wording_in_claim(text: str) -> str | None:
+    """The first banned word in a statement or a claim, or None. No exemption of any kind.
 
     Overclaim words come from the project's shared list (contract 12.7, `structure.verdict.OVERCLAIM_RE`);
     "shows" is agent 6's own (contract 18.14), with "not shown" left usable. A mutation asserted to change
     a distance, contact, interface, fold or stability is refused by the same call.
+
+    This is the strength every claim-bearing field gets, and it is deliberately not the one our own
+    prohibition text is held to: see `banned_wording`.
     """
-    for pattern in (OVERCLAIM_RE, _SHOW_RE, _MUTANT_EFFECT_RE):
+    for pattern in _WORDING_PATTERNS:
         match = pattern.search(text or "")
         if match is not None:
             return match.group(0)
+    return None
+
+
+def _mention_spans(text: str) -> list[tuple[int, int]]:
+    """Character ranges of `text` in which a banned word is being prohibited rather than asserted.
+
+    One range per surviving `_MENTION_FRAME`: from the frame to the end of its clause. A frame followed by
+    a contrast or a re-assertion anywhere before the end of its sentence yields no range at all, so
+    prohibition-shaped wrapping ("Never say that this mutation destabilises the fold - although it does")
+    buys nothing.
+    """
+    spans: list[tuple[int, int]] = []
+    for frame in _MENTION_FRAME.finditer(text):
+        end_match = _SENTENCE_END.search(text, frame.end())
+        sentence_end = end_match.start() if end_match is not None else len(text)
+        if _REASSERTION.search(text, frame.end(), sentence_end) is not None:
+            continue
+        clause = _CLAUSE_BREAK.search(text, frame.end(), sentence_end)
+        spans.append((frame.start(), clause.start() if clause is not None else sentence_end))
+    return spans
+
+
+def banned_wording(text: str) -> str | None:
+    """The first banned word that `text` ASSERTS, or None; a word it merely prohibits is forgiven.
+
+    Use this only on text that is not a claim: the unverified `message`, and our own fixed prompt and
+    caveat strings, which cannot state a prohibition without naming the words it bans. Every statement,
+    claim, finding statement and numbering frame goes through `banned_wording_in_claim` instead, so this
+    exemption can never put a banned word into something a reader would take as evidence.
+    """
+    text = text or ""
+    spans = _mention_spans(text)
+    for pattern in _WORDING_PATTERNS:
+        for match in pattern.finditer(text):
+            if not any(start <= match.start() < end for start, end in spans):
+                return match.group(0)
     return None
 
 
@@ -719,10 +885,17 @@ class StructureReport(BaseModel):
 
 
 def unsupported_reason(question: str) -> str | None:
-    """The out-of-v1 request a question makes (contract 14.3, CLAUDE.md agent-6 notes), or None."""
+    """The out-of-v1 request a question makes (contract 14.3, CLAUDE.md agent-6 notes), or None.
+
+    `_destabilisation_requested` carries the one check a pattern cannot: whether a destabilisation is
+    being asked for or only quoted from the paper whose geometry we are about to measure.
+    """
+    question = question or ""
     for pattern, reason in UNSUPPORTED:
-        if pattern.search(question or ""):
+        if pattern.search(question):
             return reason
+    if _destabilisation_requested(question):
+        return _MUTATION_EFFECT_REASON
     return None
 
 
@@ -855,7 +1028,7 @@ def _result_failures(results: Sequence[ToolStatement], outputs: ToolOutputs) -> 
     """
     failures: list[str] = []
     for index, item in enumerate(results):
-        if (word := banned_wording(item.statement)) is not None:
+        if (word := banned_wording_in_claim(item.statement)) is not None:
             failures.append(f"results[{index}]: banned wording {word!r}")
         if item.evidence_tier != TOOL_TIERS[item.tool]:
             failures.append(f"results[{index}]: {item.tool} statements have tier {TOOL_TIERS[item.tool]}")
@@ -897,7 +1070,7 @@ def _claim_failures(
     """
     failures: list[str] = []
     for index, claim in enumerate(claims):
-        if (word := banned_wording(claim.statement)) is not None:
+        if (word := banned_wording_in_claim(claim.statement)) is not None:
             failures.append(f"claims[{index}]: banned wording {word!r}")
     if not claims:
         return failures
@@ -1025,9 +1198,12 @@ def _submission_failures(
 ) -> list[str]:
     """All the reasons a submission cannot be stored; an empty list means it passes."""
     failures: list[str] = []
+    # `message` is a scope note, never evidence, and is where a refusal has to be explained -- so it is
+    # the one field held to the mention-forgiving strength: a model paraphrasing this agent's own
+    # prohibitions into it is no longer refused with no hint why. `results` and `claims` below are not.
     if (word := banned_wording(args.message)) is not None:
         failures.append(f"message: banned wording {word!r}")
-    if (word := banned_wording(args.predicted_instead_of_experimental_because)) is not None:
+    if (word := banned_wording_in_claim(args.predicted_instead_of_experimental_because)) is not None:
         failures.append(f"predicted_instead_of_experimental_because: banned wording {word!r}")
     status_failures = _status_failures(args, gate, outputs, searched)
     failures += status_failures
@@ -1181,7 +1357,9 @@ def findings_from_verdicts(
             continue
         frames = ", ".join(dict.fromkeys(record.numbering_frames)) or "UniProt canonical"
         statement = f"{record.wording} Residue numbering frame: {frames}."
-        if (word := banned_wording(statement)) is not None:  # the wording is built by code; fail loudly
+        # The wording is built by code and becomes a dossier finding, so it is held to the claim strength
+        # and fails loudly.
+        if (word := banned_wording_in_claim(statement)) is not None:
             raise ValueError(f"a generated finding statement uses banned wording: {word!r}")
         findings.append(
             Finding(
@@ -1388,7 +1566,7 @@ def validate_structural_claim(
         return _error(f"hgnc_id must look like HGNC:613, not {hgnc_id!r}", question)
     for site in sites:
         # The frame text is quoted in a finding statement, so it goes through the wording check too.
-        if (word := banned_wording(site.numbering_frame)) is not None:
+        if (word := banned_wording_in_claim(site.numbering_frame)) is not None:
             return _error(f"the numbering frame of {site.label()} uses banned wording: {word!r}", question)
     reason = unsupported_reason(question)
     if reason is not None:
