@@ -168,6 +168,7 @@ def test_naming_wild_type_and_mutant_without_asserting_a_difference_is_allowed(t
     run = run_with(
         tmp_path,
         search(),
+        find(),  # source priority: the experimental entries are looked up before the model is measured
         evaluate(),
         submit(results=[statement("evaluate_claim", text)], because=PRIORITY_REASON),
     )
@@ -321,6 +322,7 @@ def test_a_measurement_on_a_predicted_model_is_a_computational_prediction(tmp_pa
     run = run_with(
         tmp_path,
         search(),
+        find(),  # source priority: the experimental entries are looked up before the model is measured
         evaluate(),
         submit(results=[statement("evaluate_claim", EVALUATE_STATEMENT)], because=PRIORITY_REASON),
     )
@@ -370,6 +372,7 @@ def test_the_verdict_the_code_decided_is_the_one_reported(tmp_path):
     run = run_with(
         tmp_path,
         search(),
+        find(),  # source priority: the experimental entries are looked up before the model is measured
         evaluate(),
         submit(results=[statement("evaluate_claim", EVALUATE_STATEMENT)], because=PRIORITY_REASON),
     )
@@ -439,16 +442,6 @@ def test_the_same_report_with_the_reason_is_accepted(tmp_path):
     assert run.report.predicted_instead_of_experimental_because == PRIORITY_REASON
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "DEFECT (reported, not fixed): the source-priority check only fires when find_structures was "
-        "called for that accession in the same run (`_priority_failures` returns [] when nothing was "
-        "listed). A model that measures straight on the AlphaFold model without ever asking what "
-        "experimental entries exist reports a predicted verdict with no justification at all, which is "
-        "the one case the priority rule exists for. If this starts passing, drop the xfail."
-    ),
-)
 def test_a_predicted_verdict_is_refused_when_the_experimental_entries_were_never_checked(tmp_path):
     run = run_with(
         tmp_path,

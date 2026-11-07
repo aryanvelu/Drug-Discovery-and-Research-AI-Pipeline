@@ -27,9 +27,14 @@ keeps every decision that matters in code:
   contract 14.1): such a question is refused before the loop runs, and a statement asserting that a
   mutation changes a distance, contact, fold or stability is rejected.
 * Every statement about a tool result is checked against ONE recorded result of that tool in this run:
-  every number must appear in it, the tier must be the tier that tool returns, a measurement statement
-  must name its confidence (pLDDT, PAE, ipTM, resolution or B-factor), and a verdict word may appear only
-  in an `evaluate_claim` statement and only if it is the verdict code decided.
+  every number must appear in it (digits inside an identifier such as the isoform id `P10636-8` are not a
+  number), the tier must be the tier that tool returns, a measurement statement must name a confidence the
+  structure actually carries (pLDDT for a predicted model; method, resolution or B-factor for an
+  experimental entry), and a verdict word may appear only in an `evaluate_claim` statement and only if it
+  is the verdict code decided.
+* **Source priority is an order of operations** (contract 18.14): a verdict that answered the claim on an
+  AlphaFold model is refused unless `find_structures` answered for that accession in this run. "I looked
+  and found none" is a valid path; never having looked is not, and no free-text reason substitutes for it.
 * Literature claims pass agent 3's code checks (`verify_claim` plus 12.8's metadata-only rule) on a
   connection from `conn_factory`; no connection means no claim passes. RAG (`vector_search`, `get_chunk`,
   `get_document_metadata`) and the read-only `dossier_lookup` are registered, and an `ok` report needs at
@@ -127,17 +132,44 @@ _SHOW_RE = re.compile(
     r"(?<!\bnot )(?<!\bnever )(?<!\bnot been )(?<!\bnever been )\bshow(s|n|ed|ing)?\b", re.IGNORECASE
 )
 # A mutation asserted to change a structure: the claim CLAUDE.md forbids agent 6 from making, in either
-# word order. Mentioning wild type and mutant is still allowed (an inconclusive verdict has to be sayable);
-# asserting a difference is not.
+# word order -- active ("the mutation disrupts the interface") and passive or locative ("the interface is
+# disrupted by the variant", "the fold is destabilised in the mutant"), because the same forbidden claim
+# reads the same either way round. Mentioning wild type and mutant is still allowed (an inconclusive
+# verdict has to be sayable) and so is a neutral description of what a structure holds ("the interface is
+# in contact in the mutant structure"); asserting a difference is not. The two orders are built from the
+# same four fragments so they cannot drift apart.
+_MUT = r"(?:mutant|mutations?|substitution|variant)"
+_EFFECT_ACTIVE = (
+    r"(?:shortens?|lengthens?|increases?|decreases?|reduces?|widens?|narrows?|disrupts?|shifts?|"
+    r"alters?|changes?|destabilis\w*|destabiliz\w*|stabilis\w*|stabiliz\w*|abolishes?|breaks?)"
+)
+_EFFECT_PASSIVE = (
+    r"(?:shortened|lengthened|increased|decreased|reduced|widened|narrowed|disrupted|shifted|"
+    r"altered|changed|destabilis\w*|destabiliz\w*|stabilis\w*|stabiliz\w*|abolished|broken)"
+)
+_STRUCTURE_NOUN = (
+    r"(?:distances?|contacts?|interface|structure|conformation|fold|folding|stability|packing|geometry)"
+)
 _MUTANT_EFFECT_RE = re.compile(
-    r"\b(mutant|mutation|substitution|variant|mutations)\b[^.;]{0,80}?"
-    r"\b(shortens?|lengthens?|increases?|decreases?|reduces?|widens?|narrows?|disrupts?|shifts?|alters?|"
-    r"changes?|destabilis\w*|destabiliz\w*|stabilis\w*|stabiliz\w*|abolishes?|breaks?)\b[^.;]{0,40}?"
-    r"\b(distance|distances|contact|contacts|interface|structure|conformation|fold|folding|stability|"
-    r"packing|geometry)\b",
+    rf"\b{_MUT}\b[^.;]{{0,80}}?\b{_EFFECT_ACTIVE}\b[^.;]{{0,40}}?\b{_STRUCTURE_NOUN}\b"
+    rf"|\b{_STRUCTURE_NOUN}\b[^.;]{{0,40}}?\b{_EFFECT_PASSIVE}\b[^.;]{{0,80}}?\b{_MUT}\b",
     re.IGNORECASE,
 )
+# Confidence words. Which of them a statement MAY use is decided per tool result by `_metrics_carried`:
+# a pLDDT is not a B-factor and a predicted model has no resolution. This union is the fallback for a
+# result that names no metric at all, where all code can ask is whether some confidence was named.
 _CONFIDENCE_RE = re.compile(r"\b(pLDDT|PAE|ipTM|B[-\s]?factors?|resolution)\b", re.IGNORECASE)
+_CONFIDENCE_PATTERNS: dict[str, re.Pattern[str]] = {
+    "plddt": re.compile(r"\bpLDDT\b", re.IGNORECASE),
+    "pae": re.compile(r"\bPAE\b", re.IGNORECASE),
+    "iptm": re.compile(r"\bipTM\b", re.IGNORECASE),
+    "b_factor": re.compile(r"\bB[-\s]?factors?\b", re.IGNORECASE),
+    "resolution": re.compile(r"\bresolution\b", re.IGNORECASE),
+}
+_METRIC_NAMES = {
+    "plddt": "pLDDT", "pae": "PAE", "iptm": "ipTM",
+    "b_factor": "B-factor", "resolution": "resolution",
+}
 # The only three verdict words agent 6 may use. "inconsistent" is tested before "consistent": one is a
 # substring of the other.
 _VERDICT_PHRASES: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -205,8 +237,10 @@ exactly as the tool returned it, and give the evidence_tier: "database" for reso
 check_residue_numbering, find_structures, map_residue and fetch_structure; "computational_prediction" for \
 measure_geometry, interface_contacts, get_confidence and evaluate_claim. Each statement is checked against \
 ONE result of its tool in this run.
-- Every distance you report must name its confidence next to it: pLDDT, PAE or ipTM for an AlphaFold \
-model, method and resolution for an experimental entry. B-factors are not pLDDT.
+- Every distance you report must name its confidence next to it, and it must be a confidence the \
+structure you measured actually carries: pLDDT (plus PAE or ipTM when the model carries them) for an \
+AlphaFold model, method, resolution or B-factor for an experimental entry. B-factors are not pLDDT, and \
+a predicted model has no resolution.
 - Only an evaluate_claim statement may use a verdict word, and it must be the word code returned: \
 "consistent with", "inconsistent with" or "inconclusive". Never write "proves", "proof", "validated", \
 "confirms", "establishes", "demonstrates" or "shows".
@@ -217,9 +251,12 @@ mutation's effect, and no tool here measures one.
 at most 40 words (no ellipsis, no joined passages), or a document_id from get_document_metadata for a \
 bibliographic fact. Every number in a claim must appear in its citations. A dossier_lookup finding is \
 prior work, never a citation.
-- If you report a verdict measured on an AlphaFold model while find_structures listed an experimental PDB \
-entry for that accession, say in predicted_instead_of_experimental_because why the experimental entry \
-could not be used (for example the residue is not in the deposited construct). Send "" otherwise.
+- Before you report a verdict measured on an AlphaFold model, find_structures must have answered for that \
+accession in this run: experimental entries come first, so you have to look. Finding none is fine and is \
+a real answer. If find_structures listed an experimental PDB entry and you measured on the model anyway, \
+say in predicted_instead_of_experimental_because why the experimental entry could not be used (for \
+example the residue is not in the deposited construct). Send "" otherwise. That text explains a lookup \
+that came back unusable; it is never a substitute for looking.
 - If submit_report returns accepted false, fix the listed failures and call it again; if it returns \
 accepted true, end your turn.
 
@@ -511,8 +548,11 @@ def _marking_search(tool: Tool, searched: threading.Event) -> Tool:
 # A number is a token of digits not glued to a letter, so 1OGS, P618 and AF-P10636-F1 are names, not
 # numbers; an ordinal suffix (95th) is still a number.
 _NUMBER = re.compile(r"(?<![\w.])[-−]?\d+(?:[.,]\d+)*(?:[eE][-+]?\d+)?(?=(?:st|nd|rd|th)\b|(?![\w'′’]))")
-# A numeric token in tool output text: whole token, optional exponent (JSON may write 1e-05).
-_OUTPUT_NUMBER = re.compile(r"(?<![\w.])\d+(?:\.\d+)?(?:[eE][-+]?\d+)?(?!\w|\.\d)")
+# A numeric token in tool output text: whole token, its own sign, optional exponent (JSON may write 1e-05).
+# Digits glued to a preceding word character, dot or hyphen belong to an identifier, not to a number:
+# the isoform id "P10636-8" that resolve_protein returns, "IL-6" and "AF-P04062-F1" hold no number that
+# may back a statement. The sign is captured here rather than guessed from the character before the token.
+_OUTPUT_NUMBER = re.compile(r"(?<![\w.-])(-?)(\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)(?!\w|\.\d)")
 
 
 def _numbers(text: str) -> list[str]:
@@ -551,20 +591,20 @@ def _same_at_precision(written: str, value: Decimal) -> bool:
 
 
 def _number_in(number: str, haystack: str) -> bool:
-    """True when the number matches a whole numeric token of the output with the same sign and precision."""
+    """True when the number matches a whole numeric token of the output with the same sign and precision.
+
+    "-1.25" matches only a negative value and "1.25" only a non-negative one, so a distance or a score
+    cannot be quoted with its sign dropped. Digits inside an identifier are not a number at all, so the
+    isoform id "P10636-8" cannot back the number 8. The Unicode minus (raw or JSON-escaped) is a minus.
+    """
     haystack = haystack.replace("\\u2212", "-").replace("−", "-")
     negative = number.startswith("-")
     written = number.lstrip("-")
     for match in _OUTPUT_NUMBER.finditer(haystack):
-        start = match.start()
-        signed = (
-            start > 0 and haystack[start - 1] == "-"
-            and (start < 2 or re.match(r"[\w.]", haystack[start - 2]) is None)
-        )
-        if signed != negative:
+        if bool(match.group(1)) != negative:  # the sign the output itself carries
             continue
         try:
-            value = Decimal(match.group(0))
+            value = Decimal(match.group(2))
         except InvalidOperation:
             continue
         if _same_at_precision(written, value):
@@ -688,19 +728,89 @@ def unsupported_reason(question: str) -> str | None:
     return None
 
 
+def _confidence_blocks(output: dict[str, Any]) -> list[dict[str, Any]]:
+    """The mappings of one tool result that may name a confidence metric, outermost first."""
+    blocks: list[dict[str, Any]] = [output]
+    for key in ("confidence", "structure_confidence"):
+        block = output.get(key)
+        if isinstance(block, dict):
+            blocks.append(block)
+    measurements = output.get("measurements")
+    if isinstance(measurements, list):
+        blocks += [item for item in measurements if isinstance(item, dict)]
+    return blocks
+
+
+def _metrics_carried(output: dict[str, Any]) -> set[str]:
+    """The confidence metrics this result actually carries; empty when it names none.
+
+    Read from the result, never assumed: `kind`/`structure_kind` (a predicted model carries pLDDT, an
+    experimental entry a method, a resolution and crystallographic B-factors), the `metric` /
+    `confidence_metric` fields `structure.geometry` writes, and the availability flags and values beside
+    them. So the day PAE and ipTM are downloaded and flagged available, they become sayable with no change
+    here, and until then they cannot be claimed for a model that does not carry them.
+    """
+    found: set[str] = set()
+    for block in _confidence_blocks(output):
+        kind = str(block.get("kind") or block.get("structure_kind") or "").lower()
+        if kind == "predicted":
+            found.add("plddt")
+        elif kind == "experimental":
+            found |= {"b_factor", "resolution"}
+        for key in ("metric", "confidence_metric"):
+            name = str(block.get(key) or "").strip().lower()
+            if name in _CONFIDENCE_PATTERNS:
+                found.add(name)
+        for key, metric in (("pae_a", "pae"), ("iptm", "iptm"), ("resolution_a", "resolution")):
+            if block.get(key) is not None:
+                found.add(metric)
+        for key, metric in (
+            ("plddt_available", "plddt"), ("pae_available", "pae"), ("iptm_available", "iptm")
+        ):
+            if block.get(key) is True:
+                found.add(metric)
+    return found
+
+
+def _confidence_failure(statement: str, output: dict[str, Any]) -> str | None:
+    """Why a measurement statement's confidence is not acceptable, or None (contract 18.14).
+
+    A measured distance must be reported next to its confidence, and that confidence must be one the
+    structure really carries: a pLDDT read off an AlphaFold model is not a "B-factor" (the system prompt
+    says so in as many words) and a predicted model has no resolution. Naming a metric the structure does
+    carry is enough; "pLDDT 95; PAE and ipTM are unavailable" stays sayable.
+    """
+    carried = _metrics_carried(output)
+    if not carried:  # the result names no metric: all code can ask is that some confidence was named
+        if _CONFIDENCE_RE.search(statement):
+            return None
+        return (
+            "a measured distance must be reported next to its confidence: name pLDDT, PAE, ipTM, "
+            "resolution or B-factor (contract 18.14)"
+        )
+    named = {key for key, pattern in _CONFIDENCE_PATTERNS.items() if pattern.search(statement)}
+    if named & carried:
+        return None
+    names = ", ".join(sorted(_METRIC_NAMES[metric] for metric in carried))
+    return (
+        "a measured distance must be reported next to its confidence, and it must be the confidence this "
+        f"structure carries: name {names} (contract 18.14)"
+    )
+
+
 def _backing_failures(item: ToolStatement, output: dict[str, Any]) -> list[str]:
     """Why one recorded result does not back this statement: numbers, confidence or the verdict word."""
     body = {key: value for key, value in output.items() if key != "provenance"}
     text = json.dumps(body, default=str)
     failures: list[str] = []
-    missing = [number for number in _numbers(item.statement) if not _number_in(number, text)]
+    numbers = _numbers(item.statement)
+    missing = [number for number in numbers if not _number_in(number, text)]
     if missing:
         failures.append(f"number(s) {missing[:5]} do not appear in the {item.tool} result")
-    if item.tool in _MEASURING_TOOLS and _numbers(item.statement) and not _CONFIDENCE_RE.search(item.statement):
-        failures.append(
-            "a measured distance must be reported next to its confidence: name pLDDT, PAE, ipTM, "
-            "resolution or B-factor (contract 18.14)"
-        )
+    if item.tool in _MEASURING_TOOLS and numbers:
+        reason = _confidence_failure(item.statement, output)
+        if reason is not None:
+            failures.append(reason)
     words = _verdict_words(item.statement)
     if item.tool != "evaluate_claim":
         if words:
@@ -801,13 +911,54 @@ def _experimental_available(outputs: ToolOutputs) -> list[str]:
     return found
 
 
+def _predicted_verdicts(outputs: ToolOutputs) -> list[tuple[str, str]]:
+    """(accession, verdict) of every verdict this run decided on a predicted model.
+
+    Read straight from the `evaluate_claim` results rather than through `_verdicts`, which would need the
+    run's numbering frames to build a whole `VerdictRecord` and would carry wrong ones if given none.
+    """
+    found: list[tuple[str, str]] = []
+    for args, output in outputs.ok("evaluate_claim"):
+        verdict = output.get("verdict")
+        if verdict in VERDICTS and output.get("structure_kind", "predicted") == "predicted":
+            found.append((str(args.get("uniprot_id", "")).upper(), str(verdict)))
+    return found
+
+
+def _looked_for(outputs: ToolOutputs, accessions: set[str]) -> bool:
+    """True when find_structures answered in this run for one of these accessions.
+
+    A `count: 0` answer counts: "I looked and the PDB and AlphaFold DB list nothing" is a real answer
+    (contract 18.0/18.1), and absence must never invert into a failure. Only never having asked is a miss.
+    """
+    looked = {str(output.get("uniprot_id", "")).upper() for _, output in outputs.ok("find_structures")}
+    known = {item for item in accessions if item}
+    return bool(looked & known) if known else bool(looked)
+
+
 def _priority_failures(args: SubmitReportInput, outputs: ToolOutputs) -> list[str]:
-    """Source priority (contract 18.14): a predicted verdict while an experimental entry was listed needs a reason."""
-    predicted = [record for record in _verdicts(outputs, frames={}) if record.structure_kind == "predicted"]
-    listed = set(_experimental_available(outputs))
-    if not predicted or not listed:
+    """Source priority (contract 18.14, CLAUDE.md): experimental PDB entry first, then an AlphaFold model.
+
+    That is an order of operations, not a preference to be argued out of, so a verdict that ANSWERED the
+    claim on a predicted model requires that `find_structures` answered for that accession in this run:
+    the model has to have looked. `predicted_instead_of_experimental_because` explains a lookup that came
+    back unusable; it can never stand in for one that never happened, because nothing verifies its text.
+    An `inconclusive` verdict is exempt: it asserts nothing about the structure and is never written back.
+    """
+    predicted = _predicted_verdicts(outputs)
+    if not predicted:
         return []
-    accessions = {record.uniprot_id.upper() for record in predicted if record.uniprot_id}
+    answering = {accession for accession, verdict in predicted if verdict != "inconclusive"}
+    if answering and not _looked_for(outputs, answering):
+        return [
+            "a verdict was measured on an AlphaFold model but find_structures never answered for that "
+            "accession in this run: experimental structures come first (contract 18.14), so look for an "
+            "experimental PDB entry before reporting a verdict measured on a predicted model"
+        ]
+    listed = set(_experimental_available(outputs))
+    if not listed:
+        return []
+    accessions = {accession for accession, _ in predicted if accession}
     # An unknown accession (an AlphaFold model id measured without one recorded) is treated as a hit: the
     # safe direction is to make the model say why the experimental entry was not used.
     if accessions and not (accessions & listed):
