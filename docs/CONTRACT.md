@@ -1570,3 +1570,19 @@ Standing requirement from here on: **every wording guard needs an accepted twin 
 - **No CLI subcommand for agents 13 or 14.** 18.22's table has no entry for either, and `cli.py` is piece 7.16. Both need wiring (their HTTP clients, embedder, conn factory, `RetrievalSession`, `StepLogger`) plus a line in 18.22 before `python -m bioagents pathways` / `trials` exists.
 - **Tier of an aggregate.** 18.0 says `database` for fields and `computational_prediction` for "any class we assign". Agent 14 reads a *count* as ours too, so `ct_landscape_counts` and `ct_stop_reasons` carry `computational_prediction` with `derived_from="database"` while the underlying fields stay `database`. One constant plus `TOOL_TIERS` if the owner wants counts to be `database`.
 - **A third copy of the banned-words/verified-quote helpers** now exists (`compounds/models.py`, `targets/models.py`, `agents/trials_analyst.py`). A shared core helper wants a contract line; not done.
+
+### 18.34 One guard, written four times, fixed once (found 2026-11-06)
+
+Agent 6's `_number_in` accepted a number taken from inside a hyphenated identifier: `_number_in("8", '{"isoforms":["P10636-8"]}')` returned `True`, and `resolve_protein` really does return `isoforms: ["P10636-8"]`, so a statement writing "8 Å" could be "backed" by an isoform suffix instead of by a measurement. `IL-6` donates a `6` the same way. Verified by the coordinator by calling it, with controls: `P04062` and `AF-P04062-F1` are correctly excluded, so the hole is specifically a digit after a hyphen.
+
+Cause: `_OUTPUT_NUMBER` excludes a preceding `\w` or `.` but **not** a preceding `-`, and the sign heuristic then decides a `-` after a word character is not a minus sign, after which the bare digits match as a token of their own.
+
+**The same `_OUTPUT_NUMBER` / `_number_in` pair is copy-pasted, unfixed, into three other agents:** `agents/genomic_analyst.py` (:145, :730), `agents/transcript_analyst.py` (:363, :397) and `agents/singlecell_analyst.py` (:331). The citation guard is the rule that stops an agent inventing a number, so this is the same hole in four places with one fix applied.
+
+**It is not a copy-paste fix, and that is the point.** Agents 5, 8 and 9 document the range behaviour as *intentional* — "the age band `60-69` is a range, not a sign" — so whether a range's right-hand number may back a statement is a per-agent decision, not a typo to propagate. Agent 6 takes the fail-closed direction (a free-text range no longer backs a statement) because its values live in numeric JSON fields.
+
+This is the third instance of the 18.19 / 18.27 shape: a correct guard, duplicated, where fixing one instance leaves the others silently wrong and no test notices. 18.19 was `submit_report` non-strict in three agents; 18.27 was two agents absent from a hand-written list; this is one function in four files. **The structural answer is the same as 18.27's**: a test that enumerates rather than lists. A shared helper in the core would be better still — note 18.33 already records a third copy of the banned-words/verified-quote helpers in the same shape.
+
+Held for a piece of its own: decide per agent (5, 8, 9) whether a hyphenated identifier may donate a number and whether a range's right-hand side may back a statement, then fix all three with tests that pin each decision.
+
+Also noted, not fixed (CLAUDE.md rule 1, no unrelated cleanup): `_result_failures` in `structure_validator.py` reports only `per_result[-1]`'s reasons when no single result backs a statement, so with several results of one tool the message can name the wrong mismatch. Cosmetic — it selects a message, not an accept/reject — and a correct fix (report the best-scoring result's reasons) is a design choice.
