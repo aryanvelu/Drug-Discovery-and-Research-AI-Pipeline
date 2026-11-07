@@ -133,12 +133,12 @@ Rules: research is in `research/06-model-lab.md` (read it first); no cloud GPU s
 ## Decided vs open
 
 **Decided:**
-- Python, Claude API for LLM work, OpenAI only for embeddings, python-dotenv + `.env`, Postgres 16 + pgvector via Docker (127.0.0.1 only, password in `.env`), pytest, FastAPI backend, UI (framework still open: default FastAPI-served simple HTML).
+- Python, Claude API for LLM work, OpenAI only for embeddings, python-dotenv + `.env`, Postgres 16 + pgvector via Docker (127.0.0.1 only, password in `.env`), pytest (CI runs the whole suite including the Postgres tests, owner 2026-11-07), FastAPI backend, UI (framework still open: default FastAPI-served simple HTML).
 - **Scope:** human biology only; public datasets only; disease focus neurodegenerative and chronic diseases (starting with Alzheimer's, Parkinson's, ALS, Huntington's); literature = PubMed abstracts + PMC open-access full text, 2020-01-01 onwards, at most ~10 papers per ingest call per subject (no paywalled Nature text).
 - **NCBI:** contact email in `.env` as `NCBI_EMAIL`; API key in `.env` as `NCBI_API_KEY` (also covers ClinVar, which is E-utilities). Code uses 10 req/s with the key, 3 req/s without.
 - **Use is research-only for now (2026-11-03).** Non-commercial resources (SpliceAI, SEA-AD, ViennaRNA, TargetScan, CADD) are allowed, but every output carries its licence and a `commercial_use_ok` flag.
 - **Agent 7** gives evidence summaries only: ClinVar's classification is quoted, never our own pathogenic/benign or ACMG label. Public variant strings may go to external normalisers (VariantValidator, Mutalyzer, ClinGen); never patient data.
-- **Agents 8 and 9** write only database-tier facts to the gene dossier; our own statistics are returned but not written back. Agent 9 v1 uses the dataset authors' cell-type labels, no clustering (avoids GPL Leiden). Single-cell cache budget 4 GB; laptop 24 GB RAM.
+- **Agents 8 and 9** write only database-tier facts to the gene dossier; our own statistics are returned but not written back. **Owner 2026-11-07:** counts agent 8 computes directly from database records (number of Ensembl transcripts, MANE UTR/CDS lengths, the number of GTEx tissues in which an isoform is dominant) are filed in the dossier as `database` facts; statistical results (percentiles, enrichment, DE) are still not written back. Agent 9 v1 uses the dataset authors' cell-type labels, no clustering (avoids GPL Leiden). Single-cell cache budget 4 GB; laptop 24 GB RAM.
 - **Citations (agent 3):** numbered, Nature style, linked by DOI (PMID link if no DOI). Quotes <= 40 words, verbatim. A claim whose quote fails is dropped. Metadata facts (e.g. publication year) cite the document record.
 - **Gene dossier:** append-only. Findings stored: expression results, structures, variants.
 - **Agent 5:** differential expression on GEO processed matrices, GTEx, TCGA via GDC. Controlled-access data (e.g. ROSMAP) out of scope. Python only to start.
