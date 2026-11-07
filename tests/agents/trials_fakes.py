@@ -169,8 +169,10 @@ def stmt(
     *,
     tool: str = "ct_landscape_counts",
     nct_id: str = "",
-    tier: str = "computational_prediction",
+    tier: str = "database",
 ) -> dict[str, Any]:
+    """One registry statement. The default tool is the counts, and counts read off registry records are
+    tier `database` (contract 18.41, 18.43 item 2), so that is the default tier."""
     return {"tool": tool, "nct_id": nct_id, "statement": statement, "evidence_tier": tier}
 
 
@@ -237,7 +239,7 @@ def good_statements() -> list[dict[str, Any]]:
     return [
         stmt(VERSION_STATEMENT, tool="ct_data_version", tier="database"),
         stmt(SEARCH_STATEMENT, tool="ct_search_studies", tier="database"),
-        stmt(COUNTS_STATEMENT, tool="ct_landscape_counts", tier="computational_prediction"),
+        stmt(COUNTS_STATEMENT, tool="ct_landscape_counts", tier="database"),
         stmt(STOP_TEXT_STATEMENT, tool="ct_stop_reasons", nct_id="NCT10000003", tier="database"),
         stmt(
             STOP_CLASS_STATEMENT,

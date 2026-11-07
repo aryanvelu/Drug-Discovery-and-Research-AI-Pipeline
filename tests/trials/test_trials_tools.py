@@ -686,12 +686,39 @@ class TestDenominators:
         finally:
             harness.close()
 
-    def test_the_counts_are_an_aggregate_derived_from_database_fields(self, tools: Tools) -> None:
+    def test_the_landscape_counts_are_database_facts(self, tools: Tools) -> None:
+        # Contract 18.41 / 18.43 item 2: counts read off curated registry records are database facts.
         tools.search()
-        for name in ("ct_landscape_counts", "ct_stop_reasons"):
-            body = tools.ok(name, search_id="s1")
-            assert body["evidence_tier"] == "computational_prediction"
-            assert body["derived_from"] == "database"
+        body = tools.ok("ct_landscape_counts", search_id="s1")
+        assert body["evidence_tier"] == "database"
+        assert "derived_from" not in body, "a database fact is not 'derived from' the database"
+
+    def test_the_stop_reasons_result_stays_a_prediction_because_its_headline_is_our_class(
+        self, tools: Tools
+    ) -> None:
+        tools.search()
+        body = tools.ok("ct_stop_reasons", search_id="s1")
+        assert body["evidence_tier"] == "computational_prediction"
+        assert body["derived_from"] == "database"
+
+    def test_stop_reasons_carry_a_tier_per_field(self, tools: Tools) -> None:
+        # The number of stopped records is a count of registry records (database); a count BY CLASS is a
+        # count of our labels, so it stays a prediction. The class must never reach the database tier
+        # by way of a count.
+        tools.search()
+        body = tools.ok("ct_stop_reasons", search_id="s1")
+        assert body["stop_reasons_total"] == 2
+        assert body["stop_reasons_total_tier"] == "database"
+        assert body["stop_class_counts_tier"] == "computational_prediction"
+        for row in body["stop_reasons"]:
+            assert row["why_stopped_tier"] == "database"
+            assert row["stop_class_tier"] == "computational_prediction"
+
+    def test_the_stop_reasons_summary_separates_the_count_tier_from_the_class_tier(self, tools: Tools) -> None:
+        tools.search()
+        text = " ".join(statements(tools.ok("ct_stop_reasons", search_id="s1")))
+        assert "The number of records is a database-tier count" in text
+        assert "each count by class, is a label over the sponsor's words (tier computational_prediction)" in text
 
     def test_a_plain_registry_read_stays_database_tier(self, tools: Tools) -> None:
         for body in (tools.search(), tools.ok("ct_get_study", nct_id="NCT10000001")):

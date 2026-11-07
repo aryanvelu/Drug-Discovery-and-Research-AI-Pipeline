@@ -713,12 +713,27 @@ class TestCountsAndTiers:
         assert "1 of 5 trial(s) carry the registry's own status" in found.statements[2]
         assert "9.4%" in found.statements[2]
 
-    def test_an_aggregate_is_a_prediction_derived_from_database_fields(self) -> None:
+    def test_counts_read_off_registry_records_are_database_facts(self) -> None:
+        # Contract 18.41 / 18.43 item 2: a count of curated records by phase, status or sponsor class is
+        # read off the records, not inferred, so it is filed as `database`.
         found = landscape_counts(ad_set())
-        assert found.evidence_tier == "computational_prediction"
-        assert found.derived_from == "database"
-        assert any("derived from" in caveat for caveat in found.caveats)
-        assert Landscape.model_fields["evidence_tier"].default == "computational_prediction"
+        assert found.evidence_tier == "database"
+        assert Landscape.model_fields["evidence_tier"].default == "database"
+        assert "derived_from" not in Landscape.model_fields, "a database fact is not derived from itself"
+
+    def test_the_landscape_tier_cannot_be_set_to_a_prediction(self) -> None:
+        # The field is a one-value Literal: the old tier is refused, not silently accepted.
+        with pytest.raises(ValidationError):
+            Landscape.model_validate(
+                {**landscape_counts(ad_set()).model_dump(), "evidence_tier": "computational_prediction"}
+            )
+
+    def test_the_tier_caveat_says_counts_are_database_and_the_stop_class_is_ours(self) -> None:
+        caveat = ls.AGGREGATE_TIER_CAVEAT
+        assert caveat in LANDSCAPE_CAVEATS
+        assert "filed as a database fact" in caveat
+        assert "stop class" in caveat and "computational_prediction" in caveat
+        assert "derived from" not in caveat, "the old wording (counts derived from database) is gone"
 
     def test_the_raw_stop_text_is_database_tier_and_the_class_is_ours(self) -> None:
         reasons = stop_reasons(ad_set())
