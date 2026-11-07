@@ -294,17 +294,18 @@ def test_the_owner_budget_is_the_default() -> None:
     (HAIKU, {"output_tokens": 1_000_000}, 0.50),
     (OPUS, {"input_tokens": 1_000_000, "output_tokens": 1_000_000}, 24.0),
     (FABLE, {"input_tokens": 1_000_000, "output_tokens": 1_000_000}, 60.0),
-    # cache tokens as documented: a read at the full input price, a write at twice it (an upper bound)
-    (OPUS, {"cache_read_tokens": 1_000_000}, 4.0),
-    (OPUS, {"cache_write_tokens": 1_000_000}, 8.0),
-    (HAIKU, {"cache_read_tokens": 500_000, "cache_write_tokens": 500_000}, 0.15),
+    # cache tokens at Anthropic's documented rates (contract 19.10): a read at 0.1x the input price, a 5-minute
+    # write at 1.25x it
+    (OPUS, {"cache_read_tokens": 1_000_000}, 0.4),
+    (OPUS, {"cache_write_tokens": 1_000_000}, 5.0),
+    (HAIKU, {"cache_read_tokens": 500_000, "cache_write_tokens": 500_000}, 0.0675),
 ])
 def test_call_cost_from_tokens(model: str, usage: dict[str, int], expected: float) -> None:
     assert call_cost_usd(model, usage, Settings().model_prices_usd_per_mtok) == pytest.approx(expected)
 
 
-def test_cache_multipliers_are_the_documented_upper_bound() -> None:
-    assert (CACHE_READ_INPUT_MULTIPLIER, CACHE_WRITE_INPUT_MULTIPLIER) == (1.0, 2.0)
+def test_cache_multipliers_are_the_documented_rates() -> None:
+    assert (CACHE_READ_INPUT_MULTIPLIER, CACHE_WRITE_INPUT_MULTIPLIER) == (0.1, 1.25)
 
 
 def test_unknown_model_cost_is_none_and_poisons_the_total() -> None:
@@ -1185,6 +1186,21 @@ def test_an_unpriced_reasoning_model_fails_closed_before_any_request(tmp_path, m
     assert "Planning: stopped by the budget" in report.not_completed
 
 
+def test_fable_as_reasoning_model_at_the_default_cap_stops_before_the_first_call(tmp_path, monkeypatch) -> None:
+    # Contract 19.10: a first planner call projects 20,000 input at 1.25 * $10/M plus 16,000 output at $50/M
+    # = $0.25 + $0.80 = $1.05, over the owner's $1 cap, so it is refused before it is sent.
+    assert Budget.from_settings(Settings()).projected_cost(
+        LLMRequest(model=FABLE, system="s", messages=[Message(role="user", content="q")])) == pytest.approx(1.05)
+    w = World(tmp_path, monkeypatch, [plan(ptask()), end()], settings=Settings(reasoning_model=FABLE),
+              ids={"literature_qa": [2]})
+    report = w.run()
+    assert w.fake.requests == [] and w.agents_called == []
+    assert report.status == "budget_stopped" and w.files() == [f"{RUN}.BUDGET_STOPPED.md"]
+    assert "projected" in (report.budget_stop_reason or "")
+    assert report.cost_usd == 0.0
+    assert "Planning: stopped by the budget" in report.not_completed
+
+
 def test_an_unpriced_routing_model_fails_closed_before_any_request(tmp_path, monkeypatch) -> None:
     w = World(tmp_path, monkeypatch, [route("literature_qa")], settings=Settings(agent_model="claude-mystery-9"))
     report = w.run(LIT_Q)
@@ -1196,7 +1212,8 @@ def test_an_unpriced_routing_model_fails_closed_before_any_request(tmp_path, mon
 
 
 def test_planning_and_drafting_use_the_reasoning_model(tmp_path, monkeypatch) -> None:
-    w = happy(tmp_path, monkeypatch, settings=Settings(reasoning_model=FABLE))
+    # $2 cap: at the default $1 a Fable first call is refused (see the test below)
+    w = happy(tmp_path, monkeypatch, settings=Settings(reasoning_model=FABLE, report_max_usd=2.0))
     w.run()
     assert [r.model for r in w.fake.requests] == [FABLE] * 4
     assert [r.tools[0].name for r in w.fake.requests] == ["submit_plan", "submit_plan", "submit_draft", "submit_draft"]

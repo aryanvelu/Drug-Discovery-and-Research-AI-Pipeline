@@ -33,8 +33,9 @@ SpecialistName = Literal[
 ]
 
 # Cache token rates as multiples of the input price (contract 19.10), from Anthropic's prompt-caching
-# documentation (checked 2026-11-07): a read costs about 0.1x the input price (0.05x on claude-opus-5-5, so 0.1x
-# is an upper bound there) and a 5-minute write 1.25x. The client sends only 5-minute writes (no 1-hour TTL, 2x).
+# documentation (checked 2026-11-07). Reads: 0.1x on claude-haiku-5-5, 0.05x on claude-opus-5-5, 0.025x on
+# claude-fable-5-1, so 0.1 is exact or an upper bound for every priced model. 5-minute writes: 1.25x on all of
+# them. The client sends only 5-minute writes (no 1-hour TTL, which bills writes at 2x).
 CACHE_READ_INPUT_MULTIPLIER = 0.1
 CACHE_WRITE_INPUT_MULTIPLIER = 1.25
 

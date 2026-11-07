@@ -42,7 +42,8 @@ class TestRequestParameters:
         sdk = fake_sdk(make_message())
         AnthropicClient(client=sdk).complete(make_request())
         assert len(sdk.calls) == 1
-        assert set(sdk.calls[0]) == {"model", "max_tokens", "system", "messages", "timeout"}
+        # cache_control: automatic prompt caching is on by default (contract 19.10)
+        assert set(sdk.calls[0]) == {"model", "max_tokens", "system", "messages", "timeout", "cache_control"}
 
     def test_values_are_passed_through(self, fake_sdk, make_message, make_request):
         sdk = fake_sdk(make_message())

@@ -168,17 +168,19 @@ def usage(tokens_in: int = 0, tokens_out: int = 0, **extra: int) -> Any:
 def test_first_call_projects_twenty_thousand_input_tokens_plus_max_tokens() -> None:
     b = Budget.from_settings(Settings())
     assert FIRST_CALL_INPUT_TOKENS == 20_000
-    assert b.projected_cost(req(OPUS)) == pytest.approx((20_000 * 4.0 + 16_000 * 20.0) / 1e6)  # $0.40
-    assert b.projected_cost(req(HAIKU, max_tokens=4000)) == pytest.approx((20_000 * 0.10 + 4000 * 0.50) / 1e6)
+    # input priced at the cache-write rate, 1.25x the input price (contract 19.10)
+    assert b.projected_cost(req(OPUS)) == pytest.approx((20_000 * 1.25 * 4.0 + 16_000 * 20.0) / 1e6)  # $0.42
+    assert b.projected_cost(req(HAIKU, max_tokens=4000)) == pytest.approx(
+        (20_000 * 1.25 * 0.10 + 4000 * 0.50) / 1e6)
 
 
 def test_a_later_call_projects_the_previous_input_of_its_own_loop() -> None:
     b = Budget.from_settings(Settings())
     b.after_call(OPUS, Usage(input_tokens=150_000, cache_read_tokens=40_000, cache_write_tokens=5_000), req(OPUS))
-    assert b.projected_cost(req(OPUS, turns=3)) == pytest.approx((195_000 * 4.0 + 16_000 * 20.0) / 1e6)
+    assert b.projected_cost(req(OPUS, turns=3)) == pytest.approx((195_000 * 1.25 * 4.0 + 16_000 * 20.0) / 1e6)
     # another loop (different opening message, or system prompt) is not confused with it
-    assert b.projected_cost(req(OPUS, turns=3, opening="other")) == pytest.approx(0.40)
-    assert b.projected_cost(req(OPUS, turns=3, system="other")) == pytest.approx(0.40)
+    assert b.projected_cost(req(OPUS, turns=3, opening="other")) == pytest.approx(0.42)
+    assert b.projected_cost(req(OPUS, turns=3, system="other")) == pytest.approx(0.42)
 
 
 def test_the_live_run_overrun_is_refused_before_it_is_sent() -> None:

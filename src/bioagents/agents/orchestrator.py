@@ -71,6 +71,7 @@ from bioagents.llm.types import LLMRequest, LLMResponse, Message, ToolSpec, Usag
 from bioagents.orchestrator import ledger as ledger_store
 from bioagents.orchestrator.adapters import SpecialistEnv, run_specialist
 from bioagents.orchestrator.models import (
+    CACHE_WRITE_INPUT_MULTIPLIER,
     CHUNK_REF_PATTERN,
     DOCUMENT_REF_PATTERN,
     AgentResult,
@@ -105,7 +106,7 @@ _MAX_ENTRY_CHARS = 1_500    # an entry's text shown to the writer is clipped to 
 _CLIP = 300
 
 PRICE_NOTE = ("Estimated from measured token usage at Settings.model_prices_usd_per_mtok (prices from CLAUDE.md, "
-              "check against current pricing); cache tokens priced as an upper bound.")
+              "check against current pricing); cache tokens at Anthropic's documented cache rates (contract 19.10).")
 UNREVIEWED_NOTE = "Not reviewed by agent 18 (hypothesis critic)."
 
 # Every specialist the plan may name: all adapters except agent 18, which code runs on the draft (depth 1).
@@ -196,15 +197,17 @@ class Budget:
 
     def projected_cost(self, request: LLMRequest) -> float | None:
         """Upper-bound USD for one call before it is sent: the input tokens of the previous call in the same loop
-        (FIRST_CALL_INPUT_TOKENS for a loop's first call) at the input price, plus `max_tokens` at the output
-        price. None when the model has no price."""
+        (FIRST_CALL_INPUT_TOKENS for a loop's first call) at the cache-write rate (CACHE_WRITE_INPUT_MULTIPLIER
+        times the input price, the most an input token can cost with caching on, e.g. after a 5-minute cache
+        expiry), plus `max_tokens` at the output price. None when the model has no price."""
         price = self.prices.get(request.model)
         if price is None:
             return None
         tokens_in = FIRST_CALL_INPUT_TOKENS
         if len(request.messages) > 1:
             tokens_in = self._last_input.get(_loop_key(request), FIRST_CALL_INPUT_TOKENS)
-        return (tokens_in * price[0] + request.max_tokens * price[1]) / 1_000_000
+        input_rate = max(1.0, CACHE_WRITE_INPUT_MULTIPLIER) * price[0]
+        return (tokens_in * input_rate + request.max_tokens * price[1]) / 1_000_000
 
     def _spend_stop(self, model: str | None, projected: float = 0.0) -> str | None:
         """Why no further model call is allowed, or None."""
