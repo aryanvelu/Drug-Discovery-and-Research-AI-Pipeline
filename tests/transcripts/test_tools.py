@@ -411,7 +411,12 @@ def test_a_mane_readme_that_is_not_v1_5_stops_the_tool(build, ctx, make_client, 
     for tool in make_transcript_tools(http, identity_http, background_dir, now=lambda: FROZEN_NOW):
         registry.register(tool)
     result = run(registry, "get_transcript_regions", {"transcript_id": T1_ID}, ctx)
-    assert not (result.ok and result.data.get("status") == "ok"), result.content
+    # Not just "some failure": the run must stop for the MANE release mismatch itself, and say so.
+    assert result.ok is True, result.content
+    assert result.data["status"] == "refused", result.content
+    assert result.data["message"] == "MANE README reports version '1.4', expected 1.5"
+    assert result.data["gene_model_version"].startswith("unknown")  # never labelled with the wrong release
+    assert "utr5" not in result.content.lower() and "translation check" not in result.content
 
 
 # ------------------------------------------------------------------------ transcript_sequence_stats
