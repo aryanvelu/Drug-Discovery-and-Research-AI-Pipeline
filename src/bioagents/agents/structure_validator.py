@@ -78,6 +78,7 @@ from bioagents.structure.geometry import DEFAULT_THRESHOLDS, ConfidenceThreshold
 from bioagents.structure.numbering import STOP_MESSAGE, check_residue_numbering
 from bioagents.structure.sources import TOOL_VERSION, Protein, StructureHttp, fetch_protein
 from bioagents.structure.tools import (
+    CheckNumberingInput,
     MeasureGeometryInput,
     ToolInput,
     make_geometry_tools,
@@ -489,6 +490,8 @@ def _gated(tool: Tool, gate: NumberingGate) -> Tool:
         reason = gate.stopped
         if reason is not None and name in _STOPPABLE_TOOLS:
             return _stopped_result(reason)
+        if isinstance(args, CheckNumberingInput):  # the model's own check is a guard run too: it can stop the run
+            gate.check(args.uniprot_id, args.wild_type, args.position)
         if isinstance(args, MeasureGeometryInput):  # measure_geometry and evaluate_claim (its subclass)
             records = gate.check_pair(args)
             if any(not record.ok for record in records):
