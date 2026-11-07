@@ -83,7 +83,7 @@ def append(conn: Any, run_id: str, entry: NewLedgerEntry) -> int:
 
 
 def _check_chunk_ref(conn: Any, entry: LedgerEntry) -> tuple[bool, str]:
-    match = CHUNK_REF_PATTERN.match(entry.source_ref)
+    match = CHUNK_REF_PATTERN.fullmatch(entry.source_ref)
     if match is None or entry.quote is None:
         return False, "chunk_ref needs source_ref chunk:<id> and a quote"
     chunk_id = int(match.group(1))
@@ -99,7 +99,7 @@ def _check_chunk_ref(conn: Any, entry: LedgerEntry) -> tuple[bool, str]:
 
 
 def _check_document(conn: Any, entry: LedgerEntry) -> tuple[bool, str]:
-    match = DOCUMENT_REF_PATTERN.match(entry.source_ref)
+    match = DOCUMENT_REF_PATTERN.fullmatch(entry.source_ref)
     if match is None or entry.quote is None:
         return False, "literature metadata needs source_ref document:<id>#<field> and the value in quote"
     document_id, field = int(match.group(1)), match.group(2)
@@ -118,7 +118,7 @@ def _check_document(conn: Any, entry: LedgerEntry) -> tuple[bool, str]:
 
 
 def _check_tool(entry: LedgerEntry, ran_tools: Collection[str]) -> tuple[bool, str]:
-    match = TOOL_REF_PATTERN.match(entry.source_ref)
+    match = TOOL_REF_PATTERN.fullmatch(entry.source_ref)
     if match is None:
         return False, "source_ref must be tool:<name>[:<detail>]"
     tool = match.group(1)

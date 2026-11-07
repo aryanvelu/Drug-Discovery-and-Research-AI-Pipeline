@@ -25,8 +25,11 @@ VERSION = "0007_ledger"
 LATER_VERSIONS = sorted(p.stem for p in DEFAULT_MIGRATIONS_DIR.glob("*.sql") if p.stem > VERSION)
 
 
-def insert_entry(conn: psycopg.Connection, run_id: str, **columns: Any) -> int:
-    """Insert one row with raw SQL (defaults: an unverified computation) and return its id."""
+def insert_entry(conn: psycopg.Connection, run_id: str, /, **columns: Any) -> int:
+    """Insert one row with raw SQL (defaults: an unverified computation) and return its id.
+
+    `run_id` is positional-only, so `run_id=None` in `columns` overrides it (the NOT NULL case).
+    """
     values: dict[str, Any] = {
         "run_id": uuid.UUID(run_id),
         "kind": "computation",

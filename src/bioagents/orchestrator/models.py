@@ -79,14 +79,14 @@ class NewLedgerEntry(BaseModel):
     def _kind_matches_source(self) -> NewLedgerEntry:
         """Rule 4 for ledger writes: each kind carries the evidence its tier needs, and nothing else."""
         if self.kind == "chunk_ref":
-            if not CHUNK_REF_PATTERN.match(self.source_ref):
+            if not CHUNK_REF_PATTERN.fullmatch(self.source_ref):
                 raise ValueError("a chunk_ref source_ref must be chunk:<id>")
             if self.quote is None or not _has_text(self.quote):
                 raise ValueError("a chunk_ref needs the verbatim quote")
         elif self.kind == "computation":
             if self.evidence_tier != "computational_prediction":
                 raise ValueError("a computation is always computational_prediction")
-            if not TOOL_REF_PATTERN.match(self.source_ref):
+            if not TOOL_REF_PATTERN.fullmatch(self.source_ref):
                 raise ValueError("a computation source_ref must be tool:<name>[:<detail>]")
             if self.quote is not None:
                 raise ValueError("a computation carries no quote")
@@ -96,12 +96,12 @@ class NewLedgerEntry(BaseModel):
 
     def _check_metadata(self) -> None:
         if self.evidence_tier == "literature":
-            if not DOCUMENT_REF_PATTERN.match(self.source_ref):
+            if not DOCUMENT_REF_PATTERN.fullmatch(self.source_ref):
                 raise ValueError("a literature metadata source_ref must be document:<id>#<field>")
             if self.quote is None or not _has_text(self.quote):
                 raise ValueError("a literature metadata entry needs the record's value in quote")
         elif self.evidence_tier == "database":
-            if not TOOL_REF_PATTERN.match(self.source_ref):
+            if not TOOL_REF_PATTERN.fullmatch(self.source_ref):
                 raise ValueError("a database metadata source_ref must be tool:<name>[:<detail>]")
             if self.quote is not None:
                 raise ValueError("a database metadata entry carries no quote")

@@ -36,6 +36,7 @@ from bioagents.cli import (
     Deps,
     _conn_factory,
     _embedder,
+    _final_run_status,
     _genomics_http,
     _http_cache,
     _identity_http,
@@ -43,7 +44,9 @@ from bioagents.cli import (
     _safe_detail,
     _session,
     _structure_http,
+    check_gene_protein_pairs,
     curate_findings,
+    structure_finding_protein,
 )
 from bioagents.orchestrator import ledger
 from bioagents.orchestrator.models import AgentResult, NewLedgerEntry, SpecialistName, SpecialistTask
@@ -493,13 +496,54 @@ def _summary(agent: str, report: Any, n_entries: int, n_verified: int) -> str:
     return f"{text}. {message}" if message else text
 
 
-def _curate(env: SpecialistEnv, report: Any) -> None:
-    """Hand the report's findings to agent 4 exactly as the CLI does; a failure is logged there, never raised."""
+def _protein_of(task: SpecialistTask) -> Callable[[Any], str | None] | None:
+    """The CLI's gene/protein pair source for agents 6 and 10 (cmd_structure, cmd_dock); None for the rest."""
+    if task.agent == "structure":
+        return structure_finding_protein  # the accession each verdict measured
+    if task.agent == "dock":
+        return lambda _finding: task.uniprot_id  # every score is filed for the task's protein
+    return None
+
+
+def _curate(env: SpecialistEnv, task: SpecialistTask, report: Any) -> None:
+    """Hand the report's findings to agent 4 as the CLI does; a failure is logged there, never raised.
+
+    As in cli._curate_report: only a run whose final status is ok (cli._final_run_status) is curated, and
+    agent 6 and 10 findings go only after their (HGNC id, protein) pair passes cli.check_gene_protein_pairs;
+    a pair check that cannot run curates nothing (fail closed).
+    """
     findings = getattr(report, "findings", None)
     if not findings or not env.curate:
         return
-    curate_findings(env.conn_factory, env.embedder, findings, env.step_logger,
-                    identity_http=lambda: _identity_http(env.deps))
+    run_status = _final_run_status(report)
+    if run_status != "ok":
+        env.step_logger.log("guard", "curate", {"findings": len(findings)},
+                            output={"outcome": "skipped", "reason": f"the run ended {run_status}, not ok"})
+        return
+
+    def identity_http() -> Any:
+        return _identity_http(env.deps)
+
+    protein_of = _protein_of(task)
+    if protein_of is not None:
+        checked = check_gene_protein_pairs(findings, protein_of, identity_http, env.step_logger)
+        if isinstance(checked, str):
+            env.step_logger.log("guard", "curate", {"findings": len(findings)},
+                                output={"outcome": "skipped", "reason": checked})
+            return
+        findings = checked[0]
+        if not findings:
+            return
+    curate_findings(env.conn_factory, env.embedder, findings, env.step_logger, identity_http=identity_http)
+
+
+def _detail(exc: BaseException) -> str:
+    """`TypeName: masked detail`, or only the type name when the exception's text cannot be read."""
+    try:
+        detail = _safe_detail(exc)
+    except Exception:  # noqa: BLE001 - a hostile __str__ must not escape run_specialist
+        return type(exc).__name__
+    return f"{type(exc).__name__}: {detail}"
 
 
 def _task_inputs(task: SpecialistTask) -> dict[str, Any]:
@@ -528,7 +572,7 @@ def _run(env: SpecialistEnv, task: SpecialistTask, call: _Call, extract: _Extrac
     except Exception as exc:  # noqa: BLE001 - entry points return failures as a status; this is wiring failing
         logger.warning("specialist %s raised %s", agent, type(exc).__name__)
         return AgentResult(agent=agent, status="error", summary=f"{agent} could not be run",
-                           steps=_llm_steps(memory.records), error=f"{type(exc).__name__}: {_safe_detail(exc)}")
+                           steps=_llm_steps(memory.records), error=_detail(exc))
     if isinstance(report, AgentResult):
         return report
     status = str(getattr(report, "status", "error"))
@@ -540,8 +584,8 @@ def _run(env: SpecialistEnv, task: SpecialistTask, call: _Call, extract: _Extrac
         ids, passed = write_ledger(env.conn_factory, env.step_logger.run_id, entries, _ran_tools(memory.records))
     except Exception as exc:  # noqa: BLE001 - the specialist's answer stands; its entries are not recorded
         logger.warning("ledger write for %s failed: %s", agent, type(exc).__name__)
-        error = f"ledger write failed ({type(exc).__name__}: {_safe_detail(exc)})"
-    _curate(env, report)
+        error = f"ledger write failed ({_detail(exc)})"
+    _curate(env, task, report)
     return AgentResult(agent=agent, status=status, summary=_summary(agent, report, len(ids), passed),
                        ledger_ids=ids, cost_usd=None, steps=_llm_steps(memory.records), error=error)
 

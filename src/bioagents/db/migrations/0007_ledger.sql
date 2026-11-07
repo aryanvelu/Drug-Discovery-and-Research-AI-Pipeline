@@ -38,7 +38,8 @@ BEGIN
   IF OLD.verified OR OLD.verification IS NOT NULL THEN
     RAISE EXCEPTION 'ledger entry % already has its verification; ledger_entries is append-only', OLD.id;
   END IF;
-  IF NEW.verification IS NULL OR length(btrim(NEW.verification)) = 0 THEN
+  -- [[:space:]] covers tabs and newlines too; btrim alone strips only spaces.
+  IF NEW.verification IS NULL OR NEW.verification ~ '^[[:space:]]*$' THEN
     RAISE EXCEPTION 'verifying a ledger entry must record the check in verification';
   END IF;
   IF (NEW.id, NEW.run_id, NEW.kind, NEW.source_ref, NEW.claim_text, NEW.quote, NEW.evidence_tier,
