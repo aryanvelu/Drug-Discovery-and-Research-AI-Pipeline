@@ -1616,3 +1616,27 @@ The owner cut **agent 15 (safety / off-target)** and **agent 16 (patent / IP lan
 **Two lessons from 18.11 outlive the agent and still bind the rest of the project.** The `FTO` case (18.17 item 3) — a human gene whose symbol matched a banned legal phrase, the first of what are now eight over-wide wording guards — and the standing rule it produced: **every wording guard needs an accepted twin in its tests**. The deleted tests were where that rule was first written down; it is restated in 18.32 and in `CLAUDE.md`, which are now its home.
 
 **Track B consequence, which must not be lost with the code.** `check_reward_signs(config)` lived in `safety/guards.py` and failed any Track B reward configuration carrying a positive sign on a toxicity or off-target term — the Urbina 2022 inversion made impossible rather than discouraged. Deleting it does **not** relax `CLAUDE.md`'s rule that a reward maximising toxicity is never allowed. **Before Track B rung 5 (reinforcement learning) runs, that check must be rebuilt inside `ml/`, where the reward lives.** It is recorded here because the deletion removed its only implementation.
+
+### 17.8 Wave 5c: agents 7-9 fixes from the 2026-11-06 live runs and the peer audit (owner: "fix agents 7-9", 2026-11-06)
+
+Four pieces, each in its own worktree; file ownership is exclusive so they merge cleanly. No new dependency, no new data source (GTEx's `reference/exon` is the GTEx API host already allowed). Every fix is reproduced first by calling the code, then fixed.
+
+**Piece 5.11 (agent 9; owns `agents/singlecell_analyst.py`, `singlecell/pseudobulk.py`, `singlecell/tools.py`).**
+1. *Row-scoped number check.* A cell-type claim's numbers are checked only against the summary row for the claim's own gene (and, for `gene_by_celltype`, its own cell type), never the whole summary, matching agents 5 and 8 (`genomic_analyst._target_view`, `transcript_analyst` row scoping). A claim whose gene or cell type has no row fails, naming why.
+2. *Composition caveat that can be reached.* A DE claim must carry a composition caveat (checked in code, wording given in the error) whenever composition was not tested with p-values: the composition result is absent (single-cell-type file), exploratory (below the composition donor floor), or moved. Only a non-exploratory composition test that found no shift lifts the requirement.
+3. *Display rounding.* Every number the tools show the model in a result view is rounded to 4 significant figures (counts and integers exact); the stored `ResultRecord` keeps full precision. The 17.6 rounding rule is unchanged, so a 4-significant-figure number always matches.
+4. *Wording.* Our own pseudobulk statistics are "computed" (our re-analysis), never "predicted"; the tool text and system prompt say so.
+5. *Age skip reason.* When the age covariate is dropped, `covariates_skipped` states how many donors had an unreadable stage and the labels seen (e.g. 3 donors with "adult stage").
+
+**Piece 5.12 (agent 8; owns `transcripts/`, `agents/transcript_analyst.py`).**
+1. *GTEx's own exon models.* When a GTEx transcript version differs from current Ensembl, fetch that version's exons from GTEx `GET /api/v2/reference/exon?gencodeId=<versioned GTEx gene id>&gencodeVersion=<dataset's GENCODE version, v39 for gtex_v10>&genomeBuild=GRCh38/hg38` (paged) and compare with Ensembl's current exons (same chromosome, strand, and every exon start/end). Identical exon models: the version change is recorded as `exon_model_identical: true` and the variant-in-exon hit is stated with a note naming both versions. Any difference, or a failed fetch: unchanged from 17.3 (no hit claimed, reason stated). A coding consequence is still stated only from the current model.
+2. *Protein length per isoform.* Every transcript row the GTEx usage, tissue ranking and variant-isoform tools return carries `protein_length_aa` from Ensembl (None for non-coding), so the model can relate an ENST to literature names by length; code never asserts a literature name.
+
+**Piece 5.13 (agent 7; owns `variants/`, `agents/variant_interpreter.py`).**
+1. *Foreign text is not ours.* Upstream text interpolated into our statements (lookup errors, gnomAD warnings, any provider message) has banned words masked (replaced with "[...]") before embedding; the banned-wording check stays on our own text. A gnomAD lookup that returned data plus a warning stays a success.
+2. *Fail closed on the canonical-pass path.* `_documented_holds_residue` treats a failed isoform fetch (404 or any fetch error) as "cannot check": the documented alternative is refused as unverifiable with a stated reason, never an unhandled exception.
+3. *One ClinVar sentence.* `variants/tools.py` and `variants/evidence.py` use one shared template for the ClinVar statement.
+
+**Piece 5.14 (gene profile and atlas; owns `singlecell/expression_atlas.py`, `agents/gene_profile.py`).**
+1. *Within-tissue ranking.* Besides the body-wide list, the atlas result gives, for each of the top tissues, its top cell types ranked within that tissue (same floors, same annotated-cell-type check), so niche cell types no longer crowd out the main tissues.
+2. *No silent drops.* When an external label trips a guard and a GTEx or CELLxGENE fact is dropped, the profile records a gap naming the source and the reason.
