@@ -245,7 +245,7 @@ def _call_transcripts(env: SpecialistEnv, task: SpecialistTask, log: StepLogger)
     deps = env.deps
     return analyse_transcripts(env.llm, env.conn_factory, env.embedder,
                                make_transcripts_client(deps.cache_dir / "transcripts_http"), _identity_http(deps),
-                               task.question, task.gene or "", settings=deps.settings, session=_session(),
+                               task.question, gene=task.gene or "", settings=deps.settings, session=_session(),
                                cache_dir=deps.cache_dir / "transcripts", structure_http=_structure_http(deps),
                                logger=log)
 
