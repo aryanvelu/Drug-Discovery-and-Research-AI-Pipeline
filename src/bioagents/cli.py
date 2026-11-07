@@ -30,7 +30,8 @@ from bioagents.config import Settings, load_settings
 
 logger = logging.getLogger(__name__)
 
-# Agents 5 and 6 have tool layers but no agentic layer yet (CLAUDE.md status), so they are not here.
+# Agents 1-14 all have an agentic layer and a subcommand here. 15 and 16 have guard layers only, with
+# their data layers held on owner decisions (contract 18.15), so they have no subcommand.
 # `tools` is the one subcommand that needs neither the database nor an embedder: it calls a few tool
 # layers directly against the live APIs, which is the cheapest way to see that a data source works.
 
@@ -414,6 +415,63 @@ def cmd_targets(args: argparse.Namespace, deps: Deps) -> int:
     return 0
 
 
+def cmd_pathways(args: argparse.Namespace, deps: Deps) -> int:
+    """Agent 13: which pathways a gene is listed in, and its STRING neighbourhood.
+
+    Three separate HTTP clients, and they are not interchangeable: `reactome_analysis_client` is the
+    one that can reach the AnalysisService (`reactome_http_client` alone cannot, so enrichment would
+    fail), `string_http_client` is pinned to the version-12-5 host, and the identity client is the one
+    allowed to reach HGNC. Each gets its own cache directory so one source's bodies cannot be served
+    for another's.
+    """
+    from bioagents.agents.pathway_analyst import analyse_pathways
+    from bioagents.pathways.enrich import reactome_analysis_client
+    from bioagents.pathways.string_db import string_http_client
+
+    result = analyse_pathways(
+        _llm(deps.settings),
+        _conn_factory(deps.settings),
+        _embedder(deps.settings),
+        reactome_analysis_client(cache=_http_cache(deps, "reactome")),
+        string_http_client(cache=_http_cache(deps, "string")),
+        _identity_http(deps),
+        args.query,
+        settings=deps.settings,
+        session=_session(),
+        logger=_build_logger(_utcnow_id(), args.log_file, args.quiet),
+    )
+    _print_result(result, args.json)
+    return 0
+
+
+def cmd_trials(args: argparse.Namespace, deps: Deps) -> int:
+    """Agent 14: the registered-trial landscape for a condition.
+
+    `ctgov_http_client` is allow-listed to clinicaltrials.gov only and carries that host's slower rate
+    limit; a general genomics client would be refused when the tools are built, which is deliberate --
+    the wrong client otherwise surfaces as "the registry could not be read".
+
+    Remember what this answers: a registry record is what a sponsor entered, never a result. A
+    terminated trial is reported with its `whyStopped` text as recorded, and an uninformative reason
+    classifies as `unclear` -- never as a drug that failed.
+    """
+    from bioagents.agents.trials_analyst import analyse_trials
+    from bioagents.trials.ctgov import ctgov_http_client
+
+    result = analyse_trials(
+        _llm(deps.settings),
+        _conn_factory(deps.settings),
+        _embedder(deps.settings),
+        ctgov_http_client(cache=_http_cache(deps, "ctgov")),
+        args.question,
+        settings=deps.settings,
+        session=_session(),
+        logger=_build_logger(_utcnow_id(), args.log_file, args.quiet),
+    )
+    _print_result(result, args.json)
+    return 0
+
+
 def cmd_tools(args: argparse.Namespace, deps: Deps) -> int:
     """Call the data layers against the live APIs. No database, no embedder, no Claude call.
 
@@ -547,8 +605,9 @@ def cmd_doctor(args: argparse.Namespace, deps: Deps) -> int:
         line("embed", False, f"{type(exc).__name__}: {str(exc)[:90]}")
 
     print("\nagents with an agentic layer: 1-4 (ask), 5 (genomics), 6 (structure), 7 (variant),")
-    print("  8 (transcripts), 9 (singlecell), 10 (dock), 11 (compound), 12 (targets).")
-    print("  Agents 13 and 14 have data layers only; 15 and 16 have guard layers only (contract 18.15).")
+    print("  8 (transcripts), 9 (singlecell), 10 (dock), 11 (compound), 12 (targets),")
+    print("  13 (pathways), 14 (trials).")
+    print("  Agents 15 and 16 have guard layers only; their data layers are held (contract 18.15).")
     print("  `tools <GENE>` reaches the data layers with no database and no model call.")
     return 0 if ok else 1
 
@@ -634,6 +693,14 @@ def build_parser() -> argparse.ArgumentParser:
     targets = subs.add_parser("targets", help="agent 12: Open Targets evidence ranking")
     targets.add_argument("query")
     targets.set_defaults(func=cmd_targets)
+
+    pathways = subs.add_parser("pathways", help="agent 13: Reactome membership and STRING network context")
+    pathways.add_argument("query")
+    pathways.set_defaults(func=cmd_pathways)
+
+    trials = subs.add_parser("trials", help="agent 14: the ClinicalTrials.gov landscape for a condition")
+    trials.add_argument("question")
+    trials.set_defaults(func=cmd_trials)
 
     return parser
 
