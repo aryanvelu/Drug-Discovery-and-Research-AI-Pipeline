@@ -602,11 +602,23 @@ def test_external_labels_with_banned_words_are_withheld_in_summary_and_findings(
     gtex[0]["tissue"] = "Liver (validated sample set)"
     world.gtex = gtex_ok(gtex)
     p = run_profile(monkeypatch, tmp_path, world).profile
-    assert gp.WITHHELD in p.summary_lines
+    # Contract 17.8 piece 5.14: a banned word in an external label is masked as "[...]" in our sentences (no longer
+    # withholding the line or dropping the finding), the payload keeps the source's label, and a gap is recorded.
+    # The core rule is unchanged: no banned word appears in any summary line or finding statement.
     assert not any("benign" in x.lower() or "validated" in x.lower() for x in p.summary_lines)
     assert not any("benign" in f.statement.lower() or "validated" in f.statement.lower() for f in p.findings)
+    assert gp.WITHHELD not in p.summary_lines
+    assert any("'[...] tumour-associated astrocyte'" in x for x in p.summary_lines)
+    assert any("Liver ([...] sample set)" in x for x in p.summary_lines)
     atlas_findings = [f for f in p.findings if f.payload.get("subkind") == "cellxgene_fraction_expressing"]
-    assert len(atlas_findings) == 4  # the withheld row is dropped, not reworded
+    assert len(atlas_findings) == 5  # the masked row is kept, its label masked in the statement
+    masked = [f for f in atlas_findings if f.payload["cell_type_label"] == "benign tumour-associated astrocyte"]
+    assert len(masked) == 1 and "[...] tumour-associated astrocyte" in masked[0].statement
+    gtex_liver = [f for f in p.findings if f.payload.get("tissue") == "Liver (validated sample set)"]
+    assert len(gtex_liver) == 1 and "Liver ([...] sample set)" in gtex_liver[0].statement
+    assert any(g.startswith("CELLxGENE Gene Expression:") and "CL:0000127" in g for g in p.gaps), p.gaps
+    assert any(g.startswith("GTEx tissue ranking:") and "Liver ([...] sample set)" in g for g in p.gaps), p.gaps
+    assert not any("benign" in g.lower() or "validated" in g.lower() for g in p.gaps)
 
 
 def test_a_gap_quoting_external_text_with_a_banned_word_is_withheld(monkeypatch, tmp_path):
