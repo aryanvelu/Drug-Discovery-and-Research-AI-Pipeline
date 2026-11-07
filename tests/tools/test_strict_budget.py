@@ -14,11 +14,14 @@ Pinned here:
   entry points) fit the budget with their submit/finish tool strict;
 * agents 8 and 9 reject a call missing any field that 15.13 made required, and each such field's description
   states the default the model should send;
-* **agents 5 and 6** (the section at the end): their measured grammar surface (65 and 74 properties, both
-  over the ceiling of 60), the exact set of tools each one therefore sends non-strict, that a
-  compiled-grammar refusal is recovered from and bounded by MAX_GRAMMAR_DOWNGRADES, that the run still
-  reaches a terminal status, and that `submit_report` is critical and survives every downgrade -- proved
-  non-vacuous by rebuilding each registry with `critical=True` removed and watching it lose the race;
+* **agents 5 and 6** (the section at the end): agent 5's measured grammar surface (65 properties, over the
+  ceiling of 60) and the exact set of tools it therefore sends non-strict; agent 6's surface after the
+  contract 18.40 item 2 trim (57 properties, 20 optional, 12 union, under 10,000 schema bytes -- every
+  margin met by name, nothing downgraded); that a compiled-grammar refusal is recovered from and bounded by
+  MAX_GRAMMAR_DOWNGRADES, that the run still reaches a terminal status, and that `submit_report` is
+  critical and survives every downgrade -- proved non-vacuous for agent 5 by removing `critical=True` and
+  watching it lose the build-time race, and for agent 6 (which has no build-time race left) by walking
+  `next_downgrade` to exhaustion with the flag cleared;
 * **agents 13 and 14** (the wave-8 section): agent 13's measured surface (44 properties, 21 optional, 15
   union) fits the property ceiling and the optional margin and overflows **union**, so `dossier_lookup` is
   the one tool it downgrades; agent 14 downgrades nothing at 35 properties and 9,237 schema bytes against
@@ -591,12 +594,12 @@ def test_wave6_agents_send_submit_report_strict(monkeypatch, tmp_path, requests_
 # 20 tools at 2,040 bytes pass, 9 tools at 3,726 bytes fail, one tool with 20 properties is fine. The
 # boundary sits between 60 (accepted) and 64 (refused), so STRICT_MAX_PROPERTIES is 60.
 #
-# NEITHER agent fits that ceiling, which is why the assertion here is not `budget.fits` on an
-# all-strict registry: measured, agent 6 is at 74 properties and sends six tools non-strict on every
-# call, and agent 5 is at 65 and sends EIGHT (including vector_search and get_chunk). That is the
-# designed pre-filter of contract 18.25, not a defect. So what is asserted is: the measured totals, the
-# exact downgrade set, that the downgrade is bounded, that the run still reaches a terminal status, and
-# above all that `submit_report` is critical and is never the tool that gets downgraded.
+# Agent 5 does not fit that ceiling: it is at 65 and sends EIGHT tools non-strict (including vector_search
+# and get_chunk), the designed pre-filter of contract 18.25. Agent 6 did not fit either (74 properties, six
+# tools downgraded) until contract 18.40 item 2 trimmed its schemas: it is now at 57 and sends every tool
+# strict. So what is asserted is: the measured totals, the exact downgrade set (empty for agent 6), each
+# margin by name, that the runtime downgrade is bounded, that the run still reaches a terminal status,
+# and above all that `submit_report` is critical and is never the tool that gets downgraded.
 #
 # The numbers below are the measured ones. They are asserted so a schema change that silently inflates
 # the grammar surface fails here instead of at the first live call.
@@ -652,21 +655,22 @@ AGENT6_OWN_TOOLS = (
 SHARED_TOOLS = ("vector_search", "get_chunk", "get_document_metadata", "dossier_lookup")
 
 # Measured property counts over EVERY advertised tool of each agent (strict or not), so the number does
-# not move when the budget changes which tools are strict. Both are over STRICT_MAX_PROPERTIES (60), so
-# neither agent could send all its tools strict.
+# not move when the budget changes which tools are strict. Agent 5 is over STRICT_MAX_PROPERTIES (60).
+# Agent 6 was at 74 until contract 18.40 item 2 trimmed its schemas to 57, under the ceiling.
 AGENT5_PROPERTIES = 65
-AGENT6_PROPERTIES = 74
+AGENT6_PROPERTIES = 57
 # Measured (tools, optional, union, properties) of each agent if nothing were downgraded, against the
 # margins (20, 22, 14) and the ceiling 60. Pinned so any schema change shows up as a number here.
 #   agent 5: 31 optional and 65 properties are both over (22 and 60).
-#   agent 6: 28 optional, 18 union and 74 properties are all over (22, 14 and 60).
+#   agent 6: 20 optional, 12 union and 57 properties, all within (22, 14 and 60) since 18.40 item 2
+#            (it was 28 / 18 / 74, all over).
 AGENT5_IF_ALL_STRICT = (19, 31, 11, AGENT5_PROPERTIES)
-AGENT6_IF_ALL_STRICT = (14, 28, 18, AGENT6_PROPERTIES)
-# The six tools agent 6 sends non-strict on every call, in registration order (contract 18.25).
-AGENT6_NON_STRICT = [
-    "interface_contacts", "get_confidence", "evaluate_claim",
-    "vector_search", "get_document_metadata", "dossier_lookup",
-]
+AGENT6_IF_ALL_STRICT = (14, 20, 12, AGENT6_PROPERTIES)
+# Agent 6's strict schema size is NOT pinned to the byte: the builder measured 9,465 of the advisory 10,000
+# (18.24) on a base without piece 8.1, and 8.1's "pathway" dossier kind adds 10 bytes to dossier_lookup
+# (as it did to agent 14: 9,237 -> 9,247). The margin is asserted below instead.
+# Agent 6 sends every tool strict since 18.40 item 2 (it shed six under 18.25/18.28).
+AGENT6_NON_STRICT: list[str] = []
 # Agent 5's own measured downgrade set, in registration order: eight tools, not six.
 AGENT5_NON_STRICT = [
     "correlate", "tcga_tumor_vs_normal", "combine_results", "choose_statistics_method",
@@ -791,7 +795,7 @@ def test_agent5_property_count_is_the_measured_one(tmp_path):
     assert strict_map(specs)["submit_report"] is True
 
 
-# --------------------------------------------------- agent 6: over the ceiling by exactly six tools
+# ------------------------------------- agent 6: every margin met, nothing downgraded (18.40 item 2)
 
 
 def test_agent6_registry_tools_are_the_expected_ones(tmp_path):
@@ -799,35 +803,36 @@ def test_agent6_registry_tools_are_the_expected_ones(tmp_path):
     assert [spec.name for spec in specs] == [*AGENT6_OWN_TOOLS, *SHARED_TOOLS, "submit_report"]
 
 
-def test_agent6_exceeds_the_property_ceiling_and_downgrades_exactly_six_tools(tmp_path):
-    """Contract 18.25: agent 6's grammar surface is over the ceiling, so specs() sends the six largest
-    non-critical tools non-strict. `submit_report` is critical and is never one of them."""
+def test_agent6_fits_every_margin_and_downgrades_no_tool(tmp_path):
+    """Contract 18.40 item 2 (rewritten from "downgrades exactly six tools"): agent 6's trimmed surface fits
+    all four strict margins plus the tool count, so specs() sends every tool strict -- by name."""
     specs = specs_of(_agent6_requests(tmp_path))
     assert total_properties(specs) == AGENT6_PROPERTIES
-    # Were nothing downgraded, the request would be refused: this is the measurement that matters.
-    would_be = strict_budget(all_strict(specs))
-    assert (would_be.strict_tools, would_be.optional, would_be.union,
-            would_be.properties) == AGENT6_IF_ALL_STRICT
-    assert would_be.properties > STRICT_MAX_PROPERTIES, "agent 6 is expected to overflow the ceiling"
-    assert would_be.fits is False
     budget = strict_budget(specs)
-    assert budget.non_strict == AGENT6_NON_STRICT
-    assert "submit_report" not in budget.non_strict
-    assert budget.properties <= STRICT_MAX_PROPERTIES
-    assert budget.fits, (budget.strict_tools, budget.optional, budget.union, budget.properties)
+    assert budget.non_strict == AGENT6_NON_STRICT == []
+    assert [spec.name for spec in specs if not spec.strict] == []
+    assert (budget.strict_tools, budget.optional, budget.union, budget.properties) == AGENT6_IF_ALL_STRICT
+    # Each margin by name, so a regression says which one it broke.
+    assert budget.strict_tools <= STRICT_MAX_TOOLS, ("tools", budget.strict_tools)
+    assert budget.properties <= STRICT_MAX_PROPERTIES, ("properties", budget.properties)
+    assert budget.optional <= STRICT_MAX_OPTIONAL, ("optional", budget.optional)
+    assert budget.union <= STRICT_MAX_UNION, ("union", budget.union)
+    assert budget.schema_chars <= STRICT_MAX_SCHEMA_CHARS, ("schema_chars", budget.schema_chars)
+    assert budget.fits
     assert strict_map(specs)["submit_report"] is True
 
 
 def test_agent6_grammar_refusals_are_bounded_and_never_cost_submit_report(tmp_path):
     """Every retry drops one more non-critical tool, at most MAX_GRAMMAR_DOWNGRADES times, and
-    submit_report stays strict in every request the loop actually sends (contract 18.25)."""
+    submit_report stays strict in every request the loop actually sends (contract 18.25). Since 18.40 item
+    2 the first request downgrades nothing, so each retry's non-strict set is exactly the drops so far."""
     llm, report = agent6_run(tmp_path, [grammar_refusal() for _ in range(MAX_GRAMMAR_DOWNGRADES + 3)])
     assert len(llm.requests) == MAX_GRAMMAR_DOWNGRADES + 1  # bounded: it does not retry for ever
     non_strict = [[spec.name for spec in request.tools if not spec.strict] for request in llm.requests]
     assert [len(names) for names in non_strict] == [
         len(AGENT6_NON_STRICT) + attempt for attempt in range(MAX_GRAMMAR_DOWNGRADES + 1)
     ]
-    assert non_strict[0] == AGENT6_NON_STRICT
+    assert non_strict[0] == AGENT6_NON_STRICT == []
     for names, request in zip(non_strict, llm.requests, strict=True):
         assert "submit_report" not in names
         assert strict_map(list(request.tools))["submit_report"] is True
@@ -922,12 +927,23 @@ def test_submit_report_survives_every_downgrade_step(tmp_path, registry_of_agent
     assert [spec.name for spec in final if spec.strict] == ["submit_report"]
 
 
-@pytest.mark.parametrize("registry_of_agent", [agent5_registry, agent6_registry],
-                         ids=["agent5_genomics", "agent6_structure"])
+def _without_critical(registry: ToolRegistry) -> ToolRegistry:
+    """The same registry with `critical` cleared on submit_report: the state wave 6 shipped in."""
+    tools = [registry.get(spec.name) for spec in registry.specs()]
+    return registry_of(*[
+        tool.model_copy(update={"critical": False}) if tool.name == "submit_report" else tool  # type: ignore[union-attr]
+        for tool in tools
+    ])
+
+
+@pytest.mark.parametrize("registry_of_agent", [agent5_registry], ids=["agent5_genomics"])
 def test_the_critical_flag_is_what_keeps_submit_report_strict(tmp_path, registry_of_agent):
     """Proof the assertion above is not free: rebuild the same registry with `critical=False` on
     submit_report and the budget race drops exactly the tool that runs the citation guard. This is the
-    wave-6 bug (three agents shipped submit_report non-strict) reproduced on purpose."""
+    wave-6 bug (three agents shipped submit_report non-strict) reproduced on purpose.
+
+    Agent 6 was parametrized here until 18.40 item 2: its registry now fits, so there is no build-time race
+    for the flag to decide. Its runtime counterpart is the next test."""
     registry = registry_of_agent(tmp_path)
     tools = [registry.get(spec.name) for spec in registry.specs()]
     mutated = registry_of(*[
@@ -945,9 +961,24 @@ def test_the_critical_flag_is_what_keeps_submit_report_strict(tmp_path, registry
     assert [spec.name for spec in mutated.specs(forced) if spec.strict] == []  # nothing left strict
 
 
+def test_the_critical_flag_is_what_protects_agent6_submit_report_at_runtime(tmp_path):
+    """Agent 6 since 18.40 item 2: with `critical` cleared, the build-time specs are unchanged (everything
+    fits), but the grammar fallback's walk offers submit_report up like any other tool -- so the flag is
+    still what keeps the citation guard's schema enforced when the API refuses a grammar."""
+    registry = agent6_registry(tmp_path)
+    mutated = _without_critical(registry)
+    # What no longer holds: at build time the flag changes nothing for agent 6.
+    assert all(spec.strict for spec in mutated.specs())
+    assert strict_map(mutated.specs()) == strict_map(registry.specs())
+    forced: list[str] = []
+    while (drop := mutated.next_downgrade(forced)) is not None:
+        forced.append(drop.name)
+    assert "submit_report" in forced
+    assert [spec.name for spec in mutated.specs(forced) if spec.strict] == []
+
+
 @pytest.mark.parametrize(
-    ("module", "requests_of"), [(ga, _agent5_requests), (sv, _agent6_requests)],
-    ids=["agent5_genomics", "agent6_structure"],
+    ("module", "requests_of"), [(ga, _agent5_requests)], ids=["agent5_genomics"],
 )
 def test_without_critical_the_live_request_would_send_submit_report_non_strict(
     monkeypatch, tmp_path, module, requests_of
@@ -962,6 +993,32 @@ def test_without_critical_the_live_request_would_send_submit_report_non_strict(
     )
     specs = specs_of(requests_of(tmp_path))
     assert strict_map(specs)["submit_report"] is False
+
+
+def test_without_critical_agent6_live_requests_lose_submit_report_only_through_the_fallback(
+    monkeypatch, tmp_path
+):
+    """Rewritten for 18.40 item 2. Through the real entry point with `critical=True` removed: the first
+    request now sends submit_report strict (nothing is downgraded), and only repeated grammar refusals can
+    take it -- once the fallback has dropped every larger tool. With the flag set it is never dropped
+    (test_agent6_grammar_refusals_are_bounded_and_never_cost_submit_report)."""
+    real = sv.make_submit_report_tool
+    monkeypatch.setattr(
+        sv, "make_submit_report_tool",
+        lambda *args, **kwargs: real(*args, **kwargs).model_copy(update={"critical": False}),
+    )
+    first = specs_of(_agent6_requests(tmp_path))
+    assert strict_map(first)["submit_report"] is True, "no build-time race is left to lose"
+    # Which drop takes it depends on grammar_cost order; the registry walk names it exactly.
+    mutated = _without_critical(agent6_registry(tmp_path))
+    forced: list[str] = []
+    while (drop := mutated.next_downgrade(forced)) is not None:
+        forced.append(drop.name)
+    position = forced.index("submit_report") + 1  # the refusal number that would drop it
+    assert position <= MAX_GRAMMAR_DOWNGRADES, "non-vacuity: the live loop must be able to reach that drop"
+    llm, _report = agent6_run(tmp_path, [grammar_refusal() for _ in range(position + 1)])
+    assert strict_map(list(llm.requests[position].tools))["submit_report"] is False
+    assert all(strict_map(list(r.tools))["submit_report"] for r in llm.requests[:position])
 
 
 def test_a_critical_submit_report_cannot_be_forced_non_strict_by_name(tmp_path, caplog):
@@ -1002,25 +1059,23 @@ AGENT5_FULL_CALLS: dict[str, dict[str, Any]] = {
 }
 AGENT6_FULL_CALLS: dict[str, dict[str, Any]] = {
     "resolve_protein": {"uniprot_id": "P04062"},
-    "check_residue_numbering": {"uniprot_id": "P04062", "wild_type": "N", "position": 409,
-                                "isoform": None},
-    "find_structures": {"uniprot_id": "P04062", "include_predicted": True, "max_results": 5},
+    # Contract 18.40 item 2: no isoform / include_predicted / kind / fetch uniprot_id / tolerance_a, and
+    # each residue is one "N409:A" string.
+    "check_residue_numbering": {"uniprot_id": "P04062", "wild_type": "N", "position": 409},
+    "find_structures": {"uniprot_id": "P04062", "max_results": 5},
     "map_residue": {"pdb_id": "1OGS", "uniprot_id": "P04062", "uniprot_position": 409},
-    "fetch_structure": {"kind": "experimental", "identifier": "1OGS", "uniprot_id": "P04062"},
+    "fetch_structure": {"identifier": "1OGS"},
     "measure_geometry": {
-        "kind": "experimental", "identifier": "1OGS", "uniprot_id": "P04062", "wild_type_a": "N",
-        "position_a": 409, "chain_a": "A", "wild_type_b": "F", "position_b": 370, "chain_b": "A",
+        "identifier": "1OGS", "uniprot_id": "P04062", "residue_a": "N409:A", "residue_b": "F370:A",
         "distance_type": "closest_heavy_atom",
     },
-    "interface_contacts": {"kind": "experimental", "identifier": "1OGS", "chain_a": "A", "chain_b": "B",
-                           "cutoff_a": 4.5},
-    "get_confidence": {"kind": "predicted", "identifier": "AF-P04062-F1", "chain": "A"},
+    "interface_contacts": {"identifier": "1OGS", "chain_a": "A", "chain_b": "B", "cutoff_a": 4.5},
+    "get_confidence": {"identifier": "AF-P04062-F1", "chain": "A"},
     "evaluate_claim": {
-        "kind": "experimental", "identifier": "1OGS", "uniprot_id": "P04062", "wild_type_a": "N",
-        "position_a": 409, "chain_a": "A", "wild_type_b": "F", "position_b": 370, "chain_b": "A",
+        "identifier": "1OGS", "uniprot_id": "P04062", "residue_a": "N409:A", "residue_b": "F370:A",
         "distance_type": "closest_heavy_atom",
         "claim_statement": "N409 lies within 5 A of F370.", "relation": "less_than",
-        "claimed_distance_a": 5.0, "tolerance_a": 0.5, "compares_wild_type_and_mutant": False,
+        "claimed_distance_a": 5.0, "compares_wild_type_and_mutant": False,
         "independent_support": ["PMID:12345678"],
     },
     "submit_report": {"status": "refused", "message": "", "results": [], "claims": [],

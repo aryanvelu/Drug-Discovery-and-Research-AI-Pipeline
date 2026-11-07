@@ -600,7 +600,7 @@ def test_a_verdict_measured_on_the_experimental_entry_needs_no_reason(tmp_path):
         tmp_path,
         search(),
         find(),
-        evaluate(kind="experimental", identifier="1OGS"),
+        evaluate(identifier="1OGS"),  # a PDB id: experimental, read from the identifier
         submit(
             results=[
                 statement(

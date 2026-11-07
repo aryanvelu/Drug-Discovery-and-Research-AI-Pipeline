@@ -143,7 +143,7 @@ def test_a_mismatched_measurement_argument_stops_the_run_and_measures_nothing(tm
         [
             _turn(search()),
             # N370 is F in canonical numbering. Measuring here would read the wrong atom.
-            _turn(measure(wild_type_b="N", position_b=370)),
+            _turn(measure(residue_b="N370")),
             _turn(submit(status="refused", message="the numbering check failed", results=[], claims=[])),
             done(),
         ],
@@ -165,7 +165,7 @@ def test_once_the_guard_has_stopped_the_run_every_structure_lookup_is_refused(tm
     run = Run(
         [
             _turn(search()),
-            _turn(measure(wild_type_b="N", position_b=370)),
+            _turn(measure(residue_b="N370")),
             _turn(find()),
             _turn(resolve()),
             _turn(submit(status="refused", message="the numbering check failed")),
@@ -187,7 +187,7 @@ def test_a_stopped_run_cannot_submit_an_ok_report(tmp_path):
     run = Run(
         [
             _turn(search()),
-            _turn(measure(wild_type_b="N", position_b=370)),
+            _turn(measure(residue_b="N370")),
             _turn(submit(results=[statement("resolve_protein", RESOLVE_STATEMENT)])),
             done(),
         ],
@@ -212,7 +212,7 @@ def test_a_guard_stop_after_an_accepted_submission_still_refuses_the_run(tmp_pat
             _turn(resolve()),
             _turn(submit(results=[statement("resolve_protein", RESOLVE_STATEMENT)])),
             # Only now does the model ask to measure a residue the guard refuses (canonical 370 is F).
-            _turn(evaluate(wild_type_b="N", position_b=370)),
+            _turn(evaluate(residue_b="N370")),
             done(),
         ],
         tmp_path=tmp_path,
@@ -231,7 +231,7 @@ def test_a_refused_report_must_not_carry_results_or_claims(tmp_path):
     run = Run(
         [
             _turn(search()),
-            _turn(measure(wild_type_b="N", position_b=370)),
+            _turn(measure(residue_b="N370")),
             _turn(
                 submit(
                     status="refused",
@@ -400,7 +400,7 @@ def test_the_tool_check_also_reports_the_mismatch_and_does_not_unlock_measuring(
         [
             _turn(search()),
             _turn(check_numbering(position=370)),
-            _turn(measure(wild_type_b="N", position_b=370)),
+            _turn(measure(residue_b="N370")),
             _turn(submit(status="refused", message="the numbering check failed")),
             done(),
         ],
