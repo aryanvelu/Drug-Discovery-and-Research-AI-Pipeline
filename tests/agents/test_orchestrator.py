@@ -328,12 +328,14 @@ def test_cost_reaching_one_dollar_refuses_the_next_call_before_it_is_sent() -> N
     assert "report_max_usd" in (b.stop_reason or "")
 
 
-def test_just_under_one_dollar_still_allows_a_call() -> None:
+def test_a_call_whose_projection_fits_is_sent_near_the_cap() -> None:
+    """Live-run fix 4a: near the cap, a call is still sent when its projected cost fits (a small Haiku call)."""
     b = budget()
-    fake = FakeLLMClient([usage_response(249_999), usage_response(0)])
+    fake = FakeLLMClient([usage_response(9_700_000), usage_response(0)])  # Haiku: $0.97 spent
     llm = BudgetedLLM(fake, b)
-    llm.complete(request(OPUS))
-    llm.complete(request(OPUS))
+    llm.complete(request(HAIKU))
+    small = request(HAIKU).model_copy(update={"max_tokens": 1000})
+    llm.complete(small)
     assert len(fake.requests) == 2 and b.stop_reason is None
 
 
@@ -355,16 +357,17 @@ def test_ten_calls_of_ten_cents_stop_exactly_at_one_dollar_with_no_float_drift()
     assert len(fake.requests) == 10
 
 
-def test_overrun_is_at_most_one_call() -> None:
+def test_the_call_that_would_cross_the_cap_is_never_sent() -> None:
+    """Live-run fix 4a: the old rule let one call overrun (the live run reached $1.47); now a call whose projected
+    cost would cross the cap is refused before it is sent, so spend stays at or under $1."""
     b = budget()
-    fake = FakeLLMClient([usage_response(240_000), usage_response(10_000_000), usage_response(0)])
+    fake = FakeLLMClient([usage_response(240_000), usage_response(0)])
     llm = BudgetedLLM(fake, b)
-    llm.complete(request(OPUS))          # $0.96, under the limit
-    llm.complete(request(OPUS))          # allowed (cost was under), and it overruns by itself
+    llm.complete(request(OPUS))          # $0.96 spent
     with pytest.raises(BudgetExceeded):
-        llm.complete(request(OPUS))      # the one after the overrun is never sent
-    assert len(fake.requests) == 2
-    assert b.steps == 2
+        llm.complete(request(OPUS))      # projected Opus call would cross $1: never sent
+    assert len(fake.requests) == 1
+    assert b.cost_usd() <= 1.0
 
 
 def test_forty_calls_then_refused() -> None:

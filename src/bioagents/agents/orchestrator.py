@@ -16,9 +16,12 @@ every factual sentence traces to a verified ledger entry. What code decides, nev
   (none exists; agent 10 runs local Vina only).
 * **Budget** (owner: "$1, 40 steps, 8 calls"), from measured usage. Every model call of the report, the
   orchestrator's and every specialist's, goes through `BudgetedLLM`, which refuses the call before it is sent
-  once the estimated cost reaches `report_max_usd`, the calls reach `report_max_steps`, or the model has no
-  price (unknown cost is treated as the budget exceeded). A specialist call is refused once
-  `report_max_specialist_calls` have run. Identical specialist tasks are served from the run's cache and cost
+  once the estimated cost reaches `report_max_usd`, or when the cost so far plus the call's projected cost
+  (`Budget.projected_cost`: the previous call's input in the same loop, or 20k tokens for a first call, plus
+  `max_tokens` of output) would pass it, the calls reach `report_max_steps`, or the model has no price (unknown
+  cost is treated as the budget exceeded). A specialist call is refused once `report_max_specialist_calls` have
+  run. Once the spend passes `report_max_usd - report_review_reserve_usd` (UNCALIBRATED), no further planned
+  specialist starts (listed under "Not completed"), so drafting and review keep room. Identical specialist tasks are served from the run's cache and cost
   nothing. A budget stop makes no further model call: the report lists what was verified so far and a
   "Not completed" section, and is saved as BUDGET_STOPPED, not finalised.
 * **Synthesis.** The writer sees only verified ledger entries of this run (`entries_for_run(verified_only)`),
@@ -39,6 +42,7 @@ Agent 19 writes no dossier findings itself; specialists' findings still go throu
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -144,6 +148,17 @@ class BudgetExceeded(RuntimeError):
     """Raised by BudgetedLLM instead of sending a call the report's budget does not allow."""
 
 
+FIRST_CALL_INPUT_TOKENS = 20_000  # projected input of a loop's first call (no earlier call to measure); conservative
+
+
+def _loop_key(request: LLMRequest) -> str:
+    """Which agent loop a request belongs to: its model, system prompt and opening user message (a loop's
+    later requests repeat all three and append to the messages)."""
+    first = request.messages[0].model_dump(mode="json") if request.messages else None
+    text = json.dumps([request.model, request.system, first], sort_keys=True, default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 @dataclass
 class Budget:
     """The report's measured spend against its limits; one instance per `write_report` call."""
@@ -152,10 +167,12 @@ class Budget:
     max_steps: int
     max_specialist_calls: int
     prices: dict[str, tuple[float, float]]
+    reserve_usd: float = 0.0  # kept for drafting and review: no planned specialist starts once spent > max - reserve
     steps: int = 0
     specialist_calls: int = 0
     usage: dict[str, dict[str, int]] = field(default_factory=dict)
     stop_reason: str | None = None
+    _last_input: dict[str, int] = field(default_factory=dict, repr=False)  # loop key -> last call's input tokens
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     @classmethod
@@ -163,13 +180,26 @@ class Budget:
         """The limits and prices configured in Settings."""
         return cls(max_usd=settings.report_max_usd, max_steps=settings.report_max_steps,
                    max_specialist_calls=settings.report_max_specialist_calls,
-                   prices=dict(settings.model_prices_usd_per_mtok))
+                   prices=dict(settings.model_prices_usd_per_mtok),
+                   reserve_usd=settings.report_review_reserve_usd)
 
     def cost_usd(self) -> float | None:
         """Estimated USD so far; None when a model used has no price."""
         return estimate_cost(self.usage, self.prices)
 
-    def _spend_stop(self, model: str | None) -> str | None:
+    def projected_cost(self, request: LLMRequest) -> float | None:
+        """Upper-bound USD for one call before it is sent: the input tokens of the previous call in the same loop
+        (FIRST_CALL_INPUT_TOKENS for a loop's first call) at the input price, plus `max_tokens` at the output
+        price. None when the model has no price."""
+        price = self.prices.get(request.model)
+        if price is None:
+            return None
+        tokens_in = FIRST_CALL_INPUT_TOKENS
+        if len(request.messages) > 1:
+            tokens_in = self._last_input.get(_loop_key(request), FIRST_CALL_INPUT_TOKENS)
+        return (tokens_in * price[0] + request.max_tokens * price[1]) / 1_000_000
+
+    def _spend_stop(self, model: str | None, projected: float = 0.0) -> str | None:
         """Why no further model call is allowed, or None."""
         if model is not None and model not in self.prices:
             return (f"cost unknown: model {model!r} has no price in Settings.model_prices_usd_per_mtok, so the "
@@ -179,6 +209,9 @@ class Budget:
             return "cost unknown: a model used in this report has no price, so the budget is treated as exceeded"
         if cost >= self.max_usd:
             return f"estimated cost ${cost:.4f} reached report_max_usd ${self.max_usd:g}"
+        if cost + projected > self.max_usd:
+            return (f"estimated cost ${cost:.4f} plus the next call's projected ${projected:.4f} would exceed "
+                    f"report_max_usd ${self.max_usd:g}")
         if self.steps >= self.max_steps:
             return f"{self.steps} model calls reached report_max_steps {self.max_steps}"
         return None
@@ -188,23 +221,46 @@ class Budget:
             self.stop_reason = reason
         return reason
 
-    def before_call(self, model: str) -> None:
-        """Count one model call, or raise BudgetExceeded (and record why) if the budget does not allow it."""
+    def before_call(self, model: str, request: LLMRequest | None = None) -> None:
+        """Count one model call, or raise BudgetExceeded (and record why) if the budget does not allow it.
+
+        With the request, the call is also refused when the spend so far plus its projected cost would pass
+        `max_usd`, so the cap is not crossed by the call itself."""
         with self._lock:
-            reason = self._spend_stop(model)
+            projected = self.projected_cost(request) if request is not None and model in self.prices else 0.0
+            reason = self._spend_stop(model, projected or 0.0)
             if reason is not None:
                 raise BudgetExceeded(self._stop(reason))
             self.steps += 1
 
-    def after_call(self, model: str, usage: Usage) -> None:
-        """Add one call's measured token usage."""
+    def after_call(self, model: str, usage: Usage, request: LLMRequest | None = None) -> None:
+        """Add one call's measured token usage (and remember its input size for the next call in its loop)."""
         with self._lock:
             total = self.usage.setdefault(model, {k: 0 for k in Usage.model_fields})
             for key, value in usage.model_dump().items():
                 total[key] = total.get(key, 0) + int(value or 0)
+            if request is not None:
+                self._last_input[_loop_key(request)] = (int(usage.input_tokens or 0) + int(usage.cache_read_tokens or 0)
+                                                        + int(usage.cache_write_tokens or 0))
 
-    def before_specialist(self) -> str | None:
-        """Count one specialist call, or return (and record) why the budget does not allow it."""
+    def _reserve_reason(self) -> str | None:
+        cost = self.cost_usd()
+        if cost is not None and self.reserve_usd > 0 and cost > self.max_usd - self.reserve_usd:
+            return (f"estimated cost ${cost:.4f} passed report_max_usd ${self.max_usd:g} minus the review "
+                    f"reserve ${self.reserve_usd:g}")
+        return None
+
+    def reserve_reached(self) -> str | None:
+        """Why no further planned specialist should start (spend past max - reserve), or None. Not a stop."""
+        with self._lock:
+            return self._reserve_reason()
+
+    def before_specialist(self, *, keep_reserve: bool = False) -> str | None:
+        """Count one specialist call, or return why the budget does not allow it.
+
+        A hard limit is recorded as the stop reason. With `keep_reserve` (planned specialists, not the review),
+        a spend past `max_usd - reserve_usd` also refuses the call, but is not recorded as a stop: drafting and
+        review still run."""
         with self._lock:
             if self.specialist_calls >= self.max_specialist_calls:
                 return self._stop(f"{self.specialist_calls} specialist calls reached report_max_specialist_calls "
@@ -212,12 +268,17 @@ class Budget:
             reason = self._spend_stop(None)
             if reason is not None:
                 return self._stop(reason)
+            if keep_reserve:
+                reserve = self._reserve_reason()
+                if reserve is not None:
+                    return reserve
             self.specialist_calls += 1
             return None
 
 
 class BudgetedLLM:
-    """Wraps the report's LLM client: every call is counted and priced, and refused once the budget is spent."""
+    """Wraps the report's LLM client: every call is counted and priced, and refused before it is sent when the
+    budget does not allow it (including when its projected cost would cross the cap)."""
 
     def __init__(self, inner: Any, budget: Budget) -> None:
         self._inner = inner
@@ -225,9 +286,9 @@ class BudgetedLLM:
 
     def complete(self, request: LLMRequest) -> LLMResponse:
         """Check the budget, make the call, record its usage under the requested model id."""
-        self._budget.before_call(request.model)
+        self._budget.before_call(request.model, request)
         response = self._inner.complete(request)
-        self._budget.after_call(request.model, response.usage)
+        self._budget.after_call(request.model, response.usage, request)
         return response
 
 
@@ -942,8 +1003,10 @@ def _cache_key(task: SpecialistTask) -> str:
 _INCOMPLETE = frozenset({"error", "max_steps", "refused"})
 
 
-def _run_task(run: _Run, task: SpecialistTask, topic: str) -> AgentResult | None:
-    """Run one specialist task (or serve it from the cache); None when the budget stops it before it starts."""
+def _run_task(run: _Run, task: SpecialistTask, topic: str, *, keep_reserve: bool = False) -> AgentResult | None:
+    """Run one specialist task (or serve it from the cache); None when the budget stops it before it starts.
+
+    With `keep_reserve`, a spend past the review reserve also returns None, without a budget stop reason."""
     key = _cache_key(task)
     if key in run.cache:
         run.cache_hits += 1
@@ -951,7 +1014,7 @@ def _run_task(run: _Run, task: SpecialistTask, topic: str) -> AgentResult | None
         run.log.log("guard", "specialist_cache", {"agent": task.agent, "topic": topic},
                     output={"outcome": "served from this run's cache", "ledger_ids": cached.ledger_ids})
         return cached
-    stop = run.budget.before_specialist()
+    stop = run.budget.before_specialist(keep_reserve=keep_reserve)
     if stop is not None:
         run.log.log("guard", "budget", {"agent": task.agent, "topic": topic}, output={"stopped": stop})
         return None
@@ -1157,7 +1220,13 @@ def _orchestrate(run: _Run) -> OrchestratorReport:
     stopped = False
     for index, planned in enumerate(runnable):
         assert planned.task is not None
-        result = _run_task(run, planned.task, planned.topic)
+        result = _run_task(run, planned.task, planned.topic, keep_reserve=True)
+        if result is None and run.budget.stop_reason is None:
+            # The review reserve, not a stop: the rest are listed and drafting and review still run.
+            run.not_completed += [f"{p.topic} ({p.agent}): not started, the rest of the budget is kept for "
+                                  f"drafting and review (Settings.report_review_reserve_usd)"
+                                  for p in runnable[index:]]
+            break
         if result is None:
             run.not_completed += [f"{p.topic} ({p.agent}): not started, the budget was reached"
                                   for p in runnable[index:]]

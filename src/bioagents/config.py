@@ -63,6 +63,10 @@ class Settings(BaseModel):
     report_max_usd: float = Field(default=1.0, gt=0)
     report_max_steps: int = Field(default=40, gt=0)
     report_max_specialist_calls: int = Field(default=8, gt=0)
+    # UNCALIBRATED placeholder: once the estimated spend passes report_max_usd minus this, agent 19 dispatches no
+    # further planned specialist (they are listed under "Not completed"), so drafting and agent 18's review keep
+    # room inside the cap. Set from one live run (one Opus critique call cost about $0.8), not measured over many.
+    report_review_reserve_usd: float = Field(default=0.35, ge=0)
     # USD per million tokens, (input, output), keyed by model id. FROM CLAUDE.md, CHECK AGAINST CURRENT PRICING
     # before relying on a dollar figure. A model id missing here makes the cost unknown, and agent 19 treats an
     # unknown cost as the budget exceeded (fail closed). Cache tokens are priced conservatively in code (reads at

@@ -1,8 +1,11 @@
 """Specialist adapters for agent 19 (contract 19.3): run one existing agent, ledger what it verified.
 
-Each adapter calls the specialist's own entry point with exactly the clients `bioagents.cli` builds for
-that agent's subcommand (the CLI's construction helpers are imported, not copied; agent 6's `--site`
-parsing is inline in the CLI, so `_parse_site` below mirrors it). Nothing here re-implements a specialist:
+Each adapter calls the specialist's own entry point with the clients `bioagents.cli` builds for that
+agent's subcommand (the CLI's construction helpers are imported, not copied; agent 6's `--site` parsing is
+inline in the CLI, so `_parse_site` below mirrors it), except agents 7, 8 and 9, which get their own
+host-limited clients (`variant_http_client` + `gnomad_http_client`, `make_transcripts_client`,
+`make_cellxgene_client`, as `gene_profile.make_profile_clients` builds them): the generic genomics client the
+CLI passes them cannot reach their hosts (found in agent 19's first live run). Nothing here re-implements a specialist:
 every guard, refusal and citation check stays in the agent. The adapter then turns what the report
 carries into ledger entries:
 
@@ -219,20 +222,29 @@ def _call_structure(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -
 
 def _call_variant(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> Any:
     from bioagents.agents.variant_interpreter import interpret_variant
-    from bioagents.variants.gnomad import GnomadHTTPClient
+    from bioagents.variants.gnomad import gnomad_http_client
+    from bioagents.variants.normalise import variant_http_client
 
+    # Agent 7's own clients (as gene_profile.make_profile_clients builds them): the variant client reaches the
+    # normalisers, ClinVar, Ensembl and dbSNP, and gnomAD's client is spaced by Settings.gnomad_min_interval_s,
+    # which the variant tools check before they are built. The generic genomics client passes neither check.
     deps = env.deps
-    return interpret_variant(env.llm, env.conn_factory, env.embedder, _genomics_http(deps),
-                             GnomadHTTPClient(cache=_http_cache(deps, "gnomad")), task.question,
+    return interpret_variant(env.llm, env.conn_factory, env.embedder,
+                             variant_http_client(deps.settings, _http_cache(deps, "variants")),
+                             gnomad_http_client(deps.settings, _http_cache(deps, "gnomad")), task.question,
                              settings=deps.settings, session=_session(), logger=log,
                              structure_http=_structure_http(deps))
 
 
 def _call_transcripts(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> Any:
     from bioagents.agents.transcript_analyst import analyse_transcripts
+    from bioagents.transcripts.ensembl import make_transcripts_client
 
+    # `http` must be agent 8's transcripts client (Ensembl REST, NCBI FTP, GTEx; make_transcript_tools); the
+    # generic genomics client cannot reach Ensembl. Its cache is kept apart from the background directory.
     deps = env.deps
-    return analyse_transcripts(env.llm, env.conn_factory, env.embedder, _genomics_http(deps), _identity_http(deps),
+    return analyse_transcripts(env.llm, env.conn_factory, env.embedder,
+                               make_transcripts_client(deps.cache_dir / "transcripts_http"), _identity_http(deps),
                                task.question, task.gene or "", settings=deps.settings, session=_session(),
                                cache_dir=deps.cache_dir / "transcripts", structure_http=_structure_http(deps),
                                logger=log)
@@ -240,10 +252,13 @@ def _call_transcripts(env: SpecialistEnv, task: SpecialistTask, log: StepLogger)
 
 def _call_singlecell(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> Any:
     from bioagents.agents.singlecell_analyst import analyse_single_cell
+    from bioagents.singlecell.catalogue import make_cellxgene_client
 
+    # `cxg_http` must reach the CELLxGENE curation API, which the generic genomics client's host list lacks.
     deps = env.deps
     return analyse_single_cell(env.llm, env.conn_factory, env.embedder, _genomics_http(deps),
-                               _genomics_http(deps, "cellxgene"), task.question, settings=deps.settings,
+                               make_cellxgene_client(deps.cache_dir / "cellxgene"), task.question,
+                               settings=deps.settings,
                                session=_session(), cache_dir=deps.cache_dir / "singlecell", logger=log)
 
 
@@ -465,11 +480,27 @@ def _extract_compound(report: Any, producer: str) -> list[NewLedgerEntry]:
     return entries
 
 
+def _target_pair_label(report: Any, target: str, disease_id: str) -> str:
+    """`SYMBOL / disease name (disease id)` for one assessed pair, from the run's own ranked row when there is one.
+
+    The model's assessment text often omits which pair it is about; the ledger entry must not, or the report
+    cannot say which target-disease pair a score refers to."""
+    from bioagents.agents.target_prioritiser import find_ranked_row
+
+    row = find_ranked_row(getattr(report, "rankings", None) or (), target=target, disease_id=disease_id)
+    if row is None:
+        return f"{target} / {disease_id}"
+    symbol = row.target_symbol or target
+    name = row.disease_name.strip()
+    return f"{symbol} / {name} ({row.disease_id})" if name else f"{symbol} / {row.disease_id}"
+
+
 def _extract_targets(report: Any, producer: str) -> list[NewLedgerEntry]:
     entries = _claim_entries(report, producer)
     for item in report.assessments or ():
-        # A reading of our own ranking, whose weights are uncalibrated: a computation.
-        entry = _tool_entry(item.statement, "rank_targets", f"{item.target}:{item.disease_id}", _PREDICTION, producer)
+        # A reading of our own ranking, whose weights are uncalibrated: a computation. The claim names its pair.
+        text = f"{_target_pair_label(report, item.target, item.disease_id)}: {item.statement}"
+        entry = _tool_entry(text, "rank_targets", f"{item.target}:{item.disease_id}", _PREDICTION, producer)
         if entry is not None:
             entries.append(entry)
         entries.extend(_citation_entries(item.statement, item.citations, producer))

@@ -41,6 +41,7 @@ How to work:
 Rules for submit_answer:
 - Use status "answered" with at least one claim, or status "not_found" with no claims if the tool results do not answer the question. Say not found rather than guess, and never fill a gap from your own memory.
 - Every claim needs at least one citation. A statement may be in plain language, but it must say only what its citations support, and every number in it must appear in that claim's quotes or metadata values.
+- That number rule covers every word containing a digit, such as a gene symbol (TREM2), or a variant (R47H, T96K): each must appear in one of that claim's own quotes. If your quote lacks the gene symbol or number, pick a quote that contains it, or leave it out of the statement.
 - A quote citation has kind "quote", the chunk_id it came from, and a verbatim, contiguous passage of at most 40 words copied exactly from that chunk. Never use an ellipsis, join separate passages, or change any character. Do not cut a word or number in half.
 - A metadata citation has kind "metadata", the document_id returned by get_document_metadata, a field (title, journal, pub_year, doi, pmid or pmcid), and a value copied exactly from that tool's result, written as a string. A paper with no pmid cannot be looked up this way, so cite a quote from it instead.
 - Keep message to a short note about the answer's scope. Do not put any finding in message, because message is not verified.
