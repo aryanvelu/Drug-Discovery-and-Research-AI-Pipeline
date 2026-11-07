@@ -11,10 +11,14 @@ What is pinned here, for every agent subcommand, enumerated off the real parser 
   accepted curation never turns a failed run into a success;
 * a database that cannot record the run leaves the agent running, says so on stderr without the DSN, and
   curates nothing;
-* `--json` keeps stdout exactly the model dump; curation lines go to stderr.
+* `--json` keeps stdout exactly the model dump; curation lines go to stderr;
+* only a run whose final status is ok is curated (piece 8.4 review fix): a failed agent is not curated at all.
 
-`create_run`, `finish_run`, `PostgresSink` and `curate` are replaced by recording fakes, every client the
-subcommand builds is a dummy, and the agent entry point is a fake. No LLM, network, database or key.
+`create_run`, `finish_run`, `PostgresSink`, `curate` and `verify_gene_protein_pair` are replaced by recording
+fakes, every client the subcommand builds is a dummy, and the agent entry point is a fake. No LLM, network,
+database or key. Agents 6 (`structure`) and 10 (`dock`) curate only after their (HGNC id, UniProt accession)
+pair verifies, so their fake findings name a protein (`payload["uniprot_id"]`, or `--uniprot-id` for dock)
+and the pair-check fake verifies by default; `tests/test_cli_curation_gates.py` tests the check itself.
 """
 from __future__ import annotations
 
@@ -28,10 +32,12 @@ from typing import Any
 import pytest
 
 import bioagents.agents.curator as curator_module
+import bioagents.genomics.ids as ids_module
 import bioagents.steplog as steplog
 from bioagents import cli
 from bioagents.agents.claims import Finding, Provenance
 from bioagents.agents.curator import CurationResult, VerifiedGene
+from bioagents.genomics.ids import PairCheck
 from bioagents.retrieval.embedder import FakeEmbedder
 from tests.agents.gene_registry_fakes import GeneRegistryConn, GeneRegistryDB, hgnc_for
 from tests.test_cli import (
@@ -49,7 +55,14 @@ from tests.test_cli import (
 FAKE_PASSWORD = "not-a-real-password-8x4"  # noqa: S105 - an obviously fake value; no real secret is read
 FAKE_DSN = f"postgresql://postgres:{FAKE_PASSWORD}@127.0.0.1:5432/bioagents"
 APOE = "HGNC:613"
+APOE_UNIPROT = "P02649"  # HGNC's own accession for APOE (genomics/ids.py docstring, verified live)
 REAL_CURATE = curator_module.curate  # kept before the `rec` fixture swaps in the recording fake
+
+#: Subcommands that verify each finding's (HGNC id, UniProt accession) pair before curating (18.42 review
+#: fix): agent 6 reads the accession off each finding's payload, agent 10 off `--uniprot-id`. Hand-written on
+#: purpose; `test_cli_curation_gates.py::test_exactly_the_pair_checked_subcommands_drop_proteinless_findings`
+#: runs every finding subcommand to prove this set is exactly the ones that check.
+PAIR_CHECKED = {"structure", "dock"}
 
 #: Subcommands whose report carries `findings` (agents 5-13), read off the report models, not listed by hand.
 FINDING_SUBCOMMANDS = sorted(name for name, model in REPORT_MODELS.items() if "findings" in model.model_fields)
@@ -144,6 +157,22 @@ class Recorder:
         self.identity_error_from_call = 1  # some subcommands build one for the agent too; fail only from here
         self.identity_client: Any = None
         self.embedder: Any = None  # a real (fake) embedder for the end-to-end curation tests
+        # genomics.ids.verify_gene_protein_pair: every (HGNC id, accession) it was asked about, in order;
+        # the reason it answers per pair ("verified" unless a test says otherwise), or an error it raises.
+        self.pair_calls: list[tuple[str, str]] = []
+        self.pair_reasons: dict[tuple[str, str], str] = {}
+        self.pair_error: BaseException | None = None
+
+    # genomics.ids.verify_gene_protein_pair(http, hgnc_id, uniprot_id)
+    def verify_pair(self, http: Any, hgnc_id: str, uniprot_id: str) -> PairCheck:
+        self.pair_calls.append((hgnc_id, uniprot_id))
+        if self.pair_error is not None:
+            raise self.pair_error
+        reason = self.pair_reasons.get((hgnc_id, uniprot_id), "verified")
+        checked = [] if reason == "unavailable" else ["hgnc", "uniprot"]
+        message = "" if reason == "verified" else f"HGNC and UniProt disagree about {hgnc_id} / {uniprot_id}"
+        return PairCheck(ok=reason == "verified", reason=reason, hgnc_id=hgnc_id, uniprot_id=uniprot_id,  # type: ignore[arg-type]
+                         checked=checked, message=message)
 
     # conn factory
     def conn_factory(self) -> Any:
@@ -207,8 +236,11 @@ class FakePostgresSink:
 class FakeAgent:
     """An agent entry point: logs one step, returns a report whose findings carry the logger's run id."""
 
-    def __init__(self, model: type, status: str, *, n_findings: int = 2, raises: BaseException | None = None) -> None:
+    def __init__(self, model: type, status: str, *, n_findings: int = 2, raises: BaseException | None = None,
+                 uniprot_id: str | None = None, make_findings: Any = None) -> None:
         self.model, self.status, self.n_findings, self.raises = model, status, n_findings, raises
+        self.uniprot_id = uniprot_id  # the protein each finding's payload names, or None for none
+        self.make_findings = make_findings  # run_id -> findings, for a test that needs particular ones
         self.calls = 0
         self.logger: Any = None
         self.report: Any = None
@@ -223,15 +255,22 @@ class FakeAgent:
         run_id = self.logger.run_id if self.logger is not None else "no-logger"
         overrides: dict[str, Any] = {}
         if "findings" in self.model.model_fields:
-            overrides["findings"] = [_finding(run_id, i) for i in range(self.n_findings)]
+            if self.make_findings is not None:
+                overrides["findings"] = list(self.make_findings(run_id))
+            else:
+                overrides["findings"] = [_finding(run_id, i, uniprot_id=self.uniprot_id)
+                                         for i in range(self.n_findings)]
         self.report = _build_report(self.model, self.status, **overrides)
         return self.report
 
 
-def _finding(run_id: str, i: int) -> Finding:
+def _finding(run_id: str, i: int, *, hgnc_id: str = APOE, uniprot_id: str | None = None) -> Finding:
+    payload: dict[str, Any] = {"i": i}
+    if uniprot_id is not None:
+        payload["uniprot_id"] = uniprot_id  # where agent 6 records the accession a verdict measured
     return Finding(
-        hgnc_id=APOE, kind="other", evidence_tier="database", statement=f"Fake database fact number {i}.",
-        payload={"i": i}, source_agent="fake-agent", run_id=run_id,
+        hgnc_id=hgnc_id, kind="other", evidence_tier="database", statement=f"Fake database fact number {i}.",
+        payload=payload, source_agent="fake-agent", run_id=run_id,
         provenance=Provenance(source="fake", tool_version="0", parameters={}, timestamp="2026-11-07T00:00:00Z"),
     )
 
@@ -244,6 +283,8 @@ def rec(monkeypatch: pytest.MonkeyPatch) -> Recorder:
     FakePostgresSink.recorder = recorder
     monkeypatch.setattr(steplog, "PostgresSink", FakePostgresSink)
     monkeypatch.setattr(curator_module, "curate", recorder.curate)
+    # cli._verify_pair imports it from the module at call time, so the module attribute is the one to replace.
+    monkeypatch.setattr(ids_module, "verify_gene_protein_pair", recorder.verify_pair)
     return recorder
 
 
@@ -264,15 +305,26 @@ def _wire(subcommand: str, agent: FakeAgent, rec: Recorder, monkeypatch: pytest.
 
 
 def _run(subcommand: str, agent: FakeAgent, rec: Recorder, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-         *, before: tuple[str, ...] = (), after: tuple[str, ...] = ()) -> int:
+         *, before: tuple[str, ...] = (), after: tuple[str, ...] = (), uniprot_id: str | None = APOE_UNIPROT) -> int:
+    """Run one subcommand; `dock` gets `--uniprot-id <uniprot_id>` (the protein its scores are filed for)
+    unless `uniprot_id` is None."""
     _wire(subcommand, agent, rec, monkeypatch)
-    argv = [*before, *_argv_for(subcommand), *after]
+    protein = ("--uniprot-id", uniprot_id) if subcommand == "dock" and uniprot_id is not None else ()
+    argv = [*before, *_argv_for(subcommand), *protein, *after]
     args = cli.build_parser().parse_args(argv)
     return args.func(args, _deps(tmp_path))
 
 
 def _agent(subcommand: str, status: str = "ok", **kw: Any) -> FakeAgent:
+    """A fake agent for the subcommand; agent 6's findings name APOE's protein unless the test says otherwise."""
+    if subcommand == "structure":
+        kw.setdefault("uniprot_id", APOE_UNIPROT)
     return FakeAgent(REPORT_MODELS[subcommand], status, **kw)
+
+
+def _pair_builds(subcommand: str) -> int:
+    """Identity-client builds the gene/protein pair check adds before curation: one for agents 6 and 10."""
+    return 1 if subcommand in PAIR_CHECKED else 0
 
 
 # --------------------------------------------------------------------------------- enumeration sanity
@@ -353,6 +405,8 @@ def test_findings_are_curated_by_default_and_carry_the_run_id(subcommand: str, r
     (_, status, output) = rec.finished[0]
     assert status == "ok"
     assert output["curation"]["accepted"] == 2
+    # agents 6 and 10 verified their one distinct gene/protein pair first; no other agent asks
+    assert rec.pair_calls == ([(APOE, APOE_UNIPROT)] if subcommand in PAIR_CHECKED else [])
 
 
 @pytest.mark.parametrize("subcommand", FINDING_SUBCOMMANDS)
@@ -424,14 +478,25 @@ def test_a_curator_crash_does_not_change_the_exit_or_the_run_status(subcommand: 
 
 
 @pytest.mark.parametrize("subcommand", FINDING_SUBCOMMANDS)
-def test_a_failed_agent_stays_failed_when_curation_accepts(subcommand: str, rec: Recorder,
-                                                           monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-                                                           capsys: Any) -> None:
+def test_a_failed_agent_stays_failed_and_is_not_curated(subcommand: str, rec: Recorder,
+                                                        monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                                        capsys: Any) -> None:
+    """Only a run whose final status is ok is curated (piece 8.4 review fix): a failed run's findings are
+    not filed, the skip is a logged `guard:curate` step, and the exit code and run status stay failed."""
     code = _run(subcommand, _agent(subcommand, "error", n_findings=1), rec, monkeypatch, tmp_path)
     out = capsys.readouterr().out
-    assert "1 accepted, 0 rejected" in out
     assert code != 0
-    assert rec.finished[0][1] == "error"
+    assert rec.curate_calls == []
+    assert rec.pair_calls == []  # nothing is verified for a run that will not be curated
+    assert "accepted" not in out
+    assert "curation (agent 4): skipped, the run ended error (only an ok run is curated); 1 finding(s) not filed" in out
+    curate_steps = [r for r in rec.sinks[0].records if (r.kind, r.name) == ("guard", "curate")]
+    assert len(curate_steps) == 1
+    assert curate_steps[0].inputs == {"findings": 1}
+    assert curate_steps[0].output == {"outcome": "skipped", "reason": "the run ended error, not ok"}
+    (_, status, output) = rec.finished[0]
+    assert status == "error"
+    assert output["curation"] == "skipped (status error)"
 
 
 @pytest.mark.parametrize("subcommand", sorted(set(AGENT_SUBCOMMANDS) - {"ask"}))
@@ -619,7 +684,9 @@ def test_registered_genes_build_no_hgnc_client_and_offer_no_identities(subcomman
     capsys.readouterr()
 
     assert code == 0
-    assert rec.identity_calls == baseline, "curation built an HGNC client although every gene is registered"
+    # Agents 6 and 10 build one identity client for the gene/protein pair check; registration builds none.
+    assert rec.identity_calls == baseline + _pair_builds(subcommand), (
+        "curation built an HGNC client although every gene is registered")
     assert len(rec.curate_calls) == 1
     assert rec.curate_kwargs[0]["genes"] == {}
     assert rec.curate_kwargs[0]["step_logger"] is not None
@@ -639,7 +706,9 @@ def test_an_unregistered_gene_is_verified_once_in_hgnc_and_offered(subcommand: s
     capsys.readouterr()
 
     assert code == 0
-    assert rec.identity_calls == baseline + 1, "the HGNC client must be built exactly once, only when needed"
+    # Registration builds the HGNC client exactly once, only when needed (plus the pair check's own build).
+    assert rec.identity_calls == baseline + 1 + _pair_builds(subcommand), (
+        "the HGNC client must be built exactly once for registration, only when needed")
     (genes,) = [kw["genes"] for kw in rec.curate_kwargs]
     assert set(genes) == {APOE}
     offered = genes[APOE]
