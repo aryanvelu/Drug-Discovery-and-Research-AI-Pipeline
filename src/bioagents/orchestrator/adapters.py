@@ -1,0 +1,551 @@
+"""Specialist adapters for agent 19 (contract 19.3): run one existing agent, ledger what it verified.
+
+Each adapter calls the specialist's own entry point with exactly the clients `bioagents.cli` builds for
+that agent's subcommand (the CLI's construction helpers are imported, not copied; agent 6's `--site`
+parsing is inline in the CLI, so `_parse_site` below mirrors it). Nothing here re-implements a specialist:
+every guard, refusal and citation check stays in the agent. The adapter then turns what the report
+carries into ledger entries:
+
+- a literature claim's quote citation -> `chunk_ref` (chunk id + verbatim quote), tier `literature`;
+- a literature claim's metadata citation -> `metadata` (`document:<id>#<field>`), tier `literature`;
+- a statement about a tool result tiered `database` -> `metadata`, tier `database`;
+- a statement, verdict or score tiered `computational_prediction` (or with no tier of its own: agent 9's
+  cell-type claims, agent 10's score claims, agent 12's assessments) -> `computation`.
+
+Every entry is verified in code at once (`ledger.verify`) and stays in the ledger either way; the
+orchestrator cites only verified ones. Raw tool outputs the reports also carry (agent 9 and 11 `results`,
+agent 12 `rankings`, agent 13 memberships, agent 14 landscapes) are not ledgered: a model-written
+statement about them is, and only after the specialist's guard accepted it.
+
+Runs: the specialist logs into the orchestrator's run (its steps are relayed to the orchestrator's step
+logger, so they land under that run id in order), its findings carry that run id, and they go to agent 4
+through the CLI's `curate_findings`, as every CLI run does (19's rule: specialists' findings still go
+through agent 4). A refusal is a normal `AgentResult`. `cost_usd` is always None: no token prices exist in
+code or configuration; the token counts are recorded in the adapter's step instead.
+"""
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from pydantic import ValidationError
+
+from bioagents.cli import (
+    Deps,
+    _conn_factory,
+    _embedder,
+    _genomics_http,
+    _http_cache,
+    _identity_http,
+    _llm,
+    _safe_detail,
+    _session,
+    _structure_http,
+    curate_findings,
+)
+from bioagents.orchestrator import ledger
+from bioagents.orchestrator.models import AgentResult, NewLedgerEntry, SpecialistName, SpecialistTask
+from bioagents.steplog import MemorySink, StepLogger, StepRecord
+
+logger = logging.getLogger(__name__)
+
+_SUMMARY_CHARS = 300
+_DETAIL_CHARS = 200
+_PREDICTION = "computational_prediction"
+
+
+@dataclass(frozen=True)
+class SpecialistEnv:
+    """What every adapter needs, built once per orchestrator run.
+
+    `step_logger` is the orchestrator run's logger: its `run_id` must be a `runs` row, because ledger
+    entries, the specialist's findings and its relayed steps all reference it.
+    """
+
+    deps: Deps
+    conn_factory: Callable[[], Any]
+    embedder: Any
+    llm: Any
+    step_logger: StepLogger
+    curate: bool = True
+
+
+def make_env(deps: Deps, step_logger: StepLogger, *, llm: Any | None = None,
+             conn_factory: Callable[[], Any] | None = None, embedder: Any | None = None,
+             curate: bool = True) -> SpecialistEnv:
+    """A SpecialistEnv with the CLI's real clients for anything not passed in (tests pass fakes)."""
+    return SpecialistEnv(
+        deps=deps,
+        conn_factory=conn_factory if conn_factory is not None else _conn_factory(deps.settings),
+        embedder=embedder if embedder is not None else _embedder(deps.settings),
+        llm=llm if llm is not None else _llm(deps.settings),
+        step_logger=step_logger,
+        curate=curate,
+    )
+
+
+# ------------------------------------------------------------------------------------ step relay
+
+
+class _RelaySink:
+    """Re-logs each specialist step on the orchestrator's logger, so it gets that run's next step index."""
+
+    def __init__(self, parent: StepLogger) -> None:
+        self._parent = parent
+
+    def write(self, record: StepRecord) -> None:
+        self._parent.log(record.kind, record.name, record.inputs, output=record.output, error=record.error,
+                         duration_ms=record.duration_ms, meta=record.meta)
+
+
+def _usage(records: Sequence[StepRecord]) -> dict[str, int]:
+    """Token counts summed over the specialist's model calls (from each llm step's meta)."""
+    total = {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0}
+    for record in records:
+        usage = record.meta.get("usage") if record.kind == "llm" else None
+        if isinstance(usage, dict):
+            for key in total:
+                value = usage.get(key)
+                total[key] += value if isinstance(value, int) else 0
+    return total
+
+
+def _ran_tools(records: Sequence[StepRecord]) -> frozenset[str]:
+    """Tools that returned without error during the specialist's run."""
+    return frozenset(r.name for r in records if r.kind == "tool" and r.error is None)
+
+
+# ------------------------------------------------------------------------------- the entry points
+#
+# One function per specialist, each the body of the matching `cmd_*` in cli.py with `args` replaced by
+# the checked task. A function returns the specialist's report, or an AgentResult when the CLI itself
+# would have stopped before calling the agent (agent 10 without VINA_BINARY, a malformed agent 6 site).
+
+
+def _call_literature_qa(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> Any:
+    from bioagents.agents.literature_qa import answer_question
+
+    return answer_question(env.llm, env.conn_factory, env.embedder, task.question, settings=env.deps.settings,
+                           session=_session(), logger=log, gene_id=task.hgnc_id)
+
+
+def _call_genomics(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> Any:
+    from bioagents.agents.genomic_analyst import analyse_genomics
+
+    def confirm(proposal: Any) -> str | None:
+        """The human confirmation step (13.1, 18.13): only a name given in the task confirms a split."""
+        if task.confirm_as is None:
+            return None
+        logger.info("confirming group split %s as %r", getattr(proposal, "proposal_id", "?"), task.confirm_as)
+        return task.confirm_as
+
+    deps = env.deps
+    return analyse_genomics(env.llm, env.conn_factory, env.embedder, _genomics_http(deps), task.question,
+                            gene=task.gene or "", settings=deps.settings, session=_session(),
+                            cache_dir=deps.cache_dir / "genomics", confirm=confirm, logger=log)
+
+
+def _parse_site(raw: str) -> Any:
+    """`ACCESSION:W123[:frame]` as a ClaimSite, mirroring cli.cmd_structure (ValueError on a bad site)."""
+    from bioagents.agents.structure_validator import ClaimSite
+
+    parts = raw.split(":", 2)
+    if len(parts) < 2 or len(parts[1]) < 2:
+        raise ValueError(f"bad site {raw!r}: expected ACCESSION:W123 or ACCESSION:W123:frame")
+    accession, residue = parts[0], parts[1]
+    try:
+        position = int(residue[1:])
+    except ValueError as exc:
+        raise ValueError(f"bad site {raw!r}: {residue[1:]!r} is not a position") from exc
+    kwargs: dict[str, Any] = {"uniprot_id": accession, "wild_type": residue[0], "position": position}
+    if len(parts) == 3 and parts[2]:
+        kwargs["numbering_frame"] = parts[2]
+    try:
+        return ClaimSite(**kwargs)
+    except ValidationError as exc:
+        fields = sorted({str(err["loc"][0]) for err in exc.errors() if err.get("loc")})
+        raise ValueError(f"bad site {raw!r}: invalid {', '.join(fields) or 'site'}") from exc
+
+
+def _call_structure(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> Any:
+    from bioagents.agents.structure_validator import validate_structural_claim
+
+    try:
+        sites = tuple(_parse_site(raw) for raw in task.sites)
+    except ValueError as exc:
+        return AgentResult(agent="structure", status="error", summary="the task's sites could not be read",
+                           error=str(exc))
+    deps = env.deps
+    return validate_structural_claim(env.llm, env.conn_factory, env.embedder, _structure_http(deps),
+                                     task.question, settings=deps.settings, session=_session(),
+                                     cache_dir=deps.cache_dir / "structure", sites=sites, hgnc_id=task.hgnc_id,
+                                     logger=log)
+
+
+def _call_variant(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> Any:
+    from bioagents.agents.variant_interpreter import interpret_variant
+    from bioagents.variants.gnomad import GnomadHTTPClient
+
+    deps = env.deps
+    return interpret_variant(env.llm, env.conn_factory, env.embedder, _genomics_http(deps),
+                             GnomadHTTPClient(cache=_http_cache(deps, "gnomad")), task.question,
+                             settings=deps.settings, session=_session(), logger=log,
+                             structure_http=_structure_http(deps))
+
+
+def _call_transcripts(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> Any:
+    from bioagents.agents.transcript_analyst import analyse_transcripts
+
+    deps = env.deps
+    return analyse_transcripts(env.llm, env.conn_factory, env.embedder, _genomics_http(deps), _identity_http(deps),
+                               task.question, task.gene or "", settings=deps.settings, session=_session(),
+                               cache_dir=deps.cache_dir / "transcripts", structure_http=_structure_http(deps),
+                               logger=log)
+
+
+def _call_singlecell(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> Any:
+    from bioagents.agents.singlecell_analyst import analyse_single_cell
+
+    deps = env.deps
+    return analyse_single_cell(env.llm, env.conn_factory, env.embedder, _genomics_http(deps),
+                               _genomics_http(deps, "cellxgene"), task.question, settings=deps.settings,
+                               session=_session(), cache_dir=deps.cache_dir / "singlecell", logger=log)
+
+
+def _call_dock(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> Any:
+    from bioagents.agents.docking_agent import run_docking_screen
+    from bioagents.compounds.chembl import compounds_http_client
+
+    deps = env.deps
+    if deps.settings.vina_binary is None:
+        # The CLI stops here too. Agent 10 runs on local Vina only; there is no cloud path to fall back to.
+        return AgentResult(agent="dock", status="refused",
+                           summary="VINA_BINARY is not set, so agent 10 (local Vina only) did not run")
+    return run_docking_screen(env.llm, env.conn_factory, env.embedder, _structure_http(deps),
+                              compounds_http_client(deps.settings, cache=_http_cache(deps, "chembl")),
+                              task.question, settings=deps.settings, session=_session(),
+                              work_dir=deps.work_dir / "docking", library=tuple(task.smiles),
+                              hgnc_id=task.hgnc_id, uniprot_id=task.uniprot_id, logger=log)
+
+
+def _call_compound(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> Any:
+    from bioagents.agents.medchem import analyse_compound
+    from bioagents.compounds.chembl import compounds_http_client
+
+    deps = env.deps
+    return analyse_compound(env.llm, env.conn_factory, env.embedder,
+                            compounds_http_client(deps.settings, cache=_http_cache(deps, "chembl")),
+                            task.question, settings=deps.settings, session=_session(),
+                            gene_hgnc_id=task.hgnc_id, gene_uniprot_id=task.uniprot_id,
+                            identity_http=_identity_http(deps), logger=log)
+
+
+def _call_targets(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> Any:
+    from bioagents.agents.target_prioritiser import prioritise_targets
+    from bioagents.compounds.chembl import compounds_http_client
+    from bioagents.targets.opentargets import opentargets_http_client
+
+    deps = env.deps
+    return prioritise_targets(env.llm, env.conn_factory, env.embedder,
+                              opentargets_http_client(cache=_http_cache(deps, "opentargets")),
+                              _identity_http(deps), task.question, settings=deps.settings, session=_session(),
+                              logger=log,
+                              chembl_http=compounds_http_client(deps.settings, cache=_http_cache(deps, "chembl")))
+
+
+def _call_pathways(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> Any:
+    from bioagents.agents.pathway_analyst import analyse_pathways
+    from bioagents.pathways.enrich import reactome_analysis_client
+    from bioagents.pathways.string_db import string_http_client
+
+    deps = env.deps
+    return analyse_pathways(env.llm, env.conn_factory, env.embedder,
+                            reactome_analysis_client(cache=_http_cache(deps, "reactome")),
+                            string_http_client(cache=_http_cache(deps, "string")), _identity_http(deps),
+                            task.question, settings=deps.settings, session=_session(), logger=log)
+
+
+def _call_trials(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> Any:
+    from bioagents.agents.trials_analyst import analyse_trials
+    from bioagents.trials.ctgov import ctgov_http_client
+
+    deps = env.deps
+    return analyse_trials(env.llm, env.conn_factory, env.embedder, ctgov_http_client(cache=_http_cache(deps, "ctgov")),
+                          task.question, settings=deps.settings, session=_session(), logger=log)
+
+
+# --------------------------------------------------------------------- report -> ledger entries
+
+
+def _clip(text: Any, limit: int) -> str:
+    value = " ".join(str(text or "").split())
+    return value if len(value) <= limit else value[: limit - 3] + "..."
+
+
+def _citation_entries(statement: str, citations: Iterable[Any], producer: str) -> list[NewLedgerEntry]:
+    """One literature entry per citation of a guarded statement: chunk_ref for a quote, metadata for a record field."""
+    entries = []
+    for citation in citations or ():
+        if citation.kind == "quote":
+            entries.append(NewLedgerEntry(kind="chunk_ref", source_ref=f"chunk:{citation.chunk_id}",
+                                          claim_text=statement, quote=citation.quote, evidence_tier="literature",
+                                          produced_by=producer))
+        else:
+            entries.append(NewLedgerEntry(kind="metadata", source_ref=f"document:{citation.document_id}#{citation.field}",
+                                          claim_text=statement, quote=citation.value, evidence_tier="literature",
+                                          produced_by=producer))
+    return entries
+
+
+def _claim_entries(report: Any, producer: str) -> list[NewLedgerEntry]:
+    entries = []
+    for claim in getattr(report, "claims", None) or ():
+        entries.extend(_citation_entries(claim.statement, claim.citations, producer))
+    return entries
+
+
+def _tool_entry(statement: str, tool: str, detail: Any, tier: str, producer: str) -> NewLedgerEntry | None:
+    """A statement resting on one tool result: metadata if database-tier, computation if a prediction."""
+    detail_text = _clip(detail, _DETAIL_CHARS) if detail else ""
+    source_ref = f"tool:{tool}" + (f":{detail_text}" if detail_text else "")
+    if tier == "database":
+        return NewLedgerEntry(kind="metadata", source_ref=source_ref, claim_text=statement,
+                              evidence_tier="database", produced_by=producer)
+    if tier == _PREDICTION:
+        return NewLedgerEntry(kind="computation", source_ref=source_ref, claim_text=statement,
+                              evidence_tier=_PREDICTION, produced_by=producer)
+    logger.warning("%s statement from tool %s has tier %r; not ledgered", producer, tool, tier)
+    return None
+
+
+def _results(report: Any, producer: str, detail_attr: str | None = "target") -> list[NewLedgerEntry]:
+    """Agents 5, 6, 8: `results` of ToolStatement (tool, [target,] statement, evidence_tier)."""
+    entries = []
+    for item in getattr(report, "results", None) or ():
+        detail = getattr(item, detail_attr, None) if detail_attr else None
+        entry = _tool_entry(item.statement, item.tool, detail, item.evidence_tier, producer)
+        if entry is not None:
+            entries.append(entry)
+    return entries
+
+
+def _extract_literature_qa(report: Any, producer: str) -> list[NewLedgerEntry]:
+    return _claim_entries(report, producer)
+
+
+def _extract_genomics(report: Any, producer: str) -> list[NewLedgerEntry]:
+    return _claim_entries(report, producer) + _results(report, producer)
+
+
+def _extract_transcripts(report: Any, producer: str) -> list[NewLedgerEntry]:
+    return _claim_entries(report, producer) + _results(report, producer)
+
+
+def _extract_structure(report: Any, producer: str) -> list[NewLedgerEntry]:
+    entries = _claim_entries(report, producer) + _results(report, producer, detail_attr=None)
+    for verdict in report.verdicts or ():
+        # Verdicts are decided in code from evaluate_claim results; the confidence goes with the wording.
+        text = f"{verdict.wording} [verdict {verdict.verdict}, confidence {verdict.confidence}]"
+        detail = f"{verdict.structure_kind}:{verdict.structure_identifier}"
+        entry = _tool_entry(text, "evaluate_claim", detail, _PREDICTION, producer)
+        if entry is not None:
+            entries.append(entry)
+    return entries
+
+
+def _extract_variant(report: Any, producer: str) -> list[NewLedgerEntry]:
+    entries = _claim_entries(report, producer)
+    evidence = getattr(report, "evidence", None)
+    if evidence is None:
+        return entries
+    for item in evidence.items or ():
+        entry = _tool_entry(item.statement, "summarise_evidence", f"{evidence.variant.hgvs_g}:{item.source}",
+                            item.tier, producer)
+        if entry is not None:
+            entries.append(entry)
+    return entries
+
+
+def _extract_singlecell(report: Any, producer: str) -> list[NewLedgerEntry]:
+    entries = _claim_entries(report, producer)
+    for claim in report.cell_type_claims or ():
+        # Expression summarised per author cell type by our own code: a computation, not a database fact.
+        detail = f"{claim.handle_id}:{claim.gene}:{claim.cell_type}"
+        entry = _tool_entry(claim.statement, claim.source_tool, detail, _PREDICTION, producer)
+        if entry is not None:
+            entries.append(entry)
+        entries.extend(_citation_entries(claim.statement, claim.citations, producer))
+    return entries
+
+
+def _extract_dock(report: Any, producer: str) -> list[NewLedgerEntry]:
+    entries = _claim_entries(report, producer)
+    for claim in report.score_claims or ():
+        entry = _tool_entry(claim.statement, claim.source_tool, f"{claim.receptor}:{claim.inchikey}", _PREDICTION,
+                            producer)
+        if entry is not None:
+            entries.append(entry)
+    return entries
+
+
+def _medchem_tiers(report: Any) -> dict[str, str]:
+    """Each tool's tier as its own results recorded it; a tool with no single database tier counts as a prediction."""
+    seen: dict[str, set[str]] = {}
+    for result in getattr(report, "results", None) or ():
+        if isinstance(result, dict) and isinstance(result.get("tool"), str):
+            seen.setdefault(result["tool"], set()).add(str(result.get("evidence_tier")))
+    return {tool: ("database" if tiers == {"database"} else _PREDICTION) for tool, tiers in seen.items()}
+
+
+def _extract_compound(report: Any, producer: str) -> list[NewLedgerEntry]:
+    entries = _claim_entries(report, producer)
+    tiers = _medchem_tiers(report)
+    for claim in report.compound_claims or ():
+        detail = claim.inchikey or claim.target_chembl_id
+        entry = _tool_entry(claim.statement, claim.source_tool, detail, tiers.get(claim.source_tool, _PREDICTION),
+                            producer)
+        if entry is not None:
+            entries.append(entry)
+        entries.extend(_citation_entries(claim.statement, claim.citations, producer))
+    return entries
+
+
+def _extract_targets(report: Any, producer: str) -> list[NewLedgerEntry]:
+    entries = _claim_entries(report, producer)
+    for item in report.assessments or ():
+        # A reading of our own ranking, whose weights are uncalibrated: a computation.
+        entry = _tool_entry(item.statement, "rank_targets", f"{item.target}:{item.disease_id}", _PREDICTION, producer)
+        if entry is not None:
+            entries.append(entry)
+        entries.extend(_citation_entries(item.statement, item.citations, producer))
+    return entries
+
+
+def _extract_pathways(report: Any, producer: str) -> list[NewLedgerEntry]:
+    entries = _claim_entries(report, producer)
+    for item in report.pathway_statements or ():
+        entry = _tool_entry(item.statement, item.source_tool, item.reference_id, item.evidence_tier, producer)
+        if entry is not None:
+            entries.append(entry)
+        entries.extend(_citation_entries(item.statement, item.citations, producer))
+    return entries
+
+
+def _extract_trials(report: Any, producer: str) -> list[NewLedgerEntry]:
+    entries = _claim_entries(report, producer)
+    for item in report.statements or ():
+        entry = _tool_entry(item.statement, item.tool, item.nct_id, item.evidence_tier, producer)
+        if entry is not None:
+            entries.append(entry)
+    return entries
+
+
+_Call = Callable[[SpecialistEnv, SpecialistTask, StepLogger], Any]
+_Extract = Callable[[Any, str], list[NewLedgerEntry]]
+
+ADAPTERS: dict[str, tuple[_Call, _Extract]] = {
+    "literature_qa": (_call_literature_qa, _extract_literature_qa),
+    "genomics": (_call_genomics, _extract_genomics),
+    "structure": (_call_structure, _extract_structure),
+    "variant": (_call_variant, _extract_variant),
+    "transcripts": (_call_transcripts, _extract_transcripts),
+    "singlecell": (_call_singlecell, _extract_singlecell),
+    "dock": (_call_dock, _extract_dock),
+    "compound": (_call_compound, _extract_compound),
+    "targets": (_call_targets, _extract_targets),
+    "pathways": (_call_pathways, _extract_pathways),
+    "trials": (_call_trials, _extract_trials),
+}
+
+
+# ------------------------------------------------------------------------------------- one call
+
+
+def write_ledger(conn_factory: Callable[[], Any], run_id: str, entries: Sequence[NewLedgerEntry],
+                 ran_tools: frozenset[str]) -> tuple[list[int], int]:
+    """Append and verify every entry in one transaction; (ids in order, how many passed). All or nothing."""
+    if not entries:
+        return [], 0
+    conn = conn_factory()
+    try:
+        ids, passed = [], 0
+        for entry in entries:
+            entry_id = ledger.append(conn, run_id, entry)
+            passed += ledger.verify(conn, entry_id, ran_tools=ran_tools).verified
+            ids.append(entry_id)
+        conn.commit()
+        return ids, passed
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        try:
+            conn.close()
+        except Exception as exc:  # noqa: BLE001 - a failed close must not undo a committed write
+            logger.warning("closing the ledger connection failed: %s", type(exc).__name__)
+
+
+def _summary(agent: str, report: Any, n_entries: int, n_verified: int) -> str:
+    message = _clip(getattr(report, "message", ""), _SUMMARY_CHARS)
+    text = f"{agent}: {getattr(report, 'status', '?')}; {n_entries} ledger entries, {n_verified} verified"
+    return f"{text}. {message}" if message else text
+
+
+def _curate(env: SpecialistEnv, report: Any) -> None:
+    """Hand the report's findings to agent 4 exactly as the CLI does; a failure is logged there, never raised."""
+    findings = getattr(report, "findings", None)
+    if not findings or not env.curate:
+        return
+    curate_findings(env.conn_factory, env.embedder, findings, env.step_logger,
+                    identity_http=lambda: _identity_http(env.deps))
+
+
+def _task_inputs(task: SpecialistTask) -> dict[str, Any]:
+    return task.model_dump(exclude_defaults=True)
+
+
+def run_specialist(env: SpecialistEnv, task: SpecialistTask) -> AgentResult:
+    """Run one specialist on a checked task and ledger what it verified. Never raises for a specialist failure."""
+    task = SpecialistTask.model_validate(task.model_dump())  # rule 4, even for a model built without validation
+    agent: SpecialistName = task.agent
+    call, extract = ADAPTERS[agent]
+    memory = MemorySink()
+    child = StepLogger(run_id=env.step_logger.run_id, sinks=[memory, _RelaySink(env.step_logger)])
+    with env.step_logger.timed("guard", f"specialist:{agent}", _task_inputs(task)) as step:
+        result = _run(env, task, call, extract, child, memory)
+        step.set_output({"status": result.status, "ledger_ids": result.ledger_ids, "steps": result.steps,
+                         "error": result.error, "usage": _usage(memory.records)})
+    return result
+
+
+def _run(env: SpecialistEnv, task: SpecialistTask, call: _Call, extract: _Extract, child: StepLogger,
+         memory: MemorySink) -> AgentResult:
+    agent = task.agent
+    try:
+        report = call(env, task, child)
+    except Exception as exc:  # noqa: BLE001 - entry points return failures as a status; this is wiring failing
+        logger.warning("specialist %s raised %s", agent, type(exc).__name__)
+        return AgentResult(agent=agent, status="error", summary=f"{agent} could not be run",
+                           steps=_llm_steps(memory.records), error=f"{type(exc).__name__}: {_safe_detail(exc)}")
+    if isinstance(report, AgentResult):
+        return report
+    status = str(getattr(report, "status", "error"))
+    error = (_clip(getattr(report, "message", ""), _SUMMARY_CHARS) or "error") if status == "error" else None
+    ids: list[int] = []
+    passed = 0
+    try:
+        entries = extract(report, agent)
+        ids, passed = write_ledger(env.conn_factory, env.step_logger.run_id, entries, _ran_tools(memory.records))
+    except Exception as exc:  # noqa: BLE001 - the specialist's answer stands; its entries are not recorded
+        logger.warning("ledger write for %s failed: %s", agent, type(exc).__name__)
+        error = f"ledger write failed ({type(exc).__name__}: {_safe_detail(exc)})"
+    _curate(env, report)
+    return AgentResult(agent=agent, status=status, summary=_summary(agent, report, len(ids), passed),
+                       ledger_ids=ids, cost_usd=None, steps=_llm_steps(memory.records), error=error)
+
+
+def _llm_steps(records: Sequence[StepRecord]) -> int:
+    """How many model calls the specialist made."""
+    return sum(1 for record in records if record.kind == "llm")
