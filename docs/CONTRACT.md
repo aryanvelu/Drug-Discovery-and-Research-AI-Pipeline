@@ -1492,3 +1492,31 @@ Synthetic tools (all properties required, plain strings, no descriptions) plus t
 Note `property_cost` is **not** `schema_cost`'s `optional`: that counts only properties *not* in `required`, so a tool whose fields are all required costs 0 there and its full count here. That is why the existing margins could not see this coming — wave 6 made every option required (15.13), which drove `optional` toward 0 while leaving the grammar surface untouched.
 
 Verified after the change: agent 6 runs live, `status: ok`, no grammar refusal and no runtime downgrade needed, with `submit_report` strict.
+
+### 18.27 Agents 5 and 6 were merged with no tests at all (found 2026-11-06)
+
+Pieces 7.13 and 7.14 were built, merged and shipped **without the test-writer step ever running**. `grep -rln "genomic_analyst\|structure_validator" tests/` returned nothing: 2,649 lines of agent-loop code with zero tests, including agent 6's residue-numbering guard, which is the one rule standing between us and measuring the wrong atom and reporting it as a structural finding.
+
+Both agents were also absent from `tests/tools/test_strict_budget.py`, which checks each agent's registry against the API's strict-tool limits. That file covers agents 1, 2, 7, 8, 9, 10, 11, 12 — it was written in wave 6 and the agents that landed afterwards were never added to its list.
+
+**This is the same hole, in the same file, as 18.19**, where agents 10-12 shipped `submit_report` non-strict. The test existed and was correct; the agents simply were not enumerated in it. A per-agent test keyed to a hand-written list silently stops covering the fleet the moment the fleet grows. The wave 8 fix is therefore not "add agents 5 and 6" but a test that **enumerates the agents with an agentic layer and fails when one of them is not covered**, so agents 13 and 14 cannot repeat it.
+
+Lesson, which is 18.26's lesson arriving by a second road: the suite was green at 10,057 tests and two whole agents were untested. A count of passing tests says nothing about what is covered.
+
+### 18.28 Correction to 18.26: agent 6 does downgrade, on every call
+
+18.26 closes with "agent 6 runs live, `status: ok`, no grammar refusal and no runtime downgrade needed". The first two clauses hold; the third is wrong. A live run on 2026-11-06 (GBA1 N409 against PDB 1OGS, `status: ok`) logs on **every** API call:
+
+```
+tools sent non-strict to stay within the strict-tool limits:
+interface_contacts, get_confidence, evaluate_claim, vector_search,
+get_document_metadata, dossier_lookup
+```
+
+Agent 6's registry exceeds `STRICT_MAX_PROPERTIES = 60`, so `specs()` sheds six tools at **build** time. That is the 18.24 ceiling working as designed, not the 18.25 runtime fallback — the distinction matters, because 18.25's refusal-and-retry path is therefore still unexercised in a live run and is proven only by tests. Six tools, among them `evaluate_claim` and `vector_search`, lose API-side schema enforcement on every call. Arguments are still validated in code (rule 4), so this is a degradation and not a hole; `submit_report` is `critical` and stays strict.
+
+Not changed here, because it is the owner's call whether agent 6 should instead be split or its schemas trimmed to fit under 60. Agents 13 and 14 are being built under instructions to fit, so the same state is not inherited.
+
+### 18.29 Wave 8 (in progress, 2026-11-06)
+
+Agent 13 had pieces 7.1 and 7.2 only; agent 14 had 7.6 only. Neither had a loop, so no model could drive either one. In build now, against the specs already written above: **7.3, 7.4, 7.5** (agent 13) and **7.7, 7.8, 7.9** (agent 14), plus the tests 18.27 says are missing for agents 5 and 6. No contract change is needed for any of the six pieces; 18.5 and 18.9 were specced in wave 7 and never built.
