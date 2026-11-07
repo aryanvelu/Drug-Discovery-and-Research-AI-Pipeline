@@ -1,4 +1,4 @@
-"""Reads and low-level inserts for the dossier tables. Only agents/curator.py may call the insert functions."""
+"""Reads and low-level inserts for the dossier and gene tables. Only agents/curator.py may call the insert functions."""
 from __future__ import annotations
 
 import logging
@@ -47,6 +47,35 @@ def resolve_gene(conn: Connection[Any], symbol_or_id: str) -> dict[str, Any] | N
     gene = best[0]
     del gene["match_rank"]
     return gene
+
+
+def insert_gene(
+    conn: Connection[Any],
+    *,
+    hgnc_id: str,
+    symbol: str,
+    ensembl_id: str,
+    uniprot_id: str | None,
+    name: str,
+    aliases: Sequence[str],
+) -> bool:
+    """Insert one gene row in the caller's transaction (no commit); True if inserted, False if any key existed.
+
+    Insert-only (contract 18.43.4): an existing row is never updated, whichever of hgnc_id, symbol or
+    ensembl_id it shares, so the caller must check which gene now holds the HGNC id.
+    """
+    sql = (
+        "INSERT INTO genes (hgnc_id, symbol, ensembl_id, uniprot_id, name, aliases) "
+        "VALUES (%(hgnc_id)s, %(symbol)s, %(ensembl_id)s, %(uniprot_id)s, %(name)s, %(aliases)s::text[]) "
+        "ON CONFLICT DO NOTHING RETURNING hgnc_id"
+    )
+    params = {
+        "hgnc_id": hgnc_id, "symbol": symbol, "ensembl_id": ensembl_id,
+        "uniprot_id": uniprot_id, "name": name, "aliases": list(aliases),
+    }
+    with conn.cursor() as cur:
+        cur.execute(sql, params)
+        return cur.fetchone() is not None
 
 
 def insert_finding(conn: Connection[Any], finding: Finding, chunk_id: int | None) -> int:
