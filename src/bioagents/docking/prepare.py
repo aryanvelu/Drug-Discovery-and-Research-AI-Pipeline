@@ -41,6 +41,7 @@ from bioagents.docking.box import (
     find_ligand_residues,
     is_amino_acid,
     read_coordinates,
+    select_ligand_copy,
 )
 from bioagents.docking.models import (
     NO_HYDROGENS_NOTE,
@@ -528,6 +529,7 @@ def _write_ligand(
     names: list[str] = []
     written_types: list[str] = []
     coordinates: list[tuple[float, float, float]] = []
+    atom_indices: list[int] = []
     inside_root = True
     lines.append("ROOT")
     for kind, first, second in events:
@@ -536,6 +538,7 @@ def _write_ligand(
             position = conformer.GetAtomPosition(first)
             name = f"{atom.GetSymbol().upper()}{serials[first]}"[:4]
             names.append(name)
+            atom_indices.append(int(first))
             written_types.append(types[first])
             coordinates.append((round(position.x, 3), round(position.y, 3), round(position.z, 3)))
             lines.append(
@@ -566,6 +569,7 @@ def _write_ligand(
         atom_names=names,
         atom_types=written_types,
         coordinates=coordinates,
+        atom_indices=atom_indices,
         warnings=list(warnings),
     )
 
@@ -675,7 +679,12 @@ def ligand_pdb_block(residue: gemmi.Residue, chain_name: str) -> str:
 
 
 def ligand_from_structure(
-    structure_path: str | Path, ligand_resname: str, *, template_smiles: str | None = None
+    structure_path: str | Path,
+    ligand_resname: str,
+    *,
+    template_smiles: str | None = None,
+    chain: str | None = None,
+    seq_id: int | None = None,
 ) -> tuple[Chem.Mol, LigandCandidate]:
     """Read a co-crystallised ligand out of the receptor file, keeping its crystal coordinates.
 
@@ -683,6 +692,10 @@ def ligand_from_structure(
     bonding and every bond single. That over-counts torsions and under-states hydrogen-bond donors, which
     makes the redocking control harder to pass, not easier: the conservative direction. With a template
     SMILES the bond orders and hydrogens are correct.
+
+    With several copies of the ligand in the file, the copy comes from `select_ligand_copy` -- the same rule
+    the box uses -- and `chain`/`seq_id` pin an exact one, so the reference ligand and the box are never two
+    different copies (contract 18.44 item 2d).
     """
     structure, _waters = read_coordinates(structure_path)
     copies = find_ligand_residues(structure, ligand_resname)
@@ -690,7 +703,7 @@ def ligand_from_structure(
         raise PreparationError(
             f"this structure has no co-crystallised residue named {ligand_resname.strip().upper()}"
         )
-    chain_name, residue = copies[0]
+    chain_name, residue = select_ligand_copy(copies, chain=chain, seq_id=seq_id)
     block = ligand_pdb_block(residue, chain_name)
     mol = Chem.MolFromPDBBlock(block, sanitize=True, removeHs=False, proximityBonding=True)
     if mol is None:

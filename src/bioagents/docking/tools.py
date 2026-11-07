@@ -289,6 +289,11 @@ def _setup_view(setup: DockingSetup) -> tuple[dict[str, Any], dict[str, list[Any
         "redock_rmsd_max_a": setup.redock_rmsd_max_a,
         "redock_ligand": setup.redock_ligand,
         "redock_control_ran": setup.redock_rmsd_a is not None,
+        # The verdict value above is the best of these; the detail travels with it (18.44 item 2c) so a
+        # number near the limit can be read with the seeds and the ligand copy that produced it.
+        "redock_control": (
+            setup.redock_control.model_dump() if setup.redock_control is not None else None
+        ),
         "box": setup.box.model_dump() if setup.box is not None else None,
         "box_plddt": setup.box_plddt.model_dump() if setup.box_plddt is not None else None,
         "vina_version": setup.vina_version,
@@ -324,6 +329,11 @@ def _result_view(
         "redock_rmsd_a": setup.redock_rmsd_a if setup is not None else None,
         "redock_rmsd_max_a": setup.redock_rmsd_max_a if setup is not None else None,
         "redock_control_ran": bool(setup is not None and setup.redock_rmsd_a is not None),
+        "redock_control": (
+            setup.redock_control.model_dump()
+            if setup is not None and setup.redock_control is not None
+            else None
+        ),
     }
     lists: dict[str, list[Any]] = {
         "poses": [pose.model_dump() for pose in result.poses],

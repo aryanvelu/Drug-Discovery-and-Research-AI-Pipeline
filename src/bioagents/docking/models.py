@@ -240,7 +240,33 @@ class LigandPrep(BaseModel):
     atom_names: list[str] = []
     atom_types: list[str] = []                           # AutoDock types, in the order written
     coordinates: list[tuple[float, float, float]] = []   # as written, for the redocking RMSD
+    # The RDKit atom index of each written atom, in the order written. The PDBQT is written in torsion-tree
+    # order, not molecule order, so without this map a symmetry-aware RMSD cannot tell which written atom
+    # is which graph atom. Empty on a prep written before this field existed, which falls back to file order.
+    atom_indices: list[int] = []
     warnings: list[str] = []
+
+
+class RedockControl(BaseModel):
+    """What the mandatory redocking control measured, with everything needed to judge the number.
+
+    The verdict value is `rmsd_a`: the *best* of the per-seed symmetry-aware RMSDs, because the control asks
+    whether this setup **can** reproduce a pose known to be right, and one search that found it answers yes.
+    `file_order_rmsds_a` is the same comparison without symmetry resolved, kept beside it so the effect of
+    the symmetry matching is visible rather than asserted.
+    """
+
+    ligand: str                                 # the co-crystallised residue name that was re-docked
+    copy_label: str = ""                        # which copy of it: chain, residue number, copies in the file
+    chain: str = ""                             # the chain of that copy, so the wording can place it
+    seq_id: int | None = None                   # its author residue number
+    n_copies: int = 1                           # how many copies of this ligand the file holds
+    rmsd_a: float                               # the verdict: min over seeds of the symmetry-aware RMSD
+    rmsds_a: list[float] = []                   # symmetry-aware RMSD per seed, in seed order
+    file_order_rmsds_a: list[float] = []        # the file-order RMSD per seed, in the same order
+    seeds: list[int] = []
+    exhaustiveness: int = 0
+    symmetry_matches: int = 1                   # graph matches considered (capped; see MAX_SYMMETRY_MATCHES)
 
 
 class DockingSetup(BaseModel):
@@ -263,6 +289,10 @@ class DockingSetup(BaseModel):
     redock_rmsd_a: float | None = None
     redock_ligand: str | None = None
     redock_rmsd_max_a: float | None = None
+    # The full control beside its verdict value (contract 18.44 item 2c): both seeds' RMSDs, the seeds, the
+    # exhaustiveness and which copy of the ligand was used. `redock_rmsd_a` stays the single number callers
+    # compare against the threshold.
+    redock_control: RedockControl | None = None
     box_plddt: PlddtSummary | None = None
     candidate_ligands: list[LigandCandidate] = []
     removals: list[str] = []
