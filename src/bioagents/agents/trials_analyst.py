@@ -118,15 +118,16 @@ ToolName = Literal[
     "ct_primary_endpoints",
 ]
 
-#: The tier a statement about each tool carries. `ct_stop_reasons` is deliberately absent: a statement that
-#: only quotes the registry's `whyStopped` text is `database`, while one that names the class our rules
+#: The tier a statement about each tool carries. Counts read off registry records are `database` (owner's
+#: ruling, contract 18.41). `ct_stop_reasons` is deliberately absent: a statement that quotes the registry's
+#: `whyStopped` text or counts stopped records is `database`, while one that names the class our rules
 #: assigned is `computational_prediction` (see `_tier_failures`).
 TOOL_TIERS: dict[str, str] = {
     "ct_data_version": DATABASE_TIER,
     "ct_search_studies": DATABASE_TIER,
     "ct_get_study": DATABASE_TIER,
     "ct_primary_endpoints": DATABASE_TIER,
-    "ct_landscape_counts": PREDICTION_TIER,
+    "ct_landscape_counts": DATABASE_TIER,
 }
 #: Tools whose statement is about one record, so the NCT id is required rather than optional.
 _PER_RECORD_TOOLS: frozenset[str] = frozenset({"ct_get_study", "ct_primary_endpoints", "ct_stop_reasons"})
@@ -216,9 +217,9 @@ Rules for submit_report:
 rather than guess, and never fill a gap from your own memory.
 - statements: one item per statement about a tool result in this run. Name the tool, copy every number \
 exactly as the tool returned it, and give the evidence_tier: "database" for ct_data_version, \
-ct_search_studies, ct_get_study and ct_primary_endpoints; "computational_prediction" for \
-ct_landscape_counts. For ct_stop_reasons use "database" when you only quote the registry's whyStopped text \
-and "computational_prediction" when you name the class the rules assigned. Each statement is checked \
+ct_search_studies, ct_get_study, ct_primary_endpoints and ct_landscape_counts (a count read off registry \
+records is a database fact). For ct_stop_reasons use "database" when you only quote the registry's \
+whyStopped text and "computational_prediction" when you name the class the rules assigned. Each statement is checked \
 against ONE result of its tool in this run.
 - nct_id is required for a statement about ct_get_study, ct_primary_endpoints or ct_stop_reasons, and must \
 be a record read in this run. Send "" for a statement about a search, the counts or the snapshot.
@@ -622,9 +623,9 @@ class RegistryStatement(BaseModel):
     )
     evidence_tier: Literal["database", "computational_prediction"] = Field(
         description=(
-            "database for ct_data_version, ct_search_studies, ct_get_study and ct_primary_endpoints, and "
-            "for a ct_stop_reasons statement that only quotes the registry text; computational_prediction "
-            "for ct_landscape_counts and for a ct_stop_reasons statement that names the assigned class."
+            "database for ct_data_version, ct_search_studies, ct_get_study, ct_primary_endpoints and "
+            "ct_landscape_counts, and for a ct_stop_reasons statement that does not name a class; "
+            "computational_prediction for a ct_stop_reasons statement that names the assigned class."
         )
     )
 
@@ -777,7 +778,8 @@ def _class_failures(prefix: str, item: RegistryStatement, outputs: _RunOutputs) 
 def _tier_failures(prefix: str, item: RegistryStatement) -> list[str]:
     """The evidence tier a statement must carry for the tool it names (contract 18.0)."""
     if item.tool == "ct_stop_reasons":
-        # Two tiers, by content: the registry's own text is a database fact, the class is ours.
+        # Two tiers, by content: the registry's own text is a database fact, the class is ours. A statement
+        # holds one tier, so one that mixes a count with a class carries the class's tier.
         wanted = PREDICTION_TIER if named_stop_classes(item.statement) else DATABASE_TIER
         if item.evidence_tier != wanted:
             if wanted == PREDICTION_TIER:
@@ -787,7 +789,8 @@ def _tier_failures(prefix: str, item: RegistryStatement) -> list[str]:
                 ]
             return [
                 f"{prefix}: a statement that only quotes the registry's whyStopped text is tier "
-                f"{DATABASE_TIER}; name the class if you mean to report our label"
+                f"{DATABASE_TIER}, as is one that only counts stopped records; name the class if you mean "
+                "to report our label"
             ]
         return []
     wanted = TOOL_TIERS[item.tool]

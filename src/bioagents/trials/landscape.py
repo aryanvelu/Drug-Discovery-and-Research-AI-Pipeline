@@ -13,7 +13,9 @@ this project:
   name of the rule that matched; nothing matching is `unclear`. An uninformative text such as "Sponsor
   Decision" is `unclear` and names the rule that recognised it as uninformative, so the reader can tell
   "we have no information" from "no rule has been written for this". The raw `whyStopped` text is tier
-  `database`; the class is tier `computational_prediction`, and it is never rendered as a verdict.
+  `database`; the class is tier `computational_prediction`, and it is never rendered as a verdict. A count
+  of records (by phase, status or sponsor class) is tier `database`, because it is read off the curated
+  records (contract 18.41); only the class we assign is ours.
 * **The safety rules are negation-aware, and discount a safety word that names what was measured.** Three
   real texts make the point: azeliragon's "Not due to safety but due to a lack of efficacy at the 5 mg
   azeliragon dose.", NCT00667810's "... showed no clinical benefit. This decision was not based on any new
@@ -77,7 +79,7 @@ DEDUP_CAVEAT = (
     "identifier (an EudraCT number, a protocol number, "
     "another registry's id) are counted as one trial. The status shown for such a trial is the one on the "
     "lowest NCT id, any record in the group carrying posted results makes the trial count as carrying "
-    "them, and every merge is listed in duplicate_groups with the identifiers that caused it. A trial "
+    "them, and every merge is listed in duplicate_groups with the shared identifiers behind it. A trial "
     "cross-registered without a shared secondary id is still counted twice: this removes duplicates it can "
     "see, not all of them."
 )
@@ -100,9 +102,10 @@ NOT_ALL_REGISTERED_CAVEAT = (
     "trials that exist."
 )
 AGGREGATE_TIER_CAVEAT = (
-    "Each field counted here is a database fact copied from a registry record; the counts, proportions and "
-    "classes are this agent's own aggregation over those fields, which is why they carry tier "
-    "computational_prediction and name the database tier they were derived from."
+    "Each field counted here is a database fact copied from a registry record, and a count of those "
+    "records by phase, registry status or sponsor class is filed as a database fact too: it is read off "
+    "the curated records, not inferred. A stop class is different: it is a label this agent's rules put "
+    "on the sponsor's words, so it carries tier computational_prediction."
 )
 PHASE_COUNT_CAVEAT = (
     "Phase counts can add up to more than the number of trials, because one record may declare more than "
@@ -716,8 +719,8 @@ class Landscape(BaseModel):
     caveats: tuple[str, ...] = LANDSCAPE_CAVEATS
     data_timestamp: str = ""
     api_version: str = ""
-    evidence_tier: Literal["computational_prediction"] = PREDICTION_TIER
-    derived_from: Literal["database"] = DATABASE_TIER
+    # Counts read off curated registry records are database facts (owner's ruling, contract 18.41).
+    evidence_tier: Literal["database"] = DATABASE_TIER
     tool_version: str = LANDSCAPE_TOOL_VERSION
 
 
