@@ -105,6 +105,7 @@ from bioagents.variants.models import (
     NumberingMismatch,
     UnsupportedVariant,
     VariantQuery,
+    masked_foreign,
     require_agreement,
 )
 
@@ -1136,12 +1137,20 @@ def _documented_frame_reading(
 
 def _documented_holds_residue(
     structure_http: StructureHttp, canonical: Protein, entry: DocumentedFrame, wild_type: str, position: int
-) -> bool:
-    """Whether the gene's documented frame also has the stated wild type at the stated position (residue only)."""
+) -> bool | str:
+    """Whether the gene's documented frame also has the stated wild type at the stated position (residue only).
+
+    A string instead of a bool means "cannot check": the documented isoform could not be fetched, and the string
+    says why (contract 17.8, piece 5.13). The caller fails closed on it.
+    """
     if entry.kind == "mature":
         shifted = position + int(entry.offset or 0)
         return shifted <= len(canonical.sequence) and canonical.sequence[shifted - 1] == wild_type
-    isoform = fetch_protein(structure_http, str(entry.isoform))
+    try:
+        isoform = fetch_protein(structure_http, str(entry.isoform))
+    except (LLMError, ValueError) as exc:  # fetch_protein's failures: HTTP errors (404 included), bad documents
+        logger.warning("documented isoform %s not fetched (%s)", entry.isoform, type(exc).__name__)
+        return f"{type(exc).__name__}: {_clip(masked_foreign(exc), 200)}"
     return position <= len(isoform.sequence) and isoform.sequence[position - 1] == wild_type
 
 
@@ -1162,11 +1171,24 @@ def _check_documented_alternative(
     on the MANE protein) refuse as ambiguous with both readings listed; the same MANE position is accepted and
     stated (the returned warning). None when the documented frame does not hold the residue.
     """
-    if not _documented_holds_residue(structure_http, canonical, entry, wild_type, position):
+    holds = _documented_holds_residue(structure_http, canonical, entry, wild_type, position)
+    if holds is False:
         return None
     name = chosen.legacy_name
     canonical_line = (f"UniProt canonical reading: {canonical.uniprot_id} {wild_type}{position} -> MANE protein "
                       f"{chosen.mane_protein} position {wild_type}{chosen.mane_position}")
+    if isinstance(holds, str):  # fail closed: an unchecked documented alternative cannot be ruled out
+        raise NumberingMismatch(
+            f"{name} holds {wild_type}{position} in UniProt canonical {canonical.uniprot_id}, but the isoform "
+            f"{entry.isoform} of {_documented_label(entry)} could not be fetched ({holds}), so whether that frame "
+            "also holds the residue cannot be checked; the documented alternative cannot be ruled out and none is "
+            f"chosen.{_GUARD_TAIL}",
+            candidate_frames=[
+                canonical_line,
+                f"{_documented_label(entry)} reading: not checked, its isoform {entry.isoform} could not be fetched "
+                f"({holds}); source: {entry.source}",
+            ],
+        )
     try:
         documented = _documented_frame_reading(http, structure_http, identity, canonical, check, entry, name,
                                                wild_type, position)

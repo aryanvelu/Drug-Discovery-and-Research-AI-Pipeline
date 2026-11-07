@@ -17,7 +17,7 @@ from typing import Any, Literal
 from pydantic import BaseModel
 
 from bioagents.config import Settings
-from bioagents.variants.clinvar import is_limited_review
+from bioagents.variants.clinvar import LIMITED_REVIEW_LABEL, is_limited_review
 from bioagents.variants.models import (
     DISCLAIMER,
     ClinVarRecord,
@@ -27,6 +27,7 @@ from bioagents.variants.models import (
     VepAnnotation,
     checked_statement,
     combined_licence,
+    masked_foreign,
     require_agreement,
 )
 
@@ -128,18 +129,23 @@ def _normalisation_item(variant: NormalisedVariant) -> EvidenceItem:
     return _item(SOURCE_NORMALISATION, "database", text, value, *(keys or ["clingen"]))
 
 
-def clinvar_statement(variant: NormalisedVariant, record: ClinVarRecord) -> str:
-    """The fixed template quoting one ClinVar record with its stars and release."""
+def clinvar_record_statement(record: ClinVarRecord) -> str:
+    """The one fixed template quoting a ClinVar record with its stars and release (shared with `tools.py`, 17.8)."""
     text = (
-        f'{variant_label(variant)}: ClinVar classification: "{_quoted(record.classification)}"; '
+        f'ClinVar classification: "{_quoted(record.classification)}"; '
         f'ClinVar review status: "{_quoted(record.review_status)}" ({_stars(record)}); record '
         f"{record.accession}, {record.release}. Quoted from ClinVar, not a classification made by this agent."
     )
     if is_limited_review(record):
-        text += " Limited review (0-1 stars): not a settled classification."
+        text += f" {LIMITED_REVIEW_LABEL.capitalize()} (0-1 stars): not a settled classification."
     if record.conflicting:
         text += " ClinVar reports conflicting submissions for this record."
     return text
+
+
+def clinvar_statement(variant: NormalisedVariant, record: ClinVarRecord) -> str:
+    """The ClinVar template prefixed with the variant it is about."""
+    return f"{variant_label(variant)}: {clinvar_record_statement(record)}"
 
 
 def _clinvar_item(variant: NormalisedVariant, record: ClinVarRecord) -> EvidenceItem:
@@ -314,7 +320,7 @@ def _clinvar_part(
 ) -> tuple[list[EvidenceItem], list[str], list[str]]:
     """(items, conflicts, gaps) from the ClinVar records."""
     if error is not None:
-        return [], [], [f"ClinVar lookup failed ({error}); nothing is concluded from ClinVar."]
+        return [], [], [f"ClinVar lookup failed ({masked_foreign(error)}); nothing is concluded from ClinVar."]
     if not clinvar:
         return [], [], ["No ClinVar germline record was found for this allele; absence from ClinVar is not evidence either way."]
     ordered = sorted(clinvar, key=lambda r: -r.stars)
@@ -333,7 +339,7 @@ def _frequency_part(
 ) -> tuple[list[EvidenceItem], list[str], list[str], list[str]]:
     """(items, suggestions, conflicts, gaps) from gnomAD."""
     if error is not None:
-        return [], [], [], [f"gnomAD lookup failed or was not possible ({error}); frequency is unknown, not low."]
+        return [], [], [], [f"gnomAD lookup failed or was not possible ({masked_foreign(error)}); frequency is unknown, not low."]
     if freq is None:
         if not variant.gnomad_id:
             return [], [], [], ["No gnomAD-style id, so gnomAD was not asked; frequency is unknown, not low."]
@@ -346,7 +352,7 @@ def _frequency_part(
     items = [_frequency_item(variant, freq, common_af)]
     suggestions: list[str] = []
     conflicts: list[str] = []
-    gaps = [f"gnomAD warning: {w}" for w in freq.warnings[:3]]
+    gaps = [f"gnomAD warning: {masked_foreign(w)}" for w in freq.warnings[:3]]  # data plus a warning stays a success
     if freq.faf95_max is not None and freq.faf95_max > common_af:
         suggestions.append(
             f"BS1? gnomAD r4 filtering allele frequency {freq.faf95_max:.3g} is above the {common_af:g} threshold "
@@ -371,7 +377,7 @@ def _vep_part(
 ) -> tuple[list[EvidenceItem], list[str], list[str], list[str]]:
     """(items, suggestions, conflicts, gaps) from VEP and its predictor scores."""
     if error is not None:
-        return [], [], [], [f"VEP lookup failed ({error}); no consequence or predictor scores are available."]
+        return [], [], [], [f"VEP lookup failed ({masked_foreign(error)}); no consequence or predictor scores are available."]
     if vep is None:
         return [], [], [], ["VEP returned no annotation for this allele; no consequence or predictor scores."]
     items = [_consequence_item(variant, vep, release)]
