@@ -1020,14 +1020,12 @@ def make_ct_landscape_counts_tool(support: _Support) -> Tool:
             provenance=support.provenance(parameters, tool_version=LANDSCAPE_TOOL_VERSION, ct=record.provenance),
             statements=[_coverage(record.provenance), *landscape.statements],
             notes=[*CTGOV_NOTES, *LANDSCAPE_CAVEATS],
-            # The counts are our aggregation over database fields, so the result's tier is the aggregate's
-            # (contract 18.0: `database` for fields, `computational_prediction` for anything we compute).
-            evidence_tier=PREDICTION_TIER,
+            # Counts read off curated registry records are database facts (owner's ruling, contract 18.41).
+            evidence_tier=landscape.evidence_tier,
             body={
                 "search_id": record.search_id,
                 "query_sent": dict(record.provenance.query),
                 "total_count": record.provenance.total_count,
-                "derived_from": landscape.derived_from,
                 "n_records_read": landscape.n_records_read,
                 "n_trials": landscape.n_trials,
                 "n_duplicates_removed": landscape.n_duplicates_removed,
@@ -1057,9 +1055,9 @@ def make_ct_landscape_counts_tool(support: _Support) -> Tool:
             "into ESTIMATED and ACTUAL, and cross-registered records merged by shared secondary id. "
             "percent_with_results is over trials whose registry status is COMPLETED only and always travels "
             "with its denominator: quote both. Phase counts can add up to more than the number of trials, "
-            "because a record may declare two phases. The counts are this agent's aggregation over database "
-            "fields, so they are a computational_prediction derived from database values, and they describe "
-            "the rows read from one snapshot, not the set of trials that exist."
+            "because a record may declare two phases. The counts are read off the registry records, so they are "
+            "tier database, and they describe the rows read from one snapshot, not the set of trials that "
+            "exist."
         ),
         input_model=SearchIdInput,
         fn=run,
@@ -1105,8 +1103,9 @@ def make_ct_stop_reasons_tool(support: _Support) -> Tool:
             f"{len(reasons)} record(s) of search {quoted(record.search_id)} carry a stopped registry status "
             f"or a whyStopped text. This agent's rules class them as: "
             + ", ".join(f"`{name}` {n}" for name, n in counts.items())
-            + ". The class is a label over the sponsor's words (tier computational_prediction) and `unclear` "
-            "is the default; the text itself is the database-tier field beside it."
+            + ". The number of records is a database-tier count; the class, and so each count by class, is a "
+            "label over the sponsor's words (tier computational_prediction) and `unclear` is the default; "
+            "the text itself is the database-tier field beside it."
         )
         support.log(
             ctx,
@@ -1121,12 +1120,17 @@ def make_ct_stop_reasons_tool(support: _Support) -> Tool:
             provenance=full_provenance,
             statements=[_coverage(ct), summary],
             notes=[*CTGOV_NOTES, STOP_CLASS_CAVEAT],
-            evidence_tier=PREDICTION_TIER,  # the class is ours; `why_stopped_tier` marks the text as database
+            # The result's headline content is the class, which is ours, so its tier stays a prediction.
+            # The per-field tiers say which parts are database facts (contract 18.41): the registry text and
+            # the number of stopped records are; a count by class is a count of our labels, so it is not.
+            evidence_tier=PREDICTION_TIER,
             body={
                 "search_id": record.search_id,
                 "derived_from": DATABASE_TIER,
                 "stop_class_counts": dict(counts),
+                "stop_class_counts_tier": PREDICTION_TIER,
                 "stop_reasons_total": len(reasons),
+                "stop_reasons_total_tier": DATABASE_TIER,
                 "stop_reasons_shown": len(rows),
                 "stop_reasons": rows,
             },
