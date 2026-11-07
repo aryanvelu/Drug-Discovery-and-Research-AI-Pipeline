@@ -462,10 +462,13 @@ def parse_tissues(section: dict[str, Any], labels: dict[str, Any]) -> tuple[list
     return out, inconsistent
 
 
-def parse_cell_types(section: dict[str, Any], labels: dict[str, Any]) -> tuple[list[AtlasCellType], int]:
-    """Labelled (tissue, cell type) rows, and how many unlabelled redundant-chain rows were dropped."""
+def parse_cell_types(section: dict[str, Any],
+                     labels: dict[str, Any]) -> tuple[list[AtlasCellType], int, int]:
+    """Labelled (tissue, cell type) rows, how many unlabelled redundant-chain rows were dropped, and how many
+    inconsistent rows were dropped (more expressing cells than cells, or a pc / tpc outside [0, 1])."""
     rows: list[AtlasCellType] = []
     unlabelled = 0
+    inconsistent = 0
     for tissue_id, node in section.items():
         if not isinstance(node, dict):
             continue
@@ -486,8 +489,9 @@ def parse_cell_types(section: dict[str, Any], labels: dict[str, Any]) -> tuple[l
             n, pc, me, tpc = _count(agg.get("n")), _number(agg.get("pc")), _number(agg.get("me")), _number(agg.get("tpc"))
             if n is None or pc is None or me is None or tpc is None:
                 continue
-            if n > total:
-                continue  # more expressing cells than cells: an inconsistent row is never ranked
+            if n > total or not 0.0 <= pc <= 1.0 or not 0.0 <= tpc <= 1.0:
+                inconsistent += 1  # an inconsistent row is never ranked or stated
+                continue
             frac = n / total
             rows.append(AtlasCellType(
                 tissue_id=tissue_id, tissue_label=tissue_name, cell_type_id=cell_type_id,
@@ -495,7 +499,7 @@ def parse_cell_types(section: dict[str, Any], labels: dict[str, Any]) -> tuple[l
                 api_pc=pc, denominator_mismatch=abs(pc - frac) > MISMATCH_REL_TOL * max(pc, frac), n_expressing=n,
                 n_cells=total, mean_ln_cptt_expressing=me, frac_of_tissue_cells=tpc,
             ))
-    return rows, unlabelled
+    return rows, unlabelled, inconsistent
 
 
 def rank_key(frac: float, n: int, label: str) -> tuple[float, int, str]:
@@ -704,7 +708,7 @@ def _expression_from(
     labels = _cell_type_labels(payload)
     parsed_tissues, tissues_inconsistent = parse_tissues(section, labels)
     tissues, tissues_below = rank_tissues(parsed_tissues, min_cells)
-    rows, unlabelled = parse_cell_types(section, labels)
+    rows, unlabelled, cell_types_inconsistent = parse_cell_types(section, labels)
     ranked, rows_below = rank_cell_types(rows, min_cells)
     annotations: dict[str, set[str]] = {}  # fetched once per tissue, shared by both views (one call budget)
 
@@ -737,6 +741,7 @@ def _expression_from(
         "tissue_rows_inconsistent_dropped": tissues_inconsistent,
         "cell_type_rows_labelled": len(rows),
         "cell_type_rows_unlabelled_duplicates_dropped": unlabelled,
+        "cell_type_rows_inconsistent_dropped": cell_types_inconsistent,
         "cell_type_rows_below_floor": rows_below,
         "cell_type_rows_rollup_only_dropped": rollup_only,
     }

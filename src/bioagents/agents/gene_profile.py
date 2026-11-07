@@ -86,7 +86,7 @@ from bioagents.transcripts.tools import make_transcript_tools
 from bioagents.variants.evidence import VariantEvidence
 from bioagents.variants.gnomad import GnomadHTTPClient, gnomad_http_client
 from bioagents.variants.models import DISCLAIMER as VARIANT_DISCLAIMER
-from bioagents.variants.models import banned_words
+from bioagents.variants.models import BANNED_WORDS_RE, banned_words, masked_foreign
 from bioagents.variants.normalise import variant_http_client
 from bioagents.variants.tools import make_variant_interpreter_tools
 
@@ -344,12 +344,12 @@ def masked_label(label: Any) -> tuple[str, bool]:
     Contract 17.8 (5.14): a tissue or cell-type name is the source's value, not our wording, so a banned word in it
     is masked rather than the whole fact dropped. Only the copy inside our sentence changes; the section data and
     finding payloads keep the source's label unchanged. Model-written text is never passed through here.
+    The label is masked with the bare banned-word pattern, with no attributed-quote exemption, and its double
+    quotes become single (as `masked_foreign` does): a label shaped like `ClinVar classification: "Pathogenic"` is
+    the source's text, not a ClinVar label returned in this run.
     """
     text = str(label)
-    found = banned_words(text)
-    for word in found:
-        text = re.sub(rf"(?<!\w){re.escape(word)}(?!\w)", MASK, text, flags=re.IGNORECASE)
-    return text, bool(found)
+    return masked_foreign(text), BANNED_WORDS_RE.search(text) is not None
 
 
 class LabelGuard:
@@ -1132,9 +1132,12 @@ _NON_DATA_KEYS = frozenset({
 })
 # Row-shaped parts of a section: a list of rows at this key path, each named by its label field. A number in a
 # statement that comes from a row must come from ONE row whose label the statement names (contract 15.12).
+# A row list met inside a row holds sub-rows: each is named by its own label AND every label of the row it sits
+# in, and its numbers are never the outer row's. So a within-tissue entry is a row named by its tissue (its counts
+# back only a statement naming that tissue), and its cell types are rows named by tissue and cell type (17.8).
 _ROW_LISTS: dict[str, dict[tuple[str, ...], str]] = {
     "body_expression": {("top_cell_types",): "cell_type_label", ("top_tissues",): "tissue_label",
-                        ("within_tissue", "cell_types"): "cell_type_label"},
+                        ("within_tissue",): "tissue_label", ("within_tissue", "cell_types"): "cell_type_label"},
     "tissue_ranking": {("tissues",): "tissue"},
     "sea_ad": {("expression", "cell_types"): "cell_type"},
     "variant_isoforms": {("isoforms",): "transcript_id", ("tissue_usage",): "tissue"},
@@ -1145,6 +1148,21 @@ _ROW_MAPS: dict[str, frozenset[tuple[str, ...]]] = {
 }
 
 NumberAt = tuple[tuple[str, ...], Decimal]
+
+
+class RowLabel(str):
+    """A row's own label, plus the other labels (`qualifiers`) a statement must also name to use the row."""
+
+    qualifiers: tuple[str, ...] = ()
+
+    def __new__(cls, label: str, qualifiers: Sequence[str] = ()) -> "RowLabel":
+        made = super().__new__(cls, label)
+        made.qualifiers = tuple(qualifiers)
+        return made
+
+    def names(self) -> tuple[str, ...]:
+        """Every label the statement must contain: the row's own and its qualifiers."""
+        return (str(self), *self.qualifiers)
 
 
 def _numeric(value: Any) -> Decimal | None:
@@ -1158,44 +1176,49 @@ def _numeric(value: Any) -> Decimal | None:
     return number if number.is_finite() else None
 
 
-def section_number_groups(section: str, data: Any) -> tuple[list[NumberAt], list[tuple[str, list[NumberAt]]]]:
+def section_number_groups(section: str,
+                          data: Any) -> tuple[list[NumberAt], list[tuple[RowLabel, list[NumberAt]]]]:
     """(numbers outside any row, [(row label, that row's numbers)]) from a section's numeric fields only.
 
     Free-text values and the keys in `_NON_DATA_KEYS` are skipped, so a number inside a message, note, statement
-    or provenance can never back a statement. A row without a usable label contributes nothing.
+    or provenance can never back a statement. A row without a usable label contributes nothing. A sub-row's label
+    carries as qualifiers the labels of the row it sits in.
     """
     lists = _ROW_LISTS.get(section, {})
     maps = _ROW_MAPS.get(section, frozenset())
     top: list[NumberAt] = []
-    rows: list[tuple[str, list[NumberAt]]] = []
+    rows: list[tuple[RowLabel, list[NumberAt]]] = []
 
-    def walk(node: Any, path: tuple[str, ...], sink: list[NumberAt], in_row: bool) -> None:
+    def walk(node: Any, path: tuple[str, ...], sink: list[NumberAt], row: RowLabel | None) -> None:
         if isinstance(node, dict):
-            if not in_row and path in maps:
+            if row is None and path in maps:
                 for label, value in node.items():
                     own: list[NumberAt] = []
-                    walk(value, path, own, True)
-                    rows.append((str(label), own))
+                    named = RowLabel(str(label))
+                    walk(value, path, own, named)
+                    rows.append((named, own))
                 return
             for key, value in node.items():
                 if str(key) not in _NON_DATA_KEYS:
-                    walk(value, (*path, str(key)), sink, in_row)
+                    walk(value, (*path, str(key)), sink, row)
         elif isinstance(node, list):
-            if not in_row and path in lists:
+            if path in lists:
                 label_key = lists[path]
+                outer = row.names() if row is not None else ()
                 for item in node:
                     label = item.get(label_key) if isinstance(item, dict) else None
                     if isinstance(label, str) and label.strip():
+                        named = RowLabel(label.strip(), outer)
                         own = []
-                        walk(item, path, own, True)
-                        rows.append((label.strip(), own))
+                        walk(item, path, own, named)
+                        rows.append((named, own))
                 return
             for item in node:
-                walk(item, path, sink, in_row)
+                walk(item, path, sink, row)
         elif (number := _numeric(node)) is not None:
             sink.append((path, number))
 
-    walk(data, (), top, False)
+    walk(data, (), top, None)
     return top, rows
 
 
@@ -1290,7 +1313,7 @@ def statement_failures(item: ProfileStatement, index: _ProfileIndex, labels: dic
         failures.append(f"{item.section} statements have tier {sorted(SECTION_TIERS[item.section])}")
     top, rows = section_number_groups(item.section, section.data)
     text = item.statement.casefold()
-    named = [numbers for label, numbers in rows if label.casefold() in text]
+    named = [numbers for label, numbers in rows if all(name.casefold() in text for name in label.names())]
     written_numbers = _numbers(_strip_names(item.statement, names))
     top_paths = [_matching_paths(written, percent, top) for written, percent in written_numbers]
     needs_row = [n for n, paths in zip(written_numbers, top_paths) if not paths]

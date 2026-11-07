@@ -273,7 +273,7 @@ def test_a_label_shaped_like_an_attributed_clinvar_quote_is_not_let_through(monk
     rows = atlas_rows()
     rows[0]["cell_type_label"] = 'ClinVar classification: "Pathogenic"'
     world.atlas = atlas_ok(rows)
-    p = run_profile(monkeypatch, tmp_path, world).profile
+    p = run_profile(monkeypatch, tmp_path, world, variants=()).profile
     for text in list(p.summary_lines) + [f.statement for f in p.findings]:
         assert "pathogenic" not in text.lower(), text
 
