@@ -469,9 +469,13 @@ def test_a_de_backed_cell_type_claim_is_accepted_but_still_writes_no_de_finding(
         turn(call("sc_pseudobulk_de", handle_id=handle, cell_type=MG, case_label="dementia", control_label="normal",
                   genes=[])),
         turn(submit(cell_type_claims=[ct_claim(handle=handle, source_tool="sc_pseudobulk_de",
-                                               # 15.12: a pseudobulk DE claim must be worded as our statistic
+                                               # 15.12: a pseudobulk DE claim must be worded as our statistic;
+                                               # 17.8: 4 donors per group make composition exploratory, so it
+                                               # also carries a composition caveat.
                                                statement="APOE was tested at the donor level in microglia; the "
-                                                         "result is a computed statistic.")])),
+                                                         "result is a computed statistic, and the composition "
+                                                         "test was exploratory, so the difference may reflect "
+                                                         "composition or cell-state shift.")])),
         done(),
     ]
     run = Run(tmp_path, script, donors=standard_donors(4, 4, cells={MG: 15, AS: 12}))

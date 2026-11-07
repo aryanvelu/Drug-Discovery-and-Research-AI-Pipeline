@@ -67,7 +67,11 @@ def gbc_record(handle: str = H1, *, frac: float = 0.42, n_cells: int = 50, n_don
 def de_record(*, lfc: float = -1.25, handle: str = H1, notes: list[str] | None = None) -> ResultRecord:
     row = {"hgnc_id": "HGNC:613", "ensembl_id": APOE_ENSEMBL, "symbol": "APOE", "measured": True,
            "log2_fold_change": lfc, "fdr": 0.031, "composition_guard": ""}
-    summary: dict[str, Any] = {"cell_type": MG, "genes": [row]}
+    # A cleared composition test (non-exploratory, p-value, no shift), the one case where contract 17.8 item 2
+    # lifts the composition caveat, so these tests stay about rounding, signs and wording.
+    summary: dict[str, Any] = {"cell_type": MG, "genes": [row], "composition_available": True,
+                               "composition_exploratory": False, "composition_tested": True,
+                               "composition_moved": False, "composition_caveat": ""}
     if notes is not None:
         summary["notes"] = notes
     return ResultRecord(run_id="r", tool="sc_pseudobulk_de", handle_id=handle, dataset=make_dataset(),
@@ -256,7 +260,8 @@ def test_unavailable_still_refuses_a_pseudobulk_claim_without_predicted_wording(
                      cell_type_claims=[ct("APOE log2 fold change was -1.25 in microglial cells.",
                                           source_tool="sc_pseudobulk_de")],
                      literature_status="unavailable")
-    assert any("'predicted' or 'computed'" in f for f in found), found
+    # Contract 17.8 item 4: the error now asks for "computed" only.
+    assert any("say 'computed'" in f and "computed statistic" in f for f in found), found
 
 
 def test_unavailable_with_ok_and_no_claims_is_refused():
