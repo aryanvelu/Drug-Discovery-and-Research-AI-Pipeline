@@ -342,21 +342,36 @@ class TestSearchMinScore:
 
 
 class TestSettingsFloor:
-    def test_default_is_0_25(self) -> None:
-        assert Settings().retrieval_min_score == 0.25 == DEFAULT_RETRIEVAL_MIN_SCORE
+    def test_default_is_0_68(self) -> None:
+        # Contract 18.43 item 1: measured for BAAI/bge-large-en-v1.5 (was the 0.25 placeholder).
+        assert Settings().retrieval_min_score == 0.68 == DEFAULT_RETRIEVAL_MIN_SCORE
 
     def test_it_can_be_set(self) -> None:
         assert Settings(retrieval_min_score=0.4).retrieval_min_score == 0.4
 
 
 class TestToolMinScore:
-    ROWS = rows_with_scores(0.9, 0.25, 0.24, 0.1)
+    ROWS = rows_with_scores(0.9, 0.68, 0.6799, 0.1)
 
     def test_the_default_floor_is_applied(self) -> None:
         registry, session = search_registry(self.ROWS)
         result = registry.execute("vector_search", {"query": "x"}, CTX)
-        assert [i["chunk_id"] for i in result.data] == [1, 2]  # 0.25 stays, 0.24 goes
+        assert [i["chunk_id"] for i in result.data] == [1, 2]  # 0.68 exactly stays, 0.6799 goes
         assert session.retrieved_ids == frozenset({1, 2})  # only what the model saw
+
+    def test_the_floor_boundary_is_inclusive_at_exactly_0_68(self) -> None:
+        registry, session = search_registry(rows_with_scores(0.68))
+        result = registry.execute("vector_search", {"query": "x"}, CTX)
+        assert [i["chunk_id"] for i in result.data] == [1] and session.retrieved_ids == frozenset({1})
+
+    def test_a_hit_just_under_the_floor_is_dropped(self) -> None:
+        registry, session = search_registry(rows_with_scores(0.6799))
+        result = registry.execute("vector_search", {"query": "x"}, CTX)
+        assert result.ok and result.data == [] and session.retrieved_ids == frozenset()
+
+    def test_a_retrieval_settings_floor_of_0_68_matches_the_default(self) -> None:
+        registry, _ = search_registry(self.ROWS, settings=Settings(retrieval_min_score=0.68))
+        assert [i["chunk_id"] for i in registry.execute("vector_search", {"query": "x"}, CTX).data] == [1, 2]
 
     def test_nothing_relevant_returns_an_empty_list_and_records_nothing(self) -> None:
         registry, session = search_registry(rows_with_scores(0.1, 0.05))
@@ -370,19 +385,21 @@ class TestToolMinScore:
         assert [i["chunk_id"] for i in result.data] == [7] and session.retrieved_ids == frozenset({7})
 
     def test_the_min_score_argument_overrides_the_default(self) -> None:
-        registry, _ = search_registry(self.ROWS, min_score=0.5)
+        registry, _ = search_registry(self.ROWS, min_score=0.85)  # stricter than the 0.68 default
         assert [i["chunk_id"] for i in registry.execute("vector_search", {"query": "x"}, CTX).data] == [1]
+        registry, _ = search_registry(self.ROWS, min_score=0.5)  # looser than the default: 0.6799 now kept
+        assert [i["chunk_id"] for i in registry.execute("vector_search", {"query": "x"}, CTX).data] == [1, 2, 3]
 
     def test_minus_one_switches_the_floor_off(self) -> None:
         registry, _ = search_registry(self.ROWS, min_score=-1.0)
         assert len(registry.execute("vector_search", {"query": "x"}, CTX).data) == 4
 
     def test_the_floor_comes_from_settings_when_given(self) -> None:
-        registry, _ = search_registry(self.ROWS, settings=Settings(retrieval_min_score=0.5))
+        registry, _ = search_registry(self.ROWS, settings=Settings(retrieval_min_score=0.85))
         assert [i["chunk_id"] for i in registry.execute("vector_search", {"query": "x"}, CTX).data] == [1]
 
     def test_an_explicit_min_score_beats_settings(self) -> None:
-        registry, _ = search_registry(self.ROWS, min_score=0.0, settings=Settings(retrieval_min_score=0.5))
+        registry, _ = search_registry(self.ROWS, min_score=0.0, settings=Settings(retrieval_min_score=0.85))
         assert len(registry.execute("vector_search", {"query": "x"}, CTX).data) == 4
 
     def test_a_bad_floor_is_reported_as_a_tool_error_not_a_crash(self) -> None:

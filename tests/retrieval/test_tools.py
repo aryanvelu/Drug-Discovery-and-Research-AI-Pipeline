@@ -297,7 +297,7 @@ class TestDocumentMetadataArguments:
 
 class TestVectorSearchResults:
     def test_returns_dicts_with_exactly_the_contract_keys(self) -> None:
-        rows = [make_row(1, score=0.9), make_row(2, score=0.4)]
+        rows = [make_row(1, score=0.9), make_row(2, score=0.75)]  # both above the 0.68 default floor
         registry, *_ = setup_search(rows_vector=rows)
         result = registry.execute("vector_search", {"query": "TREM2"}, CTX)
         assert result.ok and isinstance(result.data, list) and len(result.data) == 2
@@ -336,7 +336,8 @@ class TestVectorSearchResults:
         assert len(result.data) == 2 and len(session.retrieved_ids) == 2
 
     def test_results_are_best_first(self) -> None:
-        rows = [make_row(1, score=0.3), make_row(2, score=0.9), make_row(3, score=0.5)]
+        # All above the 0.68 default floor, so this tests ordering only (the floor has its own tests).
+        rows = [make_row(1, score=0.7), make_row(2, score=0.95), make_row(3, score=0.8)]
         registry, *_ = setup_search(rows_vector=rows)
         result = registry.execute("vector_search", {"query": "x"}, CTX)
         assert [i["chunk_id"] for i in result.data] == [2, 3, 1]

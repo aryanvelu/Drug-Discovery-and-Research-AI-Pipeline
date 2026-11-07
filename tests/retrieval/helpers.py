@@ -21,7 +21,9 @@ def make_row(chunk_id: int = 1, **overrides: Any) -> dict[str, Any]:
         "text": f"Text of chunk {chunk_id}.",
         "section": "abstract",
         "evidence_tier": "literature",
-        "score": 0.5,
+        # Above the default relevance floor (DEFAULT_RETRIEVAL_MIN_SCORE, 0.68 since contract 18.43 item 1), so a
+        # test that does not care about the score is not silently emptied by the floor. Floor tests set it.
+        "score": 0.8,
         "title": f"Paper {chunk_id}",
         "pmid": str(30000000 + chunk_id),
         "pmcid": None,
