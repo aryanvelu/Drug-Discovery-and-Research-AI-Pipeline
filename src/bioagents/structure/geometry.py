@@ -721,12 +721,15 @@ def _frame_mismatch(protein: Protein, hit: StructureHit) -> str | None:
             f"measure the isoform in its own AlphaFold DB model"
         )
     modelled = afdb_entry_accession(hit.identifier)
-    if modelled is None:
-        return None  # not an AlphaFold DB entry id: the identifier says nothing about the frame
-    if split_accession(modelled)[0] != accession:
-        return None  # another protein entirely; `_structure_warnings` already flags that
-    if modelled == protein.uniprot_id.upper():
+    if modelled is None or modelled == protein.uniprot_id.upper():
+        # Not an AlphaFold DB entry id (so it says nothing about a frame), or the same frame: nothing here.
         return None
+    try:
+        modelled_accession, _modelled_isoform = split_accession(modelled)
+    except ValueError:
+        return None  # an entry id that is not a UniProt accession at all tells us nothing either
+    if modelled_accession != accession:
+        return None  # another protein entirely; `_structure_warnings` already flags that
     return (
         f"the numbering guard checked {protein.uniprot_id} ({len(protein.sequence)} residues) but the "
         f"coordinates come from {hit.identifier}, which models {modelled}: AlphaFold DB serves one model "

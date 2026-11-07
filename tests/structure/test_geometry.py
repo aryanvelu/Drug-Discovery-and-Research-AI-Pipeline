@@ -255,6 +255,19 @@ def test_the_canonical_frame_measured_in_an_isoform_model_is_refused(geo_http, s
     assert "AF-P10636-8-F1" in " ".join(report.reasons)
 
 
+def test_a_predicted_identifier_that_is_not_an_entry_id_is_not_treated_as_a_frame(geo_http, store):
+    """An identifier the frame rule cannot read must not crash the run or refuse it.
+
+    `AF-ABC-F1` is shaped like an entry id but "ABC" is no UniProt accession, so it says nothing about
+    any numbering frame: the existing "not named after P04062" warning is the right answer, not an
+    exception out of `split_accession`.
+    """
+    predicted = store([{"A": AFDB_CHAIN_A}], identifier="AF-ABC-F1")
+    report = measure(geo_http, predicted, identifier="AF-ABC-F1")
+    assert report.status == "ok"
+    assert any("is not named after P04062" in warning for warning in report.warnings)
+
+
 def test_an_isoform_accession_is_refused_for_an_experimental_entry(geo_http, store):
     """SIFTS maps onto the canonical sequence, so an isoform position cannot be placed in a PDB entry."""
     entry = store(
