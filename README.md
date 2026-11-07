@@ -6,7 +6,7 @@ There is no web UI. You run the agents from the command line.
 
 ## Status (2026-11-07)
 
-**17 agents are built and tested; 14 can be run from the command line today.** The full test suite passes: 15,152 tests, run with a fake model so no API calls are made.
+**17 agents are built and tested; all 17 can be run from the command line.** The full test suite passes: 15,152 tests, run with a fake model so no API calls are made.
 
 | # | Agent | Command | What you get |
 |---|---|---|---|
@@ -21,15 +21,15 @@ There is no web UI. You run the agents from the command line.
 | 12 | Target prioritisation | `targets` | An Open Targets style evidence ranking |
 | 13 | Pathway / network | `pathways` | Reactome pathways and STRING interaction partners |
 | 14 | Clinical trials | `trials` | The ClinicalTrials.gov landscape for a condition |
-| 17 | Experiment designer | none yet | Built and tested; no command-line entry yet |
-| 18 | Hypothesis critic | none yet | Built and tested; checks citations for retractions and re-checks statistics |
-| 19 | Report writer / orchestrator | none yet | Built and tested; routes a question across agents and writes a cited report |
+| 17 | Experiment designer | `design` | A proposed experiment (assay, controls, sample size, plate layout); every number traced to a calculation. A proposal only: nothing runs |
+| 18 | Hypothesis critic | `critique` | A verdict and itemised issues for a claim: retraction checks (Crossref + Europe PMC), citation, wording and statistics checks. A retracted or failing citation blocks |
+| 19 | Report writer / orchestrator | `report` | A cited markdown report across the agents, reviewed by agent 18, saved under `reports/`. Budget about $1, 40 steps, 8 specialist calls per report |
 
 Agents 15 (safety / off-target) and 16 (patent landscape) were cut on 2026-11-06.
 
 **Limits to know about:**
 - **Research use only.** Some data sources and tools are non-commercial (e.g. ViennaRNA). Every output carries its licence and a `commercial_use_ok` flag.
-- **Not calibrated yet.** Agent 12's ranking weights, agent 10's 2.0 Å redock threshold and the retrieval relevance floor are placeholders until someone with domain judgement sets them.
+- **Judgement values set by the owner, not fitted to data.** The retrieval relevance floor (0.68), agent 10's 2.0 Å redock threshold, agent 12's ranking weights (genetics-first) and the minimum literature for an answer (10 papers / 50 chunks) were each chosen by the owner from options with their consequences shown (contract 18.46). They are not fitted to outcome data, and the code labels them uncalibrated for that reason.
 - **Computational predictions are labelled.** Docking scores, AlphaFold models and similar outputs are marked `computational_prediction` and never presented as established fact.
 - **Not medical advice.** Nothing here is for clinical decisions or for patient data.
 
@@ -128,7 +128,12 @@ python -m bioagents compound "What does ChEMBL record for donepezil?"
 python -m bioagents targets "Rank targets for Parkinson's disease"
 python -m bioagents pathways "What pathways and interaction partners does MAPT have?"
 python -m bioagents trials "Alzheimer's disease"
+python -m bioagents design --gene TREM2 "TREM2 agonism increases microglial phagocytosis of amyloid-beta in human iPSC-derived microglia"
+python -m bioagents critique "TREM2 variants such as R47H increase the risk of Alzheimer's disease"
+python -m bioagents report "Is TREM2 a good therapeutic target for Alzheimer's disease?"
 ```
+
+`report` writes `reports/<run_id>.md` (or `.BLOCKED.md` when agent 18 finds a blocker; `--out-dir` changes the folder), prints agent 18's review items, and stops at about $1 of model usage (live reviewed reports have cost about $0.40). It exits 1 when the report is blocked, budget-stopped, refused or failed.
 
 Run any command with `--help` to see its options. Options shared by every command go **before** the agent name:
 

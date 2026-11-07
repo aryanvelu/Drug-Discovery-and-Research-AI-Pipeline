@@ -75,6 +75,7 @@ EXPECTED_RUN_STATUS = {
     "refused": "refused", "unsupported": "refused",
     "max_steps": "max_steps",
     "error": "error",
+    "blocked": "error", "budget_stopped": "error",  # agent 19 (contract 19.14): report status kept in runs.output
 }
 
 
@@ -331,8 +332,10 @@ def _pair_builds(subcommand: str) -> int:
 
 
 def test_the_finding_subcommands_are_agents_5_to_13() -> None:
-    """Agents 1 (ask) and 14 (trials) emit no findings by design; every other agent subcommand does."""
-    assert set(FINDING_SUBCOMMANDS) == set(AGENT_SUBCOMMANDS) - {"ask", "trials"}, FINDING_SUBCOMMANDS
+    """Agents 1 (ask), 14 (trials), 17 (design), 18 (critique) and 19 (report) emit no findings of their own by
+    design (agent 19's specialists curate through make_env); every other agent subcommand does."""
+    assert set(FINDING_SUBCOMMANDS) == set(AGENT_SUBCOMMANDS) - {"ask", "trials", "design", "critique", "report"}, \
+        FINDING_SUBCOMMANDS
     assert len(FINDING_SUBCOMMANDS) == 9
 
 
