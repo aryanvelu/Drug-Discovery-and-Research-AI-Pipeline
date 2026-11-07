@@ -427,16 +427,19 @@ def _curation_summary(result: Any) -> dict[str, Any]:
 def _hgnc_verified_gene(http: Any, hgnc_id: str) -> Any:
     """HGNC's own record for one HGNC id as a `VerifiedGene`, or a sentence saying why there is none.
 
-    A deterministic lookup by id through the existing identity client, with no dossier fallback: only an
-    answer from HGNC itself may register a gene (contract 18.43.4). The returned id must equal the one asked.
+    A deterministic HGNC `fetch/hgnc_id` by the exact id (the path `verify_gene_protein_pair` uses), with no
+    symbol, alias or dossier fallback: only HGNC's record for that very id may register a gene (contract
+    18.43.4, 18.45). The returned id must equal the one asked. The row is symbol only (18.45.1).
     """
     from pydantic import ValidationError
 
     from bioagents.agents.curator import VerifiedGene
-    from bioagents.genomics.ids import resolve_gene_identity
+    from bioagents.genomics.ids import _fetch_identity
 
+    if not isinstance(hgnc_id, str) or not re.fullmatch(r"HGNC:[0-9]+", hgnc_id):
+        return f"{hgnc_id!r} is not an HGNC id such as HGNC:620"
     try:
-        identity = resolve_gene_identity(http, hgnc_id)
+        identity = _fetch_identity(http, "hgnc_id", hgnc_id)
     except Exception as exc:  # noqa: BLE001 - the type only; the gene simply stays unregistered
         return f"HGNC could not be read ({type(exc).__name__})"
     if identity is None:
@@ -448,7 +451,7 @@ def _hgnc_verified_gene(http: Any, hgnc_id: str) -> Any:
     try:
         return VerifiedGene(
             source="hgnc", hgnc_id=identity.hgnc_id, symbol=identity.symbol, ensembl_id=identity.ensembl_id,
-            uniprot_ids=list(identity.uniprot_ids), aliases=list(identity.aliases),
+            uniprot_ids=list(identity.uniprot_ids),
         )
     except ValidationError as exc:
         fields = sorted({str(err["loc"][0]) for err in exc.errors() if err.get("loc")})

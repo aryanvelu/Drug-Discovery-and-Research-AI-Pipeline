@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from bioagents.agents.claims import CitedAnswer, Edge, Entity, Finding, Provenance, VerifiedClaim
 from bioagents.config import EMBEDDING_DIM
 from bioagents.dossier.store import insert_edges, insert_finding, insert_gene, resolve_gene
+from bioagents.genomics.ids import UNIPROT_PATTERN
 from bioagents.retrieval.embedder import Embedder
 from bioagents.tools.evidence import QUOTED_SPAN_RE, span_is_evidence
 
@@ -28,13 +29,10 @@ _HGNC_RE = re.compile(r"^HGNC:[0-9]+$")
 # Gene registration (contract 18.43.4). Unversioned Ensembl gene id: the genes table never holds a version.
 _ENSEMBL_GENE_RE = re.compile(r"^ENSG[0-9]{11}$")
 _ENSEMBL_VERSION_RE = re.compile(r"^(ENSG[0-9]{11})\.[0-9]+$")
-# UniProtKB accession, the format UniProt documents (same pattern as genomics/ids.py).
-_UNIPROT_RE = re.compile(r"^([OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){1,2})$")
+_UNIPROT_RE = re.compile(UNIPROT_PATTERN)  # UniProtKB accession, imported from genomics/ids.py (18.45)
 # HGNC symbols are letters, digits, hyphens and the odd '@', '.' or '_'; anything else is not a symbol.
 _SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._-]{0,63}$")
 _MAX_GENE_NAME_CHARS = 400
-# Aliases tag literature chunks by whole-word match (ingest/tagger.py), so a two-letter alias would tag noise.
-_MIN_ALIAS_CHARS = 3
 # Contract 12.7: word stems, so "confirmed", "proven" and "validation" cannot present a prediction as fact.
 _FORBIDDEN_CLAIM_RE = re.compile(
     r"\b(?:prov(?:e|es|ed|en|ing)|proof|validat\w*|confirm\w*|establish\w*)\b", re.IGNORECASE
@@ -71,6 +69,8 @@ class VerifiedGene(BaseModel):
 
     Built by the caller from a `genomics.ids.GeneIdentity` that HGNC itself returned (never from a symbol in
     model text, never from `Finding.hgnc_id` alone). `source` records where it came from; only "hgnc" exists.
+    It carries no aliases: an automatically registered gene is stored symbol only (contract 18.45.1), because
+    aliases tag literature chunks and HGNC's are often shared or word-like. Aliases are added only by hand.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -82,7 +82,6 @@ class VerifiedGene(BaseModel):
     uniprot_ids: list[str] = []
     # GeneIdentity carries no full name, and `genes.name` is NOT NULL: "" means "not recorded", never a guess.
     name: str = Field(default="", max_length=_MAX_GENE_NAME_CHARS)
-    aliases: list[str] = []
 
     @field_validator("ensembl_id")
     @classmethod
@@ -109,34 +108,6 @@ def _single_accession(gene: VerifiedGene) -> str | None:
     return accession if _UNIPROT_RE.fullmatch(accession) else None
 
 
-def _taken_terms(conn: Connection[Any], hgnc_id: str) -> set[str]:
-    """Every symbol and alias other genes already use, case-folded."""
-    with conn.cursor() as cur:
-        cur.execute("SELECT symbol, aliases FROM genes WHERE hgnc_id <> %(id)s", {"id": hgnc_id})
-        rows = cur.fetchall()
-    return {term.casefold() for row in rows for term in [row["symbol"], *(row["aliases"] or [])]}
-
-
-def _usable_aliases(gene: VerifiedGene, taken: set[str]) -> list[str]:
-    """HGNC aliases safe to tag text with: symbol-shaped, 3+ characters, and no other gene's symbol or alias.
-
-    The column is "only unambiguous terms" (migration 0002) and HGNC aliases are often shared between genes,
-    so an alias another gene already uses is dropped rather than tagging that gene's papers with this one.
-    """
-    kept: list[str] = []
-    seen = {gene.symbol.casefold()}
-    for alias in gene.aliases:
-        text = alias.strip()
-        folded = text.casefold()
-        if len(text) < _MIN_ALIAS_CHARS or not _SYMBOL_RE.fullmatch(text) or folded in seen or folded in taken:
-            continue
-        if _HGNC_RE.fullmatch(text.upper()) or text.upper().startswith("ENSG"):
-            continue  # an identifier, not a name
-        seen.add(folded)
-        kept.append(text)
-    return kept
-
-
 def _holder_problem(conn: Connection[Any], gene: VerifiedGene) -> str | None:
     """After an insert that did nothing: None when the HGNC id is present, else which other row holds a key."""
     with conn.cursor() as cur:
@@ -157,12 +128,14 @@ def _holder_problem(conn: Connection[Any], gene: VerifiedGene) -> str | None:
 
 
 def _insert_verified_gene(conn: Connection[Any], gene: VerifiedGene) -> tuple[str, str | None]:
-    """Insert-only registration in its own commit: ("inserted" | "already present", None) or ("refused", why)."""
+    """Insert-only registration in its own commit: ("inserted" | "already present", None) or ("refused", why).
+
+    The row is symbol only, `aliases = []` (contract 18.45.1).
+    """
     with conn.transaction():
-        aliases = _usable_aliases(gene, _taken_terms(conn, gene.hgnc_id))
         inserted = insert_gene(
             conn, hgnc_id=gene.hgnc_id, symbol=gene.symbol, ensembl_id=gene.ensembl_id,
-            uniprot_id=_single_accession(gene), name=gene.name, aliases=aliases,
+            uniprot_id=_single_accession(gene), name=gene.name, aliases=[],
         )
         if inserted:
             return "inserted", None
@@ -397,6 +370,30 @@ def _rejection_reason(conn: Connection[Any], finding: Finding) -> str | None:
     return "duplicate" if _is_duplicate(conn, finding) else None
 
 
+def _precheck_problem(conn: Connection[Any], finding: Finding) -> str | None:
+    """The checks that do not depend on the gene table (content, then the run row); None when both pass."""
+    problem = _content_problem(finding)
+    if problem:
+        return problem
+    with conn.transaction():
+        return _run_problem(conn, finding.run_id)
+
+
+def _any_finding_passes(conn: Connection[Any], hgnc_id: str, findings: Sequence[Finding]) -> bool:
+    """True when at least one of the gene's findings passes `_precheck_problem` (contract 18.45)."""
+    return any(f.hgnc_id == hgnc_id and _precheck_problem(conn, f) is None for f in findings)
+
+
+def _skip_registration(hgnc_id: str, offered: VerifiedGene | str | None, step_logger: Any) -> None:
+    """Log that a gene was not registered because every one of its findings would be refused anyway."""
+    reason = "no finding for this gene passes the content and run checks"
+    logger.info("gene registration %s: skipped: %s", hgnc_id, reason)
+    if step_logger is not None and isinstance(offered, VerifiedGene):
+        step_logger.log("guard", "register_gene",
+                        {"hgnc_id": hgnc_id, "identity_source": offered.source, "symbol": offered.symbol},
+                        output={"outcome": "skipped", "reason": reason})
+
+
 def _dossier_document_id(conn: Connection[Any], gene: dict[str, Any], now: datetime) -> int:
     """The gene's one synthetic document, created on first use. The caller holds the gene lock."""
     title = f"Gene dossier: {gene['symbol']} ({gene['hgnc_id']})"
@@ -478,6 +475,19 @@ def _curate_one(
     return _write_finding(conn, finding, embedding, now())
 
 
+_SKIPPED: Any = object()  # registration not attempted (a unique object, so no reason string can equal it)
+
+
+def _registration(conn: Connection[Any], hgnc_id: str, findings: Sequence[Finding],
+                  genes: Mapping[str, VerifiedGene | str], step_logger: Any) -> Any:
+    """Register one gene for this call: None (usable), `_SKIPPED` (no finding could pass), or why it was refused."""
+    offered = genes.get(hgnc_id)
+    if not _any_finding_passes(conn, hgnc_id, findings):
+        _skip_registration(hgnc_id, offered, step_logger)
+        return _SKIPPED
+    return _register_gene(conn, hgnc_id, offered, step_logger)
+
+
 def curate(
     conn: Connection[Any],
     embedder: Embedder,
@@ -496,21 +506,28 @@ def curate(
     the HGNC-verified identity offered for its HGNC id (a value that is a string is the caller's reason why HGNC
     could not verify it). Registration is insert-only, once per gene per call, and logged as a step on
     `step_logger` when one is given. A gene that cannot be registered leaves its findings refused as
-    `unknown gene`, with the reason. Without `genes`, nothing is registered (the behaviour before 18.43).
+    `unknown gene`, with the reason. A gene is registered only when at least one of its findings passes the
+    content and run checks (contract 18.45); otherwise nothing is inserted and each finding is refused with its
+    own reason. Without `genes`, nothing is registered (the behaviour before 18.43).
     """
     conn.commit()
     result = CurationResult(accepted=[], rejected=[], edges=0, chunks=0)
-    registration: dict[str, str | None] = {}  # hgnc_id -> None (usable) or why it could not be registered
+    registration: dict[str, Any] = {}  # hgnc_id -> None (usable), _SKIPPED, or why it was not registered
     for finding in findings:
         try:
             if genes is not None:
                 if finding.hgnc_id not in registration:
-                    registration[finding.hgnc_id] = _register_gene(
-                        conn, finding.hgnc_id, genes.get(finding.hgnc_id), step_logger
-                    )
-                problem = registration[finding.hgnc_id]
-                if problem is not None:
-                    result.rejected.append((finding, f"unknown gene: {finding.hgnc_id} (not registered: {problem})"))
+                    registration[finding.hgnc_id] = _registration(conn, finding.hgnc_id, findings, genes, step_logger)
+                state = registration[finding.hgnc_id]
+                if state is _SKIPPED:
+                    # Every finding of this gene failed a check that needs no gene row: refuse it with that reason.
+                    # (Should it pass now, the full check below decides, unknown gene included.)
+                    problem = _precheck_problem(conn, finding)
+                    if problem is not None:
+                        result.rejected.append((finding, problem))
+                        continue
+                elif state is not None:
+                    result.rejected.append((finding, f"unknown gene: {finding.hgnc_id} (not registered: {state})"))
                     continue
             outcome = _curate_one(conn, embedder, finding, now)
         except Exception as exc:
