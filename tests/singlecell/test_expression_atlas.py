@@ -11,7 +11,7 @@ The default answer is built so each rule is visible in the ranking:
   lung:  alveolar macrophage 2500/5000 = 0.5 (mean 0.1); CL:0000000 300/1200 = 0.25 with mean 9.9;
          T cell 700/1000 = 0.7 but api pc 0.2 (ranking must use the lower, 0.2).
   skin:  tissue with 50 expressing cells (below the floor).
-  UBERON:9999999: tissue with no label (unresolved).
+  UBERON:9999999: tissue with no label and no cell count (unresolved; since piece 9.7 never ranked, counted).
 """
 from __future__ import annotations
 
@@ -175,11 +175,18 @@ def test_the_query_and_filters_bodies_are_the_verified_shapes(tmp_path):
     assert result.status == "ok"
     kind, body = wmg.bodies[0]
     assert kind == "query"
+    # Contract 19.7 amendment: healthy donors only (PATO:0000461, 'normal') by default, on the query...
     assert body == {"filter": {"gene_ontology_term_ids": [TREM2_ENSEMBL], "organism_ontology_term_id":
-                               "NCBITaxon:9606"}, "is_rollup": True}
+                               "NCBITaxon:9606", "disease_ontology_term_ids": ["PATO:0000461"]},
+                    "is_rollup": True}
     filters = [b for k, b in wmg.bodies if k == "filters"]
     assert filters and all(b["filter"]["organism_ontology_term_id"] == "NCBITaxon:9606" for b in filters)
     assert all(len(b["filter"]["tissue_ontology_term_ids"]) == 1 for b in filters)
+    # ...and on every annotation lookup, so the within-tissue view matches the rows it checks.
+    for b in filters:
+        assert b == {"filter": {"gene_ontology_term_ids": [TREM2_ENSEMBL], "organism_ontology_term_id":
+                                "NCBITaxon:9606", "tissue_ontology_term_ids": b["filter"]["tissue_ontology_term_ids"],
+                                "disease_ontology_term_ids": ["PATO:0000461"]}}
     assert all(r.method == "POST" for r in wmg.router.requests)
 
 
@@ -368,14 +375,41 @@ def test_an_ontology_id_given_as_its_own_label_is_flagged(tmp_path):
 
 
 def test_a_tissue_without_a_label_keeps_its_id_and_is_flagged(tmp_path):
+    # NOLABEL has no term_id_labels entry, so neither a name nor a cell count: since piece 9.7 it cannot be shown
+    # to clear the tissue-cell floor, so it is never ranked and is counted, not silently dropped.
     result, _ = run(tmp_path)
-    nolabel = next(t for t in result.top_tissues if t.tissue_id == NOLABEL)
+    assert NOLABEL not in {t.tissue_id for t in result.top_tissues}
+    assert result.counts["tissues_without_cell_count"] == 1
+    # The parser still keeps its id as the label and flags it (what this test checked before 9.7).
+    parsed, _ = ea.parse_tissues(default_summary(), default_labels())
+    nolabel = next(t for t in parsed if t.tissue_id == NOLABEL)
     assert nolabel.tissue_label == NOLABEL and nolabel.label_resolved is False and nolabel.n_cells is None
+    assert nolabel.wilson_lower_95 is None
 
 
-def test_tissues_are_ranked_by_fraction_of_tissue_cells(tmp_path):
+def test_a_tissue_without_a_name_but_with_a_cell_count_keeps_its_id_flagged_and_is_ranked(tmp_path):
+    summary = default_summary()
+    summary[NOLABEL] = tissue(1000, 0.1)
+    labels = default_labels()
+    labels[NOLABEL] = {"tissue_stats": {"aggregated": {"total_count": 10_000}}}  # a count, no name
+    result, _ = run(tmp_path, Wmg(query_payload(summary=summary, labels=labels)))
+    nolabel = next(t for t in result.top_tissues if t.tissue_id == NOLABEL)
+    assert nolabel.tissue_label == NOLABEL and nolabel.label_resolved is False and nolabel.n_cells == 10_000
+    assert result.counts["tissues_without_cell_count"] == 0
+
+
+def test_tissues_are_ranked_by_wilson_lower_bound_above_the_tissue_cell_floor(tmp_path):
+    # Piece 9.7: by Wilson lower bound (lung 4,000/50,000 above brain 5,000/100,000), never by raw fraction; skin
+    # is under the 200-expressing-cell floor, NOLABEL has no cell count (excluded and counted).
     result, _ = run(tmp_path)
-    assert [t.tissue_id for t in result.top_tissues] == [LUNG, BRAIN, NOLABEL]
+    assert [t.tissue_id for t in result.top_tissues] == [LUNG, BRAIN]
+    lung, brain = result.top_tissues
+    assert lung.wilson_lower_95 == pytest.approx(ea.wilson_lower_bound(4000, 50_000))
+    assert brain.wilson_lower_95 == pytest.approx(ea.wilson_lower_bound(5000, 100_000))
+    assert lung.wilson_lower_95 > brain.wilson_lower_95
+    assert result.counts["tissues_without_cell_count"] == 1
+    assert result.counts["tissues_below_tissue_cell_floor"] == 0
+    assert result.counts["tissues_below_floor"] == 1
 
 
 @pytest.mark.parametrize("top_n", [0, 26, -1, True, 2.0, "10"])
