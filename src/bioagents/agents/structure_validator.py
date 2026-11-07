@@ -26,8 +26,9 @@ keeps every decision that matters in code:
   Two strengths, because a banned word that is *mentioned* is not a banned word that is *used*:
   `banned_wording_in_claim` has no exemption at all and is what every statement, claim, finding statement
   and numbering frame goes through, while `banned_wording` forgives a word held inside a prohibition
-  ("Never write \"proves\"", "no tool here measures whether the mutation changes the fold") and is used
-  only on the unverified scope note and on our own fixed text (contract 18.32, 18.37).
+  ("Never write \"proves\"", "no tool here measures whether the mutation changes the fold") or denied
+  by a negation on the verb ("cannot confirm"), and is used only on the unverified scope note, the
+  unverified source-priority explanation and our own fixed text (contract 18.32, 18.37, 18.46).
 * **A predicted wild-type versus mutant difference is never evidence** of a mutation's effect (CLAUDE.md,
   contract 14.1): such a question is refused before the loop runs, and a statement asserting that a
   mutation changes a distance, contact, fold or stability is rejected.
@@ -166,7 +167,53 @@ _MUTANT_EFFECT_RE = re.compile(
     rf"|\b{_STRUCTURE_NOUN}\b[^.;]{{0,40}}?\b{_EFFECT_PASSIVE}\b[^.;]{{0,80}}?\b{_MUT}\b",
     re.IGNORECASE,
 )
-_WORDING_PATTERNS = (OVERCLAIM_RE, _SHOW_RE, _MUTANT_EFFECT_RE)
+# A named protein change as the subject: "R273H shortens the distance" is the same forbidden claim as
+# "the mutation shortens the distance", and `_MUT` alone never saw it. One-letter (R273H, p.R273H) or
+# three-letter (Arg273His, p.Arg273His) codes, position capped at five digits, so an accession (P04062),
+# a PDB id (1OGS) or an AlphaFold id is not a name. A name appears in nearly every agent-6 statement, so
+# unlike `_MUT` it gets no 80-character run-up: only an auxiliary, a negation or an adverb may stand
+# between it and the effect verb, and "N370S is N409S because the signal peptide changes the numbering
+# of the structure" or "N409S lies in a loop that shifts conformation" still pass.
+_AA1 = r"[ACDEFGHIKLMNPQRSTVWY]"
+_AA3 = r"(?:Ala|Arg|Asn|Asp|Cys|Gln|Glu|Gly|His|Ile|Leu|Lys|Met|Phe|Pro|Ser|Thr|Trp|Tyr|Val)"
+_PROTEIN_CHANGE = rf"(?:p\.)?(?:{_AA1}\d{{1,5}}{_AA1}|{_AA3}\d{{1,5}}{_AA3})"
+_AUXILIARY = (
+    r"(?:also|further|thereby|then|therefore|thus|not|never|may|might|could|would|will|can|cannot|"
+    r"should|must|does|did|do|is|was|predicted|expected|likely|thought|found|seen|to|\w+ly)"
+)
+_NAMED_EFFECT_RE = re.compile(
+    rf"\b{_PROTEIN_CHANGE}(?:\s+(?:change|{_MUT}))?(?:\s+{_AUXILIARY}){{0,4}}\s+{_EFFECT_ACTIVE}\b"
+    rf"[^.;]{{0,40}}?\b{_STRUCTURE_NOUN}\b"
+    rf"|\b{_STRUCTURE_NOUN}\b[^.;]{{0,40}}?\b{_EFFECT_PASSIVE}\s+(?:by|in)\s+(?:the\s+)?{_PROTEIN_CHANGE}\b",
+    re.IGNORECASE,
+)
+_WORDING_PATTERNS = (OVERCLAIM_RE, _SHOW_RE, _MUTANT_EFFECT_RE, _NAMED_EFFECT_RE)
+
+# The same forbidden claim with an anaphoric subject: "N409S sits at the interface. It shortens the
+# distance." / "This change disrupts the contact." / "the distance is shortened by it". Claim strength
+# only (`banned_wording_in_claim`), and only when a mutation was named EARLIER in the same text, because
+# a bare "it" or "this" usually means a residue or a structure, and "It lies 4.2 A from the interface" or
+# "this distance was measured on the wild-type model" must still pass. Kept narrow on purpose (contract
+# 18.32): the pronoun must open its clause (so the relative "a loop that shifts conformation" is not a
+# subject), and between the subject and the effect verb only an auxiliary, a negation or an adverb may
+# stand -- "this contact stabilises the fold" names a contact, not the mutation, and passes.
+_ANAPHOR_START = r"(?:^|(?<=[.;:!?,(])\s*|\b(?:and|so|thus|hence|therefore|then)\s+)"
+# "this mutation" / "the variant" need no entry here: `_MUT` already makes them subjects above.
+_ANAPHOR_SUBJECT = rf"(?:{_ANAPHOR_START}(?:it|this|that)|\b(?:the|this|that)\s+change)"
+_ANAPHOR_EFFECT_RE = re.compile(
+    rf"{_ANAPHOR_SUBJECT}(?:\s+{_AUXILIARY}){{0,4}}\s+{_EFFECT_ACTIVE}\b[^.;]{{0,40}}?\b{_STRUCTURE_NOUN}\b"
+    rf"|\b{_STRUCTURE_NOUN}\b[^.;]{{0,40}}?\b{_EFFECT_PASSIVE}\s+by\s+(?:it|this|that|the\s+change)\b",
+    re.IGNORECASE,
+)
+_MUTATION_NAMED_RE = re.compile(rf"\b(?:{_MUT}|{_PROTEIN_CHANGE})\b", re.IGNORECASE)
+
+
+def _anaphoric_effect(text: str) -> str | None:
+    """A mutation effect asserted through a pronoun or "the change" after a mutation was named, or None."""
+    for match in _ANAPHOR_EFFECT_RE.finditer(text):
+        if _MUTATION_NAMED_RE.search(text, 0, match.start()) is not None:
+            return match.group(0).strip()
+    return None
 
 # "Mentioned, not used": the single exemption to the wording guard, and why it cannot reach a claim.
 #
@@ -221,6 +268,20 @@ _REASSERTION = re.compile(
     r"actually|indeed|really|truly|undeniably|clearly|obviously)\b|"
     r"\bin\s+(?:fact|reality|truth)\b|"
     r"\b(?:it|this|that|these|those|which|they|we|here)\s+(?:do|does|did)\b",
+    re.IGNORECASE,
+)
+# A denied overclaim: "so it cannot confirm the contact", "the entry does not establish the interface",
+# "this was not validated". The negation sits directly on the overclaim verb (at most a "be" / "been"
+# between), so the sentence says the opposite of an overclaim. Unlike a `_MENTION_FRAME`, this forgives
+# ONLY that one word, never the rest of its clause, so nothing bolted on after it ("cannot confirm the
+# contact and the model proves the interaction") rides along, and a bare "not" is not a negation here, so
+# "not only proves" and "does not merely confirm but proves" stay refused. Forgiving strength only.
+_NEGATED_OVERCLAIM = re.compile(
+    r"\b(?:cannot|can\s+not|can't|could\s+not|couldn't|does\s+not|doesn't|do\s+not|don't|did\s+not|"
+    r"didn't|would\s+not|wouldn't|will\s+not|won't|may\s+not|might\s+not|is\s+not|isn't|are\s+not|"
+    r"aren't|was\s+not|wasn't|were\s+not|weren't|has\s+not|hasn't|have\s+not|haven't|had\s+not|"
+    r"hadn't)(?:\s+(?:be|been))?\s+"
+    r"(?=(?:prov(?:e|es|ed|en|ing)|validat\w*|confirm\w*|establish\w*|demonstrat\w*|show(?:s|n|ed|ing)?)\b)",
     re.IGNORECASE,
 )
 # Confidence words. Which of them a statement MAY use is decided per tool result by `_metrics_carried`:
@@ -752,7 +813,9 @@ def banned_wording_in_claim(text: str) -> str | None:
 
     Overclaim words come from the project's shared list (contract 12.7, `structure.verdict.OVERCLAIM_RE`);
     "shows" is agent 6's own (contract 18.14), with "not shown" left usable. A mutation asserted to change
-    a distance, contact, interface, fold or stability is refused by the same call.
+    a distance, contact, interface, fold or stability is refused by the same call -- by name ("R273H
+    shortens the distance") and, once a mutation has been named, through "it" / "this" / "that" / "the
+    change" ("N409S was modelled. It shortens the distance."), a form only this strength checks.
 
     This is the strength every claim-bearing field gets, and it is deliberately not the one our own
     prohibition text is held to: see `banned_wording`.
@@ -761,7 +824,7 @@ def banned_wording_in_claim(text: str) -> str | None:
         match = pattern.search(text or "")
         if match is not None:
             return match.group(0)
-    return None
+    return _anaphoric_effect(text or "")
 
 
 def _mention_spans(text: str) -> list[tuple[int, int]]:
@@ -783,16 +846,34 @@ def _mention_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
+def _denied_overclaim_spans(text: str) -> list[tuple[int, int]]:
+    """Where a negation sits directly on an overclaim verb: a one-character span at that verb's first letter.
+
+    `banned_wording` forgives a match only when the match STARTS inside a span, so a span covering just
+    the verb's first character forgives that word and nothing after it.
+    """
+    spans: list[tuple[int, int]] = []
+    for match in _NEGATED_OVERCLAIM.finditer(text):
+        end_match = _SENTENCE_END.search(text, match.end())
+        sentence_end = end_match.start() if end_match is not None else len(text)
+        # "it cannot confirm the contact, but it does" retracts the denial, as it would a frame.
+        if _REASSERTION.search(text, match.end(), sentence_end) is None:
+            spans.append((match.end(), match.end() + 1))
+    return spans
+
+
 def banned_wording(text: str) -> str | None:
     """The first banned word that `text` ASSERTS, or None; a word it merely prohibits is forgiven.
 
-    Use this only on text that is not a claim: the unverified `message`, and our own fixed prompt and
-    caveat strings, which cannot state a prohibition without naming the words it bans. Every statement,
+    Use this only on text that is not a claim: the unverified `message`, the unverified
+    `predicted_instead_of_experimental_because`, and our own fixed prompt and caveat strings, which cannot
+    state a prohibition without naming the words it bans. A negation directly on an overclaim verb
+    ("cannot confirm") forgives that one word. Every statement,
     claim, finding statement and numbering frame goes through `banned_wording_in_claim` instead, so this
     exemption can never put a banned word into something a reader would take as evidence.
     """
     text = text or ""
-    spans = _mention_spans(text)
+    spans = _mention_spans(text) + _denied_overclaim_spans(text)
     for pattern in _WORDING_PATTERNS:
         for match in pattern.finditer(text):
             if not any(start <= match.start() < end for start, end in spans):
@@ -1203,7 +1284,12 @@ def _submission_failures(
     # prohibitions into it is no longer refused with no hint why. `results` and `claims` below are not.
     if (word := banned_wording(args.message)) is not None:
         failures.append(f"message: banned wording {word!r}")
-    if (word := banned_wording_in_claim(args.predicted_instead_of_experimental_because)) is not None:
+    # The priority explanation is our model's account of why a listed experimental entry was unusable
+    # ("the entry does not resolve residues 250-300, so it cannot confirm the contact"), not a claim: it
+    # carries no citation, backs no verdict, is never filed in the dossier, and nothing verifies it. So
+    # it gets the message's strength, where a denied or prohibited overclaim is forgiven but an asserted
+    # one ("the AlphaFold model proves the interaction") is still refused.
+    if (word := banned_wording(args.predicted_instead_of_experimental_because)) is not None:
         failures.append(f"predicted_instead_of_experimental_because: banned wording {word!r}")
     status_failures = _status_failures(args, gate, outputs, searched)
     failures += status_failures
