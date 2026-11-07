@@ -59,6 +59,13 @@ from typing import Any, Final, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from bioagents.agent import AgentResult, LoopConfig, run_agent
+from bioagents.agents.citation import (
+    ClaimDatabase,
+    ConnectionSource,
+    citations_failures,
+    claim_citation_failures,
+    verified_quotes,
+)
 from bioagents.agents.claims import Citation, Claim, Edge, Entity, Finding, Provenance
 from bioagents.config import Settings
 from bioagents.dossier.tools import make_dossier_lookup_tool
@@ -95,12 +102,9 @@ from bioagents.pathways.tools import (
 from bioagents.retrieval import (
     Embedder,
     RetrievalSession,
-    check_cited_documents,
-    check_cited_ids,
     make_document_metadata_tool,
     make_get_chunk_tool,
     make_vector_search_tool,
-    verify_quote,
 )
 from bioagents.steplog import MemorySink, StepLogger
 from bioagents.steplog.record import utcnow
@@ -111,7 +115,6 @@ _log = logging.getLogger(__name__)
 SOURCE_AGENT: Final = "pathway_analyst"
 TOOL_VERSION: Final = "bioagents.agents.pathway_analyst/0.1"
 MAX_STEPS: Final = 14
-_MAX_QUOTE_WORDS: Final = 40
 _MAX_CLAIMS: Final = 20
 _MAX_STATEMENTS: Final = 20
 _MAX_MESSAGE_CHARS: Final = 2000
@@ -345,43 +348,7 @@ class PathwayAnalysisReport(BaseModel):
     run_id: str = ""
 
 
-# ---------------------------------------------------------------------------------- the citation guard
-
-
-def _citation_failure(citation: Citation, session: RetrievalSession) -> str | None:
-    """Why one citation fails the 12.4 checks against what this run retrieved, or None if it passes."""
-    if citation.kind == "metadata":
-        if check_cited_documents([citation.document_id], session.retrieved_document_ids).ok:
-            return None
-        return f"document_id {citation.document_id} was not returned by any tool in this run"
-    if not check_cited_ids([citation.chunk_id], session.retrieved_ids).ok:
-        return f"chunk_id {citation.chunk_id} was not retrieved in this run"
-    chunk = session.get(citation.chunk_id)  # type: ignore[arg-type]  # a quote citation always has chunk_id
-    if chunk is None:
-        return f"chunk_id {citation.chunk_id} was not retrieved in this run"
-    check = verify_quote(citation.quote or "", chunk.text, max_words=_MAX_QUOTE_WORDS)
-    if check.ok:
-        return None
-    return f"quote for chunk_id {citation.chunk_id} failed: {check.reason} ({check.word_count} words)"
-
-
-def _citations_failures(prefix: str, citations: Sequence[Citation], session: RetrievalSession) -> list[str]:
-    """Every failing citation of one claim or statement, named by position (0-based)."""
-    out: list[str] = []
-    for index, citation in enumerate(citations):
-        failure = _citation_failure(citation, session)
-        if failure is not None:
-            out.append(f"{prefix}.citations[{index}]: {failure}")
-    return out
-
-
-def _verified_quotes(citations: Sequence[Citation], session: RetrievalSession) -> list[str]:
-    """The quotes that already passed the citation guard; nothing else may be quoted as data."""
-    return [
-        citation.quote or ""
-        for citation in citations
-        if citation.kind == "quote" and _citation_failure(citation, session) is None
-    ]
+# The citation guard is the shared check in `agents.citation` (contract 19.6).
 
 
 # ------------------------------------------------------------------------------------- the number check
@@ -660,11 +627,12 @@ def _statement_failures(
     ledger: PathwayLedger,
     run_id: str,
     run_evidence: Sequence[str],
+    db: ConnectionSource | None = None,
 ) -> list[str]:
     """Everything wrong with one pathway statement: its tool result, id, tier, wording and numbers."""
     prefix = f"pathway_statements[{index}]"
-    failures = _citations_failures(prefix, item.citations, session)
-    verified = _verified_quotes(item.citations, session)
+    failures = citations_failures(prefix, item.citations, session, db)
+    verified = verified_quotes(item.citations, session)
     verbatim = [*run_evidence, *verified]
     failures += _wording_failures(prefix, item.statement, verbatim)
     failures += _separation_failures(prefix, item.statement, verbatim)
@@ -694,12 +662,16 @@ def _statement_failures(
 
 
 def _claim_failures(
-    index: int, claim: Claim, session: RetrievalSession, run_evidence: Sequence[str]
+    index: int,
+    claim: Claim,
+    session: RetrievalSession,
+    run_evidence: Sequence[str],
+    db: ConnectionSource | None = None,
 ) -> list[str]:
     """A literature claim's citations and wording, plus the rule that it may not speak for a database."""
     prefix = f"claims[{index}]"
-    failures = _citations_failures(prefix, claim.citations, session)
-    verbatim = [*run_evidence, *_verified_quotes(claim.citations, session)]
+    failures = claim_citation_failures(claim, session, db, prefix=prefix)  # the shared check (contract 19.6)
+    verbatim = [*run_evidence, *verified_quotes(claim.citations, session)]
     failures += _wording_failures(prefix, claim.statement, verbatim)
     if _DATABASE_LISTING_RE.search(blank_verified_quotes(claim.statement, verbatim)):
         failures.append(
@@ -716,6 +688,7 @@ def _submission_failures(
     ledger: PathwayLedger,
     run_id: str,
     search_ran: Callable[[], bool],
+    db: ConnectionSource | None = None,
 ) -> list[str]:
     """All the reasons a submission cannot be stored; an empty list means it passes."""
     failures: list[str] = []
@@ -745,9 +718,9 @@ def _submission_failures(
             "only literature claims is agent 2's job, not this one"
         )
     for index, claim in enumerate(args.claims):
-        failures += _claim_failures(index, claim, session, run_evidence)
+        failures += _claim_failures(index, claim, session, run_evidence, db)
     for index, item in enumerate(args.pathway_statements):
-        failures += _statement_failures(index, item, session, state, ledger, run_id, run_evidence)
+        failures += _statement_failures(index, item, session, state, ledger, run_id, run_evidence, db)
     return [failure[:_MAX_FAILURE_CHARS] for failure in failures]
 
 
@@ -758,6 +731,7 @@ def make_submit_report_tool(
     sink: list[SubmitReportInput],
     *,
     search_ran: Callable[[], bool] | None = None,
+    conn_factory: Callable[[], Any] | None = None,
 ) -> Tool:
     """Build `submit_report`: run the guard, store a passing submission (last one wins), return the failures."""
     has_searched = search_ran if search_ran is not None else lambda: bool(session.retrieved_ids)
@@ -765,7 +739,11 @@ def make_submit_report_tool(
     def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
         assert isinstance(args, SubmitReportInput)
         # Failures are returned, not raised: the registry cuts exception text short.
-        failures = _submission_failures(args, session, state, ledger, ctx.run_id, has_searched)
+        db = ClaimDatabase(conn_factory)  # metadata values are compared with the document record (19.6)
+        try:
+            failures = _submission_failures(args, session, state, ledger, ctx.run_id, has_searched, db)
+        finally:
+            db.close()
         if failures:
             return {
                 "accepted": False,
@@ -1096,7 +1074,7 @@ def analyse_pathways(
     # Read-only prior work (contract 12.9): it records nothing in the session, so a finding is never citable.
     registry.register(make_dossier_lookup_tool(conn_factory))
     registry.register(
-        make_submit_report_tool(session, state, ledger, sink, search_ran=searched.is_set)
+        make_submit_report_tool(session, state, ledger, sink, search_ran=searched.is_set, conn_factory=conn_factory)
     )
 
     config = LoopConfig(

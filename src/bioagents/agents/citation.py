@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -281,20 +281,230 @@ def verify_claim(claim: Claim, session: RetrievalSession, conn: Any) -> str | No
         return f"verification failed: {type(exc).__name__}"
 
 
-def _number_tokens(text: str) -> set[str]:
-    """Every token holding a digit, in canonical form: signed, without thousands commas, ".5" written "0.5"."""
+# A token that mixes letters and digits is matched, never skipped (contract 19.6 amendment, coordinator's correction):
+# a number with a listed unit ("10nM") is matched as that number and unit, scientific notation ("1e-5") as a number,
+# and anything else ("APOE4", "R273H", "IL-6", "1TUP", "5xFAD", "17q21.31") as an identifier that must appear in the
+# evidence. Identifiers compare case-insensitively, with hyphens and dots ignored and ε read as e.
+_UNITS = frozenset({
+    "nM", "pM", "uM", "mM", "mg", "kg", "kDa", "bp", "kb", "Mb", "nt", "aa", "h", "min", "s", "fold", "x",
+})
+_SCIENTIFIC = re.compile(r"\d+(?:\.\d+)?[eE][+\-‐−]?\d+")
+_NUMBER_WITH_UNIT = re.compile(r"(\d+(?:\.\d+)?)([^\W\d_]+)")
+_ALLELE = re.compile(r"[eε](\d+)")  # "e4" / "ε4": an allele written apart from its gene ("APOE e4")
+_TOKEN_GAP = re.compile(r"[ \-‐]*")  # what may separate two tokens read together
+_IDENTIFIER_DROP = str.maketrans({"-": None, "‐": None, ".": None, "ε": "e"})
+
+
+def _unit(text: str) -> str | None:
+    """The unit as listed in `_UNITS` (micro written u), or None if it is not one."""
+    unit = text.replace("μ", "u").replace("µ", "u")
+    return unit if unit in _UNITS else None
+
+
+def _identifier_key(token: str) -> str:
+    """An identifier in comparable form: lower case, hyphens and dots dropped, ε as e ("IL-6" -> "I:il6")."""
+    return "I:" + token.lower().translate(_IDENTIFIER_DROP)
+
+
+def _plain_number(token: str) -> str:
+    """A number in canonical form: without thousands commas, ".5" written "0.5"."""
+    if _THOUSANDS.fullmatch(token):
+        token = token.replace(",", "")
+    return "0" + token if token.startswith(".") else token
+
+
+def _canonical_token(token: str, sign: str) -> str:
+    """One digit-holding token as a number ("N:"), a number with a unit ("U:") or an identifier ("I:")."""
+    if not any(ch.isalpha() for ch in token) or _SCIENTIFIC.fullmatch(token):
+        return f"N:{sign}{_plain_number(token)}"
+    match = _NUMBER_WITH_UNIT.fullmatch(token)
+    if match and (unit := _unit(match.group(2))):
+        return f"U:{sign}{_plain_number(match.group(1))}{unit}"
+    return _identifier_key(token)
+
+
+def _joined_forms(first: str, second: str, sign: str) -> set[str]:
+    """Forms two neighbouring evidence tokens also stand for: "10 nM" for "10nM", "APOE e4" for "APOE4"."""
+    forms: set[str] = set()
+    is_number = any(ch.isdigit() for ch in first) and not any(ch.isalpha() for ch in first)
+    if is_number and (unit := _unit(second)):
+        forms.add(f"U:{sign}{_plain_number(first)}{unit}")
+    allele = _ALLELE.fullmatch(second)
+    if allele and first.isalpha():
+        forms.add(_identifier_key(first + allele.group(1)))
+        forms.add(_identifier_key(first + "e" + allele.group(1)))
+    return forms
+
+
+# ------------------------------------------------------------------ the shared citation check (contract 19.6)
+#
+# One check for every agent that lets the model submit literature claims, replacing eight lighter copies. It is
+# the strict union of what those copies and `verify_claim` checked, so nothing any of them rejected passes here.
+
+NO_DATABASE_REASON = (
+    "no database connection is available to compare the metadata value with the document record, so the "
+    "citation cannot be verified (never passed unchecked)"
+)
+
+
+class ConnectionSource(Protocol):
+    """Hands out a database connection on request, or None when there is none (a failure, never a pass)."""
+
+    def get(self) -> Any | None: ...
+
+
+class ClaimDatabase:
+    """At most one connection per submission, opened only when a metadata citation needs it; a failure is kept."""
+
+    def __init__(self, conn_factory: Callable[[], Any] | None) -> None:
+        self._factory = conn_factory
+        self._conn: Any = None
+        self._failed = False
+
+    def get(self) -> Any | None:
+        """The open connection, or None when there is no factory or opening it failed."""
+        if self._conn is None and not self._failed and self._factory is not None:
+            try:
+                self._conn = self._factory()
+            except Exception as exc:  # noqa: BLE001 - the type only, so a driver message cannot leak a DSN
+                _log.warning("database connection for the citation check failed: %s", type(exc).__name__)
+                self._failed = True
+        return self._conn
+
+    def close(self) -> None:
+        """Close the connection if one was opened; a failure to close is logged, never raised."""
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:  # noqa: BLE001 - closing must not turn a verdict into a crash
+                _log.warning("closing the citation-check connection failed")
+            self._conn = None
+
+
+def _quote_citation_failure(citation: Citation, session: RetrievalSession) -> str | None:
+    """A quote: its chunk was retrieved in this run, is literature tier, and holds the quote verbatim (<= 40 words)."""
+    chunk_id = citation.chunk_id
+    if not check_cited_ids([chunk_id], session.retrieved_ids).ok:
+        return f"chunk_id {chunk_id} was not retrieved in this run"
+    chunk = session.get(chunk_id)  # type: ignore[arg-type]  # checked to be a retrieved int id above
+    if chunk is None:
+        return f"chunk_id {chunk_id} was not retrieved in this run"
+    if chunk.evidence_tier != LITERATURE_TIER:  # a prediction or a database row is never cited as literature
+        return (
+            f"chunk_id {chunk_id} has evidence tier {chunk.evidence_tier!r}, not literature; a literature "
+            "claim cites literature-tier chunks only"
+        )
+    if not isinstance(citation.quote, str):
+        return f"quote for chunk_id {chunk_id} is missing"
+    check = verify_quote(citation.quote, chunk.text, max_words=MAX_QUOTE_WORDS)
+    if check.ok:
+        return None
+    return f"quote for chunk_id {chunk_id} failed: {check.reason} ({check.word_count} words)"
+
+
+def _metadata_citation_failure(
+    citation: Citation, session: RetrievalSession, db: ConnectionSource | None
+) -> str | None:
+    """A metadata fact: its document was returned in this run and the value equals the document's own record."""
+    document_id = citation.document_id
+    if not check_cited_documents([document_id], session.retrieved_document_ids).ok:
+        return f"document_id {document_id} was not returned by any tool in this run"
+    conn = db.get() if db is not None else None
+    if conn is None:
+        return f"document_id {document_id}: {NO_DATABASE_REASON}"
+    try:
+        probe = Claim(statement=citation.value or "", citations=[citation])
+    except ValueError:
+        return f"metadata citation for document_id {document_id} has no usable value"
+    # The citation alone, stated as its own value, through every code check of agent 3 (as agent 9 did).
+    reason = verify_claim(probe, session, conn)
+    return None if reason is None else f"metadata citation for document_id {document_id} failed: {reason}"
+
+
+def citation_failure(citation: Citation, session: RetrievalSession, db: ConnectionSource | None = None) -> str | None:
+    """Why one citation fails the shared check, or None if it passes. Never raises.
+
+    `db` is needed only for a metadata citation; without one, a metadata citation fails (never passes unchecked).
+    """
+    try:
+        if citation.kind == "quote":
+            return _quote_citation_failure(citation, session)
+        if citation.kind == "metadata":
+            return _metadata_citation_failure(citation, session, db)
+        return f"unknown citation kind: {citation.kind!r}"
+    except Exception as exc:  # noqa: BLE001 - fail closed; the type only, so a DB message cannot leak a DSN
+        _log.warning("citation check failed: %s", type(exc).__name__)
+        return f"citation check failed: {type(exc).__name__}"
+
+
+def citations_failures(
+    prefix: str, citations: Sequence[Citation], session: RetrievalSession, db: ConnectionSource | None = None
+) -> list[str]:
+    """Every failing citation of one claim or statement, each named "<prefix>.citations[i]: reason" (0-based)."""
+    failures: list[str] = []
+    for index, citation in enumerate(citations):
+        reason = citation_failure(citation, session, db)
+        if reason is not None:
+            failures.append(f"{prefix}.citations[{index}]: {reason}")
+    return failures
+
+
+def verified_quotes(citations: Sequence[Citation], session: RetrievalSession) -> list[str]:
+    """The quote texts that pass the shared check; the only spans a wording guard may treat as the paper's words."""
+    return [
+        citation.quote or ""
+        for citation in citations
+        if citation.kind == "quote" and citation_failure(citation, session) is None
+    ]
+
+
+def claim_citation_failures(
+    claim: Claim, session: RetrievalSession, db: ConnectionSource | None = None, *, prefix: str = "claim"
+) -> list[str]:
+    """Every reason a literature claim fails the shared check; an empty list means it passes. Never raises.
+
+    First each citation on its own (`citation_failure`, named by position), then, only if all pass, agent 3's
+    `verify_claim` on the whole claim: cited ids, literature tier, verbatim quotes, metadata values, the
+    metadata-only rule (12.8) and `numbers_supported`.
+    """
+    if not claim.citations:
+        return [f"{prefix}: claim has no citations"]
+    failures = citations_failures(prefix, claim.citations, session, db)
+    if failures:
+        return failures
+    try:
+        # verify_claim reads the database only for metadata citations, which the step above already connected.
+        needs_db = any(citation.kind == "metadata" for citation in claim.citations)
+        conn = db.get() if needs_db and db is not None else None
+        reason = verify_claim(claim, session, conn)
+    except Exception as exc:  # noqa: BLE001 - fail closed; the type only, so a DB message cannot leak a DSN
+        _log.warning("claim citation check failed: %s", type(exc).__name__)
+        reason = f"verification failed: {type(exc).__name__}"
+    return [f"{prefix}: {reason}"] if reason else []
+
+
+def _number_tokens(text: str, *, joined: bool = False) -> set[str]:
+    """Every digit-holding token of `text`, canonical and tagged as a number, a number with a unit or an identifier.
+
+    With `joined`, two neighbouring tokens also count in their written-together form. Only the evidence is read
+    this way, so a statement never gains a looser reading.
+    """
     normalized = normalize_text(text)
     tokens: set[str] = set()
+    previous: re.Match[str] | None = None
     for match in _TOKEN.finditer(normalized):
         token = match.group()
-        if not any(ch.isdigit() for ch in token):
-            continue
-        if _THOUSANDS.fullmatch(token):
-            token = token.replace(",", "")
-        if token.startswith("."):
-            token = "0" + token
-        tokens.add(("-" if _has_minus_sign(normalized, match.start()) else "") + token)
+        if any(ch.isdigit() for ch in token):
+            tokens.add(_canonical_token(token, _sign(normalized, match.start())))
+        if joined and previous is not None and _TOKEN_GAP.fullmatch(normalized[previous.end():match.start()]):
+            tokens |= _joined_forms(previous.group(), token, _sign(normalized, previous.start()))
+        previous = match
     return tokens
+
+
+def _sign(text: str, start: int) -> str:
+    """"-" when a minus sign belongs to the token starting at `start`, else ""."""
+    return "-" if _has_minus_sign(text, start) else ""
 
 
 def _has_minus_sign(text: str, start: int) -> bool:
@@ -305,10 +515,13 @@ def _has_minus_sign(text: str, start: int) -> bool:
 
 
 def numbers_supported(statement: str, evidence: Sequence[str]) -> bool:
-    """True if every number in `statement` occurs as a whole number in `evidence`.
+    """True if every number and identifier in `statement` occurs whole in `evidence`.
 
-    "5" is not found in "15", "0.5", "5.2", "-5" or "IL-6", and "5.0" is not "5". Labels holding a digit ("R273H",
-    "APOE4") must occur whole too. Numbers spelled as words are not seen here; the support check handles those.
+    "5" is not found in "15", "0.5", "5.2", "-5" or "IL-6", and "5.0" is not "5". An identifier mixing letters and
+    digits ("R273H", "IL-6", "1TUP", "17q21.31") must appear in the evidence, compared case-insensitively with hyphens
+    and dots ignored and ε read as e; an allele form also matches its gene written apart ("APOE4" in "APOE e4"). A
+    number with a listed unit ("10nM") also matches it written apart ("10 nM"). Numbers spelled as words are not seen
+    here; the support check handles those.
     """
     wanted = _number_tokens(statement)
     if not wanted:
@@ -318,7 +531,7 @@ def numbers_supported(statement: str, evidence: Sequence[str]) -> bool:
     available: set[str] = set()
     for text in evidence:
         if isinstance(text, str):
-            available |= _number_tokens(text)
+            available |= _number_tokens(text, joined=True)
     return wanted <= available
 
 

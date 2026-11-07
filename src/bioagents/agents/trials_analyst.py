@@ -51,19 +51,17 @@ from typing import Any, Final, Literal, NamedTuple
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from bioagents.agent import AgentResult, LoopConfig, run_agent
-from bioagents.agents.claims import Citation, Claim
+from bioagents.agents.citation import ClaimDatabase, ConnectionSource, claim_citation_failures, verified_quotes
+from bioagents.agents.claims import Claim
 from bioagents.config import Settings
 from bioagents.dossier.tools import make_dossier_lookup_tool
 from bioagents.genomics.cache import GenomicsHTTPClient
 from bioagents.retrieval import (
     Embedder,
     RetrievalSession,
-    check_cited_documents,
-    check_cited_ids,
     make_document_metadata_tool,
     make_get_chunk_tool,
     make_vector_search_tool,
-    verify_quote,
 )
 from bioagents.steplog import MemorySink, StepLogger
 from bioagents.tools import Tool, ToolContext, ToolRegistry
@@ -99,7 +97,6 @@ _MAX_QUESTION_CHARS = 2_000
 _MAX_MESSAGE_CHARS = 2_000
 _MAX_STATEMENTS = 25
 _MAX_CLAIMS = 20
-_MAX_QUOTE_WORDS = 40
 _MAX_FAILURES_SHOWN = 40
 _MAX_FAILURE_CHARS = 400
 
@@ -691,42 +688,6 @@ class TrialsReport(BaseModel):
     run_id: str = ""
 
 
-def _citation_failure(citation: Citation, session: RetrievalSession) -> str | None:
-    """Why one citation fails the guard against what this run retrieved, or None if it passes (12.4)."""
-    if citation.kind == "metadata":
-        if check_cited_documents([citation.document_id], session.retrieved_document_ids).ok:
-            return None
-        return f"document_id {citation.document_id} was not returned by any tool in this run"
-    if not check_cited_ids([citation.chunk_id], session.retrieved_ids).ok:
-        return f"chunk_id {citation.chunk_id} was not retrieved in this run"
-    chunk = session.get(citation.chunk_id)  # type: ignore[arg-type]  # a quote citation always has chunk_id
-    if chunk is None:
-        return f"chunk_id {citation.chunk_id} was not retrieved in this run"
-    check = verify_quote(citation.quote or "", chunk.text, max_words=_MAX_QUOTE_WORDS)
-    if check.ok:
-        return None
-    return f"quote for chunk_id {citation.chunk_id} failed: {check.reason} ({check.word_count} words)"
-
-
-def _citations_failures(prefix: str, citations: Sequence[Citation], session: RetrievalSession) -> list[str]:
-    """Every failing citation of one claim, named by position (0-based)."""
-    out: list[str] = []
-    for index, citation in enumerate(citations):
-        failure = _citation_failure(citation, session)
-        if failure is not None:
-            out.append(f"{prefix}.citations[{index}]: {failure}")
-    return out
-
-
-def _verified_quotes(citations: Sequence[Citation], session: RetrievalSession) -> list[str]:
-    """The quotes of one claim that already passed the citation guard; nothing else may be quoted as data."""
-    return [
-        citation.quote or ""
-        for citation in citations
-        if citation.kind == "quote" and _citation_failure(citation, session) is None
-    ]
-
-
 def named_stop_classes(statement: str) -> list[str]:
     """The stop classes a statement names, by id or beside the word "class" (lower-cased, de-duplicated)."""
     found = {match.group(1).lower() for match in _CLASS_ID_RE.finditer(statement)}
@@ -889,11 +850,12 @@ def _claim_failures(
     session: RetrievalSession,
     run_evidence: Sequence[str],
     searched: SearchedConditions = NOTHING_SEARCHED,
+    db: ConnectionSource | None = None,
 ) -> list[str]:
     """One literature claim: its citations, its wording, and every number against its verified quotes."""
     prefix = f"claims[{index}]"
-    failures = _citations_failures(prefix, claim.citations, session)
-    quotes = _verified_quotes(claim.citations, session)
+    failures = claim_citation_failures(claim, session, db, prefix=prefix)  # the shared check (contract 19.6)
+    quotes = verified_quotes(claim.citations, session)
     verbatim = [*run_evidence, *quotes]
     failures += _wording_failures(prefix, claim.statement, verbatim, searched)
     if quotes:
@@ -912,6 +874,7 @@ def _submission_failures(
     outputs: _RunOutputs,
     searched: Callable[[], bool],
     run_evidence: Sequence[str],
+    db: ConnectionSource | None = None,
 ) -> list[str]:
     """All the reasons a submission cannot be stored; an empty list means it passes."""
     failures: list[str] = []
@@ -942,7 +905,7 @@ def _submission_failures(
             _statement_failures(index, item, outputs, known_ids, run_evidence, searched_conditions)
         )
     for index, claim in enumerate(args.claims):
-        failures.extend(_claim_failures(index, claim, session, run_evidence, searched_conditions))
+        failures.extend(_claim_failures(index, claim, session, run_evidence, searched_conditions, db))
     return [failure[:_MAX_FAILURE_CHARS] for failure in failures]
 
 
@@ -953,13 +916,18 @@ def make_submit_report_tool(
     *,
     searched: Callable[[], bool],
     evidence: _RunEvidence,
+    conn_factory: Callable[[], Any] | None = None,
 ) -> Tool:
     """Build `submit_report`: run the guard, store a passing submission (last one wins), return the failures."""
 
     def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
         assert isinstance(args, SubmitReportInput)
         # Failures are returned, not raised: the registry cuts exception text short.
-        failures = _submission_failures(args, session, outputs, searched, evidence.texts())
+        db = ClaimDatabase(conn_factory)  # metadata values are compared with the document record (19.6)
+        try:
+            failures = _submission_failures(args, session, outputs, searched, evidence.texts(), db)
+        finally:
+            db.close()
         if failures:
             return {
                 "accepted": False,
@@ -1134,7 +1102,9 @@ def _registry(
     # Read-only prior work (contract 12.9): it records nothing in the session, so a finding is never citable.
     registry.register(make_dossier_lookup_tool(conn_factory))
     registry.register(
-        make_submit_report_tool(session, outputs, sink, searched=searched.is_set, evidence=evidence)
+        make_submit_report_tool(
+            session, outputs, sink, searched=searched.is_set, evidence=evidence, conn_factory=conn_factory
+        )
     )
     return registry
 
