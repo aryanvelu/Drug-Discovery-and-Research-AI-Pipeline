@@ -32,7 +32,7 @@ from typing import Any, Literal
 import numpy as np
 import scipy
 import statsmodels
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_core import to_json
 
 from bioagents.config import Settings
@@ -57,6 +57,7 @@ from bioagents.design.plate import (
     SEED_MAX,
     PlateFormat,
     PlateLayoutError,
+    PlateRequest,
     plate_layout,
 )
 from bioagents.design.power import (
@@ -243,6 +244,13 @@ class PlateLayoutInput(BaseModel):
     exclude_edges: bool = Field(description="true to leave the outer wells empty (recommended).")
     blocking: bool = Field(description="true to place one replicate of every condition per block, shuffled within blocks (recommended).")
     seed: int = Field(ge=0, le=SEED_MAX, description="Random seed; the same seed and inputs give the same layout.")
+
+    @field_validator("conditions")
+    @classmethod
+    def _check_conditions(cls, value: list[str]) -> list[str]:
+        """Label pattern and case-insensitive uniqueness, checked before the tool runs (rule 4), with the same
+        rule the layout itself applies."""
+        return PlateRequest._check_conditions(value)
 
 
 class ControlsChecklistInput(BaseModel):
