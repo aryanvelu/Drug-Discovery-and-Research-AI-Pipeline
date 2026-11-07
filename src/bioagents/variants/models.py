@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Collection, Mapping
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -96,6 +96,16 @@ def banned_words(statement: str, allowed_labels: Mapping[str, Collection[str]] |
 
     stripped = _ATTRIBUTED_QUOTE_RE.sub(exempt, statement)
     return sorted({match.group(0).lower() for match in BANNED_WORDS_RE.finditer(stripped)})
+
+
+def masked_foreign(text: Any) -> str:
+    """Upstream text (an error message, a provider warning) made safe to embed in one of our statements.
+
+    Contract 17.8 (5.13): foreign text is not ours, so its banned words are replaced with "[...]" rather than
+    failing our wording check; double quotes become single so it cannot open or close an attributed quote.
+    Our own template text is still checked by `checked_statement`.
+    """
+    return BANNED_WORDS_RE.sub("[...]", str(text)).replace('"', "'")
 
 
 def checked_statement(statement: str) -> str:

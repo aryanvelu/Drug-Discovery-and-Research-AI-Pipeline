@@ -40,7 +40,7 @@ from bioagents.tools import Tool, ToolContext
 from bioagents.tools.registry import MAX_CONTENT_CHARS
 from bioagents.variants.clinvar import LIMITED_REVIEW_LABEL, clinvar_lookup, is_limited_review
 from bioagents.variants.dbsnp import dbsnp_history
-from bioagents.variants.evidence import VariantEvidence, summarise_evidence
+from bioagents.variants.evidence import VariantEvidence, clinvar_record_statement, summarise_evidence
 from bioagents.variants.gnomad import GNOMAD_RELEASE, GnomadHTTPClient, population_frequency
 from bioagents.variants.models import (
     DISCLAIMER,
@@ -54,6 +54,7 @@ from bioagents.variants.models import (
     VepAnnotation,
     checked_statement,
     combined_licence,
+    masked_foreign,
     require_agreement,
 )
 from bioagents.variants.normalise import (
@@ -460,19 +461,8 @@ def make_normalise_variant_tool(support: _Support) -> Tool:
 # ----------------------------------------------------------------------------- get_clinvar_record
 
 
-def _clinvar_statement(record: ClinVarRecord) -> str:
-    """The fixed template quoting one ClinVar record."""
-    stars = f"{record.stars} star{'s' if record.stars != 1 else ''}"
-    text = (
-        f'ClinVar: "{_quote_label(record.classification)}". '
-        f'ClinVar review status: "{_quote_label(record.review_status)}" ({stars}). '
-        f"Quoted from {record.release}, record {record.accession}; not a classification made by this agent."
-    )
-    if is_limited_review(record):
-        text += f" {LIMITED_REVIEW_LABEL.capitalize()} (0-1 stars): not a settled classification."
-    if record.conflicting:
-        text += " ClinVar reports conflicting submissions for this record."
-    return text
+# One ClinVar sentence for the tool and the evidence summary (contract 17.8): the template lives in evidence.py.
+_clinvar_statement = clinvar_record_statement
 
 
 def _clinvar_view(record: ClinVarRecord) -> dict[str, Any]:
@@ -744,7 +734,7 @@ def make_get_vep_annotation_tool(support: _Support) -> Tool:
             f"{'; protein change ' + annotation.hgvs_p if annotation.hgvs_p else ''}."
         ]
         if kind == "mane_select_unmatched":
-            statements += [_clip(w, 500) for w in details.get("warnings") or []]
+            statements += [_clip(masked_foreign(w), 500) for w in details.get("warnings") or []]
         elif kind != "mane_select":
             statements.append("No MANE Select transcript consequence was returned; this is not the MANE reading.")
         expected, found = _protein_change(variant.hgvs_p), _protein_change(annotation.hgvs_p)
