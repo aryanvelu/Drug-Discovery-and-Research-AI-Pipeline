@@ -1412,6 +1412,137 @@ def test_the_critical_flag_is_what_protects_agent14_submit_report():
         assert "submit_report" not in forced
 
 
+# ---------------------------------------------------------------- agent 17 (contract 19.4, piece 9.4A)
+# Added by the piece 9.4 test-writer: `test_every_agent_with_an_agentic_layer_is_covered_by_this_file` named
+# experiment_designer once its loop landed. Its critical tool is `submit_plan`, not `submit_report`, so the
+# generic per-agent checks above (keyed to submit_report) cannot be reused as they are.
+
+AGENT17_QUESTION = "Knocking down TREM2 reduces phagocytosis of pHrodo beads by human iPSC-derived microglia."
+AGENT17_OWN_TOOLS = (
+    "effect_size_convert", "power_sample_size", "rnaseq_power_approx", "plate_layout", "controls_checklist",
+)
+AGENT17_SHARED_TOOLS = ("vector_search", "get_chunk", "dossier_lookup")
+
+
+def agent17_run(script: list[Any]) -> tuple[FakeLLMClient, Any]:
+    """Run agent 17 end to end on a scripted fake LLM; no network, no database, no real key."""
+    from bioagents.agents import experiment_designer as ed
+
+    llm = FakeLLMClient(list(script))
+    report = ed.design_experiment(
+        llm, no_database, FakeEmbedder(), AGENT17_QUESTION, settings=Settings(), session=RetrievalSession(),
+        logger=StepLogger("strict-budget-agent17", [MemorySink()]),
+    )
+    return llm, report
+
+
+def _agent17_requests(tmp_path: Path) -> list[LLMRequest]:
+    return agent17_run([text_response("stopping here")])[0].requests
+
+
+def test_agent17_registry_tools_are_the_expected_ones(tmp_path):
+    specs = specs_of(_agent17_requests(tmp_path))
+    assert [spec.name for spec in specs] == ["submit_plan", *AGENT17_OWN_TOOLS, *AGENT17_SHARED_TOOLS]
+
+
+def test_agent17_fits_with_submit_plan_strict(tmp_path):
+    specs = specs_of(_agent17_requests(tmp_path))
+    budget = strict_budget(specs)
+    assert budget.fits, (budget.strict_tools, budget.optional, budget.union, budget.properties)
+    assert strict_map(specs)["submit_plan"] is True, "submit_plan must be strict (critical)"
+    assert "submit_plan" not in budget.non_strict
+
+
+# Measured 2026-11-07 on the merge of piece 9.4A (dd83ad1). If nothing were downgraded agent 17 would be over
+# THREE margins at once: union 15 > 14, properties 69 > 60, schema chars 15,803 > 10,000. specs() therefore
+# sends six of its nine tools non-strict on every call, including power_sample_size and vector_search; only
+# submit_plan, effect_size_convert and rnaseq_power_approx stay strict (45 properties, 9,826 chars).
+# Arguments are still validated in code (rule 4); this is a loss of API-side enforcement, reported, not a hole.
+AGENT17_PROPERTIES = 69
+AGENT17_IF_ALL_STRICT = (9, 10, 15, AGENT17_PROPERTIES)
+AGENT17_SENT = (3, 5, 8, 45)
+AGENT17_NON_STRICT = [
+    "power_sample_size", "plate_layout", "controls_checklist", "vector_search", "get_chunk", "dossier_lookup",
+]
+
+
+def test_agent17_measured_surface_and_downgrade_set(tmp_path):
+    specs = specs_of(_agent17_requests(tmp_path))
+    assert total_properties(specs) == AGENT17_PROPERTIES
+    would_be = strict_budget(all_strict(specs))
+    assert (would_be.strict_tools, would_be.optional, would_be.union,
+            would_be.properties) == AGENT17_IF_ALL_STRICT
+    assert would_be.union > STRICT_MAX_UNION and would_be.properties > STRICT_MAX_PROPERTIES
+    assert would_be.schema_chars > STRICT_MAX_SCHEMA_CHARS
+    assert would_be.fits is False
+    budget = strict_budget(specs)
+    assert budget.non_strict == AGENT17_NON_STRICT
+    assert (budget.strict_tools, budget.optional, budget.union, budget.properties) == AGENT17_SENT
+    assert budget.schema_chars <= STRICT_MAX_SCHEMA_CHARS
+    assert budget.fits
+
+
+def agent17_registry() -> ToolRegistry:
+    """Agent 17's real registry, built by the agent's own `_registry` with fake dependencies."""
+    from datetime import UTC, datetime
+
+    from bioagents.agents import experiment_designer as ed
+
+    return ed._registry(
+        no_database, FakeEmbedder(), RetrievalSession(), Settings(), ed.DesignOutputs(), threading.Event(), [],
+        AGENT17_QUESTION, StepLogger("strict-budget-agent17", [MemorySink()]), time.monotonic,
+        lambda: datetime(2026, 11, 7, tzinfo=UTC),
+    )
+
+
+def test_agent17_submit_plan_survives_every_downgrade_step():
+    """Walk `next_downgrade` (what the grammar fallback drops next) to exhaustion: submit_plan is never
+    offered, and is the only strict tool left at the end."""
+    registry = agent17_registry()
+    forced: list[str] = []
+    for _ in range(50):
+        drop = registry.next_downgrade(forced)
+        if drop is None:
+            break
+        assert drop.name != "submit_plan"
+        forced.append(drop.name)
+        assert strict_map(registry.specs(forced))["submit_plan"] is True
+    else:
+        pytest.fail("next_downgrade never ran out of non-critical tools")
+    assert [spec.name for spec in registry.specs(forced) if spec.strict] == ["submit_plan"]
+
+
+def test_the_critical_flag_is_what_protects_agent17_submit_plan():
+    """Non-vacuity. submit_plan is registered first, so at build time it wins the budget race with or
+    without the flag (measured: clearing it changes nothing in the first request). What the flag decides is
+    the grammar fallback: with `critical` cleared, the same walk offers submit_plan up like any other tool."""
+    registry = agent17_registry()
+    # `_without_critical` above is keyed to submit_report, so the flag is cleared on submit_plan here.
+    mutated = registry_of(*[
+        registry.get(spec.name).model_copy(update={"critical": False})  # type: ignore[union-attr]
+        if spec.name == "submit_plan" else registry.get(spec.name)  # type: ignore[arg-type]
+        for spec in registry.specs()
+    ])
+    assert mutated.get("submit_plan").critical is False  # type: ignore[union-attr]
+    assert strict_map(mutated.specs()) == strict_map(registry.specs())  # build time: no difference
+    forced: list[str] = []
+    while (drop := mutated.next_downgrade(forced)) is not None:
+        forced.append(drop.name)
+    assert "submit_plan" in forced
+    assert [spec.name for spec in mutated.specs(forced) if spec.strict] == []
+
+
+def test_agent17_submit_plan_is_critical_and_advertised_strict():
+    from bioagents.agents import experiment_designer as ed
+
+    tool = ed.make_submit_plan_tool(ed.DesignOutputs(), RetrievalSession(), [], searched=lambda: True,
+                                    question=AGENT17_QUESTION)
+    assert tool.critical is True, "mark submit_plan critical=True so specs() keeps it strict first"
+    (advertised,) = registry_of(tool).specs()
+    assert advertised.name == "submit_plan"
+    assert advertised.strict is True
+
+
 # ---------------------------------------------------------------- the hole itself: an uncovered agent
 
 
@@ -1420,7 +1551,7 @@ def test_the_critical_flag_is_what_protects_agent14_submit_report():
 AGENTS_COVERED_HERE = {
     "ingestion", "literature_qa", "genomic_analyst", "structure_validator", "variant_interpreter",
     "transcript_analyst", "singlecell_analyst", "docking_agent", "medchem", "target_prioritiser",
-    "pathway_analyst", "trials_analyst",
+    "pathway_analyst", "trials_analyst", "experiment_designer",
 }
 # Looping modules deliberately checked elsewhere, with the reason. Not a place to park a fleet agent.
 AGENTS_COVERED_ELSEWHERE = {

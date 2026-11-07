@@ -91,7 +91,11 @@ ControlCategory = Literal["positive", "negative", "vehicle", "technical", "norma
 # Contract 19.4 and the coordinator's list. Whole words only, so "suboptimal", "provenance", "establish",
 # "confirmatory", "validation" and "guarantee" stay sayable (18.32: every guard has an accepted twin).
 BANNED_WORDS: Final = re.compile(
-    r"\b(optimal|proves|proven|guarantees|established|validated|confirms)\b", re.IGNORECASE
+    # "established" is a claim word except in the lab term for a cell line ("an established cell line", "cell lines
+    # were established"): those two shapes are exempt, every other use is refused (18.32 accepted twin).
+    r"\b(optimal|proves|proven|guarantees|validated|confirms)\b"
+    r"|\bestablished\b(?!\s+(?:cell|cells|cell-line)\b)"
+    r"(?<!cell lines were established)(?<!cell line was established)(?<!cells were established)", re.IGNORECASE
 )
 _PROPOSED = re.compile(r"\bproposed\b", re.IGNORECASE)
 _MIN_DETECTABLE = re.compile(r"\bminimum\s+detectable\b", re.IGNORECASE)
@@ -584,6 +588,9 @@ def _check_literature_gate(check: _Check, args: SubmitPlanInput) -> None:
         check.fail('literature_status "found" needs at least one literature claim; send "none_found" otherwise')
     if args.literature_status == "none_found" and args.literature_claims:
         check.fail('literature_status "none_found" must carry no literature claims')
+    if args.literature_status == "none_found" and args.effect_size.basis == "literature":
+        check.fail('literature_status "none_found" cannot carry a literature-based effect size: use basis '
+                   '"assumed" (labelled "assumed, no source") or "minimum_detectable"')
 
 
 def _check_claims(check: _Check, args: SubmitPlanInput) -> list[int]:
