@@ -1754,11 +1754,14 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _curate_profile(args: argparse.Namespace, recorded: bool, conn_factory: Any, embedder: Any,
-                    profile: GeneProfile, step_logger: StepLogger) -> Any:
-    """Hand the profile's findings to agent 4 unless --no-curate or the run has no runs row (contract 18.42).
+                    profile: GeneProfile, step_logger: StepLogger, *, run_status: str = "ok",
+                    identity_http: Callable[[], Any] | None = None) -> Any:
+    """Hand the profile's findings to agent 4 unless --no-curate, the run is not ok, or it has no runs row (18.42).
 
-    Uses the CLI's one curation helper, so the `guard:curate` step and the printed summary match agents 5-13.
-    Returns the CurationResult, or None when nothing was curated. A failure is reported, never raised.
+    Uses the CLI's one curation helper, so the `guard:curate` step and the printed summary match agents 5-13,
+    and passes `identity_http` the same way the CLI does, so a gene the table does not hold yet can be
+    registered from HGNC (18.43.4). Returns the CurationResult, or None when nothing was curated
+    (`_curation_outcome` says why, for the runs row). A failure is reported, never raised.
     """
     from bioagents.cli import curate_findings, print_curation
 
@@ -1768,15 +1771,38 @@ def _curate_profile(args: argparse.Namespace, recorded: bool, conn_factory: Any,
     if args.no_curate:
         sys.stdout.write(f"curation (agent 4): skipped by --no-curate; {count} finding(s) not filed\n")
         return None
+    if run_status != "ok":
+        _log.info("curation skipped: the profile run ended %s", run_status)
+        step_logger.log("guard", "curate", {"findings": count},
+                        output={"outcome": "skipped", "reason": f"the run ended {run_status}, not ok"})
+        sys.stdout.write(f"curation (agent 4): skipped, the run ended {run_status} (only an ok run is curated); "
+                         f"{count} finding(s) not filed\n")
+        return None
     if not recorded:
         sys.stdout.write(f"curation (agent 4): skipped, this run has no database row; {count} finding(s) not filed\n")
         return None
-    curation = curate_findings(conn_factory, embedder, profile.findings, step_logger)
+    curation = curate_findings(conn_factory, embedder, profile.findings, step_logger, identity_http=identity_http)
     if curation is None:
         sys.stdout.write(f"curation (agent 4): failed; {count} finding(s) not filed (see the step log)\n")
         return None
     print_curation(curation, sys.stdout)
     return curation
+
+
+def _curation_outcome(args: argparse.Namespace, recorded: bool, run_status: str, profile: GeneProfile,
+                      curation: Any) -> Any:
+    """What `runs.output["curation"]` says, in `_curate_profile`'s order: summary, a skip label, "failed", or None."""
+    from bioagents.cli import _curation_summary
+
+    if not profile.findings:
+        return None
+    if args.no_curate:
+        return "skipped (--no-curate)"
+    if run_status != "ok":
+        return f"skipped (status {run_status})"
+    if not recorded:
+        return "skipped (no run row)"
+    return "failed" if curation is None else _curation_summary(curation)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1815,19 +1841,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     status: Any = "error"
     output: dict[str, Any] = {"status": "error", "message": "the profile was not built"}
     try:
+        clients = make_profile_clients(settings, args.cache_dir)
         profile = build_gene_profile(
-            llm, conn_factory, embedder, make_profile_clients(settings, args.cache_dir), args.gene, args.variant,
+            llm, conn_factory, embedder, clients, args.gene, args.variant,
             settings=settings, session=RetrievalSession(), cache_dir=args.cache_dir, include_sea_ad=args.sea_ad,
             logger=step_logger,
         )
-        status = "ok" if profile.status == "ok" else "error"
+        final_status = "ok" if profile.status == "ok" else "error"
         output = {"status": profile.status, "narrative_status": profile.narrative_status,
-                  "gaps": len(profile.gaps), "findings": len(profile.findings)}
+                  "gaps": len(profile.gaps), "findings": len(profile.findings),
+                  "curation": "interrupted"}  # replaced once curation has finished
+        status = "error"  # a Ctrl-C during curation may leave some findings committed and others not
         # Printed before the profile, which is written below; the exit code stays the profile's own status.
-        curation = _curate_profile(args, recorded, conn_factory, embedder, profile, step_logger)
-        if curation is not None:
-            output["curation"] = {"accepted": len(curation.accepted),
-                                  "rejected": [reason for _, reason in curation.rejected]}
+        curation = _curate_profile(args, recorded, conn_factory, embedder, profile, step_logger,
+                                   run_status=final_status, identity_http=lambda: clients.identity_http)
+        outcome = _curation_outcome(args, recorded, final_status, profile, curation)
+        if outcome is None:
+            output.pop("curation")
+        else:
+            output["curation"] = outcome
+        status = final_status
     finally:
         # Always: a crash or Ctrl-C still closes the sink and finishes the runs row, as `error`.
         for sink in sinks:

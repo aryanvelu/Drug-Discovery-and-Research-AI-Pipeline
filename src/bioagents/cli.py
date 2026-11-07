@@ -35,6 +35,7 @@ import argparse
 import dataclasses
 import json
 import logging
+import re
 import sys
 import uuid
 from collections.abc import Callable, Sequence
@@ -489,32 +490,36 @@ def curate_findings(conn_factory: Callable[[], Any], embedder: Any, findings: Se
                     step_logger: Any, *, identity_http: Callable[[], Any] | None = None) -> Any:
     """Hand findings to agent 4 inside one logged `guard:curate` step; the CurationResult, or None if it failed.
 
-    The curator decides what is appended and why anything is refused; this only calls it. A failure is
-    recorded on the step (the logger redacts it) and logged by type, so it can never hide the agent's result.
+    The curator decides what is appended and why anything is refused; this only calls it. The connection is
+    opened inside the step, so a database that cannot be reached is a `guard:curate` step with an error, not
+    a silent gap. A failure is recorded on the step (the logger redacts it) and logged by type, so it can
+    never hide the agent's result.
 
     With `identity_http` (a factory for the HGNC identity client, called only if needed), each finding's gene
     the gene table does not yet hold is looked up in HGNC by its id and offered to the curator, which
     registers it insert-only before curating (contract 18.43.4). Without it, unknown genes stay refused.
+    Those lookups are their own `tool:hgnc_identity` steps, numbered before the `guard:curate` step that
+    contains them (a step is numbered when it finishes).
     """
     from bioagents.agents.curator import curate
 
     try:
-        conn = conn_factory()
-        try:
-            genes = None
-            if identity_http is not None:
-                try:
-                    genes = _verify_unregistered_genes(conn, findings, identity_http, step_logger)
-                except Exception as exc:  # noqa: BLE001 - unknown genes then stay refused, with a reason
-                    logger.warning("verifying unregistered genes failed: %s", type(exc).__name__)
-                    conn.rollback()
-                    genes = {}
-            with step_logger.timed("guard", "curate", {"findings": len(findings)}) as step:
+        with step_logger.timed("guard", "curate", {"findings": len(findings)}) as step:
+            conn = conn_factory()
+            try:
+                genes = None
+                if identity_http is not None:
+                    try:
+                        genes = _verify_unregistered_genes(conn, findings, identity_http, step_logger)
+                    except Exception as exc:  # noqa: BLE001 - unknown genes then stay refused, with a reason
+                        logger.warning("verifying unregistered genes failed: %s", type(exc).__name__)
+                        conn.rollback()
+                        genes = {}
                 result = curate(conn, embedder, list(findings), genes=genes, step_logger=step_logger)
                 step.set_output(_curation_summary(result))
-            return result
-        finally:
-            _close_quietly(conn)
+            finally:
+                _close_quietly(conn)
+        return result
     except Exception as exc:  # noqa: BLE001 - the agent's result stands even if the write-back does not
         logger.warning("curation failed: %s", type(exc).__name__)
         return None
@@ -532,10 +537,119 @@ def print_curation(result: Any, stream: Any = None) -> None:
         print(f"    {statement}", file=out)
 
 
+# ------------------------------------------------------- the gene/protein pair behind agents 6 and 10
+#
+# Agents 6 and 10 file their findings under the HGNC id the user typed, but they measure or dock a protein
+# named by a UniProt accession. The dossier is append-only, so a typo would file a structure verdict or a
+# docking score under the wrong gene for good. Before curating, each finding's (HGNC id, accession) pair is
+# checked with the shared `verify_gene_protein_pair` (HGNC and UniProt must agree in both directions, the same
+# check agent 11 runs). A pair that fails drops its findings; a check that cannot run curates nothing.
+
+_ISOFORM_SUFFIX = re.compile(r"-[0-9]+$")
+_PAIR_MESSAGE_CHARS = 500  # both services' readings, clipped: external text is never unbounded
+_PAIR_UNAVAILABLE = object()
+
+
+def _base_accession(accession: str) -> str:
+    """The UniProt accession without an isoform suffix (P10636-8 -> P10636); the pair check takes no suffix.
+
+    An isoform belongs to the gene of its canonical entry, so the pair is checked on the base accession.
+    """
+    return _ISOFORM_SUFFIX.sub("", accession.strip().upper())
+
+
+def structure_finding_protein(finding: Any) -> str | None:
+    """The accession an agent 6 finding measured (its payload's `uniprot_id`), or None when it names none."""
+    payload = getattr(finding, "payload", None)
+    value = payload.get("uniprot_id") if isinstance(payload, dict) else None
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _verify_pair(http: Any, hgnc_id: str, accession: str, step_logger: Any) -> Any:
+    """One logged pair check: None when verified, a refusal sentence, or `_PAIR_UNAVAILABLE` when it could not run."""
+    from bioagents.genomics.ids import verify_gene_protein_pair
+
+    with step_logger.timed("tool", "verify_gene_protein_pair", {"hgnc_id": hgnc_id, "uniprot_id": accession}) as step:
+        try:
+            check = verify_gene_protein_pair(http, hgnc_id, accession)
+        except ValueError as exc:  # an id that is not an HGNC id or an accession: the pair is not a pair
+            step.set_output({"status": "invalid", "ok": False})
+            return f"the pair {hgnc_id} / {accession} is not checkable: {exc}"[:_PAIR_MESSAGE_CHARS]
+        except Exception as exc:  # noqa: BLE001 - the services could not be asked; never read as "fine"
+            logger.warning("the gene/protein pair check could not run (%s)", type(exc).__name__)
+            step.set_output({"status": "unavailable", "error": type(exc).__name__})
+            return _PAIR_UNAVAILABLE
+        step.set_output({"status": check.reason, "ok": check.ok, "checked": check.checked})
+    if check.ok:
+        return None
+    if check.reason == "unavailable":
+        return _PAIR_UNAVAILABLE
+    return f"gene/protein pair refused ({check.reason}): {check.message}"[:_PAIR_MESSAGE_CHARS]
+
+
+def check_gene_protein_pairs(findings: Sequence[Any], protein_of: Callable[[Any], str | None],
+                             identity_http: Callable[[], Any], step_logger: Any) -> Any:
+    """Split findings by whether their (HGNC id, protein) pair verifies: (kept, [(dropped, reason)]), or a sentence.
+
+    The sentence means the check could not run (HGNC or UniProt unreachable, or no client): the caller must
+    then curate nothing, because an unchecked pair is not a verified one (fail closed). Each distinct pair is
+    checked once; each dropped finding is logged as its own `guard:gene_protein_pair` step.
+    """
+    try:
+        http = identity_http()
+    except Exception as exc:  # noqa: BLE001 - the type only; nothing is curated
+        logger.warning("the identity client could not be built: %s", type(exc).__name__)
+        return f"the identity client could not be built ({type(exc).__name__})"
+    verdicts: dict[tuple[str, str], str | None] = {}
+    kept: list[Any] = []
+    dropped: list[tuple[Any, str]] = []
+    for finding in findings:
+        hgnc_id = getattr(finding, "hgnc_id", None)
+        raw = protein_of(finding)
+        accession = _base_accession(raw) if isinstance(raw, str) and raw.strip() else None
+        reason: str | None
+        if not isinstance(hgnc_id, str) or accession is None:
+            reason = "the finding names no protein, so its gene/protein pair cannot be checked"
+        else:
+            if (hgnc_id, accession) not in verdicts:
+                verdict = _verify_pair(http, hgnc_id, accession, step_logger)
+                if verdict is _PAIR_UNAVAILABLE:
+                    return (f"HGNC or UniProt could not be read, so the pair {hgnc_id} / {accession} could not "
+                            f"be checked")
+                verdicts[(hgnc_id, accession)] = verdict
+            reason = verdicts[(hgnc_id, accession)]
+        if reason is None:
+            kept.append(finding)
+            continue
+        dropped.append((finding, reason))
+        step_logger.log("guard", "gene_protein_pair",
+                        {"hgnc_id": hgnc_id, "uniprot_id": raw, "kind": getattr(finding, "kind", None)},
+                        output={"outcome": "dropped", "reason": reason})
+    return kept, dropped
+
+
+def _print_dropped(dropped: Sequence[tuple[Any, str]], protein_of: Callable[[Any], str | None],
+                   out: Any) -> None:
+    """Every finding the pair check dropped, with the protein it named and the reason."""
+    print(f"\ngene/protein pair check: {len(dropped)} finding(s) dropped, not curated", file=out)
+    for finding, reason in dropped:
+        protein = protein_of(finding) or "no protein named"
+        print(f"  dropped [{getattr(finding, 'kind', '?')}] {getattr(finding, 'hgnc_id', '?')} / {protein}: "
+              f"{reason}", file=out)
+
+
 def _curate_report(args: argparse.Namespace, conn_factory: Callable[[], Any], embedder: Any, result: Any,
                    run_id: str | None, step_logger: Any,
-                   identity_http: Callable[[], Any] | None = None) -> Any:
-    """Curate the report's findings unless opted out or unrecorded, and print what happened; the CurationResult or None."""
+                   identity_http: Callable[[], Any] | None = None, *, run_status: str = "ok",
+                   protein_of: Callable[[Any], str | None] | None = None) -> Any:
+    """Curate the report's findings when allowed, print what happened, and return it for `runs.output`.
+
+    Returns None when the report carries no findings to talk about, the curation summary dict when the
+    curator ran, or a short label saying why it did not: "skipped (--no-curate)", "skipped (status ...)",
+    "skipped (no run row)", "skipped (gene/protein pair unchecked)", "skipped (no finding passed the
+    gene/protein pair check)" or "failed". Only a run whose final status is `ok` is curated, as `ask` does.
+    With `protein_of`, each finding's (HGNC id, protein) pair is verified first (agents 6 and 10).
+    """
     findings = getattr(result, "findings", None)
     if findings is None:
         return None  # agents 1 and 14 emit no findings, by design (18.42)
@@ -545,28 +659,55 @@ def _curate_report(args: argparse.Namespace, conn_factory: Callable[[], Any], em
         return None
     if getattr(args, "no_curate", False):
         print(f"\ncuration (agent 4): skipped by --no-curate; {len(findings)} finding(s) not filed", file=out)
-        return None
+        return "skipped (--no-curate)"
+    if run_status != "ok":
+        logger.info("curation skipped: the run ended %s", run_status)
+        step_logger.log("guard", "curate", {"findings": len(findings)},
+                        output={"outcome": "skipped", "reason": f"the run ended {run_status}, not ok"})
+        print(f"\ncuration (agent 4): skipped, the run ended {run_status} (only an ok run is curated); "
+              f"{len(findings)} finding(s) not filed", file=out)
+        return f"skipped (status {run_status})"
     if run_id is None:
         print(f"\ncuration (agent 4): skipped, this run has no database row; {len(findings)} finding(s) "
               f"not filed", file=out)
-        return None
+        return "skipped (no run row)"
+    pair_dropped: list[tuple[Any, str]] = []
+    if protein_of is not None:
+        checked = (check_gene_protein_pairs(findings, protein_of, identity_http, step_logger)
+                   if identity_http is not None else "no identity client was given")
+        if isinstance(checked, str):
+            print(f"\ncuration (agent 4): skipped, {checked}; nothing is curated without a verified pair, "
+                  f"{len(findings)} finding(s) not filed", file=out)
+            return "skipped (gene/protein pair unchecked)"
+        findings, pair_dropped = checked
+        if pair_dropped:
+            _print_dropped(pair_dropped, protein_of, out)
+        if not findings:
+            print("\ncuration (agent 4): skipped, no finding passed the gene/protein pair check", file=out)
+            return "skipped (no finding passed the gene/protein pair check)"
     curation = curate_findings(conn_factory, embedder, findings, step_logger, identity_http=identity_http)
     if curation is None:
         print(f"\ncuration (agent 4): failed; {len(findings)} finding(s) not filed (see the step log)", file=out)
-        return None
+        return "failed"
     print_curation(curation, out)
-    return curation
+    summary = _curation_summary(curation)
+    if protein_of is not None:
+        summary["pair_dropped"] = len(pair_dropped)
+    return summary
 
 
 def _run_recorded(args: argparse.Namespace, deps: Deps, agent: str, inputs: dict[str, Any],
                   conn_factory: Callable[[], Any], embedder: Any,
-                  call: Callable[[Any], Any]) -> tuple[Any, int]:
+                  call: Callable[[Any], Any],
+                  protein_of: Callable[[Any], str | None] | None = None) -> tuple[Any, int]:
     """Run one agent as a recorded run: runs row, Postgres + `--log-file` step log, result, curation, finish.
 
     `call(step_logger)` runs the agent. Returns (the agent's report, the exit code). The exit code is the
     agent's own status (`_exit_code`), decided before curation: curation rejections and curation failures
     are reported, never fatal, and cannot turn a failed run into a success either. The runs row is finished
-    in a `finally`, so a crash or Ctrl-C still closes it, as `error`.
+    in a `finally`, so a crash or Ctrl-C still closes it, as `error`. `output["curation"]` reads
+    "interrupted" until curation has finished, and a Ctrl-C during curation (when some findings may already
+    be committed) finishes the row as `error`. `protein_of` turns on the gene/protein pair check.
     """
     run_id = _open_run(conn_factory, deps.settings, agent, inputs)
     step_logger, postgres = _build_logger(
@@ -576,15 +717,22 @@ def _run_recorded(args: argparse.Namespace, deps: Deps, agent: str, inputs: dict
     output: dict[str, Any] = {"status": "error", "message": "the agent did not return a report"}
     try:
         result = call(step_logger)
-        status = _final_run_status(result)
+        final_status = _final_run_status(result)
+        status = final_status
         output = {"status": getattr(result, "status", None),
-                  "findings": len(getattr(result, "findings", None) or [])}
+                  "findings": len(getattr(result, "findings", None) or []),
+                  "curation": "interrupted"}  # replaced once curation has finished
         _print_result(result, args.json)
         code = _exit_code(result)
+        status = "error"  # a Ctrl-C from here on may leave some findings committed and others not
         curation = _curate_report(args, conn_factory, embedder, result, run_id, step_logger,
-                                  identity_http=lambda: _identity_http(deps))
-        if curation is not None:
-            output["curation"] = _curation_summary(curation)
+                                  identity_http=lambda: _identity_http(deps), run_status=final_status,
+                                  protein_of=protein_of)
+        if curation is None:
+            output.pop("curation")
+        else:
+            output["curation"] = curation
+        status = final_status
         return result, code
     finally:
         if postgres is not None:
@@ -792,6 +940,7 @@ def cmd_structure(args: argparse.Namespace, deps: Deps) -> int:
             hgnc_id=args.hgnc_id,
             logger=step_logger,
         ),
+        protein_of=structure_finding_protein,  # the accession each verdict measured
     )
     return code
 
@@ -825,6 +974,7 @@ def cmd_dock(args: argparse.Namespace, deps: Deps) -> int:
             uniprot_id=args.uniprot_id,
             logger=step_logger,
         ),
+        protein_of=lambda _finding: args.uniprot_id,  # every score is filed for the --uniprot-id protein
     )
     return code
 
@@ -1172,7 +1322,10 @@ def build_parser() -> argparse.ArgumentParser:
                                 "A legacy position is refused by the numbering guard, not silently read.")
     structure.add_argument("--hgnc-id", default=None,
                            help="the gene (e.g. HGNC:4177) the verdicts are filed under. Without it the agent "
-                                "still checks the claim but files no dossier finding, so nothing is curated")
+                                "still checks the claim but files no dossier finding, so nothing is curated. "
+                                "Before curating, HGNC and UniProt must agree that each measured protein "
+                                "(an isoform by its canonical accession) belongs to this gene; a verdict "
+                                "whose pair fails is dropped, and if the check cannot run nothing is curated")
     _add_no_curate(structure)
     structure.set_defaults(func=cmd_structure)
 
@@ -1181,8 +1334,11 @@ def build_parser() -> argparse.ArgumentParser:
     dock.add_argument("--smiles", action="append", help="a compound to screen (repeatable)")
     dock.add_argument("--hgnc-id", default=None,
                       help="the gene the scores are filed under. Without it no score is filed (nothing is "
-                           "curated); with it, a score is filed only where the gene-filing gate passes (16.15)")
-    dock.add_argument("--uniprot-id", default=None, help="the gene's protein")
+                           "curated); with it, a score is filed only where the gene-filing gate passes (16.15), "
+                           "and is curated only when HGNC and UniProt verify the --hgnc-id / --uniprot-id "
+                           "pair (if the check cannot run, nothing is curated)")
+    dock.add_argument("--uniprot-id", default=None,
+                      help="the gene's protein; without it no score is curated, since the pair cannot be checked")
     _add_no_curate(dock)
     dock.set_defaults(func=cmd_dock)
 
