@@ -40,8 +40,30 @@ Verified live on 2026-11-05 (not from memory), against the API, its source code 
 * Licence: the CELLxGENE Terms of Use (effective 2026-01-01, read 2026-11-05) state no licence for the aggregated
   Gene Expression values; each underlying dataset keeps its own terms. Recorded as found, `commercial_use_ok=False`.
 
-Ranking is by fraction expressing, never by mean alone (single-cell means are noisy), with a floor on `n`, the number
-of expressing cells (`ATLAS_MIN_CELLS`). Besides the body-wide (tissue, cell type) list, the result carries a
+Tissue ranking (contract 19.7, piece 9.7). Tissues were once ranked by raw fraction expressing, which let small or
+unusual datasets float up (MAPT, live: 'chest' first). Tissues are now ranked by the Wilson 95% lower bound of
+n_expressing / n_cells (the API's tissue `tpc` equals n / total_count exactly, checked live 2026-11-07 on all 61 MAPT
+tissues), which penalises small denominators, and a tissue needs at least `Settings.atlas_min_tissue_cells` cells in
+total (default 5,000) to be ranked; tissues below that floor, or with no cell count, are counted and stated, never
+silently dropped. No gene or tissue is named in code.
+
+Development stage (checked live 2026-11-07, not assumed): the WMG v2 schema accepts
+`filter.development_stage_ontology_term_ids` (an unknown filter key answers HTTP 400 "Additional properties are not
+allowed"), but every non-empty value tried (HsapDv:0000087 adult stage twice, HsapDv:0000258, HsapDv:0000155,
+HsapDv:0000204) answered HTTP 500 on `/wmg/v2/query`, with or without `is_rollup`, and on `/wmg/v2/filters`; an empty
+list answers 200 with all stages. The filters answer's `development_stage_terms` is an empty list, while
+`sex_ontology_term_ids` filtering works (200). So there is NO adult-only option: every ranking covers all
+development stages pooled (fetal and child datasets included), and each result says so.
+
+Disease state (contract 19.7 amendment). Seen live the same day: the tissues that outranked brain were disease
+samples (MAPT/APP 'chest' = one high-risk neuroblastoma tumour dataset; APP 'chest wall' = two cancer datasets), and
+`filter.disease_ontology_term_ids: ["PATO:0000461"]` (normal) answers HTTP 200. So the view defaults to healthy donors
+only, with that filter on BOTH the expression query and the annotation lookups (so the within-tissue view matches);
+`expression_across_body(..., include_disease=True)` pools all disease states. `AtlasResult.disease_filter` records
+the mode ("normal" or "all") and every tissue statement says "healthy donors only" or "all disease states pooled".
+
+Cell-type ranking is by fraction expressing, never by mean alone (single-cell means are noisy), with a floor on `n`,
+the number of expressing cells (`ATLAS_MIN_CELLS`). Besides the body-wide (tissue, cell type) list, the result carries a
 within-tissue view (contract 17.8, piece 5.14): for each of the top `ATLAS_WITHIN_TISSUES` tissues, its top
 `ATLAS_WITHIN_CELL_TYPES` cell types ranked inside that tissue, with the same floor and the same annotated-cell-type
 check, so niche cell types with a high fraction no longer crowd the main tissues out. Annotation answers are fetched
@@ -61,6 +83,7 @@ from typing import Any, Literal
 import httpx
 from pydantic import BaseModel, Field
 
+from bioagents.config import Settings
 from bioagents.genomics.cache import MAX_BODY_BYTES, GenomicsHTTPClient, HttpCache, cache_key, sha256_hex
 from bioagents.genomics.ids import GeneIdentity
 from bioagents.llm.errors import (
@@ -82,6 +105,8 @@ WMG_QUERY_URL = f"https://{WMG_HOST}/wmg/v2/query"
 WMG_FILTERS_URL = f"https://{WMG_HOST}/wmg/v2/filters"
 HUMAN_TAXON = "NCBITaxon:9606"
 TISSUE_STATS_KEY = "tissue_stats"
+HEALTHY_DISEASE_TERM = "PATO:0000461"  # 'normal' in CELLxGENE's disease field (contract 19.7 amendment)
+DISEASE_SCOPE_TEXT: dict[str, str] = {"normal": "healthy donors only", "all": "all disease states pooled"}
 
 # Thresholds (module constants for the coordinator to move into Settings; contract 17.2 names atlas_min_cells).
 ATLAS_MIN_CELLS = 200  # floor on n, the number of cells EXPRESSING the gene (not the total) in a row
@@ -89,6 +114,8 @@ ATLAS_MAX_TOP_N = 25
 ATLAS_MAX_FILTER_CALLS = 15  # tissues whose annotated cell types are checked, in rank order (both views together)
 ATLAS_WITHIN_TISSUES = 5  # top tissues given a within-tissue cell-type ranking
 ATLAS_WITHIN_CELL_TYPES = 3  # cell types listed per tissue in that ranking
+ATLAS_MIN_TISSUE_CELLS: int = Settings.model_fields["atlas_min_tissue_cells"].default  # tissue total-cell floor
+WILSON_Z_95 = 1.959963984540054  # two-sided 95% normal quantile
 MISMATCH_REL_TOL = 0.01  # api_pc vs n / n_cells, relative
 ATLAS_CACHE_TTL_S = 7 * 24 * 3600.0  # a snapshot changes rarely; the snapshot id is checked on every answer
 
@@ -118,6 +145,29 @@ RANKING_NOTE = (
     "(n_expressing) are left out of the ranking and counted. Tissue fractions depend on which cells the datasets "
     "sampled, so they are not tissue-level expression."
 )
+TISSUE_RANKING_NOTE = (
+    "Tissues are ranked by wilson_lower_95, the Wilson 95% lower bound of n_expressing / n_cells (it lowers small "
+    "tissues more than large ones), then by n_expressing. A tissue needs at least {tissue_floor:,} cells in total "
+    "(n_cells; Settings.atlas_min_tissue_cells) and at least {floor} expressing cells to be ranked: {below_tissue} "
+    "tissue(s) had fewer than {tissue_floor:,} cells, {no_count} had no cell count, and {below_expressing} had "
+    "fewer than {floor} expressing cells; none of these are ranked."
+)
+DEVELOPMENT_STAGE_NOTE = (
+    "Development stage: all stages pooled (fetal, child and adult datasets together). The CELLxGENE Gene Expression "
+    "API could not be filtered to adult stages when checked live on 2026-11-07 (HTTP 500 for every stage tried), so "
+    "a tissue's numbers can come mainly from developmental samples."
+)
+DISEASE_FILTER_NOTES: dict[str, str] = {
+    "normal": (
+        "Disease state: healthy donors only (CELLxGENE disease 'normal', PATO:0000461), for every number here and for "
+        "the cell-type annotation check. Disease samples (for example tumour datasets) are left out; comparing "
+        "disease with healthy tissue is not what this view does."
+    ),
+    "all": (
+        "Disease state: all disease states pooled (healthy and disease donors together, tumour datasets included), "
+        "so a tissue's numbers can come mainly from disease samples."
+    ),
+}
 WITHIN_TISSUE_NOTE = (
     "within_tissue: for each of the top {tissues} tissues (tissue ranking above), its top {cell_types} cell types "
     "ranked inside that tissue by the same rule (fraction of cells expressing, the lower of frac_expressing and "
@@ -148,6 +198,7 @@ class AtlasTissue(BaseModel):
     n_expressing: int  # API 'n'
     n_cells: int | None  # tissue total_count from term_id_labels
     mean_ln_cptt_expressing: float  # API 'me'
+    wilson_lower_95: float | None = None  # Wilson 95% lower bound of n_expressing / n_cells; None without n_cells
 
 
 class AtlasCellType(BaseModel):
@@ -212,6 +263,9 @@ class AtlasResult(BaseModel):
     gene_symbol: str
     source_symbol: str = ""
     min_expressing_cells: int = ATLAS_MIN_CELLS
+    min_tissue_cells: int = ATLAS_MIN_TISSUE_CELLS
+    development_stage: str = "all stages pooled (adult-only filtering not available from the API)"
+    disease_filter: Literal["normal", "all"] = "normal"  # normal = healthy donors only (PATO:0000461)
     top_tissues: list[AtlasTissue] = Field(default_factory=list)
     top_cell_types: list[AtlasCellType] = Field(default_factory=list)
     within_tissue: list[AtlasTissueCellTypes] = Field(default_factory=list)
@@ -317,21 +371,31 @@ def make_atlas_client(
     )
 
 
-def query_body(ensembl_id: str) -> dict[str, Any]:
-    """The /wmg/v2/query body for one human gene (rollup is the only working mode; see the module docstring)."""
+def _disease_filter(include_disease: bool) -> dict[str, list[str]]:
+    """The disease part of a filter: healthy donors only (PATO normal) unless disease states are included."""
+    return {} if include_disease else {"disease_ontology_term_ids": [HEALTHY_DISEASE_TERM]}
+
+
+def query_body(ensembl_id: str, *, include_disease: bool = False) -> dict[str, Any]:
+    """The /wmg/v2/query body for one human gene, healthy donors only by default (rollup is the only working mode)."""
     return {
-        "filter": {"gene_ontology_term_ids": [ensembl_id], "organism_ontology_term_id": HUMAN_TAXON},
+        "filter": {"gene_ontology_term_ids": [ensembl_id], "organism_ontology_term_id": HUMAN_TAXON,
+                   **_disease_filter(include_disease)},
         "is_rollup": True,
     }
 
 
-def filters_body(ensembl_id: str, tissue_id: str) -> dict[str, Any]:
-    """The /wmg/v2/filters body asking which cell types the datasets annotate in one tissue for one gene."""
+def filters_body(ensembl_id: str, tissue_id: str, *, include_disease: bool = False) -> dict[str, Any]:
+    """The /wmg/v2/filters body asking which cell types the datasets annotate in one tissue for one gene.
+
+    Uses the same disease filter as the expression query, so annotations match the rows they are checked against.
+    """
     return {
         "filter": {
             "gene_ontology_term_ids": [ensembl_id],
             "organism_ontology_term_id": HUMAN_TAXON,
             "tissue_ontology_term_ids": [tissue_id],
+            **_disease_filter(include_disease),
         }
     }
 
@@ -344,22 +408,27 @@ def _unversioned(ensembl_id: str) -> str:
     return value
 
 
-def fetch_expression(http: AtlasHTTPClient, ensembl_id: str, *, refresh: bool = False) -> dict[str, Any]:
+def fetch_expression(http: AtlasHTTPClient, ensembl_id: str, *, refresh: bool = False,
+                     include_disease: bool = False) -> dict[str, Any]:
     """The raw /wmg/v2/query answer for one gene; raises ValueError when it is not the documented shape.
 
-    `refresh=True` asks the API again, bypassing (and then overwriting) the cached answer.
+    `refresh=True` asks the API again, bypassing (and then overwriting) the cached answer. Healthy donors only
+    unless `include_disease`.
     """
-    payload = http.post_json(WMG_QUERY_URL, query_body(ensembl_id), refresh=refresh)
+    payload = http.post_json(WMG_QUERY_URL, query_body(ensembl_id, include_disease=include_disease),
+                             refresh=refresh)
     if not isinstance(payload, dict) or not isinstance(payload.get("snapshot_id"), str):
         raise ValueError(f"{WMG_HOST} returned a Gene Expression answer without a snapshot_id")
     return payload
 
 
-def fetch_annotated_cell_types(http: AtlasHTTPClient, ensembl_id: str, tissue_id: str, snapshot_id: str) -> set[str]:
+def fetch_annotated_cell_types(http: AtlasHTTPClient, ensembl_id: str, tissue_id: str, snapshot_id: str, *,
+                               include_disease: bool = False) -> set[str]:
     """Cell type ids the datasets annotate in one tissue; asked again uncached if the snapshot differs."""
+    body = filters_body(ensembl_id, tissue_id, include_disease=include_disease)
     # The retry bypasses the cached copy and writes the fresh answer over it, so a stale answer does not stay.
     for refresh in (False, True):
-        payload = http.post_json(WMG_FILTERS_URL, filters_body(ensembl_id, tissue_id), refresh=refresh)
+        payload = http.post_json(WMG_FILTERS_URL, body, refresh=refresh)
         if not isinstance(payload, dict):
             raise ValueError(f"{WMG_HOST} returned a filters answer that is not an object")
         if payload.get("snapshot_id") != snapshot_id:
@@ -457,8 +526,9 @@ def parse_tissues(section: dict[str, Any], labels: dict[str, Any]) -> tuple[list
         if not 0.0 <= tpc <= 1.0 or (total is not None and n > total):
             inconsistent += 1
             continue
+        wilson = wilson_lower_bound(n, total) if total else None
         out.append(AtlasTissue(tissue_id=tissue_id, tissue_label=label, label_resolved=resolved, frac_expressing=tpc,
-                               n_expressing=n, n_cells=total, mean_ln_cptt_expressing=me))
+                               n_expressing=n, n_cells=total, mean_ln_cptt_expressing=me, wilson_lower_95=wilson))
     return out, inconsistent
 
 
@@ -507,10 +577,38 @@ def rank_key(frac: float, n: int, label: str) -> tuple[float, int, str]:
     return (-frac, -n, label)
 
 
+def wilson_lower_bound(successes: int, trials: int, z: float = WILSON_Z_95) -> float:
+    """The Wilson score interval's lower bound for successes / trials (95% by default); raises on bad counts."""
+    if trials <= 0 or not 0 <= successes <= trials:
+        raise ValueError("Wilson bound needs 0 <= successes <= trials and trials > 0")
+    p = successes / trials
+    z2 = z * z
+    centre = p + z2 / (2 * trials)
+    margin = z * math.sqrt(p * (1 - p) / trials + z2 / (4 * trials * trials))
+    return max(0.0, (centre - margin) / (1 + z2 / trials))
+
+
+def apply_tissue_cell_floor(tissues: list[AtlasTissue],
+                            min_tissue_cells: int) -> tuple[list[AtlasTissue], int, int]:
+    """Tissues with at least `min_tissue_cells` cells in total; and counts below the floor and without a cell count.
+
+    A tissue with no cell count cannot be shown to clear the floor, so it is not ranked (fail closed).
+    """
+    no_count = [t for t in tissues if t.n_cells is None or t.wilson_lower_95 is None]
+    sized = [t for t in tissues if t.n_cells is not None and t.wilson_lower_95 is not None]
+    kept = [t for t in sized if t.n_cells is not None and t.n_cells >= min_tissue_cells]
+    return kept, len(sized) - len(kept), len(no_count)
+
+
 def rank_tissues(tissues: list[AtlasTissue], min_cells: int) -> tuple[list[AtlasTissue], int]:
-    """Tissues at or above the expressing-cell floor, ranked; and how many fell below it."""
+    """Tissues at or above the expressing-cell floor, ranked by Wilson lower bound; and how many fell below it.
+
+    A tissue without a Wilson bound (no cell count) sorts last; `apply_tissue_cell_floor`, applied first by
+    `expression_across_body`, removes such tissues anyway. Never the raw fraction: that is what let small samples lead.
+    """
     kept = [t for t in tissues if t.n_expressing >= min_cells]
-    kept.sort(key=lambda t: rank_key(t.frac_expressing, t.n_expressing, t.tissue_label))
+    kept.sort(key=lambda t: rank_key(t.wilson_lower_95 if t.wilson_lower_95 is not None else -1.0,
+                                     t.n_expressing, t.tissue_label))
     return kept, len(tissues) - len(kept)
 
 
@@ -628,12 +726,25 @@ def _within_statement(symbol: str, entry: AtlasTissueCellTypes, snapshot: str) -
             f"snapshot {snapshot}).")
 
 
+def _tissue_statement(symbol: str, tissue: AtlasTissue, snapshot: str,
+                      disease_filter: Literal["normal", "all"] = "normal") -> str:
+    """One sentence for a ranked tissue: fraction, cell counts, Wilson bound, disease scope, stages, snapshot."""
+    counts = (f"{tissue.n_expressing:,} of {tissue.n_cells:,} cells" if tissue.n_cells is not None
+              else f"{tissue.n_expressing:,} expressing cells")
+    bound = (f"; Wilson 95% lower bound {_pct(tissue.wilson_lower_95)}" if tissue.wilson_lower_95 is not None
+             else "")
+    return (f"{symbol} is detected in {_pct(tissue.frac_expressing)} of all sampled cells in {tissue.tissue_label} "
+            f"({counts}{bound}; {DISEASE_SCOPE_TEXT[disease_filter]}; all development stages pooled; "
+            f"CELLxGENE Gene Expression snapshot {snapshot}).")
+
+
 def statements_for(
     symbol: str,
     tissues: list[AtlasTissue],
     cell_types: list[AtlasCellType],
     snapshot: str,
     within_tissue: list[AtlasTissueCellTypes] | None = None,
+    disease_filter: Literal["normal", "all"] = "normal",
 ) -> list[str]:
     """Fixed descriptive sentences built from the numbers (never 'functions in' or 'regulates').
 
@@ -645,11 +756,7 @@ def statements_for(
         f"({r.n_expressing:,} of {r.n_cells:,} cells; CELLxGENE Gene Expression snapshot {snapshot})."
         for r in cell_types
     ]
-    out.extend(
-        f"{symbol} is detected in {_pct(t.frac_expressing)} of all sampled cells in {t.tissue_label} "
-        f"({t.n_expressing:,} expressing cells; CELLxGENE Gene Expression snapshot {snapshot})."
-        for t in tissues
-    )
+    out.extend(_tissue_statement(symbol, t, snapshot, disease_filter) for t in tissues)
     out.extend(_within_statement(symbol, e, snapshot) for e in within_tissue or [] if e.cell_types)
     return out
 
@@ -661,8 +768,14 @@ def expression_across_body(
     top_n: int = 10,
     min_cells: int = ATLAS_MIN_CELLS,
     max_filter_calls: int = ATLAS_MAX_FILTER_CALLS,
+    min_tissue_cells: int = ATLAS_MIN_TISSUE_CELLS,
+    include_disease: bool = False,
 ) -> AtlasResult:
-    """Top tissues and top (tissue, cell type) rows where a human gene is detected, by fraction of cells expressing.
+    """Top tissues (by Wilson lower bound, above a total-cell floor) and top (tissue, cell type) rows (by fraction of
+    cells expressing) where a human gene is detected. Pass `Settings.atlas_min_tissue_cells` as `min_tissue_cells`.
+
+    Healthy donors only by default (contract 19.7 amendment); `include_disease=True` pools all disease states, for
+    code callers only (the model's tool has no such argument).
 
     Raises LLMError subclasses for network failures (after retries), ValueError / AtlasRefused for unusable answers.
     An empty answer is status "not_found_in_source", which says nothing about expression.
@@ -671,18 +784,23 @@ def expression_across_body(
         raise ValueError(f"top_n must be an integer from 1 to {ATLAS_MAX_TOP_N}")
     if isinstance(min_cells, bool) or not isinstance(min_cells, int) or min_cells < 1:
         raise ValueError("min_cells must be a positive integer")
+    if isinstance(min_tissue_cells, bool) or not isinstance(min_tissue_cells, int) or min_tissue_cells < 1:
+        raise ValueError("min_tissue_cells must be a positive integer")
+    if not isinstance(include_disease, bool):
+        raise ValueError("include_disease must be a boolean")
+    floors = (min_cells, min_tissue_cells)
     ensembl_id = _unversioned(gene.ensembl_id)
-    payload = fetch_expression(http, ensembl_id)
+    payload = fetch_expression(http, ensembl_id, include_disease=include_disease)
     try:
-        return _expression_from(http, gene, ensembl_id, payload, top_n, min_cells, max_filter_calls)
+        return _expression_from(http, gene, ensembl_id, payload, top_n, floors, max_filter_calls, include_disease)
     except AtlasSnapshotMismatch:
         # The cached query may predate a new snapshot: ask once more uncached (overwriting the cache) before refusing.
-        fresh = fetch_expression(http, ensembl_id, refresh=True)
+        fresh = fetch_expression(http, ensembl_id, refresh=True, include_disease=include_disease)
         if fresh["snapshot_id"] == payload["snapshot_id"]:
             raise
         logger.info("cached Gene Expression answer was from snapshot %s; using fresh snapshot %s",
                     payload["snapshot_id"], fresh["snapshot_id"])
-        return _expression_from(http, gene, ensembl_id, fresh, top_n, min_cells, max_filter_calls)
+        return _expression_from(http, gene, ensembl_id, fresh, top_n, floors, max_filter_calls, include_disease)
 
 
 def _expression_from(
@@ -691,15 +809,23 @@ def _expression_from(
     ensembl_id: str,
     payload: dict[str, Any],
     top_n: int,
-    min_cells: int,
+    floors: tuple[int, int],
     max_filter_calls: int,
+    include_disease: bool = False,
 ) -> AtlasResult:
-    """The ranked result for one query answer; raises AtlasSnapshotMismatch when the filters snapshot differs."""
+    """The ranked result for one query answer; raises AtlasSnapshotMismatch when the filters snapshot differs.
+
+    `floors` is (minimum expressing cells per row, minimum total cells per tissue).
+    """
+    min_cells, min_tissue_cells = floors
+    disease_filter: Literal["normal", "all"] = "all" if include_disease else "normal"
     snapshot = payload["snapshot_id"]
     section, source_symbol = gene_section(payload, ensembl_id)
-    notes = [UNITS_NOTE, ROLLUP_NOTE, RANKING_NOTE.format(floor=min_cells), WORDING_NOTE]
+    notes = [UNITS_NOTE, ROLLUP_NOTE, RANKING_NOTE.format(floor=min_cells), DISEASE_FILTER_NOTES[disease_filter],
+             DEVELOPMENT_STAGE_NOTE, WORDING_NOTE]
     result = AtlasResult(snapshot_id=snapshot, gene_ensembl_id=ensembl_id, gene_symbol=gene.symbol,
-                         source_symbol=source_symbol, min_expressing_cells=min_cells, notes=notes)
+                         source_symbol=source_symbol, min_expressing_cells=min_cells,
+                         min_tissue_cells=min_tissue_cells, disease_filter=disease_filter, notes=notes)
     if not section:
         result.status = "not_found_in_source"
         result.reasons = [f"CELLxGENE Gene Expression lists no human data for {gene.symbol} ({ensembl_id}). This "
@@ -707,14 +833,19 @@ def _expression_from(
         return result
     labels = _cell_type_labels(payload)
     parsed_tissues, tissues_inconsistent = parse_tissues(section, labels)
-    tissues, tissues_below = rank_tissues(parsed_tissues, min_cells)
+    sized_tissues, tissues_small, tissues_no_count = apply_tissue_cell_floor(parsed_tissues, min_tissue_cells)
+    tissues, tissues_below = rank_tissues(sized_tissues, min_cells)
+    result.notes.insert(3, TISSUE_RANKING_NOTE.format(
+        tissue_floor=min_tissue_cells, floor=min_cells, below_tissue=tissues_small, no_count=tissues_no_count,
+        below_expressing=tissues_below))
     rows, unlabelled, cell_types_inconsistent = parse_cell_types(section, labels)
     ranked, rows_below = rank_cell_types(rows, min_cells)
     annotations: dict[str, set[str]] = {}  # fetched once per tissue, shared by both views (one call budget)
 
     def annotated_in(tissue: str) -> set[str]:
         if tissue not in annotations:
-            annotations[tissue] = fetch_annotated_cell_types(http, ensembl_id, tissue, snapshot)
+            annotations[tissue] = fetch_annotated_cell_types(http, ensembl_id, tissue, snapshot,
+                                                             include_disease=include_disease)
         return annotations[tissue]
 
     kept, _, rollup_only, stopped = keep_annotated(ranked, top_n, annotated_in, max_filter_calls)
@@ -738,6 +869,9 @@ def _expression_from(
         "tissues_listed": len(section),
         "tissues_ranked": len(tissues),
         "tissues_below_floor": tissues_below,
+        "tissues_below_tissue_cell_floor": tissues_small,
+        "tissues_without_cell_count": tissues_no_count,
+        "min_tissue_cells": min_tissue_cells,
         "tissue_rows_inconsistent_dropped": tissues_inconsistent,
         "cell_type_rows_labelled": len(rows),
         "cell_type_rows_unlabelled_duplicates_dropped": unlabelled,
@@ -750,7 +884,8 @@ def _expression_from(
                               f"{max_filter_calls} tissues per call and unchecked rows are never listed.")
     if source_symbol and source_symbol != gene.symbol:
         result.notes.append(f"CELLxGENE names this gene '{source_symbol}'; HGNC's approved symbol is '{gene.symbol}'.")
-    result.statements = statements_for(gene.symbol, result.top_tissues, kept, snapshot, result.within_tissue)
+    result.statements = statements_for(gene.symbol, result.top_tissues, kept, snapshot, result.within_tissue,
+                                       disease_filter=disease_filter)
     logger.info("Gene Expression for %s: %d tissues ranked, %d cell-type rows kept, %d tissues broken down "
                 "(snapshot %s)", gene.symbol, len(tissues), len(kept), len(result.within_tissue), snapshot)
     return result

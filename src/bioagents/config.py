@@ -75,6 +75,9 @@ class Settings(BaseModel):
     sc_mito_pct_max: float = 8.0
     sc_min_cells_per_pseudobulk: int = 10
     sc_min_donors_per_group: int = 3
+    # CELLxGENE body-wide tissue ranking (contract 19.7): a tissue with fewer cells in total than this is not
+    # ranked (counted and stated). UNCALIBRATED: 5,000 is the coordinator's floor, not a fitted value.
+    atlas_min_tissue_cells: int = Field(default=5000, gt=0)
 
     # Wave 6 (contract 16.8). AutoDock Vina is a binary, not a Python package: the `vina` PyPI wheel needs
     # Boost headers and fails to build here. `vina_binary` is the full path to the official release build

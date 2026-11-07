@@ -1619,7 +1619,8 @@ def make_expression_across_body_tool(support: SingleCellSupport) -> Tool:
         try:
             with support.timed(ctx, "cellxgene_gene_expression", {"ensembl_id": identity.ensembl_id,
                                                                   "top_n": args.top_n}) as step:
-                atlas = expression_across_body(support.atlas_client(), identity, top_n=args.top_n)
+                atlas = expression_across_body(support.atlas_client(), identity, top_n=args.top_n,
+                                               min_tissue_cells=support.settings.atlas_min_tissue_cells)
                 _record(step, {"status": atlas.status, "snapshot_id": atlas.snapshot_id, **atlas.counts})
         except AtlasRefused as exc:
             out = result("refused", [str(exc)])
@@ -1635,6 +1636,9 @@ def make_expression_across_body_tool(support: SingleCellSupport) -> Tool:
             "gene": {**_gene_view(identity), "cellxgene_symbol": atlas.source_symbol},
             "snapshot_id": atlas.snapshot_id,
             "min_expressing_cells": atlas.min_expressing_cells,
+            "min_tissue_cells": atlas.min_tissue_cells,
+            "disease_filter": atlas.disease_filter,
+            "development_stage": atlas.development_stage,
             "counts": atlas.counts,
             "notes": atlas.notes,
             "top_cell_types": [r.model_dump() for r in atlas.top_cell_types],
@@ -1649,9 +1653,11 @@ def make_expression_across_body_tool(support: SingleCellSupport) -> Tool:
         name="expression_across_body",
         description=(
             "Where in the human body a gene is detected, from CELLxGENE Gene Expression (aggregated public "
-            "single-cell data, primary cells only): top (tissue, cell type) rows and top tissues ranked by fraction "
-            "of cells expressing, with a floor on expressing cells; ontology parent duplicates removed; snapshot id "
-            "recorded. Descriptive only ('detected in X% of cells labelled ...'), never what the gene does there."
+            "single-cell data, primary cells only, healthy donors only by default): top (tissue, cell type) rows "
+            "ranked by fraction of cells expressing, with a floor on expressing cells, and top tissues ranked by the "
+            "Wilson 95% lower bound of fraction expressing, with a floor on total cells per tissue; each tissue "
+            "shows its cell count; ontology parent duplicates removed; snapshot id recorded. Descriptive only "
+            "('detected in X% of cells labelled ...'), never what the gene does there."
         ),
         input_model=ExpressionAcrossBodyInput,
         fn=_displayed(run),
