@@ -347,7 +347,7 @@ def _statement_facts(
         return facts
     claim = Claim(statement=statement.text, citations=statement.citations)
     reasons = claim_citation_failures(claim, session, db, prefix=prefix)
-    if reasons == [f"{prefix}: {_NUMBERS_REASON}"]:
+    if len(reasons) == 1 and reasons[0].startswith(f"{prefix}: {_NUMBERS_REASON}"):  # the tokens follow the prefix
         facts.numbers_found_in_citations = False
         facts.missing_numbers = _missing_number_words(statement.text, facts.evidence_texts)
     elif reasons:

@@ -21,7 +21,10 @@ every factual sentence traces to a verified ledger entry. What code decides, nev
   `max_tokens` of output) would pass it, the calls reach `report_max_steps`, or the model has no price (unknown
   cost is treated as the budget exceeded). A specialist call is refused once `report_max_specialist_calls` have
   run. Once the spend passes `report_max_usd - report_review_reserve_usd` (UNCALIBRATED), no further planned
-  specialist starts (listed under "Not completed"), so drafting and review keep room. Identical specialist tasks are served from the run's cache and cost
+  specialist starts (listed under "Not completed"), so drafting and review keep room; likewise once the steps
+  used, plus the most model calls any specialist of this report has used, would pass `report_max_steps -
+  report_review_reserve_steps` (UNCALIBRATED). The planner is told about how many specialists fit in the steps
+  (`specialist_calls_that_fit`); code still enforces. Identical specialist tasks are served from the run's cache and cost
   nothing. A budget stop makes no further model call: the report lists what was verified so far and a
   "Not completed" section, and is saved as BUDGET_STOPPED, not finalised.
 * **Synthesis.** The writer sees only verified ledger entries of this run (`entries_for_run(verified_only)`),
@@ -91,6 +94,7 @@ ReportStatus = Literal["ok", "blocked", "budget_stopped", "refused", "error"]
 MAX_PLAN_TASKS = 8          # contract 19.5: a plan of 1-8 tasks
 PLAN_MAX_STEPS = 3          # model calls for planning (a rejected plan can be fixed twice)
 DRAFT_MAX_STEPS = 3         # model calls for drafting
+TYPICAL_SPECIALIST_STEPS = 9  # UNCALIBRATED: a specialist used about 6-11 model calls in the live runs (planner hint only)
 MAX_QUESTION_CHARS = 2_000
 MAX_REVIEW_STATEMENTS = 25  # agent 18 reviews at most 25 statements (hypothesis_critic.MAX_STATEMENTS)
 MAX_MARKERS_PER_SENTENCE = 5  # agent 18 takes at most 5 citations per statement
@@ -168,6 +172,8 @@ class Budget:
     max_specialist_calls: int
     prices: dict[str, tuple[float, float]]
     reserve_usd: float = 0.0  # kept for drafting and review: no planned specialist starts once spent > max - reserve
+    reserve_steps: int = 0    # likewise for model calls: steps + largest_specialist_steps > max_steps - reserve_steps
+    largest_specialist_steps: int = 0  # the most model calls one specialist of this report has used (measured)
     steps: int = 0
     specialist_calls: int = 0
     usage: dict[str, dict[str, int]] = field(default_factory=dict)
@@ -181,7 +187,8 @@ class Budget:
         return cls(max_usd=settings.report_max_usd, max_steps=settings.report_max_steps,
                    max_specialist_calls=settings.report_max_specialist_calls,
                    prices=dict(settings.model_prices_usd_per_mtok),
-                   reserve_usd=settings.report_review_reserve_usd)
+                   reserve_usd=settings.report_review_reserve_usd,
+                   reserve_steps=settings.report_review_reserve_steps)
 
     def cost_usd(self) -> float | None:
         """Estimated USD so far; None when a model used has no price."""
@@ -247,11 +254,20 @@ class Budget:
         cost = self.cost_usd()
         if cost is not None and self.reserve_usd > 0 and cost > self.max_usd - self.reserve_usd:
             return (f"estimated cost ${cost:.4f} passed report_max_usd ${self.max_usd:g} minus the review "
-                    f"reserve ${self.reserve_usd:g}")
+                    f"reserve ${self.reserve_usd:g} (Settings.report_review_reserve_usd)")
+        if self.reserve_steps > 0 and self.steps + self.largest_specialist_steps > self.max_steps - self.reserve_steps:
+            return (f"{self.steps} model calls used, plus {self.largest_specialist_steps} for the next specialist (the "
+                    f"most one has used in this report), would pass report_max_steps {self.max_steps} minus the "
+                    f"step reserve {self.reserve_steps} (Settings.report_review_reserve_steps)")
         return None
 
+    def note_specialist_steps(self, steps: int) -> None:
+        """Record how many model calls one specialist used, so the step reserve can project the next one."""
+        with self._lock:
+            self.largest_specialist_steps = max(self.largest_specialist_steps, steps)
+
     def reserve_reached(self) -> str | None:
-        """Why no further planned specialist should start (spend past max - reserve), or None. Not a stop."""
+        """Why no further planned specialist should start (spend or steps past the reserve), or None. Not a stop."""
         with self._lock:
             return self._reserve_reason()
 
@@ -259,8 +275,8 @@ class Budget:
         """Count one specialist call, or return why the budget does not allow it.
 
         A hard limit is recorded as the stop reason. With `keep_reserve` (planned specialists, not the review),
-        a spend past `max_usd - reserve_usd` also refuses the call, but is not recorded as a stop: drafting and
-        review still run."""
+        a spend past `max_usd - reserve_usd`, or steps past the step reserve, also refuses the call, but is not
+        recorded as a stop: drafting and review still run."""
         with self._lock:
             if self.specialist_calls >= self.max_specialist_calls:
                 return self._stop(f"{self.specialist_calls} specialist calls reached report_max_specialist_calls "
@@ -467,6 +483,14 @@ def plan_task_cap(settings: Settings) -> int:
     return max(1, min(MAX_PLAN_TASKS, settings.report_max_specialist_calls - 1))
 
 
+def specialist_calls_that_fit(settings: Settings) -> int:
+    """About how many planned specialists fit in the step budget (a hint to the planner; code enforces the reserve).
+
+    The steps left after the review reserve, divided by TYPICAL_SPECIALIST_STEPS (UNCALIBRATED): 3 for 40 steps."""
+    room = settings.report_max_steps - settings.report_review_reserve_steps
+    return max(1, min(plan_task_cap(settings), room // TYPICAL_SPECIALIST_STEPS))
+
+
 def make_submit_plan_tool(sink: list[list[PlannedTask]]) -> Tool:
     """Build `submit_plan`: check every task in code, store a passing plan, return the failures otherwise."""
 
@@ -488,6 +512,8 @@ def make_submit_plan_tool(sink: list[list[PlannedTask]]) -> Tool:
     return Tool(
         name="submit_plan",
         description=("Submit the plan: 1 to the stated maximum of tasks, each for one specialist, run one at a time. "
+                     "Each specialist uses about 6-11 model calls, so only about specialist_calls_that_fit tasks fit "
+                     "in the step budget; code does not start the rest. "
                      "Checked in code: each task's fields must fit its agent; a task needing a cloud GPU is refused. "
                      "Returns accepted true, or accepted false with the failures to fix."),
         input_model=SubmitPlanInput,
@@ -521,6 +547,10 @@ Rules:
 - At most max_tasks tasks (one more specialist call is kept for the review of the draft; a plan longer than \
 max_tasks is stopped by the budget before that review). Prefer fewer: each costs money. Never two tasks asking \
 the same thing.
+- Each specialist uses about 6-11 model calls, and the report has max_model_calls in total, of which \
+review_reserve_model_calls are kept for drafting and review. So only about specialist_calls_that_fit tasks fit: \
+plan no more than that, most important first. Code does not start a task that would not leave the reserve; it is \
+listed as not completed.
 - Each question must be self-contained (the specialist sees nothing else).
 - There is no cloud GPU. A task needing structure prediction (AlphaFold-Multimer, ColabFold and similar), \
 molecular dynamics or any GPU gets needs_cloud_gpu true and will be refused; still list it so the report says so.
@@ -1018,7 +1048,9 @@ def _run_task(run: _Run, task: SpecialistTask, topic: str, *, keep_reserve: bool
     if stop is not None:
         run.log.log("guard", "budget", {"agent": task.agent, "topic": topic}, output={"stopped": stop})
         return None
+    steps_before = run.budget.steps
     result = run_specialist(replace(run.env, llm=run.llm), task)
+    run.budget.note_specialist_steps(run.budget.steps - steps_before)
     run.cache[key] = result
     run.results.append(result)
     for entry_id in result.ledger_ids:
@@ -1156,6 +1188,8 @@ def _plan(run: _Run) -> tuple[list[PlannedTask] | None, str]:
     registry.register(make_submit_plan_tool(sink))
     payload = round_for_display({
         "question": run.question, "max_tasks": cap,
+        "specialist_calls_that_fit": specialist_calls_that_fit(run.settings),
+        "review_reserve_model_calls": run.settings.report_review_reserve_steps,
         "budget": {"max_usd": run.settings.report_max_usd, "max_model_calls": run.settings.report_max_steps,
                    "max_specialist_calls": run.settings.report_max_specialist_calls},
     })
@@ -1222,9 +1256,10 @@ def _orchestrate(run: _Run) -> OrchestratorReport:
         assert planned.task is not None
         result = _run_task(run, planned.task, planned.topic, keep_reserve=True)
         if result is None and run.budget.stop_reason is None:
-            # The review reserve, not a stop: the rest are listed and drafting and review still run.
+            # The review reserve (cost or steps), not a stop: the rest are listed and drafting and review still run.
+            why = run.budget.reserve_reached() or "the review reserve was reached"
             run.not_completed += [f"{p.topic} ({p.agent}): not started, the rest of the budget is kept for "
-                                  f"drafting and review (Settings.report_review_reserve_usd)"
+                                  f"drafting and review: {why}"
                                   for p in runnable[index:]]
             break
         if result is None:

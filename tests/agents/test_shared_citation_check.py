@@ -264,7 +264,7 @@ class TestClaimCitationFailures:
 
     def test_a_number_absent_from_the_quote_is_rejected(self) -> None:
         failures = claim_citation_failures(claim(statement="TREM2 variants raise risk 3.5 fold."), session_with())
-        assert failures == ["claim: statement contains a number that is not in its quotes or metadata values"]
+        assert failures == ["claim: statement contains a number that is not in its quotes or metadata values: '3.5'"]
 
     def test_a_number_present_in_the_quote_passes(self) -> None:
         cited = claim(quote(1, "raise the risk of Alzheimer's disease by about 2.5 fold"),

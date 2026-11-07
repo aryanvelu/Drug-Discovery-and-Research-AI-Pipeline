@@ -273,8 +273,11 @@ def verify_claim(claim: Claim, session: RetrievalSession, conn: Any) -> str | No
         )
         if reason:
             return reason
-        if not numbers_supported(claim.statement, _evidence_texts(claim)):
-            return "statement contains a number that is not in its quotes or metadata values"
+        evidence = _evidence_texts(claim)
+        if not numbers_supported(claim.statement, evidence):
+            # NUMBERS_REASON stays the prefix (other code matches it); the tokens tell the model what to fix.
+            missing = unsupported_number_tokens(claim.statement, evidence)
+            return f"{NUMBERS_REASON}: {_quoted_tokens(missing)}" if missing else NUMBERS_REASON
         return None
     except Exception as exc:  # noqa: BLE001 - fail closed; the type only, so a DB message cannot leak a DSN
         _log.warning("claim verification failed: %s", type(exc).__name__)
@@ -542,6 +545,41 @@ def numbers_supported(statement: str, evidence: Sequence[str]) -> bool:
         if isinstance(text, str):
             available |= _number_tokens(text, joined=True)
     return wanted <= available
+
+
+#: The start of `verify_claim`'s reason when `numbers_supported` fails; the unsupported tokens follow after ": ".
+NUMBERS_REASON = "statement contains a number that is not in its quotes or metadata values"
+_MAX_NAMED_TOKENS = 5
+
+
+def unsupported_number_tokens(statement: str, evidence: Sequence[str]) -> list[str]:
+    """The digit-holding tokens of `statement`, as written, that `numbers_supported` finds in none of `evidence`.
+
+    Same tokens and comparison as `numbers_supported` (empty exactly when it returns True); for messages only.
+    """
+    if isinstance(evidence, str):
+        evidence = [evidence]
+    available: set[str] = set()
+    for text in evidence:
+        if isinstance(text, str):
+            available |= _number_tokens(text, joined=True)
+    normalized = normalize_text(statement)
+    missing: list[str] = []
+    for match in _TOKEN.finditer(normalized):
+        token = match.group()
+        if not any(ch.isdigit() for ch in token):
+            continue
+        sign = _sign(normalized, match.start())
+        if _canonical_token(token, sign) not in available and sign + token not in missing:
+            missing.append(sign + token)
+    return missing
+
+
+def _quoted_tokens(tokens: Sequence[str]) -> str:
+    """"'12', 'R62H'", clipped to a few tokens with a count of the rest."""
+    shown = ", ".join(f"'{t}'" for t in tokens[:_MAX_NAMED_TOKENS])
+    rest = len(tokens) - _MAX_NAMED_TOKENS
+    return f"{shown} and {rest} more" if rest > 0 else shown
 
 
 def _support_payload(claim: Claim, session: RetrievalSession) -> str | None:
