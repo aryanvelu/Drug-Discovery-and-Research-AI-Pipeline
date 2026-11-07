@@ -47,7 +47,8 @@ from bioagents.config import Settings, load_settings
 
 logger = logging.getLogger(__name__)
 
-# Agents 1-14 all have an agentic layer and a subcommand here. Agents 15 and 16 were cut on 2026-11-06
+# Agents 1-14 and 17-19 all have an agentic layer and a subcommand here (17-19 since contract 19.14:
+# `design`, `critique`, `report`). Agents 15 and 16 were cut on 2026-11-06
 # (contract 18.36) -- their guard layers had no data layer and both data layers were blocked on
 # owner-only approvals and accounts -- so there is no subcommand for either, and none is coming.
 # `tools` is the one subcommand that needs neither the database nor an embedder: it calls a few tool
@@ -272,8 +273,9 @@ def _print_field(name: str, value: Any, depth: int = 0, max_lines: int | None = 
         print(f"{pad}{name}: {text}")
 
 
-def _print_fields(result: Any, depth: int = 0) -> None:
-    names = _field_names(result)
+def _print_fields(result: Any, depth: int = 0, skip: frozenset[str] = frozenset()) -> None:
+    # `skip` names fields the caller prints itself (agent 18's items, below); every other field is printed.
+    names = [n for n in _field_names(result) if n not in skip]
     head = [n for n in _HEAD_FIELDS if n in names]
     rest = [n for n in names if n not in head]
     values = {n: getattr(result, n, None) for n in names}
@@ -289,8 +291,11 @@ def _print_fields(result: Any, depth: int = 0) -> None:
         _print_field(name, values[name], depth, max_lines)
 
 
-def _print_result(result: Any, as_json: bool) -> None:
-    """Show the agent's answer. `--json` prints the model dump so nothing is lost to formatting."""
+def _print_result(result: Any, as_json: bool, skip: frozenset[str] = frozenset()) -> None:
+    """Show the agent's answer. `--json` prints the model dump so nothing is lost to formatting.
+
+    `skip` (default output only) leaves out fields the caller renders itself; `--json` always dumps all.
+    """
     if as_json:
         dump = result.model_dump(mode="json") if hasattr(result, "model_dump") else result
         print(json.dumps(dump, indent=2, default=str))
@@ -298,7 +303,7 @@ def _print_result(result: Any, as_json: bool) -> None:
 
     if _field_names(result):
         print()
-        _print_fields(result)
+        _print_fields(result, skip=skip)
         return
     # Not a model: a dict, a string, whatever an agent handed back. Show all of it.
     status = getattr(result, "status", None)
@@ -317,18 +322,20 @@ def _indent(value: Any, width: int = 2) -> str:
 
 # Exit codes. Every agent subcommand used to `return 0` whatever happened, so a script could not tell
 # a refusal or a timeout from an answer. The three sets below are the union of the `status` Literals
-# declared by the eleven report models a subcommand can return -- `PipelineResult` (pipeline.py),
+# declared by the fourteen report models a subcommand can return -- `PipelineResult` (pipeline.py),
 # `VariantReport`, `TranscriptReport`, `SingleCellReport`, `GenomicReport`, `StructureReport`,
 # `DockingReport`, `MedchemReport`, `TargetPrioritisationReport`, `PathwayAnalysisReport`,
-# `TrialsReport` -- and nothing else. A status none of them declares today is treated as a failure,
+# `TrialsReport`, `ExperimentDesignReport`, `CritiqueResult`, `OrchestratorReport` -- and nothing else. A status none of them declares today is treated as a failure,
 # never as a silent success, so a new value has to be classified here deliberately.
 _STATUS_OK = frozenset({"ok"})
 # The agent did its job and reported honestly that there was nothing to report (project rule 5), or
 # that the numbers it got cannot support a conclusion. Not a failure.
 _STATUS_NOTHING = frozenset({"not_found", "uninformative"})
 # The run did not do what was asked: a guard refused it, the request is outside the vetted menu, the
-# loop hit `max_steps`, or a call failed.
-_STATUS_FAILED = frozenset({"refused", "unsupported", "max_steps", "error"})
+# loop hit `max_steps`, or a call failed. Agent 19's `blocked` (agent 18 found a blocker, so the report
+# was saved as BLOCKED, not finalised) and `budget_stopped` (the $ / step / call cap stopped it, so the
+# report is partial) are not a delivered report either; their runs rows finish as `error` (contract 19.14).
+_STATUS_FAILED = frozenset({"refused", "unsupported", "max_steps", "error", "blocked", "budget_stopped"})
 EXIT_OK = 0
 EXIT_FAILED = 1
 
@@ -702,7 +709,8 @@ def _curate_report(args: argparse.Namespace, conn_factory: Callable[[], Any], em
 def _run_recorded(args: argparse.Namespace, deps: Deps, agent: str, inputs: dict[str, Any],
                   conn_factory: Callable[[], Any], embedder: Any,
                   call: Callable[[Any], Any],
-                  protein_of: Callable[[Any], str | None] | None = None) -> tuple[Any, int]:
+                  protein_of: Callable[[Any], str | None] | None = None,
+                  printer: Callable[[Any, bool], None] | None = None) -> tuple[Any, int]:
     """Run one agent as a recorded run: runs row, Postgres + `--log-file` step log, result, curation, finish.
 
     `call(step_logger)` runs the agent. Returns (the agent's report, the exit code). The exit code is the
@@ -711,6 +719,7 @@ def _run_recorded(args: argparse.Namespace, deps: Deps, agent: str, inputs: dict
     in a `finally`, so a crash or Ctrl-C still closes it, as `error`. `output["curation"]` reads
     "interrupted" until curation has finished, and a Ctrl-C during curation (when some findings may already
     be committed) finishes the row as `error`. `protein_of` turns on the gene/protein pair check.
+    `printer(result, as_json)` replaces `_print_result` for a subcommand that renders a field itself.
     """
     run_id = _open_run(conn_factory, deps.settings, agent, inputs)
     step_logger, postgres = _build_logger(
@@ -725,7 +734,7 @@ def _run_recorded(args: argparse.Namespace, deps: Deps, agent: str, inputs: dict
         output = {"status": getattr(result, "status", None),
                   "findings": len(getattr(result, "findings", None) or []),
                   "curation": "interrupted"}  # replaced once curation has finished
-        _print_result(result, args.json)
+        (printer or _print_result)(result, args.json)
         code = _exit_code(result)
         status = "error"  # a Ctrl-C from here on may leave some findings committed and others not
         curation = _curate_report(args, conn_factory, embedder, result, run_id, step_logger,
@@ -1107,6 +1116,178 @@ def cmd_trials(args: argparse.Namespace, deps: Deps) -> int:
     return code
 
 
+# ------------------------------------------------------- agents 17-19 (contract 19.14)
+#
+# These three file no dossier findings (their reports carry no `findings` field), so `_run_recorded` records
+# the run and has nothing to curate. Agent 19's specialists curate their own findings through the adapters.
+
+_REVIEW_STATEMENT_CHARS = 300  # a reviewed statement is shown clipped; the finding and fix are shown whole
+
+
+def _text_arg_problem(label: str, text: str, limit: int) -> str | None:
+    """Why a free-text argument cannot be sent to the agent, or None: it must hold text and fit `limit`.
+
+    The limit is the agent's own, imported from it, so the CLI refuses exactly what the agent would refuse,
+    before a run row is opened or a model is called.
+    """
+    stripped = text.strip()
+    if not stripped or not any(ch.isalnum() for ch in stripped):
+        return f"the {label} is empty"
+    if len(stripped) > limit:
+        return f"the {label} is {len(stripped)} characters; the limit is {limit}"
+    return None
+
+
+def _item_value(item: Any, key: str) -> Any:
+    """One field of a review item, which may be a dict (agent 19's `review_items`) or a model (agent 18's)."""
+    return item.get(key) if isinstance(item, dict) else getattr(item, key, None)
+
+
+def _clip_line(text: Any, limit: int) -> str:
+    one_line = " ".join(str(text).split())
+    return one_line if len(one_line) <= limit else one_line[: limit - 3] + "..."
+
+
+def _print_review_items(title: str, items: Sequence[Any], empty: str = "no items") -> None:
+    """Every agent 18 item in full: severity, check, which statement, the finding and the required fix."""
+    if not items:
+        print(f"\n{title}: {empty}")
+        return
+    print(f"\n{title} ({len(items)}):")
+    for item in items:
+        index = _item_value(item, "statement_index")
+        where = f"statement {index}" if index is not None else "statement ?"
+        print(f"  - [{_item_value(item, 'severity')}] {where} ({_item_value(item, 'check')}): "
+              f"{_item_value(item, 'finding')}")
+        if _item_value(item, "required_fix"):
+            print(f"      required fix: {_item_value(item, 'required_fix')}")
+        if _item_value(item, "statement"):
+            print(f"      statement: {_clip_line(_item_value(item, 'statement'), _REVIEW_STATEMENT_CHARS)}")
+
+
+def _print_critique(result: Any, as_json: bool) -> None:
+    """Agent 18's result: every field as usual, but all items in full, then the blockers on their own."""
+    if as_json:
+        _print_result(result, True)
+        return
+    _print_result(result, False, skip=frozenset({"items"}))
+    items = list(getattr(result, "items", None) or [])
+    _print_review_items("items", items)
+    blockers = [item for item in items if _item_value(item, "severity") == "blocker"]
+    print(f"\nblockers ({len(blockers)}):" if blockers else "\nblockers: none")
+    for item in blockers:
+        print(f"  - statement {_item_value(item, 'statement_index')} ({_item_value(item, 'check')}): "
+              f"{_item_value(item, 'finding')}")
+
+
+def _print_orchestrator_report(result: Any, as_json: bool) -> None:
+    """Agent 19's report: every field as usual, the removed sentences (count, reason each), and agent 18's review.
+
+    `review_items` is read with `getattr`, so this works whether or not the report model carries it yet;
+    the generic printer is told to skip it so the items are not printed twice.
+    """
+    if as_json:
+        _print_result(result, True)
+        return
+    _print_result(result, False, skip=frozenset({"review_items", "removed_sentences"}))
+    removed = list(getattr(result, "removed_sentences", None) or [])
+    print(f"\nsentences removed by code before review: {len(removed)}")
+    for sentence in removed:
+        print(f"  - [{_item_value(sentence, 'section')}] {_item_value(sentence, 'reason')}: "
+              f"{_clip_line(_item_value(sentence, 'text'), _REVIEW_STATEMENT_CHARS)}")
+    _print_review_items("agent 18 review", list(getattr(result, "review_items", None) or []),
+                        empty="no items (none raised, or the review did not run: see status and message)")
+
+
+def cmd_design(args: argparse.Namespace, deps: Deps) -> int:
+    """Agent 17: a proposed experiment for one hypothesis. A proposal only; nothing runs and nothing is filed."""
+    from bioagents.agents.experiment_designer import _GENE_PATTERN, _MAX_QUESTION_CHARS, design_experiment
+
+    problem = _text_arg_problem("hypothesis", args.question, _MAX_QUESTION_CHARS)
+    gene = args.gene.strip() if args.gene is not None else None
+    if problem is None and gene is not None and not _GENE_PATTERN.fullmatch(gene):
+        problem = "--gene must be a symbol or identifier (letters, digits, . : -), at most 32 characters"
+    if problem:
+        print(problem, file=sys.stderr)
+        return 2
+    question = args.question.strip()
+    conn_factory, embedder = _conn_factory(deps.settings), _embedder(deps.settings)
+    _, code = _run_recorded(
+        args, deps, "design", {"question": question, "gene": gene}, conn_factory, embedder,
+        lambda step_logger: design_experiment(
+            _llm(deps.settings),
+            conn_factory,
+            embedder,
+            question,
+            gene=gene,
+            settings=deps.settings,
+            session=_session(),
+            logger=step_logger,
+        ),
+    )
+    return code
+
+
+def cmd_critique(args: argparse.Namespace, deps: Deps) -> int:
+    """Agent 18: challenge one claim. Citations are retraction-checked; a retracted or failing one blocks."""
+    from bioagents.agents.hypothesis_critic import MAX_STATEMENT_CHARS, critique
+
+    problem = _text_arg_problem("claim", args.claim, MAX_STATEMENT_CHARS)
+    if problem:
+        print(problem, file=sys.stderr)
+        return 2
+    claim = args.claim.strip()
+    conn_factory, embedder = _conn_factory(deps.settings), _embedder(deps.settings)
+    _, code = _run_recorded(
+        args, deps, "critique", {"claim": claim}, conn_factory, embedder,
+        lambda step_logger: critique(
+            _llm(deps.settings),
+            conn_factory,
+            embedder,
+            claim,
+            settings=deps.settings,
+            session=_session(),
+            logger=step_logger,
+            critic_http=None,  # agent 18 builds its Crossref + Europe PMC client from settings (mailto NCBI_EMAIL)
+        ),
+        printer=_print_critique,
+    )
+    return code
+
+
+def cmd_report(args: argparse.Namespace, deps: Deps) -> int:
+    """Agent 19: route a question across the specialists and write a cited, reviewed markdown report.
+
+    The run's own logger is the orchestrator's, so its `runs` row is the one the ledger entries, the
+    specialists' relayed steps and their findings reference; the report file is named after it. The
+    budget ($, steps, specialist calls) is enforced inside agent 19, never here.
+    """
+    from bioagents.agents.orchestrator import MAX_QUESTION_CHARS, write_report
+    from bioagents.orchestrator.adapters import make_env
+
+    problem = _text_arg_problem("question", args.question, MAX_QUESTION_CHARS)
+    if problem:
+        print(problem, file=sys.stderr)
+        return 2
+    question = args.question.strip()
+    # Default beside the repo's .cache/ and .work/, not the current directory; reports/ is gitignored there.
+    out_dir = Path(args.out_dir) if args.out_dir else Path(__file__).resolve().parents[2] / "reports"
+    conn_factory, embedder = _conn_factory(deps.settings), _embedder(deps.settings)
+
+    def call(step_logger: Any) -> Any:
+        # The CLI's own `_llm` (the retrying client) is passed in rather than left to `make_env`'s default.
+        # Specialists curate their findings as agent 19 runs them (make_env's default); the report itself
+        # carries no findings, so there is no `--no-curate` here (it is offered only where findings are).
+        env = make_env(deps, step_logger, llm=_llm(deps.settings), conn_factory=conn_factory, embedder=embedder)
+        return write_report(question, env=env, settings=deps.settings, logger=step_logger, out_dir=out_dir)
+
+    _, code = _run_recorded(
+        args, deps, "report", {"question": question, "out_dir": str(out_dir)}, conn_factory, embedder,
+        call, printer=_print_orchestrator_report,
+    )
+    return code
+
+
 def cmd_tools(args: argparse.Namespace, deps: Deps) -> int:
     """Call the data layers against the live APIs. No database, no embedder, no Claude call.
 
@@ -1277,8 +1458,8 @@ def cmd_doctor(args: argparse.Namespace, deps: Deps) -> int:
 
     print("\nagents with an agentic layer: 1-4 (ask), 5 (genomics), 6 (structure), 7 (variant),")
     print("  8 (transcripts), 9 (singlecell), 10 (dock), 11 (compound), 12 (targets),")
-    print("  13 (pathways), 14 (trials).")
-    print("  Agents 15 and 16 were cut on 2026-11-06 (contract 18.36); 17-19 are built (contract 19) and run as library calls, with no CLI subcommand yet.")
+    print("  13 (pathways), 14 (trials), 17 (design), 18 (critique), 19 (report).")
+    print("  Agents 15 and 16 were cut on 2026-11-06 (contract 18.36).")
     print("  `tools <GENE>` reaches the data layers with no database and no model call.")
     return 0 if ok else 1
 
@@ -1399,6 +1580,24 @@ def build_parser() -> argparse.ArgumentParser:
     trials = subs.add_parser("trials", help="agent 14: the ClinicalTrials.gov landscape for a condition")
     trials.add_argument("question")
     trials.set_defaults(func=cmd_trials)
+
+    design = subs.add_parser("design", help="agent 17: propose an experiment for a hypothesis (a proposal only)")
+    design.add_argument("question", help='the hypothesis, e.g. "TREM2 agonism increases microglial phagocytosis '
+                                         'of amyloid-beta in human iPSC-derived microglia"')
+    design.add_argument("--gene", default=None, metavar="SYMBOL",
+                        help="the gene the hypothesis is about (passed as given, not resolved against HGNC)")
+    design.set_defaults(func=cmd_design)
+
+    critique = subs.add_parser("critique", help="agent 18: challenge a claim (retraction, citation and wording checks)")
+    critique.add_argument("claim", help='e.g. "TREM2 variants such as R47H increase the risk of Alzheimer\'s disease"')
+    critique.set_defaults(func=cmd_critique)
+
+    report = subs.add_parser("report", help="agent 19: a cited, reviewed markdown report across the agents "
+                                            "(budget about $1, 40 steps, 8 specialist calls)")
+    report.add_argument("question", help='e.g. "Is TREM2 a good therapeutic target for Alzheimer\'s disease?"')
+    report.add_argument("--out-dir", default=None,
+                        help="directory the markdown report is written to (default: the repo's reports/, gitignored)")
+    report.set_defaults(func=cmd_report)
 
     return parser
 
