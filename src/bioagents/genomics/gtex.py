@@ -141,7 +141,11 @@ def median_gene_expression(
         raise ValueError(f"at most {MAX_TISSUE_FILTERS} tissues per call")
     params: dict[str, Any] = {"gencodeId": gene_id, "datasetId": dataset_id, "itemsPerPage": 200}
     if tissues:
-        params["tissueSiteDetailId"] = ",".join(tissues)
+        # GTEx validates this parameter one value at a time and rejects the comma-joined form with
+        # HTTP 422 (verified live 2026-11-06), so it is sent repeated: a tuple value becomes
+        # `tissueSiteDetailId=A&tissueSiteDetailId=B`. Sorted and deduplicated because the filter is a
+        # set: the same set of tissues then always makes the same request and reuses one cache entry.
+        params["tissueSiteDetailId"] = tuple(sorted(set(tissues)))
     payload = http.get_json(MEDIAN_EXPRESSION_URL, params)
     medians: list[TissueMedian] = []
     symbol = ""

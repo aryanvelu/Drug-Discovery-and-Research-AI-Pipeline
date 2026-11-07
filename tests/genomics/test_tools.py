@@ -333,7 +333,12 @@ def test_gtex_only_asks_for_brain_tissues_when_asked(registry_for, ctx):
     median_call = next(
         request for request in router.requests if request.url.path.endswith("medianGeneExpression")
     )
-    assert median_call.url.params["tissueSiteDetailId"] == "Brain_Cortex,Brain_Substantia_nigra"
+    # Repeated, not comma-joined: GTEx answers HTTP 422 to the comma-joined form (verified live 2026-11-06).
+    assert median_call.url.params.get_list("tissueSiteDetailId") == [
+        "Brain_Cortex",
+        "Brain_Substantia_nigra",
+    ]
+    assert "%2C" not in median_call.url.query.decode()
 
 
 def test_a_gene_absent_from_a_gtex_release_is_not_found_not_unexpressed(registry_for, ctx):
