@@ -159,13 +159,18 @@ _EFFECT_PRESENT = (
 # subject must stand directly before the verb, so an adjectival participle cannot reach them from afar.
 # `_MUTANT_EFFECT_RE` keeps the present tense only, because its 80-character run-up would let an
 # adjective ("the mutant residue has reduced pLDDT near the interface") read as the effect verb.
+_CONFIDENCE_WORD = r"(?:pLDDT|PAE|ipTM|B[-\s]?factors?|resolution|confidence)"
 _EFFECT_ACTIVE = (
+    # Not a participle that is an adjective on a confidence metric directly after has/had: "R273H has
+    # reduced pLDDT near the interface" reports confidence and asserts no effect, while "R273H reduced
+    # pLDDT at the interface" is the effect claim (round 2, U2). Two lookbehinds: `re` needs fixed width.
+    rf"(?!(?<=\bhas\s)\w+ed\s+{_CONFIDENCE_WORD}\b)(?!(?<=\bhad\s)\w+ed\s+{_CONFIDENCE_WORD}\b)"
+    # Not a numbering offset: "N370S is shifted by 39 in the structure numbering" (round 2, R3). Integers
+    # with no unit only, so "shifted by 2 A" or "by 1.5" stays an effect.
+    r"(?!(?:shift(?:s|ed)?|chang(?:es?|ed))\s+by\s+\d+\b(?![.,]\d)(?!\s*(?:Å|A\b|nm\b|%|°|kcal|angstr)))"
     r"(?:shorten(?:s|ed)?|lengthen(?:s|ed)?|increas(?:es?|ed)|decreas(?:es?|ed)|reduc(?:es?|ed)|"
     r"widen(?:s|ed)?|narrow(?:s|ed)?|disrupt(?:s|ed)?|shift(?:s|ed)?|alter(?:s|ed)?|chang(?:es?|ed)|"
     r"destabilis\w*|destabiliz\w*|stabilis\w*|stabiliz\w*|abolish(?:es|ed)?|br(?:eaks?|oke))"
-    # ... except a participle that is an adjective on a confidence metric: "R273H has reduced pLDDT near
-    # the interface" reports confidence, which every distance must carry, and asserts no effect.
-    r"(?!(?<=ed)\s+(?:pLDDT|PAE|ipTM|B[-\s]?factors?|resolution|confidence)\b)"
 )
 _EFFECT_PASSIVE = (
     r"(?:shortened|lengthened|increased|decreased|reduced|widened|narrowed|disrupted|shifted|"
@@ -173,10 +178,20 @@ _EFFECT_PASSIVE = (
 )
 _STRUCTURE_NOUN = (
     r"(?:distances?|contacts?|interface|structure|conformation|fold|folding|stability|packing|geometry)"
+    # "the structure numbering" is residue numbers, not a structure (round 2, R3).
+    r"(?!\s+numbering\b)"
+)
+_AUXILIARY = (
+    r"(?:also|further|thereby|then|therefore|thus|not|never|may|might|could|would|will|can|cannot|"
+    r"should|must|does|did|do|is|was|has|had|been|appears|appeared|seems|seemed|predicted|expected|"
+    r"likely|thought|found|seen|to|\w+ly)"
 )
 _MUTANT_EFFECT_RE = re.compile(
     rf"\b{_MUT}\b[^.;]{{0,80}}?\b{_EFFECT_PRESENT}\b[^.;]{{0,40}}?\b{_STRUCTURE_NOUN}\b"
-    rf"|\b{_STRUCTURE_NOUN}\b[^.;]{{0,40}}?\b{_EFFECT_PASSIVE}\b[^.;]{{0,80}}?\b{_MUT}\b",
+    rf"|\b{_STRUCTURE_NOUN}\b[^.;]{{0,40}}?\b{_EFFECT_PASSIVE}\b[^.;]{{0,80}}?\b{_MUT}\b"
+    # Short form, past tense too ("The mutation disrupted the interface", round 2, U1): the mutation word
+    # directly before the verb, only auxiliaries between, the same shape as the named rule.
+    rf"|\b{_MUT}(?:\s+{_AUXILIARY}){{0,4}}\s+{_EFFECT_ACTIVE}\b[^.;]{{0,40}}?\b{_STRUCTURE_NOUN}\b",
     re.IGNORECASE,
 )
 # A named protein change as the subject: "R273H shortens the distance" is the same forbidden claim as
@@ -189,18 +204,33 @@ _MUTANT_EFFECT_RE = re.compile(
 _AA1 = r"[ACDEFGHIKLMNPQRSTVWY]"
 _AA3 = r"(?:Ala|Arg|Asn|Asp|Cys|Gln|Glu|Gly|His|Ile|Leu|Lys|Met|Phe|Pro|Ser|Thr|Trp|Tyr|Val)"
 _PROTEIN_CHANGE = rf"(?:p\.)?(?:{_AA1}\d{{1,5}}{_AA1}|{_AA3}\d{{1,5}}{_AA3})"
-_AUXILIARY = (
-    r"(?:also|further|thereby|then|therefore|thus|not|never|may|might|could|would|will|can|cannot|"
-    r"should|must|does|did|do|is|was|has|had|been|appears|appeared|seems|seemed|predicted|expected|"
-    r"likely|thought|found|seen|to|\w+ly)"
-)
 _NAMED_EFFECT_RE = re.compile(
     rf"\b{_PROTEIN_CHANGE}(?:\s+(?:change|{_MUT}))?(?:\s+{_AUXILIARY}){{0,4}}\s+{_EFFECT_ACTIVE}\b"
     rf"[^.;]{{0,40}}?\b{_STRUCTURE_NOUN}\b"
     rf"|\b{_STRUCTURE_NOUN}\b[^.;]{{0,40}}?\b{_EFFECT_PASSIVE}\s+(?:by|in)\s+(?:the\s+)?{_PROTEIN_CHANGE}\b",
     re.IGNORECASE,
 )
-_WORDING_PATTERNS = (OVERCLAIM_RE, _SHOW_RE, _MUTANT_EFFECT_RE, _NAMED_EFFECT_RE)
+# "The N409S construct shortens the distance" / "The R273H protein disrupts the contact" (round 2, U4):
+# a real change (wild-type and mutant letters differ, not T4L) followed by a construct, protein or model
+# noun. A separate pattern so `_NAMED_EFFECT_RE` stays as its tests rebuild it; real changes only, so
+# "The A2A model changes conformation" still passes.
+_NAMED_HOLDER_EFFECT_RE = re.compile(
+    rf"\b(?!T4L\b)(?:p\.)?(?:(?P<wt1>{_AA1})\d{{1,5}}(?!(?P=wt1)){_AA1}|(?P<wt3>{_AA3})\d{{1,5}}(?!(?P=wt3)){_AA3})"
+    rf"\s+(?:constructs?|proteins?|models?)(?:\s+{_AUXILIARY}){{0,4}}\s+{_EFFECT_ACTIVE}\b"
+    rf"[^.;]{{0,40}}?\b{_STRUCTURE_NOUN}\b",
+    re.IGNORECASE,
+)
+# The numbering-offset exemption in `_EFFECT_ACTIVE` must not hide an effect coordinated after it: "N370S is
+# shifted by 39 and disrupts the fold" (refused before round 2; coordinator fix of the gap the round-2 tests
+# pinned). A named change or mutation word, the offset, then and/but/then/"," and an effect on a structure.
+_OFFSET_THEN_EFFECT_RE = re.compile(
+    rf"\b(?:{_PROTEIN_CHANGE}|{_MUT})\b(?:\s+{_AUXILIARY}){{0,4}}\s+(?:shift|chang)\w*\s+by\s+\d+\b"
+    rf"[^.;]{{0,40}}?(?:\band\b|\bbut\b|\bthen\b|,)(?:\s+{_AUXILIARY}){{0,4}}\s+{_EFFECT_ACTIVE}\b"
+    rf"[^.;]{{0,40}}?\b{_STRUCTURE_NOUN}\b",
+    re.IGNORECASE,
+)
+_WORDING_PATTERNS = (OVERCLAIM_RE, _SHOW_RE, _MUTANT_EFFECT_RE, _NAMED_EFFECT_RE, _NAMED_HOLDER_EFFECT_RE,
+                     _OFFSET_THEN_EFFECT_RE)
 
 # The same forbidden claim with an anaphoric subject: "N409S sits at the interface. It shortens the
 # distance." / "This change disrupts the contact." / "the distance is shortened by it". Claim strength
@@ -220,10 +250,11 @@ _ANAPHOR_EFFECT_RE = re.compile(
 )
 # What arms the pronoun rule: a mutation word, or a protein change that is a real change. Not one whose
 # wild-type and mutant letters are the same (A2A, the adenosine receptor), not one followed by a construct
-# or receptor noun ("the M2R receptor", "the T4L fusion"), and not T4L itself (T4 lysozyme, the usual
+# or receptor noun ("the M2R receptor"), and not T4L itself (T4 lysozyme, the usual
 # crystallisation fusion: "carries T4L in place of intracellular loop 3"). Only this trigger is narrowed;
-# the direct named rule still refuses "T4L disrupts the contact" (18.46).
-_CONSTRUCT_NOUN = r"(?:receptors?|lysozymes?|fusions?|constructs?|domains?)"
+# the direct named rule still refuses "T4L disrupts the contact" (18.46). Receptor only: "the N409S
+# construct was not deposited. It shortens the distance." must still arm the rule (round 2, U4).
+_CONSTRUCT_NOUN = r"(?:receptors?)"
 _MUTATION_NAMED_RE = re.compile(
     rf"\b(?:{_MUT}|(?!T4L\b)(?:p\.)?(?:(?P<wt1>{_AA1})\d{{1,5}}(?!(?P=wt1)){_AA1}"
     rf"|(?P<wt3>{_AA3})\d{{1,5}}(?!(?P=wt3)){_AA3})\b(?!\s+{_CONSTRUCT_NOUN}\b))\b",
@@ -237,13 +268,34 @@ _NUMBERING_ONLY_RE = re.compile(
 )
 
 
-def _anaphoric_effect(text: str) -> str | None:
+# After a numbering-only match, the rest of its sentence is still read: "It changes the numbering of the
+# structure and disrupts the fold" (round 2, U3).
+_EFFECT_TAIL_RE = re.compile(rf"\b{_EFFECT_ACTIVE}\b[^.;]{{0,40}}?\b{_STRUCTURE_NOUN}\b", re.IGNORECASE)
+# Switching structure source, not a mutation effect: "this changes the structure we can measure to the
+# AlphaFold DB model". Used only for `predicted_instead_of_experimental_because` (round 2, R4), and only
+# with a named source after "to", so "this changes the structure to an unfolded state" is still refused.
+_SOURCE_SWITCH_RE = re.compile(
+    r"\s*(?:(?:and|so|thus|hence|therefore|then)\s+)?(?:it|this|that)\s+(?:chang|shift)(?:es|s|ed)?\s+"
+    r"the\s+(?:structure|measurement)(?:\s+we\s+(?:can|could)\s+measure)?\s+to\s+(?:the\s+)?"
+    r"(?:AlphaFold|AF-|predicted|PDB|experimental|deposited|model)",
+    re.IGNORECASE,
+)
+
+
+def _anaphoric_effect(text: str, *, source_switch_ok: bool = False) -> str | None:
     """A mutation effect asserted through a pronoun or "the change" after a mutation was named, or None."""
     for match in _ANAPHOR_EFFECT_RE.finditer(text):
-        if _NUMBERING_ONLY_RE.search(match.group(0)) is not None:
+        if source_switch_ok and _SOURCE_SWITCH_RE.match(text, match.start()) is not None:
             continue
+        found = match.group(0)
+        if _NUMBERING_ONLY_RE.search(found) is not None:
+            end_match = _SENTENCE_END.search(text, match.end())
+            tail = _EFFECT_TAIL_RE.search(text, match.end(), end_match.start() if end_match else len(text))
+            if tail is None:
+                continue
+            found = tail.group(0)
         if _MUTATION_NAMED_RE.search(text, 0, match.start()) is not None:
-            return match.group(0).strip()
+            return found.strip()
     return None
 
 # "Mentioned, not used": the single exemption to the wording guard, and why it cannot reach a claim.
@@ -301,7 +353,17 @@ _REASSERTION = re.compile(
     r"\b(?:although|though|but|however|nevertheless|nonetheless|yet|whereas|regardless|anyway|"
     r"actually|indeed|really|truly|undeniably|clearly|obviously)\b|"
     r"\bin\s+(?:fact|reality|truth)\b|"
-    r"\b(?:it|this|that|these|those|which|they|we|here)\s+(?:do|does|did)\b(?!\s+not\b)",
+    r"\b(?:it|this|that|these|those|which|they|we|here)\s+(?:do|does|did)\b(?!\s+not\b)|"
+    r"\b(?:do|does|did)\s+not\s+(?:merely|just|only)\b",
+    re.IGNORECASE,
+)
+# The subset that also counts across a semicolon (round 2, R1/R2): a retraction ("; in fact it does",
+# "; it does"), not a contrast word, because "; however, the AlphaFold DB model ..." introduces a
+# different source rather than retracting the denial. `_REASSERTION` is searched up to `_SENTENCE_END`.
+_RETRACTION = re.compile(
+    r"\bindeed\b|\bin\s+(?:fact|reality|truth)\b|"
+    r"\b(?:it|this|that|these|those|which|they|we|here)\s+(?:do|does|did)\b(?!\s+not\b)|"
+    r"\b(?:do|does|did)\s+not\s+(?:merely|just|only)\b",
     re.IGNORECASE,
 )
 # A denied overclaim: "so it cannot confirm the contact", "the entry does not establish the interface",
@@ -867,6 +929,15 @@ def _reassertion_end(text: str, start: int) -> int:
     return end_match.start() if end_match is not None else len(text)
 
 
+def _reasserted(text: str, start: int) -> bool:
+    """True when a contrast or re-assertion follows `start` in its clause, or a retraction in its sentence."""
+    end_match = _SENTENCE_END.search(text, start)
+    clause_end = end_match.start() if end_match is not None else len(text)
+    if _REASSERTION.search(text, start, clause_end) is not None:
+        return True
+    return _RETRACTION.search(text, start, _reassertion_end(text, start)) is not None
+
+
 def _mention_spans(text: str) -> list[tuple[int, int]]:
     """Character ranges of `text` in which a banned word is being prohibited rather than asserted.
 
@@ -879,7 +950,7 @@ def _mention_spans(text: str) -> list[tuple[int, int]]:
     for frame in _MENTION_FRAME.finditer(text):
         end_match = _SENTENCE_END.search(text, frame.end())
         sentence_end = end_match.start() if end_match is not None else len(text)
-        if _REASSERTION.search(text, frame.end(), _reassertion_end(text, frame.end())) is not None:
+        if _reasserted(text, frame.end()):
             continue
         clause = _CLAUSE_BREAK.search(text, frame.end(), sentence_end)
         spans.append((frame.start(), clause.start() if clause is not None else sentence_end))
@@ -895,7 +966,7 @@ def _denied_overclaim_spans(text: str) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
     for match in _NEGATED_OVERCLAIM.finditer(text):
         # "it cannot confirm the contact, but it does" retracts the denial, as it would a frame.
-        if _REASSERTION.search(text, match.end(), _reassertion_end(text, match.end())) is None:
+        if not _reasserted(text, match.end()):
             spans.append((match.end(), match.end() + 1))
     return spans
 
@@ -1330,7 +1401,7 @@ def _submission_failures(
     # the pronoun rule: "N409S lies outside the resolved region. It shortens the distance." is the
     # forbidden mutation-effect claim, and this field explains a choice; it never has to state that claim.
     because = args.predicted_instead_of_experimental_because
-    if (word := banned_wording(because) or _anaphoric_effect(because)) is not None:
+    if (word := banned_wording(because) or _anaphoric_effect(because, source_switch_ok=True)) is not None:
         failures.append(f"predicted_instead_of_experimental_because: banned wording {word!r}")
     status_failures = _status_failures(args, gate, outputs, searched)
     failures += status_failures
