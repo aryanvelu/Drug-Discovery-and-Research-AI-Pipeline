@@ -1255,7 +1255,7 @@ def cmd_doctor(args: argparse.Namespace, deps: Deps) -> int:
     print("\nagents with an agentic layer: 1-4 (ask), 5 (genomics), 6 (structure), 7 (variant),")
     print("  8 (transcripts), 9 (singlecell), 10 (dock), 11 (compound), 12 (targets),")
     print("  13 (pathways), 14 (trials).")
-    print("  Agents 15 and 16 were cut on 2026-11-06 (contract 18.36); 17-19 are not started.")
+    print("  Agents 15 and 16 were cut on 2026-11-06 (contract 18.36); 17-19 are built (contract 19) and run as library calls, with no CLI subcommand yet.")
     print("  `tools <GENE>` reaches the data layers with no database and no model call.")
     return 0 if ok else 1
 

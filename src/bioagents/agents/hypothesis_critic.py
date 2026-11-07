@@ -939,7 +939,7 @@ def critique(
     """Run agent 18 on a claim or a report. `llm` should already include retries; failures are a status.
 
     `critic_http` is the Crossref + Europe PMC client (`critic.retraction.critic_http_client`); None builds
-    one from `settings` (Crossref's mailto is `NCBI_EMAIL`). The loop uses `settings.reasoning_model`, the
+    one from `settings` (Crossref's mailto is `NCBI_EMAIL`). The loop uses `settings.critic_model` (contract 19.12), the
     model CLAUDE.md routes the critic to. Nothing is written to the gene dossier.
     """
     try:
@@ -972,7 +972,7 @@ def critique(
                        record=record, log=log, conn_factory=conn_factory)
     registry = _registry(critic_tools, log=log, context=context, sink=sink, conn_factory=conn_factory,
                          embedder=embedder, session=session, settings=settings)
-    config = LoopConfig(model=settings.reasoning_model, system=SYSTEM_PROMPT, max_steps=MAX_STEPS,
+    config = LoopConfig(model=settings.critic_model, system=SYSTEM_PROMPT, max_steps=MAX_STEPS,
                         llm_timeout_s=settings.llm_timeout_s)
     ctx = ToolContext(run_id=run_id, settings=settings)
     result = run_agent(llm, registry, task_text, config, ctx, logger=run_logger)

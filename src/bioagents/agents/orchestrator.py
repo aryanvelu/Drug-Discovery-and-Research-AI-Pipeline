@@ -97,11 +97,12 @@ PLAN_MAX_STEPS = 3          # model calls for planning (a rejected plan can be f
 DRAFT_MAX_STEPS = 3         # model calls for drafting
 TYPICAL_SPECIALIST_STEPS = 9  # UNCALIBRATED: a specialist used about 6-11 model calls in the live runs (planner hint only)
 MAX_QUESTION_CHARS = 2_000
-MAX_REVIEW_STATEMENTS = 25  # agent 18 reviews at most 25 statements (hypothesis_critic.MAX_STATEMENTS)
+MAX_REVIEW_STATEMENTS = 25  # agent 18 reviews at most 25 statements (hypothesis_critic.MAX_STATEMENTS); kept for reference
 MAX_MARKERS_PER_SENTENCE = 5  # agent 18 takes at most 5 citations per statement
 MAX_SUMMARY_SENTENCES = 6
-MAX_REPORT_SENTENCES = 15   # contract 19.11, owner 2026-11-07: "shorten reports to about 15 sentences" (<= 25 above)
-assert MAX_REPORT_SENTENCES <= MAX_REVIEW_STATEMENTS, "agent 18 must be able to review every kept sentence"
+MAX_REPORT_SENTENCES = 15   # contract 19.11, owner 2026-11-07: "shorten reports to about 15 sentences" (<= agent 18's limit, asserted below)
+assert all(MAX_REPORT_SENTENCES <= m.max_length for m in SpecialistTask.model_fields["statements"].metadata
+           if hasattr(m, "max_length")), "agent 18 must be able to review every kept sentence (SpecialistTask.statements)"
 MAX_SENTENCE_CHARS = 1_000
 _ROUTE_MAX_TOKENS = 4_000   # room for default thinking; a truncated reply orchestrates (fails toward the guarded path)
 _MAX_ENTRY_CHARS = 1_500    # an entry's text shown to the writer is clipped to this (the full text is still checked)

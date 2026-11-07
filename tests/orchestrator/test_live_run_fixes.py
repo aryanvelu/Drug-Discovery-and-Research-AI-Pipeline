@@ -297,14 +297,34 @@ def test_specialists_stop_at_the_reserve_and_draft_and_review_still_run(tmp_path
 
 
 def test_with_opus_drafting_a_reserve_stop_cannot_overrun_the_cap(tmp_path, monkeypatch) -> None:
-    """Default models: once the reserve is passed ($0.70), an Opus draft call projects $0.40 and is refused, so
-    the report is budget-stopped, but the spend never crosses the cap (recorded for the owner: the UNCALIBRATED
-    $0.35 reserve is smaller than one projected Opus call)."""
+    """Opus as the writer (report_model, set explicitly: the default is Sonnet since contract 19.11): once the
+    reserve is passed ($0.70), an Opus draft call projects $0.42 ($0.10 input at the cache-write rate + $0.32 output) and is refused, so the report is
+    budget-stopped, but the spend never crosses the cap (recorded for the owner: the UNCALIBRATED $0.35 reserve
+    is smaller than one projected Opus call)."""
     script = [plan(ptask(), ptask("variant", "ClinVar on TREM2 R47H?", topic="Variants")), end(), usage(7_000_000)]
-    w = World(tmp_path, monkeypatch, script, ids={"variant": [4]}, behaviours={"literature_qa": _spends(0, [2])})
+    w = World(tmp_path, monkeypatch, script, settings=Settings(report_model=OPUS), ids={"variant": [4]},
+              behaviours={"literature_qa": _spends(0, [2])})
     report = w.run()
     assert w.agents_called == ["literature_qa"]
     assert report.status == "budget_stopped" and "would exceed report_max_usd" in (report.budget_stop_reason or "")
+    assert report.cost_usd is not None and report.cost_usd <= 1.0
+
+
+def test_with_sonnet_drafting_the_same_reserve_stop_still_drafts_and_reviews(tmp_path, monkeypatch) -> None:
+    """The default writer, Sonnet ($2/$10): the same $0.70 spend leaves room for a draft call (projected about
+    $0.21 for a first call), so drafting and the review run and the report is finalised inside the cap."""
+    def review(env: Any, task: Any) -> Any:
+        env.llm.complete(LLMRequest(model=HAIKU, system="critic", messages=[Message(role="user", content="r")]))
+        return result("critique", verdict="pass")
+
+    script = [plan(ptask(), ptask("variant", "ClinVar on TREM2 R47H?", topic="Variants")), end(), usage(7_000_000),
+              draft(topics=[("Literature", ["TREM2 is expressed by microglia [L2]."])]), end(), usage(0)]
+    w = World(tmp_path, monkeypatch, script, ids={"variant": [4]},
+              behaviours={"literature_qa": _spends(0, [2]), "critique": review})
+    report = w.run()
+    assert w.settings.report_model == "claude-sonnet-5-5"
+    assert w.agents_called == ["literature_qa", "critique"]
+    assert report.status == "ok", report.message
     assert report.cost_usd is not None and report.cost_usd <= 1.0
 
 

@@ -1042,8 +1042,10 @@ def test_nothing_is_written_to_the_dossier(monkeypatch):
     assert "findings" not in result.model_dump()
 
 
-def test_the_loop_uses_the_reasoning_model(monkeypatch):
-    settings = Settings(ncbi_email=MAILTO, reasoning_model="critic-reasoner-test", agent_model="bulk-loop-test")
+def test_the_loop_uses_the_critic_model(monkeypatch):
+    """Contract 19.12: agent 18 runs on Settings.critic_model, not reasoning_model or agent_model."""
+    settings = Settings(ncbi_email=MAILTO, critic_model="critic-reasoner-test", reasoning_model="not-the-critic",
+                        agent_model="bulk-loop-test")
     critic = Critic(monkeypatch, settings=settings)
     claim = "APOE4 raises amyloid"
     critic.run(claim, standard_script(claim, submit([])))

@@ -60,7 +60,7 @@ CTX = ToolContext(run_id=RUN)
 LIT_Q = "When was the TREM2 microglia paper in the index published?"
 ORCH_Q = "What do TREM2 variants and TREM2 levels tell us about Alzheimer disease?"
 
-HAIKU, OPUS, FABLE = "claude-haiku-5-5", "claude-opus-5-5", "claude-fable-5-1"
+HAIKU, SONNET, OPUS, FABLE = "claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1"
 
 
 # ====================================================================== ledger entries
@@ -281,7 +281,9 @@ def budget(settings: Settings | None = None, **overrides: Any) -> Budget:
 
 
 def test_prices_are_the_claude_md_ones() -> None:
-    assert Settings().model_prices_usd_per_mtok == {HAIKU: (0.10, 0.50), OPUS: (4.0, 20.0), FABLE: (10.0, 50.0)}
+    # Sonnet from Anthropic's model docs (contract 19.11; CLAUDE.md now lists it too); the others from CLAUDE.md.
+    assert Settings().model_prices_usd_per_mtok == {HAIKU: (0.10, 0.50), SONNET: (2.0, 10.0), OPUS: (4.0, 20.0),
+                                                    FABLE: (10.0, 50.0)}
 
 
 def test_the_owner_budget_is_the_default() -> None:
@@ -503,7 +505,9 @@ def test_an_unreadable_or_failed_routing_reply_orchestrates(tmp_path, monkeypatc
     w = World(tmp_path, monkeypatch, [reply, refusal()])
     report = w.run(LIT_Q)
     assert report.route == "orchestrated"
-    assert w.fake.requests[1].model == w.settings.reasoning_model  # the next call is the planner
+    # the next call is the planner, on report_model (contract 19.11)
+    assert w.fake.requests[1].model == w.settings.report_model
+    assert w.fake.requests[1].tools[0].name == "submit_plan"
     assert w.agents_called == []
 
 
@@ -842,10 +846,11 @@ def test_guard_logs_each_removal_as_a_step() -> None:
     assert "no [L<id>] marker" in step.output["reason"]
 
 
-def test_guard_keeps_at_most_25_sentences() -> None:
+def test_guard_keeps_at_most_15_sentences() -> None:
+    """Contract 19.11: the report keeps at most MAX_REPORT_SENTENCES = 15 (was agent 18's 25)."""
     log = StepLogger(RUN, [MemorySink()])
-    kept, removed = guard_sentences([("summary", "The evidence is thin.")] * 27, ENTRIES, log)
-    assert len(kept) == 25 and len(removed) == 2 and "limit of 25" in removed[0].reason
+    kept, removed = guard_sentences([("summary", "The evidence is thin.")] * 17, ENTRIES, log)
+    assert len(kept) == 15 and len(removed) == 2 and "limit of 15 sentences" in removed[0].reason
 
 
 def test_removed_sentences_are_recorded_and_logged_in_a_full_run(tmp_path, monkeypatch) -> None:
@@ -876,13 +881,14 @@ def test_every_sentence_failing_is_an_error_with_no_file(tmp_path, monkeypatch) 
     assert "critique" not in w.agents_called
 
 
-def test_submit_draft_rejects_a_draft_with_no_sentences_and_more_than_25() -> None:
+def test_submit_draft_rejects_a_draft_with_no_sentences_and_more_than_15() -> None:
     sink: list[Any] = []
     registry = ToolRegistry()
     registry.register(make_submit_draft_tool(sink))
     empty = registry.execute("submit_draft", {"summary": [], "topics": [], "computational": []}, CTX)
     assert json.loads(empty.content)["accepted"] is False
-    many = {"summary": ["a."] * 6, "topics": [{"title": "t", "sentences": ["b."] * 20}], "computational": ["c."]}
+    # 6 + 9 + 1 = 16: every list is inside its own schema limit, so the total is what the shape check refuses
+    many = {"summary": ["a."] * 6, "topics": [{"title": "t", "sentences": ["b."] * 9}], "computational": ["c."]}
     assert json.loads(registry.execute("submit_draft", many, CTX).content)["accepted"] is False
     assert sink == []
     ok = {"summary": ["a."], "topics": [], "computational": []}
@@ -1160,7 +1166,9 @@ def test_a_specialist_stopped_by_the_budget_mid_run_is_listed(tmp_path, monkeypa
 
 
 def test_reaching_the_dollar_in_planning_stops_before_any_specialist(tmp_path, monkeypatch) -> None:
-    pricey_plan = plan(ptask()).model_copy(update={"usage": Usage(input_tokens=250_000)})  # opus: $1.00
+    # The planner runs on report_model, Sonnet at $2/M input (contract 19.11): 500k input tokens = $1.00
+    assert Settings().report_model == SONNET
+    pricey_plan = plan(ptask()).model_copy(update={"usage": Usage(input_tokens=500_000)})
     w = World(tmp_path, monkeypatch, [pricey_plan, end()], ids={"literature_qa": [2]})
     report = w.run()
     assert len(w.fake.requests) == 1  # the planner's closing call was refused before it was sent
@@ -1177,8 +1185,9 @@ def test_reaching_forty_steps_in_planning_stops_before_any_specialist(tmp_path, 
     assert report.status == "budget_stopped" and "report_max_steps" in (report.budget_stop_reason or "")
 
 
-def test_an_unpriced_reasoning_model_fails_closed_before_any_request(tmp_path, monkeypatch) -> None:
-    w = World(tmp_path, monkeypatch, [plan(ptask()), end()], settings=Settings(reasoning_model="claude-mystery-9"))
+def test_an_unpriced_report_model_fails_closed_before_any_request(tmp_path, monkeypatch) -> None:
+    # The planner runs on report_model (contract 19.11), so an unpriced one stops the run before any request.
+    w = World(tmp_path, monkeypatch, [plan(ptask()), end()], settings=Settings(report_model="claude-mystery-9"))
     report = w.run()
     assert w.fake.requests == [] and w.agents_called == []
     assert report.status == "budget_stopped" and "cost unknown" in (report.budget_stop_reason or "")
@@ -1186,12 +1195,37 @@ def test_an_unpriced_reasoning_model_fails_closed_before_any_request(tmp_path, m
     assert "Planning: stopped by the budget" in report.not_completed
 
 
-def test_fable_as_reasoning_model_at_the_default_cap_stops_before_the_first_call(tmp_path, monkeypatch) -> None:
+def reviews_on_the_critic_model(env: Any, task: Any) -> AgentResult:
+    """A stand-in agent 18 that makes its call on `settings.critic_model` (19.12), as hypothesis_critic.critique does
+    (the real critic's model is tested in test_report_model_19_11.py)."""
+    try:
+        env.llm.complete(request(env.deps.settings.critic_model))
+    except BudgetExceeded as exc:
+        return result("critique", status="error", error=f"BudgetExceeded: {exc}")
+    return result("critique", verdict="pass")
+
+
+def test_an_unpriced_critic_model_fails_closed_at_the_review(tmp_path, monkeypatch) -> None:
+    """Planning and drafting run on report_model; agent 18's review call on the unpriced critic_model is
+    refused before it is sent, so the report is budget-stopped, not finalised."""
+    w = World(tmp_path, monkeypatch, [HAPPY_PLAN, end(), HAPPY_DRAFT, end(), usage_response(0)],
+              settings=Settings(critic_model="claude-mystery-9"),
+              behaviours={"critique": reviews_on_the_critic_model})
+    report = w.run()
+    assert [r.model for r in w.fake.requests] == [SONNET] * 4  # no request on the unpriced model
+    assert w.agents_called[-1] == "critique"
+    assert report.status == "budget_stopped" and "cost unknown" in (report.budget_stop_reason or "")
+    assert "Review by agent 18: stopped by the budget during the run" in report.not_completed
+    assert report.finalised is False
+
+
+def test_fable_as_report_model_at_the_default_cap_stops_before_the_first_call(tmp_path, monkeypatch) -> None:
     # Contract 19.10: a first planner call projects 20,000 input at 1.25 * $10/M plus 16,000 output at $50/M
-    # = $0.25 + $0.80 = $1.05, over the owner's $1 cap, so it is refused before it is sent.
+    # = $0.25 + $0.80 = $1.05, over the owner's $1 cap, so it is refused before it is sent. The planner is on
+    # report_model since contract 19.11.
     assert Budget.from_settings(Settings()).projected_cost(
         LLMRequest(model=FABLE, system="s", messages=[Message(role="user", content="q")])) == pytest.approx(1.05)
-    w = World(tmp_path, monkeypatch, [plan(ptask()), end()], settings=Settings(reasoning_model=FABLE),
+    w = World(tmp_path, monkeypatch, [plan(ptask()), end()], settings=Settings(report_model=FABLE),
               ids={"literature_qa": [2]})
     report = w.run()
     assert w.fake.requests == [] and w.agents_called == []
@@ -1199,6 +1233,18 @@ def test_fable_as_reasoning_model_at_the_default_cap_stops_before_the_first_call
     assert "projected" in (report.budget_stop_reason or "")
     assert report.cost_usd == 0.0
     assert "Planning: stopped by the budget" in report.not_completed
+
+
+def test_fable_as_critic_model_at_the_default_cap_stops_only_the_review(tmp_path, monkeypatch) -> None:
+    """Since 19.11 the reasoning model is agent 18's only: planning and drafting run on Sonnet, and the review's
+    first Fable call ($1.05 projected) is refused before it is sent."""
+    w = World(tmp_path, monkeypatch, [HAPPY_PLAN, end(), HAPPY_DRAFT, end(), usage_response(0)],
+              settings=Settings(critic_model=FABLE), behaviours={"critique": reviews_on_the_critic_model})
+    report = w.run()
+    assert [r.model for r in w.fake.requests] == [SONNET] * 4
+    assert report.status == "budget_stopped" and "projected" in (report.budget_stop_reason or "")
+    assert "Review by agent 18: stopped by the budget during the run" in report.not_completed
+    assert w.files() == [f"{RUN}.BUDGET_STOPPED.md"]
 
 
 def test_an_unpriced_routing_model_fails_closed_before_any_request(tmp_path, monkeypatch) -> None:
@@ -1211,12 +1257,19 @@ def test_an_unpriced_routing_model_fails_closed_before_any_request(tmp_path, mon
 # ====================================================================== models and Claude 5.x request rules
 
 
-def test_planning_and_drafting_use_the_reasoning_model(tmp_path, monkeypatch) -> None:
-    # $2 cap: at the default $1 a Fable first call is refused (see the test below)
-    w = happy(tmp_path, monkeypatch, settings=Settings(reasoning_model=FABLE, report_max_usd=2.0))
-    w.run()
-    assert [r.model for r in w.fake.requests] == [FABLE] * 4
-    assert [r.tools[0].name for r in w.fake.requests] == ["submit_plan", "submit_plan", "submit_draft", "submit_draft"]
+def test_planning_and_drafting_use_the_report_model(tmp_path, monkeypatch) -> None:
+    # $2 cap: at the default $1 a Fable first call is refused (see the Fable tests above). Three distinct models,
+    # so a planner or writer left on reasoning_model (the pre-19.11 behaviour) or agent_model would show.
+    settings = Settings(report_model=FABLE, critic_model=OPUS, reasoning_model=SONNET, agent_model=HAIKU, report_max_usd=2.0)
+    w = World(tmp_path, monkeypatch, [HAPPY_PLAN, end(), HAPPY_DRAFT, end(), usage_response(0)], settings=settings,
+              behaviours={"critique": reviews_on_the_critic_model})
+    report = w.run()
+    assert report.status == "ok", report.message
+    assert [r.model for r in w.fake.requests[:4]] == [FABLE] * 4
+    assert [r.tools[0].name for r in w.fake.requests[:4]] == ["submit_plan", "submit_plan", "submit_draft",
+                                                              "submit_draft"]
+    # the critique's request (the fifth) is on critic_model; the real critic is checked in test_report_model_19_11
+    assert [r.model for r in w.fake.requests[4:]] == [OPUS]
 
 
 def test_routing_uses_the_agent_model(tmp_path, monkeypatch) -> None:

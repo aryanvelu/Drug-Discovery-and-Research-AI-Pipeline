@@ -76,8 +76,8 @@ Subagents in `.claude/agents/`, skills in `.claude/skills/`, guard hook in `.cla
 
 **Model routing (set in config per agent, never hardcoded in logic):**
 - loops and bulk steps: `claude-haiku-5-5` ($0.10 / $0.50 per M tokens)
-- hard reasoning (stats method choice, conflicting evidence, critic): `claude-opus-5-5` ($4 / $20)
-- agent 19's report planner and writer: `claude-sonnet-5-5` ($2 / $10), owner 2026-11-07 (CONTRACT 19.11); agent 18's review inside a report stays on Opus
+- hard reasoning (stats method choice, conflicting evidence): `claude-opus-5-5` ($4 / $20)
+- agent 19's report planner and writer, and agent 18 the critic (standalone and inside reports): `claude-sonnet-5-5` ($2 / $10), owner 2026-11-07 (CONTRACT 19.11, 19.12)
 - `claude-fable-5-1` ($10 / $50) only if I ask for it.
 Claude 5.x rules the code must respect: no `temperature`/`top_p`/`top_k`, no assistant prefill, no forced `tool_choice` (use `auto` + `strict: true` on tools within the API's strict limits, with every argument always validated in code; see CONTRACT 15.13), thinking left on/adaptive (never `budget_tokens`), always append the full assistant content back unchanged in tool loops, handle `stop_reason == "refusal"`.
 
