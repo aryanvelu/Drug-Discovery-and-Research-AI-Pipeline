@@ -21,8 +21,9 @@ Reactome's names are re-exported here for convenience. STRING is imported direct
 (`from bioagents.pathways.string_db import network`) — it is `string_db.py`, never `string.py`, which
 would shadow the standard library.
 
-Not built yet: enrichment (`pathways/enrich.py`, contract 18.3), the tools (`pathways/tools.py`, 18.4)
-and agent 13's agentic layer (`agents/pathway_analyst.py`, 18.5).
+Enrichment (`pathways/enrich.py`, contract 18.3) and the model-callable tools (`pathways/tools.py`, 18.4)
+are imported directly as well, because they need `config` and the tool registry and this module must stay
+importable without them. Agent 13's agentic layer is `bioagents.agents.pathway_analyst` (18.5).
 """
 from __future__ import annotations
 
