@@ -13,7 +13,11 @@ we chose, so everything here is tier `computational_prediction` and says so. The
   inside double quotes is exempt, because real Reactome pathway names contain exactly those words
   ("Deregulated CDK5 triggers multiple neurodegenerative pathways in Alzheimer's disease models", verified
   live) - but for text the *model* wrote a quoted span counts only when it is verbatim in a recorded tool
-  result (the wave 6 rule, contract 16.14).
+  result (the wave 6 rule, contract 16.14). A term NAME the run retrieved is data whether or not the model
+  put quotation marks round it, because a membership answer has to be able to name the pathway it found:
+  `blank_retrieved_term_names` blanks whole names read from the `name` fields of this run's recorded tool
+  results. Whole names only, and never a name's substring, so the database's parts cannot be reassembled
+  into a mechanism claim in the model's own voice.
 * **A list of fewer than 3 genes is refused**, and a list under 10 carries a "too small to be reliable"
   caveat (18.3).
 * **A background is required when the list came from agent 5's statistics**: a differential-expression list
@@ -212,12 +216,15 @@ DISCLAIMER = (
 #     only the assertive forms "binds", "bind" and "bound to" are banned;
 #   * "mechanism" - the mandatory caveat is "a membership is not a mechanism";
 #   * "enriched" - it is the correct word for this analysis, and the FDR check below is what keeps it honest.
+# `mediated` IS banned (the past participle was missing until 2026-11-06): "APP-mediated platelet
+# degranulation" is the same mechanism claim as "APP mediates platelet degranulation", in our own voice.
+# Real term names contain it, which is what `blank_retrieved_term_names` below exists for.
 BANNED_WORDS_RE = re.compile(
     r"\b("
     r"prov(e|es|ed|en|ing)|proof|validat\w*|confirm\w*|establish\w*"
     r"|caus(e|es|ed|al|ing)|pathogenic|benign|damaging"
     r"|regulat(e|es|ing)|dysregulat\w*|deregulat\w*"
-    r"|drives|driving|drove|mediat(e|es|ing)|trigger(s|ed|ing)"
+    r"|drives|driving|drove|mediat(e|es|ed|ing)|trigger(s|ed|ing)"
     r"|responsible\s+for|acts?\s+through|acting\s+through|is\s+required\s+for|are\s+required\s+for"
     r"|binds?|bound\s+to|physically\s+interacts?"
     r"|safe|non-?toxic"
@@ -318,9 +325,87 @@ def blank_verified_quotes(statement: str, evidence: Sequence[str]) -> str:
     return _QUOTED_SPAN_RE.sub(replace, statement)
 
 
+# A term NAME is the database's words, not ours, and a pathway-membership answer MUST be able to name the
+# pathway it found. Reactome and GO name real human pathways with the banned verbs - "Clathrin-mediated
+# endocytosis" (R-HSA-8856828), "Chaperone Mediated Autophagy", "WNT mediated activation of DVL",
+# GO:0006898 "receptor-mediated endocytosis", and the whole "Defective CHSY1 causes TPBS" disease sub-tree,
+# all verified live on 2026-11-06 - so banning `mediated` and `causes` without this exemption would refuse
+# correct output, which is the failure this project has now shipped seven times (contract 18.32).
+#
+# Only these keys are read, and the two obvious extras are excluded on purpose: `annotation` is STRING's
+# UniProt function blurb, which is saturated with "mediates" and "regulates" and would hand the model a
+# mechanism-phrase donor, and `statement` is prose this package already vetted. Neither is a term name.
+_TERM_NAME_KEYS: frozenset[str] = frozenset({"name", "display_name", "term_name"})
+# A name shorter than this is not a term name worth exempting; it keeps a stray short value from blanking
+# a verb the model wrote itself.
+MIN_TERM_NAME_LENGTH = 8
+
+
+def _collect_term_names(value: Any, out: list[str]) -> None:
+    """Every term name in a recorded tool result, however deeply nested, from the allow-listed keys only."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in _TERM_NAME_KEYS and isinstance(item, str):
+                out.append(item.strip())
+            else:
+                _collect_term_names(item, out)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _collect_term_names(item, out)
+
+
+def _names_a_term(name: str) -> bool:
+    """True when a name really is a term name whose own words include a banned verb.
+
+    A name that is ONLY a banned word (a term called "binds") may not blank the model's own verb, so a
+    non-banned word has to survive the check. A name with no banned verb in it exempts nothing anyway.
+    """
+    if BANNED_WORDS_RE.search(name) is None:
+        return False
+    return bool(re.search(r"[A-Za-z]", BANNED_WORDS_RE.sub(" ", name)))
+
+
+def retrieved_term_names(evidence: Sequence[str]) -> list[str]:
+    """The term names this run really retrieved, read out of the recorded tool results in `evidence`.
+
+    Provenance is what makes a name data: the same mechanism as the verbatim-quote rule of contract 16.14,
+    applied to a name the model writes in prose rather than inside quotation marks. Evidence that is not a
+    recorded tool result (a verified quote, say) parses as nothing here and keeps the quoted-span route.
+    """
+    names: list[str] = []
+    for text in evidence:
+        try:
+            payload = json.loads(text)
+        except (TypeError, ValueError):
+            continue
+        _collect_term_names(payload, names)
+    return [name for name in names if len(name) >= MIN_TERM_NAME_LENGTH and _names_a_term(name)]
+
+
+def blank_retrieved_term_names(statement: str, evidence: Sequence[str]) -> str:
+    """The statement with WHOLE retrieved term names removed; the sentence around them is still checked.
+
+    Whole names only, and that is the load-bearing part a future reader will want to undo: matching any
+    substring of a retrieved name would accept "APP triggers multiple neurodegenerative pathways", because
+    that phrase is a substring of the real Reactome name "Deregulated CDK5 triggers multiple
+    neurodegenerative pathways in Alzheimer's disease models". The model would then be making the mechanism
+    claim in its own voice out of the database's parts. Matching is verbatim and case-sensitive for the same
+    reason: a name retyped rather than copied is not evidence that it is the name.
+    """
+    stripped = statement
+    for name in sorted(set(retrieved_term_names(evidence)), key=len, reverse=True):
+        if name in stripped:
+            stripped = stripped.replace(name, " ")
+    return stripped
+
+
 def banned_words_in_model_text(statement: str, evidence: Sequence[str] = ()) -> list[str]:
-    """Banned words in text the MODEL wrote; a quoted span is data only if it is verbatim in `evidence`."""
+    """Banned words in text the MODEL wrote; a quoted span is data only if it is verbatim in `evidence`.
+
+    A term name the run retrieved is data too, quoted or not, so that the pathway found can be named.
+    """
     stripped = blank_verified_quotes(blank_vetted_notes(statement), evidence)
+    stripped = blank_retrieved_term_names(stripped, evidence)
     return sorted({" ".join(match.group(0).lower().split()) for match in BANNED_WORDS_RE.finditer(stripped)})
 
 

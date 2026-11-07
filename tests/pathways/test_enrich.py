@@ -31,6 +31,7 @@ conftest, and the clock and sleep are injected so the retry schedule can be asse
 """
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
@@ -360,20 +361,144 @@ def test_the_release_note_is_the_one_mandatory_caveat_paper_words_would_refuse()
         assert paper_words(ALL_CAVEATS[name]) == [], name
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "DEFECT, reported not fixed: the banned-word pattern is `mediat(e|es|ing)`, so the past participle "
-        "'mediated' is not refused. The system prompt of agent 13 tells the model 'never write that a gene "
-        "drives, acts through, mediates, triggers ...', and 'APP-mediated platelet degranulation' is the "
-        "same mechanism claim in our own voice. Not fixed here because the fix is the owner's call: real "
-        "term names contain the word ('Clathrin-mediated endocytosis', GO:0006898 'receptor-mediated "
-        "endocytosis'), so widening the stem needs the quoted-span exemption to cover them."
-    ),
-)
-def test_the_past_participle_of_a_banned_verb_should_be_banned_too() -> None:
+def test_the_past_participle_of_a_banned_verb_is_banned_too() -> None:
+    """Fixed 2026-11-06 (was a strict xfail). "APP-mediated platelet degranulation" is the same mechanism
+    claim as "APP mediates platelet degranulation", so the stem covers the past participle. The accepted
+    twins - a real term name that contains the word - are the tests below."""
     assert banned_words("APP-mediated platelet degranulation is listed by Reactome.")
     assert banned_words_in_model_text("APP-mediated platelet degranulation.") == ["mediated"]
+
+
+# -------------------------------------- the accepted twin: a retrieved term name contains the banned word
+#
+# Contract 18.32's standing requirement: every wording guard needs an accepted twin, a legitimate sentence
+# with the same letters, asserted to pass. These names are real and were verified live on 2026-11-06:
+# R-HSA-8856828 is "Clathrin-mediated endocytosis", GO:0006898 is "receptor-mediated endocytosis", and
+# Reactome's disease sub-tree is full of "Defective <gene> causes <disease>" (R-HSA-3595177 "Defective
+# CHSY1 causes TPBS"). Each pair below differs only in whether the run really retrieved the name.
+
+CLATHRIN_NAME = "Clathrin-mediated endocytosis"
+CLATHRIN_ST_ID = "R-HSA-8856828"
+GO_ENDOCYTOSIS_NAME = "receptor-mediated endocytosis"
+DEFECTIVE_NAME = "Defective GALT causes galactosemia"
+
+
+def _recorded_pathway_result(name: str, st_id: str) -> str:
+    """One `reactome_pathways_for_gene` result as `PathwayRunState.texts()` records it: JSON, with `name`."""
+    return json.dumps(
+        {
+            "status": "ok",
+            "pathways": [{"st_id": st_id, "name": name, "evidence_tier": "database"}],
+            "reactome_release": RELEASE,
+        }
+    )
+
+
+def _recorded_term_result(name: str, term_id: str) -> str:
+    """One `string_enrichment` result as it is recorded: the term name under `name`, with its FDR."""
+    return json.dumps(
+        {
+            "status": "ok",
+            "terms": [{"term_id": term_id, "name": name, "p_value": 0.0001, "fdr": 0.003}],
+        }
+    )
+
+
+def test_a_retrieved_pathway_name_containing_a_banned_word_is_sayable_unquoted() -> None:
+    """The twin that the fix exists for: a membership answer MUST be able to name the pathway it found, and
+    the model naming it in prose is not a mechanism claim - the name is Reactome's words."""
+    evidence = [_recorded_pathway_result(CLATHRIN_NAME, CLATHRIN_ST_ID)]
+    sentence = f"APP is listed in {CLATHRIN_NAME} (Reactome {CLATHRIN_ST_ID})."
+    assert banned_words_in_model_text(sentence, evidence) == []
+
+
+def test_the_same_pathway_name_is_refused_when_no_tool_returned_it() -> None:
+    """One word of difference from the test above: provenance. Without a recorded result the name is just
+    the model's own wording, so the exemption buys nothing (the rule of contract 16.14)."""
+    sentence = f"APP is listed in {CLATHRIN_NAME} (Reactome {CLATHRIN_ST_ID})."
+    assert banned_words_in_model_text(sentence, []) == ["mediated"]
+
+
+def test_a_retrieved_go_term_name_containing_a_banned_word_is_sayable() -> None:
+    evidence = [_recorded_term_result(GO_ENDOCYTOSIS_NAME, "GO:0006898")]
+    sentence = f"The gene list overlaps {GO_ENDOCYTOSIS_NAME} (GO:0006898, FDR 0.003)."
+    assert banned_words_in_model_text(sentence, evidence) == []
+    assert banned_words_in_model_text(sentence, []) == ["mediated"]
+
+
+def test_a_real_reactome_disease_pathway_name_is_sayable_when_retrieved() -> None:
+    """A live instance the exemption closes as a side effect, not only the `mediated` case it was asked for:
+    `caus(e|es|ed|al|ing)` refuses Reactome's whole "Defective <gene> causes <disease>" naming convention,
+    so before this fix the agent could not report a disease pathway it had actually retrieved."""
+    evidence = [_recorded_pathway_result(DEFECTIVE_NAME, "R-HSA-5609975")]
+    sentence = f"Reactome v{RELEASE} lists GALT in {DEFECTIVE_NAME} (R-HSA-5609975)."
+    assert banned_words_in_model_text(sentence, evidence) == []
+    assert banned_words_in_model_text(sentence, []) == ["causes"]
+
+
+def test_a_banned_verb_added_beside_a_retrieved_term_name_still_fails() -> None:
+    """The widening exemption may not become a hole (18.32's note on instance 5): the NAME is blanked, the
+    sentence the model built round it is not."""
+    evidence = [_recorded_pathway_result(CLATHRIN_NAME, CLATHRIN_ST_ID)]
+    assert banned_words_in_model_text(f"APP drives {CLATHRIN_NAME}.", evidence) == ["drives"]
+    assert banned_words_in_model_text(
+        f"APP-mediated platelet degranulation, unlike {CLATHRIN_NAME}.", evidence
+    ) == ["mediated"]
+
+
+def test_a_substring_of_a_retrieved_term_name_exempts_nothing() -> None:
+    """Why whole names only, and the thing a future reader will want to undo: "triggers multiple
+    neurodegenerative pathways" is a substring of a real Reactome name, so a substring match would let the
+    model assemble the mechanism claim out of the database's parts and attribute it to nobody."""
+    assert banned_words_in_model_text(
+        "APP causes galactosemia.", [_recorded_pathway_result(DEFECTIVE_NAME, "R-HSA-5609975")]
+    ) == ["causes"]
+    assert banned_words_in_model_text(
+        "APP triggers multiple neurodegenerative pathways.",
+        [_recorded_pathway_result(CDK5_NAME, "R-HSA-8862803")],
+    ) == ["triggers"]
+
+
+def test_a_retrieved_name_is_matched_verbatim_and_not_case_folded() -> None:
+    """The conservative direction, recorded so it is not a surprise: a name retyped rather than copied is
+    not evidence that it is the name. The model has two legal routes - copy it, or quote it."""
+    evidence = [_recorded_pathway_result(CLATHRIN_NAME, CLATHRIN_ST_ID)]
+    assert banned_words_in_model_text("APP is listed in clathrin-mediated endocytosis.", evidence) == [
+        "mediated"
+    ]
+
+
+def test_a_term_name_that_is_only_a_banned_word_blanks_nothing() -> None:
+    """The degenerate case the length and leftover-word gates close: a `name` field holding nothing but a
+    banned verb may not license the model's own use of it."""
+    evidence = [json.dumps({"status": "ok", "terms": [{"term_id": "GO:1", "name": "binds"}]})]
+    assert banned_words_in_model_text("APP binds SNCA.", evidence) == ["binds"]
+    assert en.retrieved_term_names(evidence) == []
+
+
+def test_only_term_name_fields_are_read_never_a_string_annotation() -> None:
+    """`annotation` is STRING's UniProt function blurb and is saturated with "mediates"/"regulates"; reading
+    it would hand the model a mechanism-phrase donor. `statement` is this package's own vetted prose. A
+    model may still QUOTE either verbatim - that is the 16.14 route - but it may not say them as its own."""
+    evidence = [
+        json.dumps(
+            {
+                "status": "ok",
+                "mapped": [{"string_id": "9606.ENSP00000284981", "annotation": "mediated by clathrin"}],
+                "statement": "APP is mediated by nothing",
+            }
+        )
+    ]
+    assert en.retrieved_term_names(evidence) == []
+    assert banned_words_in_model_text("APP is mediated by clathrin.", evidence) == ["mediated"]
+
+
+def test_evidence_that_is_not_a_recorded_tool_result_contributes_no_term_names() -> None:
+    """A verified quote is a plain string, not JSON; it keeps the quoted-span route and donates no name."""
+    assert en.retrieved_term_names([f"name: {CLATHRIN_NAME}", "", "not json at all"]) == []
+    assert banned_words_in_model_text(
+        f'Reactome lists "{CLATHRIN_NAME}" for APP.', [f"name: {CLATHRIN_NAME}"]
+    ) == []
 
 
 def test_a_banned_verb_added_beside_a_vetted_caveat_still_fails() -> None:

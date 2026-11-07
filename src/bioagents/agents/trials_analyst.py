@@ -11,7 +11,9 @@ what may be reported is code:
   quote exemption is unconditional: once a sentence mentions ClinicalTrials.gov, any double-quoted span is
   exempt, so `ClinicalTrials.gov record NCT1: the drug "was ineffective".` would pass. On model text the
   16.14 rule applies instead -- a quoted span is exempt only when it occurs verbatim in a tool result this
-  run recorded or in one of the claim's verified quotes.
+  run recorded or in one of the claim's verified quotes. One other span is exempt: a disease name this run
+  actually sent as `query.cond`, so that a report about "Heart Failure" can name its own subject
+  (`blank_searched_conditions`; contract 18.21's over-wide guard, for the sixth time).
 * **The stop class is the rules' label, never the model's.** A statement may name a stop class only if
   `trials.landscape`'s rules assigned that class to that record in this run; naming any other class is
   rejected, in the same way agent 6 rejects a verdict word code did not decide. `unclear` stays `unclear`.
@@ -21,7 +23,10 @@ what may be reported is code:
   a run must never end without coverage because a disease name contained a banned stem.
 * **Every number in a statement must appear in ONE recorded result of the tool it names**, and a
   percentage must carry its denominator -- the number `percent_with_results` was computed over. Percentages
-  without denominators are the wave 6 bug this check exists for.
+  without denominators are the wave 6 bug this check exists for. Two limits on what counts as a number
+  (contract 17.5 and 17.6, the rules agents 8 and 9 use): a result's `provenance` is not evidence, because
+  the tool version and the run's own clock are not findings, and a whole number must EQUAL the value it
+  reports, so "33%" does not report 33.3.
 * **No finding is written to the gene dossier** (contract 18.9): trial records are not gene facts, so this
   agent emits no `Finding` at all and `WRITES_DOSSIER_FINDINGS` is False. The read-only `dossier_lookup` is
   registered, because prior work on a gene is how drug synonyms and codes are found before the registry is
@@ -146,6 +151,18 @@ _PERCENT_RE = re.compile(r"%|\bpercent(age)?\b", re.IGNORECASE)
 # 18.21 for this piece).
 _QUOTED_SPAN_RE = re.compile(r"\"[^\"\n]*\"")
 
+#: The query parameter whose value is a disease name. A span matching one of these values is exempt from the
+#: wording check (see `blank_searched_conditions`); no other query value is.
+_CONDITION_QUERY_KEY: Final = "query.cond"
+#: A condition shorter than this is never exempted: blanking a one- or two-letter span out of a sentence
+#: would hide words the guard exists to catch. `check_condition` refuses abbreviations anyway.
+_MIN_EXEMPT_CONDITION_CHARS: Final = 4
+
+#: Keys whose numbers never back a statement. `provenance` carries the tool version, the endpoint URL and
+#: the run's own timestamps, which are a record of how the answer was obtained, not of what was found
+#: (contract 17.5's provenance exclusion, as agents 8 and 9 apply it).
+_NON_EVIDENCE_KEYS: Final = frozenset({"provenance"})
+
 _NUMBER_RE: Final = re.compile(r"\d+(?:\.\d+)?")
 # Tokens that only look numeric: NCT02450006, PHASE3, 2015-000123-45, EudraCT ids. Removed before a
 # statement's numbers are checked, because they are identifiers, not counts.
@@ -230,23 +247,57 @@ def blank_verified_quotes(statement: str, evidence: Sequence[str]) -> str:
     return _QUOTED_SPAN_RE.sub(replace, statement)
 
 
-def banned_words_in_model_text(statement: str, evidence: Sequence[str] = ()) -> list[str]:
+def blank_searched_conditions(statement: str, conditions: Sequence[str]) -> str:
+    """The statement with each disease name this run actually searched blanked out, and nothing else.
+
+    "Heart Failure", "Renal Failure" and "Liver Failure" are real conditions, so a report about them could
+    not name its own subject in the model's voice: "Failure" matches the `fail` stem (contract 18.21's
+    over-wide guard, for the sixth time). The exemption is keyed off the `query.cond` values this run sent
+    to the registry, never off an allow-list of disease names we thought of: a name the run did not search
+    is still our own word. Only the matched span goes; every other word in the sentence is still checked.
+    """
+    out = statement
+    for condition in conditions:
+        out = re.sub(re.escape(condition), " ", out, flags=re.IGNORECASE)
+    return out
+
+
+def banned_words_in_model_text(
+    statement: str, evidence: Sequence[str] = (), conditions: Sequence[str] = ()
+) -> list[str]:
     """Banned words in text the MODEL wrote; a quoted span is data only if it is verbatim in `evidence`."""
     stripped = blank_verified_quotes(statement or "", evidence)
+    stripped = blank_searched_conditions(stripped, conditions)
     return sorted({match.group(0).lower() for match in BANNED_WORDS_RE.finditer(stripped)})
 
 
-def _wording_failures(prefix: str, statement: str, evidence: Sequence[str] = ()) -> list[str]:
+def _wording_failures(
+    prefix: str, statement: str, evidence: Sequence[str] = (), conditions: Sequence[str] = ()
+) -> list[str]:
     """The banned wording one model-written sentence uses, reported so the model can rewrite it."""
-    found = banned_words_in_model_text(statement, evidence)
+    found = banned_words_in_model_text(statement, evidence, conditions)
     if not found:
         return []
-    return [
-        f"{prefix}: the wording {found} may not be used about a trial (contract 18.0). A registry record is "
-        "what the sponsor entered, not a result: report the registry status and quote the whyStopped text as "
-        "recorded. Quotation marks do not make a phrase data -- a quoted span is accepted only when it "
-        "appears verbatim in a tool result from this run or in one of your verified quotes."
+    failures = [
+        f"{prefix}: the wording {found} may not be used about a trial in your own voice (contract 18.0). A "
+        "registry record is what the sponsor entered, not a result: report the registry status and quote the "
+        "whyStopped text as recorded. Quotation marks do not make a phrase data -- a quoted span is accepted "
+        "only when it appears verbatim in a tool result from this run or in one of your verified quotes."
     ]
+    # A disease name is not a judgement, and telling the model its own subject "may not be used about a
+    # trial" is unactionable. When a flagged word is part of a condition this run searched, say so and name
+    # the condition as it was searched: written that way, it is accepted above.
+    in_condition = sorted(
+        word for word in found if any(word in condition.lower() for condition in conditions)
+    )
+    if in_condition:
+        names = ", ".join(sorted(conditions))[:120]
+        failures.append(
+            f"{prefix}: {in_condition} is part of a disease name this run searched, and a disease name is "
+            f"not a judgement about a trial. This run searched: {names}. Write the condition exactly as it "
+            "was searched (or quote it) and the sentence is accepted."
+        )
+    return failures
 
 
 # ---------------------------------------------------------------- numbers (modelled on medchem's checks)
@@ -270,7 +321,14 @@ def _numbers_in(text: str, evidence: Sequence[str] = ()) -> list[tuple[float, in
 
 
 def _candidate_numbers(value: Any, out: list[float]) -> None:
-    """Collect every number a tool result (or a quote) contains, however deeply nested."""
+    """Collect every number a tool result (or a quote) contains, however deeply nested.
+
+    `provenance` is skipped at every depth (contract 17.5, excluded for agents 8 and 9 and kept excluded by
+    17.6): the stamp on the envelope is not a finding. Without this the tool version (0.1), the API version
+    in the endpoint URL (2) and the hour, minute and second the run happened all backed any statement that
+    named those numbers -- found because a test asserting "40%" was refused passed or failed depending on
+    the time of day.
+    """
     if isinstance(value, bool) or value is None:
         return
     if isinstance(value, (int, float)):
@@ -279,7 +337,9 @@ def _candidate_numbers(value: Any, out: list[float]) -> None:
         cleaned = re.sub(r"(?<=\d),(?=\d\d\d\b)", "", value)
         out.extend(float(match.group(0)) for match in _NUMBER_RE.finditer(cleaned))
     elif isinstance(value, dict):
-        for item in value.values():
+        for key, item in value.items():
+            if key in _NON_EVIDENCE_KEYS:
+                continue
             _candidate_numbers(item, out)
     elif isinstance(value, (list, tuple)):
         for item in value:
@@ -287,12 +347,20 @@ def _candidate_numbers(value: Any, out: list[float]) -> None:
 
 
 def _supported(number: float, decimals: int, candidates: Iterable[float]) -> bool:
-    """True when a number in a statement matches a number in the evidence, at the precision it was written."""
+    """True when a number in a statement matches a number in the evidence, at the precision it was written.
+
+    A whole number must EQUAL the value it reports (contract 17.6, the rule agents 8 and 9 use, which that
+    section extends to anything reusing their check): "33%" does not report 33.3, and "0" does not report
+    0.42. A number written with decimal places may be the value rounded to those places: "33.3" reports
+    33.33, because it says how precisely it is being written.
+    """
     tolerance = 10 ** -(decimals + 4)
-    return any(
-        abs(candidate - number) < 1e-9 or abs(round(candidate, decimals) - number) < tolerance
-        for candidate in candidates
-    )
+    for candidate in candidates:
+        if abs(candidate - number) < 1e-9:
+            return True
+        if decimals and abs(round(candidate, decimals) - number) < tolerance:
+            return True
+    return False
 
 
 def _missing_numbers(statement: str, evidence: Any, verbatim: Sequence[str] = ()) -> list[float]:
@@ -341,6 +409,21 @@ class _RunOutputs:
             self.ok(name)
             for name in ("ct_search_studies", "ct_get_study", "ct_primary_endpoints", "ct_data_version")
         )
+
+    def searched_conditions(self) -> list[str]:
+        """The `query.cond` values this run actually sent to ClinicalTrials.gov, longest first.
+
+        Read back out of the search tool's own recorded provenance, so this is what was asked of the
+        registry. The longest first so that a longer condition is blanked before a shorter one it contains.
+        """
+        found: set[str] = set()
+        for output in self.ok("ct_search_studies"):
+            provenance = output.get("provenance")
+            sent = provenance.get("query_sent") if isinstance(provenance, dict) else None
+            value = sent.get(_CONDITION_QUERY_KEY) if isinstance(sent, dict) else None
+            if isinstance(value, str) and len(value.strip()) >= _MIN_EXEMPT_CONDITION_CHARS:
+                found.add(value.strip())
+        return sorted(found, key=lambda name: (-len(name), name))
 
 
 class _RunEvidence:
@@ -667,10 +750,11 @@ def _statement_failures(
     outputs: _RunOutputs,
     known_ids: set[str],
     run_evidence: Sequence[str],
+    conditions: Sequence[str] = (),
 ) -> list[str]:
     """Everything wrong with one statement: wording, tier, record, numbers, percentages and the class."""
     prefix = f"statements[{index}]"
-    failures = _wording_failures(prefix, item.statement, run_evidence)
+    failures = _wording_failures(prefix, item.statement, run_evidence, conditions)
     failures += _tier_failures(prefix, item)
     failures += _nct_failures(prefix, item, known_ids)
     failures += _backing_failures(prefix, item, outputs, run_evidence)
@@ -680,14 +764,18 @@ def _statement_failures(
 
 
 def _claim_failures(
-    index: int, claim: Claim, session: RetrievalSession, run_evidence: Sequence[str]
+    index: int,
+    claim: Claim,
+    session: RetrievalSession,
+    run_evidence: Sequence[str],
+    conditions: Sequence[str] = (),
 ) -> list[str]:
     """One literature claim: its citations, its wording, and every number against its verified quotes."""
     prefix = f"claims[{index}]"
     failures = _citations_failures(prefix, claim.citations, session)
     quotes = _verified_quotes(claim.citations, session)
     verbatim = [*run_evidence, *quotes]
-    failures += _wording_failures(prefix, claim.statement, verbatim)
+    failures += _wording_failures(prefix, claim.statement, verbatim, conditions)
     if quotes:
         missing = _missing_numbers(claim.statement, quotes, verbatim)
         if missing:
@@ -707,7 +795,10 @@ def _submission_failures(
 ) -> list[str]:
     """All the reasons a submission cannot be stored; an empty list means it passes."""
     failures: list[str] = []
-    failures += _wording_failures("message", args.message, run_evidence)
+    # The disease names this run searched are exempt from the wording check wherever the model writes
+    # prose: a report about Heart Failure has to be able to name Heart Failure (contract 18.21).
+    conditions = outputs.searched_conditions()
+    failures += _wording_failures("message", args.message, run_evidence, conditions)
     # RAG before and after is required of every report, not only of "not found" (CLAUDE.md rule 5,
     # contract 18.9): a stored report with no retrieval at all would be an unsourced answer.
     if not searched():
@@ -726,9 +817,9 @@ def _submission_failures(
         failures.append("ok needs at least one statement about a tool result of this run")
     known_ids = _known_nct_ids(outputs)
     for index, item in enumerate(args.statements):
-        failures.extend(_statement_failures(index, item, outputs, known_ids, run_evidence))
+        failures.extend(_statement_failures(index, item, outputs, known_ids, run_evidence, conditions))
     for index, claim in enumerate(args.claims):
-        failures.extend(_claim_failures(index, claim, session, run_evidence))
+        failures.extend(_claim_failures(index, claim, session, run_evidence, conditions))
     return [failure[:_MAX_FAILURE_CHARS] for failure in failures]
 
 

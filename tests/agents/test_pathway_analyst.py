@@ -179,6 +179,55 @@ def test_the_same_name_is_not_data_when_no_tool_returned_it(monkeypatch: pytest.
     assert any("triggers" in failure for failure in failures)
 
 
+# "Clathrin-mediated endocytosis" is R-HSA-8856828 (stIdVersion R-HSA-8856828.5), verified live on
+# 2026-11-06. The banned-word stem covers the past participle `mediated` since that date, so this real
+# pathway name is the accepted twin that the stem's fix depends on (contract 18.32).
+CLATHRIN_NAME = "Clathrin-mediated endocytosis"
+CLATHRIN_ST_ID = "R-HSA-8856828"
+
+
+def test_a_retrieved_pathway_name_with_a_banned_verb_is_sayable_unquoted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The twin for the whole report path: a membership answer must be able to NAME the pathway it found,
+    in prose. The name came back from this run's own tool call, so it is the database's words, not ours."""
+    rows = [pathway_record(st_id=CLATHRIN_ST_ID, display_name=CLATHRIN_NAME)]
+    text = f"Reactome v{RELEASE} lists UniProt {APP_UNIPROT} in {CLATHRIN_ST_ID} ({CLATHRIN_NAME})."
+    run = rejecting_run(
+        monkeypatch,
+        pathway_statements=[statement(text, reference_id=CLATHRIN_ST_ID)],
+        reactome=_reactome_with(rows),
+    )
+    accepted(run.blocks()[-1])
+    assert run.report.status == "ok"
+
+
+def test_the_same_unquoted_name_is_refused_when_no_tool_returned_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One word of difference from the test above - provenance - and the sentence is a mechanism claim in
+    the model's own voice again."""
+    text = f"Reactome v{RELEASE} lists UniProt {APP_UNIPROT} in {PLATELET_ST_ID} ({CLATHRIN_NAME})."
+    run = rejecting_run(monkeypatch, pathway_statements=[statement(text)])
+    failures = run.failures()
+    assert any("mediated" in failure for failure in failures), failures
+    assert run.report.status == "error"
+
+
+def test_a_banned_verb_added_beside_a_retrieved_pathway_name_still_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The exemption blanks the NAME, never the sentence the model built round it."""
+    rows = [pathway_record(st_id=CLATHRIN_ST_ID, display_name=CLATHRIN_NAME)]
+    text = f"APP-mediated platelet degranulation, unlike {CLATHRIN_NAME}, is listed in {CLATHRIN_ST_ID}."
+    run = rejecting_run(
+        monkeypatch,
+        pathway_statements=[statement(text, reference_id=CLATHRIN_ST_ID)],
+        reactome=_reactome_with(rows),
+    )
+    assert any("mediated" in failure for failure in run.failures()), run.failures()
+
+
 def test_a_banned_verb_added_beside_a_quoted_vetted_caveat_still_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

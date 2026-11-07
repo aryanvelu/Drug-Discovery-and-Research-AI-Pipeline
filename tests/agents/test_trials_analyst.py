@@ -342,20 +342,14 @@ class TestARegistryRecordIsNotAResult:
         )
         accepted(run.blocks()[-1])
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "DEFECT (fifth over-wide guard, same shape as 18.17 item 3 and 18.21 item 2): a report about "
-            "Heart Failure trials cannot name the disease in the model's own voice. `check_condition` "
-            "accepts it, the search succeeds, the report's code-built coverage sentence quotes it -- and "
-            "then `banned_words_in_model_text` refuses the model's statement because \"Failure\" matches "
-            "the `fail` stem. The failure message says the wording 'may not be used about a trial', which "
-            "is wrong and unactionable for a disease name, and the system prompt never tells the model to "
-            "quote a condition. Renal, Respiratory and Liver Failure are the same. The narrow fix is to "
-            "exempt a span that matches a condition the run actually searched."
-        ),
-    )
     def test_a_disease_name_the_run_searched_may_be_named_unquoted(self) -> None:
+        """Fixed 2026-11-06: the sixth over-wide guard. A report about Heart Failure may name its subject.
+
+        `check_condition` accepts "Heart Failure", the search succeeds and the code-built coverage sentence
+        quotes it, but `banned_words_in_model_text` used to refuse the model's own statement because
+        "Failure" matches the `fail` stem. A span matching a condition this run actually searched is now
+        exempt (contract 18.21's lesson, same shape as 18.17 item 3).
+        """
         statement = "ct_search_studies read 4 record(s) for the condition Heart Failure as search s1."
         run = Run(
             happy(
@@ -364,6 +358,57 @@ class TestARegistryRecordIsNotAResult:
             )
         )
         accepted(run.blocks()[-1])
+
+    def test_the_exemption_is_the_searched_condition_and_not_a_list_of_disease_names(self) -> None:
+        """The refused twin: a disease the run never searched is still the model's own word.
+
+        The exemption is keyed off the recorded `query.cond` of this run, so searching Heart Failure does
+        not license "Renal Failure" -- a condition no tool in this run was asked about.
+        """
+        statement = "ct_search_studies read 4 record(s) for the condition Renal Failure as search s1."
+        run = Run(
+            happy(
+                condition=HEART_FAILURE_CONDITION,
+                statements=[stmt(statement, tool="ct_search_studies", tier="database")],
+            )
+        )
+        found = " ".join(failures_of(run))
+        assert "['failure']" in found, found
+        # The message has to be actionable for a disease name, not just "may not be used about a trial".
+        assert "is part of a disease name this run searched" in found
+        assert "This run searched: Heart Failure" in found
+
+    def test_the_rest_of_the_sentence_is_still_checked_around_the_condition(self) -> None:
+        """Blanking the condition blanks only the condition: a judgement beside it is still refused."""
+        statement = (
+            "ct_search_studies read 4 record(s) for the condition Heart Failure as search s1, which proved "
+            "the drug was effective."
+        )
+        run = Run(
+            happy(
+                condition=HEART_FAILURE_CONDITION,
+                statements=[stmt(statement, tool="ct_search_studies", tier="database")],
+            )
+        )
+        found = " ".join(failures_of(run))
+        assert "proved" in found and "effective" in found, found
+        assert "'failure'" not in found, "the searched condition is exempt, and nothing else is"
+
+    def test_a_condition_search_that_never_succeeded_exempts_nothing(self) -> None:
+        """Only a condition a search really returned for is exempt: a refused query exempts nothing."""
+        outputs = ta._RunOutputs()
+        outputs.record(
+            "ct_search_studies",
+            {"status": "refused", "provenance": {"query_sent": {"query.cond": "Heart Failure"}}},
+        )
+        assert outputs.searched_conditions() == []
+        outputs.record(
+            "ct_search_studies",
+            {"status": "ok", "provenance": {"query_sent": {"query.cond": "Heart Failure"}}},
+        )
+        assert outputs.searched_conditions() == ["Heart Failure"]
+        assert banned_words_in_model_text("Heart Failure trials", (), ["Heart Failure"]) == []
+        assert banned_words_in_model_text("Heart Failure trials") == ["failure"]
 
 
 # =====================================================================================================
@@ -650,12 +695,12 @@ class TestThePercentageDenominator:
         )
         accepted(run.blocks()[-1])
 
-    def test_a_percentage_rounded_to_a_whole_number_is_accepted_today(self) -> None:
-        """Observed behaviour, reported to the owner: 33 "rounds to" 33.3 under agent 14's own check.
+    def test_the_percentage_written_as_the_tool_reported_it_is_accepted(self) -> None:
+        """The accepted twin of the rule below: 33.3 is what the tool returned, so 33.3 passes.
 
-        Contract 17.6 tightened the opposite rule for agents 8 and 9 ("a whole number matches only a
-        result value equal to it"), and `trials_analyst._supported` does not implement that tightening.
-        The companion xfail below records the stricter reading.
+        This test used to record the looser behaviour (33 "rounds to" 33.3 and was accepted). The owner's
+        decision of 2026-11-06 aligned agent 14 with contract 17.6 -- a whole number must EQUAL the value
+        it reports -- so the same run is written here the way the rule requires.
         """
         script = [
             turn(search()),
@@ -668,7 +713,7 @@ class TestThePercentageDenominator:
                     statements=[
                         stmt(
                             "ct_landscape_counts over search s1 reports 1 of 3 completed trial(s) with "
-                            "posted results (33% of 3 completed trial(s))."
+                            "posted results (33.3% of 3 completed trial(s))."
                         )
                     ],
                 )
@@ -679,16 +724,8 @@ class TestThePercentageDenominator:
         assert run.result_for("ct_landscape_counts")["percent_with_results"] == 33.3
         accepted(run.blocks()[-1])
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "DEFECT (owner's call): `_supported` accepts a whole number that merely rounds to the reported "
-            "value, so \"33%\" passes for 33.3. Contract 17.6 tightened exactly this for agents 8 and 9 -- "
-            "a whole number must EQUAL the value -- and says the rule applies to anything reusing their "
-            "check. Agent 14 wrote its own looser copy."
-        ),
-    )
     def test_a_whole_number_must_equal_the_value_it_reports(self) -> None:
+        """Fixed 2026-11-06 (owner's call): "33%" no longer passes for 33.3 (contract 17.6)."""
         script = [
             turn(search()),
             turn(search_call(VASCULAR)),
@@ -738,10 +775,11 @@ class TestThePercentageDenominator:
 class TestProvenanceIsNotEvidence:
     """A number must come from a tool's *findings*, not from the stamp on the envelope.
 
-    `_backing_failures` hands `_missing_numbers` the whole tool result, provenance included, so the
-    tool version string, the endpoint URL and the run's own timestamps all become numbers that can back
+    `_backing_failures` used to hand `_missing_numbers` the whole tool result, provenance included, so the
+    tool version string, the endpoint URL and the run's own timestamps all became numbers that could back
     a statement. Contract 17.5 settled the opposite for agents 8 and 9 ("per-target / per-record scope
-    and provenance exclusion are unchanged") and 17.6 kept that clause.
+    and provenance exclusion are unchanged") and 17.6 kept that clause; `_candidate_numbers` now skips
+    `provenance` at every depth (fixed 2026-11-06).
     """
 
     RESULT: dict[str, Any] = {
@@ -758,21 +796,21 @@ class TestProvenanceIsNotEvidence:
     def test_a_number_in_the_body_is_backed(self) -> None:
         assert ta._missing_numbers("4 trial(s) were counted", self.RESULT) == []
 
-    def test_today_s_clock_reading_is_treated_as_evidence_today(self) -> None:
-        """Observed behaviour: 47 is the minute this result was stamped with, and it passes."""
-        assert ta._missing_numbers("47 trial(s) were counted", self.RESULT) == []
+    def test_the_same_number_in_the_body_is_still_evidence(self) -> None:
+        """The accepted twin: 47 is refused below because it was only the minute on the stamp.
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "DEFECT: `_backing_failures` checks a statement's numbers against the whole tool result, so "
-            "provenance backs them: the tool version (0.1), the API version in the source URL (2) and "
-            "the minute the run happened all count as evidence. Contract 17.5 excludes provenance from "
-            "this check for agents 8 and 9. Found here because a test asserting that '40%' is refused "
-            "passed and failed depending on the time of day."
-        ),
-    )
+        The same statement against a result that really counted 47 trials passes, so the fix excluded
+        provenance rather than the number 47. (This test used to record the broken behaviour: it asserted
+        that the clock reading backed the statement.)
+        """
+        counted = {**self.RESULT, "n_trials": 47}
+        assert ta._missing_numbers("47 trial(s) were counted", counted) == []
+
     def test_a_number_that_appears_only_in_provenance_is_not_evidence(self) -> None:
+        """Fixed 2026-11-06: the tool version (0.1) and the minute of the run are not findings.
+
+        Found because a test asserting that "40%" is refused passed or failed depending on the time of day.
+        """
         assert ta._missing_numbers("the index is 0.1", self.RESULT) == [0.1]
         assert ta._missing_numbers("47 trial(s) were counted", self.RESULT) == [47.0]
 

@@ -674,12 +674,19 @@ class _Support:
         )
 
     def failure(self, exc: Exception, *, provenance: dict[str, Any], ctx: ToolContext, tool: str) -> dict[str, Any]:
-        """A failed read reported as a failure, never as "not found"."""
-        logger.warning("%s failed (%s)", tool, type(exc).__name__)
+        """A failed read reported as an error, never as "not found".
+
+        The message is deliberately worded off the `fail` stem. `result` runs every message through
+        `checked_statement`, whose ban covers `fail(s|ed|ing|ure)?`, so the obvious sentence ("the read
+        failed") made this one code path raise `ValueError` and an HTTP error escaped every read tool as an
+        exception instead of the error result 15.10 requires. The guard is right to ban the word in a
+        sentence about a trial; it is our own wording that had to change (contract 18.21's lesson again).
+        """
+        logger.warning("%s did not complete (%s)", tool, type(exc).__name__)
         self.log(ctx, f"{tool}:error", {"error_type": type(exc).__name__}, error=_clip(exc, 400))
         return self.result(
             "error",
-            "The ClinicalTrials.gov read failed. Nothing follows from this: it is a failed request, not an "
+            "The ClinicalTrials.gov read did not complete. Nothing follows from this: it is an error, not an "
             "absence of records and not a result. See error_type and error_detail.",
             provenance=provenance,
             notes=[*CTGOV_NOTES, NOT_FOUND_NOTE],

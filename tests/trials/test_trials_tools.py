@@ -857,26 +857,20 @@ class TestOutputBudget:
 # =====================================================================================================
 
 
-#: Found by this test file. `_Support.failure()` writes its own message -- "The ClinicalTrials.gov read
-#: failed. Nothing follows from this: it is a failed request, ..." -- and passes it through
-#: `checked_statement`, whose `fail(s|ed|ing|ure)?` stem refuses it. So the one code path that exists to
-#: turn an HTTP failure into a result raises `ValueError` instead, and the registry reports
+#: Found by this test file, fixed 2026-11-06. `_Support.failure()` used to write its own message -- "The
+#: ClinicalTrials.gov read failed. Nothing follows from this: it is a failed request, ..." -- and pass it
+#: through `checked_statement`, whose `fail(s|ed|ing|ure)?` stem refused it. So the one code path that
+#: exists to turn an HTTP failure into a result raised `ValueError` instead, and the registry reported
 #: `error_kind="exception"` with the guard's internal text in place of the tool's own error shape (status,
-#: message, notes, provenance, `error_type`). Every read tool is affected: `ct_data_version`,
+#: message, notes, provenance, `error_type`). Every read tool was affected: `ct_data_version`,
 #: `ct_search_studies`, `ct_get_study` and `ct_primary_endpoints` all call `failure()`.
-#: This is the same shape as contract 18.17 item 3 (`FTO`) and 18.21 item 2 ("Heart Failure"): a guard
-#: wide enough to refuse correct output -- here, our own error wording. The smallest fix is to word the
-#: message without the stem ("The ClinicalTrials.gov read did not complete") or to exempt it as the
-#: coverage sentence is exempted; contract 15.10's "errors are results" requires one of the two.
-_FAILURE_WORDING_DEFECT = (
-    "DEFECT: _Support.failure()'s own message uses the banned `fail` stem, so checked_statement raises "
-    "and an HTTP failure escapes the tool as an exception instead of the contract's error result "
-    "(15.10 'errors are results', 18.0 'an HTTP failure is an error and says so')."
-)
+#: This was the same shape as contract 18.17 item 3 (`FTO`) and 18.21 item 2 ("Heart Failure"): a guard
+#: wide enough to refuse correct output -- here, our own error wording. The owner's decision was to reword
+#: the message ("The ClinicalTrials.gov read did not complete") and NOT to widen the guard, so the two
+#: tests below are live and the one after them checks both directions of the guard.
 
 
 class TestFailuresAndLogging:
-    @pytest.mark.xfail(strict=True, reason=_FAILURE_WORDING_DEFECT)
     def test_a_failed_read_is_an_error_and_never_a_not_found(self, api: CtApi) -> None:
         router = api.router()
         router.add("clinicaltrials.gov/api/v2/version", LLMServerError("ClinicalTrials.gov server error"))
@@ -889,7 +883,6 @@ class TestFailuresAndLogging:
         finally:
             harness.close()
 
-    @pytest.mark.xfail(strict=True, reason=_FAILURE_WORDING_DEFECT)
     def test_a_search_failure_is_an_error_with_the_type_named(self, api: CtApi) -> None:
         router = api.router()
         router.add("clinicaltrials.gov/api/v2/studies", LLMServerError("ClinicalTrials.gov server error"))
@@ -902,13 +895,26 @@ class TestFailuresAndLogging:
         finally:
             harness.close()
 
-    def test_the_failure_message_the_code_writes_is_what_the_guard_refuses(self) -> None:
-        """Pins the cause of the two xfails above, so the next reader sees it in one line."""
-        message = (
+    def test_the_failure_message_the_code_writes_passes_its_own_guard(self, api: CtApi) -> None:
+        """The accepted twin: our own error wording passes, and the banned stem is still refused.
+
+        Both directions are asserted on purpose. The fix for the defect above was to reword the message,
+        NOT to widen `banned_words`, so this test fails if someone loosens the guard instead.
+        """
+        router = api.router()
+        router.add("clinicaltrials.gov/api/v2/version", LLMServerError("ClinicalTrials.gov server error"))
+        harness = Tools(api, router=router)
+        try:
+            message = harness.ok("ct_data_version")["message"]
+        finally:
+            harness.close()
+        assert "did not complete" in message and "not a result" in message
+        assert banned_words(message) == [], "the message the code writes must pass the guard it is checked by"
+        refused = (
             "The ClinicalTrials.gov read failed. Nothing follows from this: it is a failed request, not an "
             "absence of records and not a result. See error_type and error_detail."
         )
-        assert banned_words(message) == ["failed"]
+        assert banned_words(refused) == ["failed"], "the guard must still refuse `failed` in our own voice"
 
     def test_every_tool_logs_its_name_its_inputs_its_duration_and_its_output(self, tools: Tools) -> None:
         tools.ok("ct_data_version")
