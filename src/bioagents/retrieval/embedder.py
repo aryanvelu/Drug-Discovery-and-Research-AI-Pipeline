@@ -40,6 +40,26 @@ class Embedder(Protocol):
         ...
 
 
+class QueryEmbedder(Protocol):
+    """An `Embedder` that also has a separate *query* path, as bge-style retrieval models need (18.12).
+
+    Deliberately a second protocol rather than an optional member of `Embedder`: a Protocol has no optional
+    members, so declaring `embed_query` on `Embedder` would mean `OpenAIEmbedder` and `FakeEmbedder` (both
+    symmetric, both with no query path) stopped satisfying the interface every call site is typed against.
+    Callers therefore ask for the query path and fall back to `embed` when the embedder has none.
+    """
+
+    dim: int
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        """Return one vector per text, in input order, each of length `dim` (the document path)."""
+        ...
+
+    def embed_query(self, text: str) -> list[float]:
+        """Return one vector for a search query, with whatever instruction prefix the model expects."""
+        ...
+
+
 def _check_texts(texts: list[str]) -> None:
     """Reject an empty list, non-string items and empty (or whitespace-only) strings."""
     if not isinstance(texts, list) or not texts:

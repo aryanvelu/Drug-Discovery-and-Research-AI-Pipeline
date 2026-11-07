@@ -14,6 +14,7 @@ import pytest
 
 from bioagents.config import EMBEDDING_DIM
 from bioagents.ingest import IngestReport, build_gene_query, ingest_gene, ingest_query
+from bioagents.ingest import pipeline as pipeline_module
 from bioagents.ingest.pipeline import DISEASE_SCOPE, HUMAN_SCOPE_EXCLUSION, MAX_RESULTS_CAP
 from bioagents.retrieval.guard import verify_quote
 from bioagents.steplog import MemorySink, StepLogger
@@ -465,6 +466,82 @@ def test_chunk_indexes_and_document_ids_line_up(make_ncbi) -> None:
 def test_the_report_echoes_the_query_it_ran(make_ncbi) -> None:
     run = one_paper(make_ncbi)
     assert run.report.query == QUERY
+
+
+# ================================================ the chunker is given this run's embedder (contract 18.18)
+
+
+class TokenLimitedEmbedder:
+    """A `CountingEmbedder` that also owns a tokenizer and a hard limit, as `LocalEmbedder` does.
+
+    Four tokens per word against a 200-token window -- nothing like the chunker's 1.7 words-per-token
+    estimate -- and `embed` **refuses** text over the limit instead of truncating it, exactly as the local
+    bge embedder must (contract 18.12). So a pipeline that chunked without consulting its embedder does not
+    merely produce slightly large chunks: the paper lands in `report.failures` and the index stays empty.
+    """
+
+    TOKENS_PER_WORD = 4
+
+    def __init__(self, max_tokens: int = 200, dim: int = EMBEDDING_DIM) -> None:
+        self.dim = dim
+        self._inner = CountingEmbedder(dim)
+        self._max_tokens = max_tokens
+        self.refused: list[int] = []
+
+    @property
+    def max_tokens(self) -> int:
+        return self._max_tokens
+
+    @property
+    def calls(self) -> list[list[str]]:
+        return self._inner.calls
+
+    def count_tokens(self, text: str) -> int:
+        return len(text.split()) * self.TOKENS_PER_WORD
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        for index, text in enumerate(texts):
+            count = self.count_tokens(text)
+            if count > self._max_tokens:
+                self.refused.append(count)
+                raise ValueError(f"texts[{index}] is {count} tokens, over the {self._max_tokens}-token limit")
+        return self._inner.embed(texts)
+
+
+def _long_body(sentences: int = 60) -> str:
+    return " ".join(f"The APOE4 allele was enriched in cohort {i} of carriers." for i in range(sentences))
+
+
+def test_chunks_are_sized_by_the_embedder_that_will_embed_them(make_ncbi) -> None:
+    """The pipeline hands `chunk_sections` its own embedder, so no chunk can be one the embedder refuses."""
+    embedder = TokenLimitedEmbedder()
+    run = Run(
+        make_ncbi,
+        papers=[paper("40000001", abstract=ABSTRACT, pmcid="PMC777")],
+        search_ids=["40000001"],
+        oa_uids={"777"},
+        jats={"777": jats_body(sections=(("Results", _long_body()),))},
+        embedder=embedder,
+    )
+    assert run.report.failures == [], "a chunk the embedder refuses loses the whole paper"
+    assert run.report.new_documents == 1 and run.report.chunks > 1
+    assert embedder.refused == []
+    for chunk in run.chunks:
+        assert embedder.count_tokens(chunk["text"]) <= embedder.max_tokens
+
+
+def test_the_chunker_is_called_with_the_pipelines_embedder(make_ncbi, monkeypatch) -> None:
+    """Pinned by identity as well as by behaviour: the argument at pipeline.py's `chunk_sections` call."""
+    seen: list[Any] = []
+    real = pipeline_module.chunk_sections
+
+    def spy(sections: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs.get("embedder"))
+        return real(sections, **kwargs)
+
+    monkeypatch.setattr(pipeline_module, "chunk_sections", spy)
+    run = one_paper(make_ncbi)
+    assert seen == [run.embedder]
 
 
 # ============================================================================== step logging (rule 6)

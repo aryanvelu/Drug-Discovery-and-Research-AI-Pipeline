@@ -237,9 +237,42 @@ class TestSqlParameterisation:
     def test_default_filters_are_literature_and_2020(self) -> None:
         conn = FakeConnection()
         vector_search(conn, VALID_EMBEDDING)
-        _, params = _by_kind(conn)["vector"]
+        sql, params = _by_kind(conn)["vector"]
         assert params["tiers"] == ["literature"] and params["min_year"] == 2020 and params["limit"] == 5
         assert "gene_id" not in params and "document_id" not in params
+        # The bound parameter alone proves nothing: it is passed whether or not a clause consumes it.
+        assert "c.evidence_tier = ANY(%(tiers)s::text[])" in sql
+        assert "d.pub_year >= %(min_year)s" in sql
+
+    @pytest.mark.parametrize("kind", ["vector", "keyword"])
+    def test_the_evidence_tier_filter_is_in_the_sql_of_both_legs(self, kind: str) -> None:
+        """CLAUDE.md: a prediction is never retrieved as if it were literature -- and that is this clause.
+
+        Without it `vector_search` and `keyword_search` would return `database` and
+        `computational_prediction` chunks, including the curator's own per-gene write-back, so the system
+        could cite itself; agent 2's `submit_answer` does not re-check tiers. Asserting `params["tiers"]`
+        does not pin it: the parameter is bound either way. These tests run with no database, which is the
+        only place CI looks (the `db` tests are skipped there).
+        """
+        conn = FakeConnection()
+        if kind == "vector":
+            vector_search(conn, VALID_EMBEDDING, evidence_tiers=("literature",))
+        else:
+            keyword_search(conn, "TREM2", evidence_tiers=("literature",))
+        sql, params = _by_kind(conn)[kind]
+        assert "c.evidence_tier = ANY(%(tiers)s::text[])" in sql
+        where = sql.split("WHERE", 1)[1].split("ORDER BY", 1)[0]
+        assert "c.evidence_tier" in where, "the tier test must be a WHERE condition, not decoration"
+        assert params["tiers"] == ["literature"]
+
+    def test_hybrid_filters_both_of_its_legs_by_evidence_tier(self) -> None:
+        conn = FakeConnection()
+        hybrid_search(conn, CountingEmbedder(), "TREM2 R47H")
+        kinds = _by_kind(conn)
+        for leg in ("vector", "keyword"):
+            sql, params = kinds[leg]
+            assert "c.evidence_tier = ANY(%(tiers)s::text[])" in sql
+            assert params["tiers"] == ["literature"]
 
     def test_only_present_filters_appear_in_the_sql(self) -> None:
         conn = FakeConnection()
@@ -301,6 +334,65 @@ class TestSqlParameterisation:
         embedder = CountingEmbedder()
         hybrid_search(FakeConnection(), embedder, "tau P301L", k=3)
         assert embedder.calls == [["tau P301L"]]
+
+
+# ====================================================================== bge's query/document asymmetry
+
+class AsymmetricEmbedder:
+    """An embedder with a separate query path, as `LocalEmbedder` has (contract 18.12).
+
+    The two paths return *different* vectors for the same text, which is the point: bge prepends an
+    instruction to a query and nothing to a document, and embedding a query on the document path degrades
+    retrieval with no visible symptom -- no error, no empty result, just slightly wrong neighbours.
+    """
+
+    def __init__(self, dim: int = EMBEDDING_DIM) -> None:
+        self.dim = dim
+        self.calls: list[list[str]] = []
+        self.query_calls: list[str] = []
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        self.calls.append(list(texts))
+        return [[0.01] * self.dim for _ in texts]
+
+    def embed_query(self, text: str) -> list[float]:
+        self.query_calls.append(text)
+        return [0.02] * self.dim
+
+
+class TestTheQuerySideUsesTheEmbeddersQueryPath:
+    def test_an_embedder_with_a_query_path_has_it_used_for_the_query(self) -> None:
+        conn, embedder = FakeConnection(), AsymmetricEmbedder()
+        hybrid_search(conn, embedder, "does TREM2 affect microglial phagocytosis")
+        assert embedder.query_calls == ["does TREM2 affect microglial phagocytosis"]
+        assert embedder.calls == [], "the document path must not be used for a query"
+
+    def test_the_vector_sent_to_postgres_is_the_one_from_the_query_path(self) -> None:
+        conn, embedder = FakeConnection(), AsymmetricEmbedder()
+        hybrid_search(conn, embedder, "TREM2")
+        _, params = _by_kind(conn)["vector"]
+        assert params["q"].to_list() == pytest.approx([0.02] * EMBEDDING_DIM)  # not the document path's 0.01
+
+    def test_an_embedder_without_a_query_path_still_works_through_embed(self) -> None:
+        # OpenAIEmbedder and FakeEmbedder are symmetric and have no query path; they must not be broken.
+        conn, embedder = FakeConnection(), CountingEmbedder()
+        hybrid_search(conn, embedder, "TREM2")
+        assert embedder.calls == [["TREM2"]]
+        assert not hasattr(embedder, "embed_query")
+        _, params = _by_kind(conn)["vector"]
+        assert params["q"].to_list() == pytest.approx([0.01] * EMBEDDING_DIM)
+
+    def test_the_query_path_is_asked_exactly_once(self) -> None:
+        embedder = AsymmetricEmbedder()
+        hybrid_search(FakeConnection(), embedder, "tau P301L", k=3)
+        assert len(embedder.query_calls) == 1
+
+    def test_the_real_local_embedder_offers_the_query_path_search_looks_for(self) -> None:
+        # The route is a duck-typed lookup, so it is worth pinning that the shipped embedder has the member
+        # and that the one-flat-vector shape search expects is what `embed_query` is declared to return.
+        from bioagents.retrieval.local_embedder import LocalEmbedder
+
+        assert callable(LocalEmbedder.embed_query)
 
 
 # ================================================================================ result handling

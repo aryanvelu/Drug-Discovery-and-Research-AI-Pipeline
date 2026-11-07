@@ -48,17 +48,50 @@ BGE_MAX_TOKENS = 512  # the installed model's max_seq_length, verified 2026-11-0
 
 # ============================================================================================ the fake
 
+# bge's own ids and its WordPiece limit, so the fake fails the way the real tokenizer does (18.20).
+UNK_TOKEN_ID = 100
+CLS_TOKEN_ID = 101
+SEP_TOKEN_ID = 102
+WORD_TOKEN_ID = 7  # any ordinary sub-word; never UNK_TOKEN_ID, or a long text would look full of unknowns
+MAX_INPUT_CHARS_PER_WORD = 100  # the installed model's value, verified 2026-11-05
+TRAILING_PUNCTUATION = ".,;:!?)]}\"'"
+
+
 class FakeTokenizer:
-    """Counts one token per whitespace word, plus [CLS] and [SEP], and records how it was called."""
+    """One token per whitespace word, plus [CLS]/[SEP], and `[UNK]` for a run WordPiece cannot break up.
+
+    Two WordPiece behaviours are modelled because the embedder's guards depend on them (contract 18.20):
+
+    1. A whitespace run longer than `max_input_chars_per_word` (100 for this model) is **not** split into
+       sub-words and is **not** counted as many tokens: the whole run collapses to one `[UNK]`. So a
+       4,800-character run counts as 3 tokens, sails through every length check, and embeds -- and two
+       different runs like it give the same vector, because both reduce to `[CLS] [UNK] [SEP]`.
+    2. Trailing punctuation is split off first, so `"<4,800 chars>?"` is `[UNK]` plus `"?"` -- two tokens,
+       with the whole payload still lost. A guard looking for *exactly one* unknown token missed that.
+
+    A long run made of real sub-words (`immunohistochemistry` x5, 100 characters) is inside the limit and
+    tokenizes normally, which is what keeps the guard from refusing legitimate biomedical text.
+    """
 
     def __init__(self, special_tokens: int = 2) -> None:
         self.special_tokens = special_tokens
+        self.unk_token_id = UNK_TOKEN_ID
         self.calls: list[dict[str, Any]] = []
 
     def __call__(self, text: str, **kwargs: Any) -> dict[str, list[int]]:
         self.calls.append({"text": text, **kwargs})
-        count = len(text.split()) + (self.special_tokens if kwargs.get("add_special_tokens") else 0)
-        return {"input_ids": list(range(count)), "attention_mask": [1] * count}
+        ids = [token for word in text.split() for token in self._word_ids(word)]
+        if kwargs.get("add_special_tokens") and self.special_tokens:
+            ids = [CLS_TOKEN_ID, *ids, *([SEP_TOKEN_ID] * (self.special_tokens - 1))]
+        return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+
+    def _word_ids(self, word: str) -> list[int]:
+        """One ordinary token per word; a run too long for WordPiece becomes [UNK] plus its punctuation."""
+        core = word.rstrip(TRAILING_PUNCTUATION)
+        tail = word[len(core) :]
+        if len(core) > MAX_INPUT_CHARS_PER_WORD:
+            return [self.unk_token_id, *([WORD_TOKEN_ID] * len(tail))]
+        return [WORD_TOKEN_ID]
 
 
 class FakeModel:
@@ -331,6 +364,95 @@ class TestCountTokens:
     def test_a_non_string_is_rejected(self, embedder: LocalEmbedder, bad: Any) -> None:
         with pytest.raises(ValueError, match="text must be a string"):
             embedder.count_tokens(bad)
+
+
+# ================================================== runs the tokenizer throws away (contract 18.20)
+
+LONG_RUN = "x" * 4800
+
+# 18.20's "verified passing" list: refusing any of these would break ingestion for the papers this
+# project reads, which is the failure mode an over-wide wording or length guard produces.
+LEGITIMATE_TEXTS = [
+    "TREM2 expression was increased 5-fold in microglia isolated from patients.",  # ordinary prose
+    "immunohistochemistry" * 5,  # 100 characters, but real sub-words: 32 tokens on the installed model
+    "CC(=O)Oc1ccccc1C(=O)O",  # a SMILES string
+    "ENSG00000130203 / HGNC:613 / P02649",  # an identifier list
+]
+
+
+class TestRunsTheTokenizerDiscardsAreRefused:
+    """Contract 18.20: the 512-token wall is not the only way a chunk's content can vanish.
+
+    bge's WordPiece tokenizer discards any unbroken run over `max_input_chars_per_word` (100) as a single
+    `[UNK]`. The count is *small*, so a token-length guard cannot see it: the chunk is stored, indexed and
+    cited as if it had been embedded while the model never saw a character of it, and two different runs
+    embed to the same vector. `FakeTokenizer` therefore models the unknown token; before it did not have
+    `unk_token_id` at all, so `_reject_if_unknown_words` returned at its first line in every test and this
+    guard's body never ran once.
+    """
+
+    def test_a_long_run_is_not_caught_by_any_length_check(self, embedder: LocalEmbedder) -> None:
+        # The premise of the guard: 4,800 characters count as [CLS] [UNK] [SEP].
+        assert embedder.count_tokens(LONG_RUN) == 3
+        assert embedder.count_tokens(LONG_RUN) < embedder.max_tokens
+
+    @pytest.mark.parametrize(
+        "payload",
+        [LONG_RUN, LONG_RUN + "?", "(" + LONG_RUN + ")", "y" * 200],
+        ids=["bare", "trailing_punctuation", "in_brackets", "two_hundred_chars"],
+    )
+    def test_a_document_holding_such_a_run_is_refused(
+        self, embedder: LocalEmbedder, model: FakeModel, payload: str
+    ) -> None:
+        text = f"Patients carried {payload} within the cohort."
+        assert embedder.count_tokens(text) <= embedder.max_tokens  # not a length problem
+        with pytest.raises(ValueError) as exc:
+            embedder.embed_documents([text])
+        message = str(exc.value)
+        assert "unknown token" in message  # it says what happened
+        assert "content is lost" in message  # and that this is loss, not merely over-length
+        assert model.encode_calls == []  # nothing embedded, not even partially
+
+    def test_the_punctuation_case_really_is_two_tokens(self, model: FakeModel) -> None:
+        # The first version of the guard looked for a run of exactly one unknown token and missed this:
+        # WordPiece splits the "?" off, so the payload is lost across two tokens.
+        ids = model.tokenizer(LONG_RUN + "?", add_special_tokens=False)["input_ids"]
+        assert len(ids) == 2 and UNK_TOKEN_ID in ids
+
+    def test_a_query_holding_such_a_run_is_refused_too(self, embedder: LocalEmbedder, model: FakeModel) -> None:
+        with pytest.raises(ValueError, match="unknown token"):
+            embedder.embed_query(f"what does {LONG_RUN} mean")
+        assert model.encode_calls == []
+
+    def test_the_decision_comes_from_the_tokenizer_not_from_the_length(
+        self, embedder: LocalEmbedder, model: FakeModel
+    ) -> None:
+        with pytest.raises(ValueError):
+            embedder.embed_documents([LONG_RUN])
+        asked = [
+            call for call in model.tokenizer.calls
+            if call["text"] == LONG_RUN and call.get("add_special_tokens") is False
+        ]
+        assert asked, "the guard must ask the tokenizer about the run itself, not read a private attribute"
+
+    @pytest.mark.parametrize("text", LEGITIMATE_TEXTS, ids=["prose", "long_real_word", "smiles", "identifiers"])
+    def test_legitimate_text_is_still_embedded(
+        self, embedder: LocalEmbedder, model: FakeModel, text: str
+    ) -> None:
+        """The accepted twin (CLAUDE.md): an over-wide guard refuses correct output and looks like uselessness."""
+        (vector,) = embedder.embed_documents([text])
+        assert len(vector) == LOCAL_EMBEDDING_DIM
+        assert model.encoded_texts == [text]
+
+    @pytest.mark.parametrize("text", LEGITIMATE_TEXTS, ids=["prose", "long_real_word", "smiles", "identifiers"])
+    def test_legitimate_text_is_still_accepted_as_a_query(self, embedder: LocalEmbedder, text: str) -> None:
+        assert len(embedder.embed_query(text)) == LOCAL_EMBEDDING_DIM
+
+    def test_a_run_past_the_check_threshold_but_tokenizable_is_accepted(self, embedder: LocalEmbedder) -> None:
+        # 81 characters: past the 80-character trigger, inside WordPiece's 100, made of real sub-words.
+        word = "immunohistochemistry" * 4 + "x"
+        assert len(word) > le._UNK_WORD_CHECK_FROM_CHARS
+        assert embedder.embed_documents([f"The {word} assay was repeated in triplicate."])
 
 
 # ============================================================================= bge's query/document asymmetry
