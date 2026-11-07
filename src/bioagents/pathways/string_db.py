@@ -56,6 +56,7 @@ from bioagents.genomics.cache import (
     MAX_BODY_BYTES,
     GenomicsHTTPClient,
     HttpCache,
+    QueryValue,
     cache_key,
 )
 from bioagents.llm.errors import (
@@ -207,7 +208,7 @@ class StringHTTPClient(GenomicsHTTPClient):
     of becoming a request failure.
     """
 
-    def _request_params(self, host: str, params: Mapping[str, Any] | None) -> dict[str, str]:
+    def _request_params(self, host: str, params: Mapping[str, Any] | None) -> dict[str, QueryValue]:
         """Query parameters plus `caller_identity`, set last so a caller cannot drop or override it."""
         full = super()._request_params(host, params)
         full["caller_identity"] = CALLER_IDENTITY
@@ -246,7 +247,7 @@ class StringHTTPClient(GenomicsHTTPClient):
             self._cache.write(key, raw)
         return parsed, not_found
 
-    def _get_once(self, host: str, url: str, params: dict[str, str]) -> tuple[bytes, str | None]:
+    def _get_once(self, host: str, url: str, params: dict[str, QueryValue]) -> tuple[bytes, str | None]:
         """One spaced GET; failures mapped exactly as the shared client maps them, 404 bodies returned."""
         self._wait_for_slot(host)
         try:

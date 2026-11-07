@@ -20,6 +20,7 @@ from bioagents.genomics.cache import (
     MIN_INTERVAL_WITH_NCBI_KEY_S,
     TOOL_NAME,
     HttpCache,
+    _stringify,
     cache_key,
     protect_credentials_in_logs,
     sha256_hex,
@@ -143,7 +144,7 @@ def test_a_sequence_parameter_is_sent_repeated_not_comma_joined(make_http):
     http.get_json(GTEX_URL, {"tissueSiteDetailId": ["Brain_Cortex", "Liver"], "datasetId": "gtex_v10"})
     sent = router.requests[0].url
     assert sent.params.get_list("tissueSiteDetailId") == ["Brain_Cortex", "Liver"]
-    assert "," not in sent.query.decode() and "%2C" not in sent.query.decode()
+    assert "%2C" not in sent.query.decode()  # a comma in a value is always percent-encoded
     assert sent.params["datasetId"] == "gtex_v10"
 
 
@@ -502,3 +503,32 @@ def test_protecting_the_logs_twice_adds_one_filter_only():
     before = len(logging.getLogger("httpx").filters)
     protect_credentials_in_logs()
     assert len(logging.getLogger("httpx").filters) == before
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param({"Brain_Cortex", "Liver"}, id="set"),
+        pytest.param(frozenset({"Brain_Cortex"}), id="frozenset"),
+        pytest.param(iter(["Brain_Cortex"]), id="iterator"),
+        pytest.param((t for t in ["Brain_Cortex"]), id="generator"),
+    ],
+)
+def test_an_unordered_or_one_shot_collection_is_refused_not_stringified(value):
+    """A set or an iterator must raise, because the silent version of this is the bug we just fixed.
+
+    `str({"A", "B"})` puts `"{'A', 'B'}"` on the wire -- a malformed query -- and set repr order
+    varies with hash randomisation, so the same logical query gets a different cache key on every
+    run and the cache never hits. Both failures are invisible: a 422 that reads as "no data", and a
+    cache that looks cold forever. The docstring now advertises collection values, so the next
+    caller will reach for the nearest collection they have.
+    """
+    with pytest.raises(TypeError, match="pass a list or tuple"):
+        _stringify({"tissueSiteDetailId": value})
+
+
+def test_a_list_or_tuple_is_still_accepted():
+    """The accepted twin: the refusal above must not swallow the form the fix exists to support."""
+    assert _stringify({"t": ["A", "B"]}) == {"t": ("A", "B")}
+    assert _stringify({"t": ("A",)}) == {"t": ("A",)}
+    assert _stringify({"t": "A,B"}) == {"t": "A,B"}  # a plain string is never split

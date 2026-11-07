@@ -25,7 +25,7 @@ import random
 import re
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlsplit
@@ -104,7 +104,13 @@ def _stringify(params: Mapping[str, Any] | None) -> dict[str, QueryValue]:
     **repeated** (`t=A&t=B`) rather than as one comma-joined value. GTEx validates
     `tissueSiteDetailId` one value at a time and answers HTTP 422 to the comma-joined form
     (verified live 2026-11-06), and the same is true of other enum-per-value parameters. An empty
-    sequence is dropped, exactly as `httpx` drops it, so the key matches what went on the wire.
+    sequence is dropped here, before either the key or the request is built, so the two cannot
+    diverge by construction -- a stronger guarantee than relying on `httpx` to drop it too.
+
+    Only a list or tuple counts as a repeated parameter. Any other iterable raises: a `set` has no
+    stable order, so `str(value)` would put `"{'A', 'B'}"` on the wire AND give the same logical
+    query a different cache key on every process. That is silent -- a malformed request and a cache
+    that never hits -- which is the failure this function exists to prevent.
     """
     if not params:
         return {}
@@ -117,6 +123,13 @@ def _stringify(params: Mapping[str, Any] | None) -> dict[str, QueryValue]:
             if items:
                 out[str(key)] = items
             continue
+        if isinstance(value, (set, frozenset)) or (
+            isinstance(value, Iterable) and not isinstance(value, (str, bytes, bytearray, Mapping))
+        ):
+            raise TypeError(
+                f"query parameter {key!r} is a {type(value).__name__}: pass a list or tuple. A set or "
+                "an iterator has no stable order, so the cache key would change between runs."
+            )
         out[str(key)] = str(value)
     return out
 

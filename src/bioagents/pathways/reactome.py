@@ -56,6 +56,7 @@ from bioagents.genomics.cache import (
     MAX_BODY_BYTES,
     GenomicsHTTPClient,
     HttpCache,
+    QueryValue,
     cache_key,
 )
 from bioagents.llm.errors import (
@@ -347,7 +348,7 @@ class ReactomeHTTPClient(GenomicsHTTPClient):
         return ReactomeAnswer(found=True, payload=parsed)
 
     def _get_once(
-        self, host: str, url: str, params: Mapping[str, str]
+        self, host: str, url: str, params: Mapping[str, QueryValue]
     ) -> tuple[bytes | None, list[str]]:
         """One spaced GET: (body, []) on success, (None, messages) for Reactome's `NOT_FOUND` 404.
 

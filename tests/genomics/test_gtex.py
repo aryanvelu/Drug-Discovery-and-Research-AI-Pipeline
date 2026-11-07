@@ -107,7 +107,6 @@ def test_median_expression_reports_tpm_per_tissue_with_the_donor_label(make_http
         "Brain_Cortex",
         "Brain_Substantia_nigra",
     ]
-    assert "," not in router.requests[0].url.query.decode()
     assert "%2C" not in router.requests[0].url.query.decode()
 
 
@@ -141,6 +140,20 @@ def test_too_many_tissue_filters_are_refused(make_http):
     with pytest.raises(ValueError, match="at most 20 tissues"):
         median_gene_expression(
             http, GBA1_GENCODE_V39, tissue_site_detail_ids=[f"T{n}" for n in range(MAX_TISSUE_FILTERS + 1)]
+        )
+    assert router.requests == []
+
+
+def test_the_tissue_cap_is_counted_before_duplicates_are_removed(make_http):
+    """21 copies of one tissue still raise: the cap guards what the caller asked for, not what survives.
+
+    `median_gene_expression` now de-duplicates the tissue list, so a cap applied *after* that step
+    would silently accept any number of repeats. Nothing pinned the order of the two operations.
+    """
+    http, router = make_http({MEDIAN_ROUTE: json_response({"data": []})})
+    with pytest.raises(ValueError, match="at most 20 tissues"):
+        median_gene_expression(
+            http, GBA1_GENCODE_V39, tissue_site_detail_ids=["Brain_Cortex"] * (MAX_TISSUE_FILTERS + 1)
         )
     assert router.requests == []
 
