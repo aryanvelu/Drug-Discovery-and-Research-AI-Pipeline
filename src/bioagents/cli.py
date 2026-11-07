@@ -250,8 +250,10 @@ def _key_values(data: dict[str, Any], indent: int = 0) -> list[str]:
         if _is_empty(value):
             continue
         if isinstance(value, dict):
+            # Through `_readable_lines`, so a claim or reference held directly under a key gets its own
+            # form (and its internal ids stay hidden) exactly as it does inside a list.
             lines.append(f"{pad}{_safe(key)}:")
-            lines += _key_values(value, indent + 2)
+            lines += [f"{pad}  {line}" for line in _readable_lines(value)]
         elif isinstance(value, list):
             if all(not isinstance(item, (dict, list)) for item in value):
                 lines.append(f"{pad}{_safe(key)}: {', '.join(_safe(item) for item in value)}")
