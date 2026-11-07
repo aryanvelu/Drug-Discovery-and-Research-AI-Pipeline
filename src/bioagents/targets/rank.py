@@ -74,8 +74,10 @@ COMPOSITE_TIER = "computational_prediction"
 DERIVED_FROM = "database"
 
 # Which Open Targets datatype ids feed each weight key of `Settings.target_rank_weights`. The weight keys
-# are the owner's proposal (contract 16.8) and three of them are Open Targets datatype ids already; the two
-# that are not are mapped here and nowhere else:
+# are the owner's "Genetics-first" choice (contract 18.43 item 3) and four of them are Open Targets datatype
+# ids already (`genetic_association`, `animal_model`, `affected_pathway`, `clinical` - the 26.09 id for
+# drugs and clinical candidates; there is no `known_drug` datatype); the two that are not are mapped here
+# and nowhere else:
 #   `expression` -> `rna_expression`, the datatype id Open Targets uses (seen live, research/04);
 #   `literature` -> `literature` AND `genetic_literature`, because BOTH are text-mined co-mention scores and
 #   `genetic_literature` must never be folded into the experimental `genetic_association` component.
@@ -110,9 +112,10 @@ MISSING_COMPONENT_NOTE = (
     "against the target."
 )
 UNWEIGHTED_NOTE = (
-    "unweighted_datatypes are datatype scores Open Targets reports for this pair that no weight key covers "
-    "(for example somatic_mutation or affected_pathway). They are shown with their values and contribute "
-    "0.0 to the composite, so nothing is hidden by the weighting."
+    "unweighted_datatypes are datatype scores Open Targets reports for this pair that no weight key covers, "
+    "or that a weight key covers with a weight of 0 (for example somatic_mutation, or clinical while its "
+    "weight is 0). They are shown with their values and contribute 0.0 to the composite, so nothing is "
+    "hidden by the weighting."
 )
 NOT_RANKED_NOTE = (
     "Only the rows Open Targets returned for this page were ranked, in its own score order. A target "
@@ -288,8 +291,14 @@ def priority_score(components: Sequence[RankComponent]) -> float:
 
 
 def _unweighted(association: Association, weights: Mapping[str, float]) -> dict[str, float]:
-    """Datatype scores Open Targets reports that no weight key covers; shown, with weight zero."""
-    covered = {datatype for name in weights for datatype in component_datatypes(name)}
+    """Datatype scores Open Targets reports that no positive weight covers; shown, contributing zero.
+
+    A key configured with weight 0 (contract 18.43: `clinical`) does not count as covering its datatypes,
+    so their scores are still listed here, labelled unweighted, on every row that has them.
+    """
+    covered = {
+        datatype for name, weight in weights.items() if weight > 0.0 for datatype in component_datatypes(name)
+    }
     return {key: value for key, value in association.breakdown().items() if key not in covered}
 
 
@@ -358,7 +367,10 @@ def _ranked_row(
     other = sum(
         c.weighted for c in components if c.name != GENETIC_COMPONENT and not c.text_mined
     ) / total_weight
-    missing = [c.name for c in components if not c.present]
+    # Absence is read from the datatypes Open Targets actually returned, never from the weight keys alone, so
+    # a statement cannot call a returned datatype absent (the `known_drug` defect, contract 18.43 item 3).
+    returned = set(association.breakdown())
+    missing = [c.name for c in components if not returned.intersection(c.datatypes)]
     row = RankedTarget(
         rank=opentargets_rank,  # replaced below, once every composite is known
         target_id=association.target_id or "",
@@ -828,7 +840,8 @@ def make_rank_targets_tool(
         name="rank_targets",
         description=(
             "Rank the targets Open Targets associates with one disease id, in code, using the weights in "
-            "configuration (genetic_association, known_drug, animal_model, expression, literature). The "
+            "configuration (genetic_association, animal_model, affected_pathway, expression, literature, and "
+            "clinical, whose weight may be 0, in which case its score is still shown, labelled unweighted). The "
             "weights are an UNCALIBRATED proposal and the composite score is this agent's arithmetic over "
             "Open Targets' datatype scores, not an Open Targets number: Open Targets' own score and rank "
             "are shown on every row, with every component, its weight and its weighted contribution, so the "

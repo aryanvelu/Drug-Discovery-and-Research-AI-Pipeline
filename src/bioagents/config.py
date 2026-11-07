@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field, SecretStr
 # schema (migration 0005). Per-run overrides go through Settings.embedding_dim (env EMBEDDING_DIM).
 EMBEDDING_DIM = 1024
 MIN_PUB_YEAR = 2020   # literature scope: 2020-01-01 onwards
-DEFAULT_RETRIEVAL_MIN_SCORE = 0.25  # UNCALIBRATED starting value; see Settings.retrieval_min_score
+DEFAULT_RETRIEVAL_MIN_SCORE = 0.68  # measured 2026-11-07 for BAAI/bge-large-en-v1.5; see Settings.retrieval_min_score
 
 
 class Settings(BaseModel):
@@ -43,8 +43,11 @@ class Settings(BaseModel):
     # mentions the gene -- made --ingest a permanent silent no-op for that gene.
     min_literature_documents: int = Field(default=5, gt=0)
 
-    # Relevance floor for vector hits (cosine similarity). UNCALIBRATED: 0.25 is a placeholder and must be
-    # tuned on the evaluation set in piece 1.3 before anything relies on it.
+    # Relevance floor for vector hits (cosine similarity), contract 18.43 item 1. Measured 2026-11-07 against
+    # the live index, n=45 questions, one labeller: 0% of 900 junk/question pairs pass, 7 of 10 unanswerable
+    # in-domain questions return empty, 100% of 139 labelled relevant hits are kept (lowest seen 0.711).
+    # The value is specific to BAAI/bge-large-en-v1.5: re-measure after a large ingest or an embedder change.
+    # Keyword hits in hybrid_search bypass this floor (unchanged, recorded).
     retrieval_min_score: float = DEFAULT_RETRIEVAL_MIN_SCORE
 
     max_steps: int = 12
@@ -97,10 +100,12 @@ class Settings(BaseModel):
     ot_max_associations: int = 25
     target_rank_weights: dict[str, float] = Field(
         default_factory=lambda: {
-            "genetic_association": 0.4, "known_drug": 0.25, "animal_model": 0.15,
-            "expression": 0.1, "literature": 0.1,
+            "genetic_association": 0.6, "animal_model": 0.15, "affected_pathway": 0.1,
+            "expression": 0.1, "literature": 0.05, "clinical": 0.0,
         }
-    )  # a proposal from the research, UNCALIBRATED
+    )  # owner's "Genetics-first" choice (contract 18.43 item 3), UNCALIBRATED: never fitted to any outcome.
+    # `clinical` is the Open Targets 26.09 datatype id for drugs and clinical candidates (there is no
+    # `known_drug` datatype). Its weight of 0 keeps its score visible on every row, labelled unweighted.
 
     def dsn(self) -> str:
         """Connection string including the password (never log this)."""
