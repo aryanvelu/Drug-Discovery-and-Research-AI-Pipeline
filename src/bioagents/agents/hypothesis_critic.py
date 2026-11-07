@@ -114,6 +114,8 @@ MISCONDUCT_RE: Final = re.compile(
     r"\b(misconduct|fraud\w*|fabricat\w*|falsif\w*|plagiar\w*|dishonest\w*|deceptive|deceit\w*|faked|"
     r"fake (?:data|results?|images?|figures?)|doctored|made[- ]up|"
     r"(?:data|image|figure|result)s? manipulation|manipulat\w* (?:the )?(?:data|results?|images?|figures?)|"
+    r"manipulation of (?:the )?(?:data|results?|images?|figures?)|"
+    r"(?:data|results?|images?|figures?) (?:was|were|had been|have been|has been) (?:deliberately )?manipulated|"
     r"(?:deliberately|intentionally) mislead\w*|research integrity violation)\b",
     re.IGNORECASE,
 )
@@ -125,7 +127,7 @@ ABSENCE_RE: Final = re.compile(
     re.IGNORECASE,
 )
 _NO_COUNTER_RE: Final = re.compile(
-    r"\bno (?:contradict\w*|contrary|counter[- ]?\w*|opposing) (?:evidence|passages?|studies|papers?)\b",
+    r"\bno (?:contradict\w*|contrary|counter|opposing)(?:[- ]?evidence\b|\s+(?:evidence|passages?|studies|papers?)\b)",
     re.IGNORECASE,
 )
 _NOTHING_FOUND_RE: Final = re.compile(

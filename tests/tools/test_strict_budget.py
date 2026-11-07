@@ -1591,3 +1591,147 @@ def test_each_covered_agent_is_actually_exercised_here():
         assert source.count(module) >= 2, (
             f"{module} is listed as covered but appears only in the list: add a per-agent case"
         )
+
+
+# BEGIN agent 18 (hypothesis_critic, piece 9.4B) -- added by the agent-18 test-writer as a separate block
+# so it merges cleanly beside the agent-17 block. The critic's registry is submit_critique (critical) plus
+# its seven check tools (contract 19.2) plus vector_search and get_chunk.
+# ======================================================================================================
+
+AGENT18_CLAIM = "APOE4 carriers show higher amyloid PET signal than non-carriers."
+AGENT18_TOOLS = (
+    "submit_critique", "check_retraction", "recompute_p", "grim_check", "adjust_pvalues",
+    "tier_and_wording_audit", "check_independence", "find_contradicting_evidence", "vector_search", "get_chunk",
+)
+
+
+class _Agent18PrefetchConn:
+    """The critic opens one connection before the loop even for an uncited claim; nothing is queried."""
+
+    def cursor(self) -> Any:
+        raise AssertionError("a strict-budget test must not query the database")
+
+    def close(self) -> None:
+        return None
+
+
+def agent18_run(script: list[Any]) -> tuple[FakeLLMClient, Any]:
+    """Run agent 18 end to end on a scripted fake LLM; Crossref/Europe PMC refuse, no database queries."""
+    from bioagents.agents import hypothesis_critic as hc
+    from bioagents.critic.retraction import critic_http_client
+
+    llm = FakeLLMClient(list(script))
+    http = critic_http_client(transport=httpx.MockTransport(deny_network), min_interval_s=0.0,
+                              sleep=lambda _seconds: None)
+    try:
+        report = hc.critique(
+            llm, _Agent18PrefetchConn, FakeEmbedder(), AGENT18_CLAIM,
+            settings=Settings(ncbi_email="tester@example.org"), session=RetrievalSession(),
+            logger=StepLogger("strict-budget-agent18", [MemorySink()]), critic_http=http,
+        )
+    finally:
+        http.close()
+    return llm, report
+
+
+def _agent18_requests(tmp_path: Path) -> list[LLMRequest]:
+    return agent18_run([text_response("stopping here")])[0].requests
+
+
+def agent18_registry(critical: bool = True) -> ToolRegistry:
+    """Agent 18's real registry, built by the agent's own `_registry` with fake dependencies."""
+    from bioagents.agents import hypothesis_critic as hc
+    from bioagents.critic.retraction import RetractionChecker, critic_http_client
+    from bioagents.critic.tools import make_critic_tools
+
+    http = critic_http_client(transport=httpx.MockTransport(deny_network), min_interval_s=0.0,
+                              sleep=lambda _seconds: None)
+    session = RetrievalSession()
+    critic_tools, _record = make_critic_tools(
+        checker=RetractionChecker(http, mailto=None), conn_factory=no_database, embedder=FakeEmbedder(),
+        session=session, settings=Settings(),
+    )
+    registry = hc._registry(
+        critic_tools, log=hc._RunLog(), context=None, sink=[], conn_factory=no_database,  # type: ignore[arg-type]
+        embedder=FakeEmbedder(), session=session, settings=Settings(),
+    )
+    if critical:
+        return registry
+    return registry_of(*[
+        registry.get(spec.name).model_copy(update={"critical": False})  # type: ignore[union-attr]
+        if spec.name == "submit_critique" else registry.get(spec.name)  # type: ignore[arg-type]
+        for spec in registry.specs()
+    ])
+
+
+def test_agent18_registry_fits_with_submit_critique_strict(tmp_path):
+    llm, report = agent18_run([text_response("stopping here")])
+    assert report.status == "error"  # ended its turn without a critique; terminal, not a crash
+    specs = specs_of(llm.requests)
+    assert [spec.name for spec in specs] == list(AGENT18_TOOLS)
+    budget = strict_budget(specs)
+    assert budget.fits, (budget.strict_tools, budget.optional, budget.union, budget.properties)
+    assert budget.properties <= STRICT_MAX_PROPERTIES, ("properties", budget.properties)
+    assert budget.optional <= STRICT_MAX_OPTIONAL, ("optional", budget.optional)
+    assert budget.union <= STRICT_MAX_UNION, ("union", budget.union)
+    assert strict_map(specs)["submit_critique"] is True, "submit_critique must be strict (critical)"
+    assert "submit_critique" not in budget.non_strict
+
+
+def test_agent18_measured_surface_sends_every_tool_strict(tmp_path):
+    """Measured 2026-11-07 on this branch: 47 properties of 60, 8 optional, 7 union, nothing downgraded --
+    and 9,989 strict-schema bytes, 11 under the advisory 10,000 of 18.24. Pinned so the next field added to
+    any critic tool shows up here as a number (agent 6 was refused live at 57 properties, 18.44 item 3)."""
+    specs = specs_of(_agent18_requests(tmp_path))
+    assert total_properties(specs) == AGENT18_PROPERTIES
+    budget = strict_budget(specs)
+    assert budget.non_strict == AGENT18_NON_STRICT == []
+    assert (budget.strict_tools, budget.optional, budget.union, budget.properties) == AGENT18_IF_ALL_STRICT
+    assert budget.schema_chars == AGENT18_SCHEMA_CHARS
+    assert budget.schema_chars <= STRICT_MAX_SCHEMA_CHARS
+    assert all(spec.strict for spec in specs), [s.name for s in specs if not s.strict]
+
+
+AGENT18_PROPERTIES = 47
+AGENT18_IF_ALL_STRICT = (10, 8, 7, AGENT18_PROPERTIES)
+AGENT18_NON_STRICT: list[str] = []
+AGENT18_SCHEMA_CHARS = 9_989
+
+
+def test_agent18_submit_critique_is_critical_and_advertised_strict():
+    from bioagents.agents import hypothesis_critic as hc
+
+    tool = hc.make_submit_critique_tool(None, [])  # type: ignore[arg-type]  # context is read only at run time
+    assert tool.critical is True, "mark submit_critique critical=True so specs() keeps it strict first"
+    (advertised,) = registry_of(tool).specs()
+    assert advertised.name == "submit_critique" and advertised.strict is True
+
+
+def test_agent18_submit_critique_survives_every_downgrade_step():
+    registry = agent18_registry()
+    forced: list[str] = []
+    for _ in range(50):
+        drop = registry.next_downgrade(forced)
+        if drop is None:
+            break
+        assert drop.name != "submit_critique", "the grammar fallback must never drop the critical tool"
+        forced.append(drop.name)
+        assert strict_map(registry.specs(forced))["submit_critique"] is True
+    else:
+        pytest.fail("next_downgrade never ran out of non-critical tools")
+    assert [spec.name for spec in registry.specs(forced) if spec.strict] == ["submit_critique"]
+
+
+def test_the_critical_flag_is_what_protects_agent18_submit_critique():
+    """Non-vacuity: with `critical` cleared, the same walk offers submit_critique up like any other tool."""
+    mutated = agent18_registry(critical=False)
+    forced: list[str] = []
+    while (drop := mutated.next_downgrade(forced)) is not None:
+        forced.append(drop.name)
+    assert "submit_critique" in forced
+    assert [spec.name for spec in mutated.specs(forced) if spec.strict] == []
+
+
+AGENTS_COVERED_HERE.add("hypothesis_critic")
+
+# END agent 18 (hypothesis_critic) block

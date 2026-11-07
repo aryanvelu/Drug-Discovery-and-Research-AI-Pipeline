@@ -43,7 +43,7 @@ from bioagents.agents.experiment_designer import (
     number_in_scope,
     result_scopes,
 )
-from bioagents.config import Settings
+from bioagents.config import EMBEDDING_DIM, Settings
 from bioagents.llm.errors import LLMAuthError
 from bioagents.llm.fake import FakeLLMClient
 from bioagents.llm.types import LLMResponse, ToolCall
@@ -195,7 +195,7 @@ def assumed_script(body: dict[str, Any] | None = None) -> list[LLMResponse]:
 class FailingEmbedder:
     """An embedder whose every call fails, as an out-of-credit OpenAI account does."""
 
-    dim = 1024
+    dim = EMBEDDING_DIM
 
     def __init__(self) -> None:
         self.calls = 0
