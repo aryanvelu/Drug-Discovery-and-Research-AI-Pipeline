@@ -1553,7 +1553,7 @@ def _ranking_message(identity: GeneIdentity, ranking: TissueRanking) -> str:
     message = (
         f"GTEx {_ext(ranking.dataset_id)} lists a median expression of {_ext(identity.symbol)} for "
         f"{len(ranking.tissues)} tissues (healthy post-mortem donors; descriptive, no p-values). Highest median: "
-        f"{_ext(top.tissue)} ({top.median_tpm:g} TPM)."
+        f"{_ext(top.tissue)} ({top.median_tpm:.4g} TPM)."  # 4 significant figures, as every displayed float
     )
     if ranking.brain_ranks:
         tissue, rank = min(ranking.brain_ranks.items(), key=lambda kv: (kv[1], kv[0]))

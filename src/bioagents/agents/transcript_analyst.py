@@ -16,6 +16,8 @@ The model plans and words the report; code decides everything that must hold:
   provider down or out of credits) allows `literature_status="unavailable"` with tool-backed statements only, and
   the recorded failure is returned as `literature_unavailable_reason`.
 * Statement numbers match a result value exactly or at the precision the statement writes (16.14's rule).
+* The model sees every float at 4 significant figures (17.8 piece 5.11 item 3, applied to agent 8); the recorded
+  outputs, findings and report keep full precision, and a number copied from the display always matches.
 * Requests outside v1 (disease differential transcript usage, long-read isoform discovery, poly(A) site
   calling, translation efficiency) are refused in code before the loop runs.
 * Findings for the dossier are built in code from tool outputs, tier `database` only (MANE transcript, UTR
@@ -53,6 +55,7 @@ from bioagents.retrieval import (
     make_get_chunk_tool,
     make_vector_search_tool,
 )
+from bioagents.singlecell.tools import round_for_display
 from bioagents.steplog import MemorySink, StepLogger
 from bioagents.tools import Tool, ToolContext, ToolRegistry
 from bioagents.transcripts.tools import BANNED_WORDS, TOOL_VERSION, make_transcript_tools
@@ -259,8 +262,22 @@ class ToolOutputs:
             return [(a, o) for a, o in self._outputs.get(name, []) if o.get("status") == "ok"]
 
 
+def _for_model(output: Any) -> Any:
+    """A copy of a tool output as the model sees it: floats at 4 significant figures, provenance left as sent.
+
+    Contract 17.8 piece 5.11 item 3, applied to agent 8. Ints, bools and strings are unchanged and the input is
+    never mutated, so the recorded output (checks, findings, report) keeps full precision.
+    """
+    if not isinstance(output, dict):
+        return round_for_display(output)
+    return {key: item if key == "provenance" else round_for_display(item) for key, item in output.items()}
+
+
 def _capturing(tool: Tool, outputs: ToolOutputs, monotonic: Callable[[], float]) -> Tool:
-    """Wrap a transcript tool so its output is recorded; a result that outlives the timeout is never recorded."""
+    """Wrap a transcript tool so its full-precision output is recorded and the model gets the rounded display.
+
+    A result that outlives the timeout is never recorded.
+    """
     inner = tool.fn
     timeout_s = tool.timeout_s
 
@@ -269,7 +286,7 @@ def _capturing(tool: Tool, outputs: ToolOutputs, monotonic: Callable[[], float])
         result = inner(args, ctx)
         if isinstance(result, dict) and monotonic() <= deadline:
             outputs.record(tool.name, args.model_dump(), result)
-        return result
+        return _for_model(result)
 
     return tool.model_copy(update={"fn": run})
 
@@ -571,15 +588,19 @@ def _leaves(value: Any, path: tuple[str, ...] = ()) -> list[tuple[tuple[str, ...
 def _view_failures(item: ToolStatement, args: dict[str, Any], view: dict[str, Any]) -> list[str]:
     """Why a statement is not backed by one target view: numbers or ids missing, or a statistic quoted as database.
 
-    Numbers must be in the view (a result); an ENST or HGNC id may also be the one the call was made with.
+    Numbers must be in the view (a result); an ENST or HGNC id may also be the one the call was made with. A number
+    may match the value at full precision or as displayed to the model (4 significant figures, `_for_model`), so a
+    number copied from the display always matches; 17.6's rounding and sign rules apply to either.
     """
     leaves = _leaves(view)
     text = " ".join(t for _, t in leaves) + " " + json.dumps(args, default=str)
+    # Same paths, so a displayed value is classified as a statistic exactly as its full-precision value is.
+    number_leaves = leaves + _leaves(round_for_display(view))
     failures: list[str] = []
     missing: list[str] = []
     statistic_numbers: list[str] = []
     for number in _numbers(item.statement):
-        paths = [path for path, t in leaves if _number_in(number, t)]
+        paths = [path for path, t in number_leaves if _number_in(number, t)]
         if not paths:
             missing.append(number)
         elif all(_is_statistic(item.tool, path) for path in paths):
