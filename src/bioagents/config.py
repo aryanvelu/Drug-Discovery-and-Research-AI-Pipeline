@@ -57,6 +57,24 @@ class Settings(BaseModel):
     max_steps: int = 12
     llm_timeout_s: float = 120.0
 
+    # Agent 19, the report writer (contract 19, owner's choice "$1, 40 steps, 8 calls"). Enforced in code from
+    # measured usage before every model call and every specialist call; steps count every model call of the
+    # report (the orchestrator's own and every specialist's), and agent 18's review counts as a specialist call.
+    report_max_usd: float = Field(default=1.0, gt=0)
+    report_max_steps: int = Field(default=40, gt=0)
+    report_max_specialist_calls: int = Field(default=8, gt=0)
+    # USD per million tokens, (input, output), keyed by model id. FROM CLAUDE.md, CHECK AGAINST CURRENT PRICING
+    # before relying on a dollar figure. A model id missing here makes the cost unknown, and agent 19 treats an
+    # unknown cost as the budget exceeded (fail closed). Cache tokens are priced conservatively in code (reads at
+    # the full input price, writes at twice it), because CLAUDE.md gives no cache rates.
+    model_prices_usd_per_mtok: dict[str, tuple[float, float]] = Field(
+        default_factory=lambda: {
+            "claude-haiku-5-5": (0.10, 0.50),
+            "claude-opus-5-5": (4.0, 20.0),
+            "claude-fable-5-1": (10.0, 50.0),
+        }
+    )
+
     # Wave 5 thresholds (contract 15.7). Proposals from the research, none calibrated.
     random_seed: int = 0
     # agent 7: variant interpretation
