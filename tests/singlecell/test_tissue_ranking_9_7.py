@@ -259,7 +259,7 @@ def test_every_tissue_statement_carries_counts_wilson_bound_and_disease_mode(tmp
     for t in result.top_tissues:
         s = next(x for x in tissue_statements if f" in {t.tissue_label} (" in x)
         assert f"{t.n_expressing:,} of {t.n_cells:,} cells" in s
-        assert f"Wilson 95% lower bound {pct(t.wilson_lower_95)}" in s
+        assert f"Wilson lower bound {pct(t.wilson_lower_95)}" in s
         assert "healthy donors only" in s
         assert "all development stages pooled" in s
         assert pct(t.frac_expressing) in s

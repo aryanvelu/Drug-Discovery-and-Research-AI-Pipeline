@@ -731,7 +731,7 @@ def _tissue_statement(symbol: str, tissue: AtlasTissue, snapshot: str,
     """One sentence for a ranked tissue: fraction, cell counts, Wilson bound, disease scope, stages, snapshot."""
     counts = (f"{tissue.n_expressing:,} of {tissue.n_cells:,} cells" if tissue.n_cells is not None
               else f"{tissue.n_expressing:,} expressing cells")
-    bound = (f"; Wilson 95% lower bound {_pct(tissue.wilson_lower_95)}" if tissue.wilson_lower_95 is not None
+    bound = (f"; Wilson lower bound {_pct(tissue.wilson_lower_95)}" if tissue.wilson_lower_95 is not None
              else "")
     return (f"{symbol} is detected in {_pct(tissue.frac_expressing)} of all sampled cells in {tissue.tissue_label} "
             f"({counts}{bound}; {DISEASE_SCOPE_TEXT[disease_filter]}; all development stages pooled; "

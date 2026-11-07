@@ -96,9 +96,9 @@ def test_numbers_with_no_tissue_named_are_refused(run97):
 
 
 def test_the_tools_own_tissue_sentence_quoted_verbatim_is_accepted(run97):
-    """The tool's tissue statement says 'Wilson 95% lower bound X%'. A narrative copying that sentence for the
+    """The tool's tissue statement says 'Wilson lower bound X%' (the 95% level is stated once in the notes, not in the sentence). A narrative copying that sentence for the
     right tissue should pass: '95%' is the confidence level, not a data value."""
     s = stmt("body_expression", HGNC,
              f"APOE is detected in 45.7% of all sampled cells in brain ({BRAIN_N:,} of {BRAIN_TOTAL:,} cells; "
-             f"Wilson 95% lower bound {BRAIN_WILSON}; healthy donors only; all development stages pooled).")
+             f"Wilson lower bound {BRAIN_WILSON}; healthy donors only; all development stages pooled).")
     assert failures_of(run97, s) == []
