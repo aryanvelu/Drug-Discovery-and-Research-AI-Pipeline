@@ -137,10 +137,10 @@ python -m bioagents report "Is TREM2 a good therapeutic target for Alzheimer's d
 
 ### What you'll see
 
-A run prints one progress line, then the answer as plain sentences with numbered references. Claims that failed the citation check are listed last, with the reason each was dropped:
+A run prints one progress line, then the answer as plain sentences with numbered references. Claims that failed the citation check come after the references, each with the reason it was dropped. An `ask` run ends with what the gene dossier curator (agent 4) accepted. This is a real run, unedited (your terminal wraps the long lines):
 
 ```text
-running ask ... (this can take a minute; -v shows each step)
+running ask ... (this can take a minute; -v shows progress)
 
 status: ok
 run_id: 041669c8-de87-4218-ba24-8d285942592e
@@ -151,25 +151,33 @@ answer:
   message: 2 of 4 claims verified; 2 dropped.
 
   claims (2):
-    - APOE ε4 has been linked to impaired β-amyloid clearance, as one of several mechanisms in
-      Alzheimer's pathophysiology; this is a review-level statement, not a direct kinetic measurement. [1]
-    - A review proposes that apoE4 has reduced stability and is more prone to proteolytic cleavage,
-      producing neurotoxic fragments. [2]
+    - APOE ε4 has been linked to impaired β-amyloid clearance, as one of several mechanisms in Alzheimer's pathophysiology; this is a review-level statement, not a direct kinetic measurement. [1]
+    - A review proposes that apoE4 has reduced stability and is more prone to proteolytic cleavage, producing neurotoxic fragments. [2]
 
   references (2):
-    - [1] Shi, R. et al. Clinical utility of plasma APOE proteotyping for Alzheimer's disease risk and
-      prognosis. medRxiv (2026).
+    - [1] Shi, R. et al. Clinical utility of plasma APOE proteotyping for Alzheimer's disease risk and prognosis. medRxiv : the preprint server for health sciences (2026).
       https://doi.org/10.64898/2026.10.08.26364972
-    - [2] Orellana, P. et al. Association of apolipoprotein E variants on Alzheimer's disease in Latin
-      America: A systematic review and meta-analysis. Alzheimer's & Dementia (2026).
+    - [2] Orellana, P. et al. Association of apolipoprotein E variants on Alzheimer's disease in Latin America: A systematic review and meta-analysis. Alzheimer's & dementia : the journal of the Alzheimer's Association (2026).
       https://doi.org/10.1002/alz.71224
 
   dropped (2):
-    - In littermate-controlled mice, APOE3/4 animals showed increased amyloid-β deposition, ...
+    - In littermate-controlled mice, APOE3/4 animals showed increased amyloid-β deposition, maladaptive microglial activation, and reduced microglial interaction with plaques.
       dropped: support check did not confirm that the evidence supports the statement
+    - In xenografted human microglia in amyloid-model mice, APOE4 microglia showed fewer cells acquiring the HLA phenotype and failed to transition toward the HLA state, which the authors interpret as a loss-of-function phenotype limiting the response to amyloid plaques.
+      dropped: support check did not confirm that the evidence supports the statement
+
+curation:
+  edges: 3
+  chunks: 0
+
+  accepted (2):
+    - 21
+    - 22
+
+curation (agent 4): 2 accepted, 0 rejected
 ```
 
-Dropped claims are the citation guard doing its job: the agent only keeps what its sources support.
+Dropped claims are the citation guard doing its job: the agent keeps only what its sources support. Dropped claims are printed with their quotes when they have them, so you can see what failed.
 
 ### Options
 
@@ -177,14 +185,14 @@ Run any command with `--help` to see its options. Options shared by every comman
 
 | Option | Effect |
 |---|---|
-| `-v` | Also print each step as it happens: tool calls, model calls, timings. `-vv` adds debug logging |
+| `-v` | Also print progress logging as it happens: each tool call with its timing, each model API request. `-vv` adds debug logging |
 | `--json` | Print the complete result as JSON, including internal ids, for scripts |
-| `--quiet` | Print only the result, without the progress line |
-| `--log-file run.jsonl` | Also save the step log |
+| `--quiet` | Leave out the progress line. Warnings, errors and the result still print |
+| `--log-file run.jsonl` | Also save the full step log (every tool, input, output and duration) |
 | `--env-file PATH` | Use a different `.env` (default: the repo's own, so commands work from any folder) |
 | `--no-curate` | (after the agent name) Don't write the findings into the gene dossier |
 
-Every run is also saved in the database (`runs` and `run_steps` tables) with its steps and token usage, whatever you print.
+Every agent run is also saved in the database (`runs` and `run_steps` tables) with its steps and token usage, whatever you print. `doctor` and `tools` don't create runs.
 
 To see everything the system has collected on a gene:
 

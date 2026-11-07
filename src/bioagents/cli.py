@@ -234,7 +234,7 @@ def _plain(value: Any) -> Any:
         except Exception:  # noqa: BLE001 - a model_construct()ed sentinel may not serialise; show what we can
             return {name: _plain(getattr(value, name, None)) for name in _field_names(value)}
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return {f.name: _plain(getattr(value, f.name)) for f in dataclasses.fields(value)}
+        return {f.name: _plain(getattr(value, f.name, None)) for f in dataclasses.fields(value)}
     if isinstance(value, (list, tuple, set, frozenset)):
         return [_plain(item) for item in value]
     if isinstance(value, dict):
@@ -264,7 +264,9 @@ def _key_values(data: dict[str, Any], indent: int = 0) -> list[str]:
                     lines.append(f"{pad}  - {sub[0] if sub else ''}")
                     lines += [f"{pad}    {line}" for line in sub[1:]]
         else:
-            lines.append(f"{pad}{_safe(key)}: {_safe(value)}")
+            first, *more = _safe(value).splitlines() or [""]
+            lines.append(f"{pad}{_safe(key)}: {first}")
+            lines += [f"{pad}  {line}" for line in more]
     return lines
 
 
@@ -274,18 +276,28 @@ def _readable_lines(value: Any) -> list[str]:
     if isinstance(data, dict):
         claim = data.get("claim")
         if isinstance(claim, dict) and isinstance(claim.get("statement"), str) and "reason" in data:
-            return [_safe(claim["statement"]), f"dropped: {_safe(data['reason'])}"]
+            # A dropped claim: its statement and why, then everything else it carried (its citations and
+            # quotes are the evidence the reason is about), so nothing is lost.
+            claim_rest = {k: v for k, v in claim.items() if k != "statement"}
+            rest = {k: v for k, v in data.items() if k not in ("claim", "reason")}
+            return [_safe(claim["statement"]), f"dropped: {_safe(data['reason'])}",
+                    *_key_values(claim_rest), *_key_values(rest)]
         if isinstance(data.get("statement"), str):
-            refs = data.get("ref_numbers") or []
+            refs = data.get("ref_numbers")
             marks = "".join(f"[{_safe(n)}]" for n in refs) if isinstance(refs, list) else ""
             head = _safe(data["statement"]) + (f" {marks}" if marks else "")
-            rest = {k: v for k, v in data.items() if k != "statement" and k not in _CLAIM_INTERNAL_KEYS}
+            # Only a verified claim (it carries `ref_numbers`) has its citation-guard ids hidden; any other
+            # record with a statement (a finding, a rejection) prints every field.
+            hidden = _CLAIM_INTERNAL_KEYS if isinstance(refs, list) else frozenset()
+            rest = {k: v for k, v in data.items() if k != "statement" and k not in hidden}
             return [head, *_key_values(rest)]
         if "number" in data and isinstance(data.get("text"), str):
             lines = [f"[{_safe(data['number'])}] {_safe(data['text'])}"]
             if data.get("url"):
                 lines.append(_safe(data["url"]))
-            return lines
+            # A reference's `document_id` is internal; any other key a reference-like record has is shown.
+            rest = {k: v for k, v in data.items() if k not in ("number", "text", "url", "document_id")}
+            return [*lines, *_key_values(rest)]
         return _key_values(data) or ["(empty)"]
     if isinstance(data, list):
         lines = []
@@ -332,6 +344,14 @@ def _needs_block(value: Any, depth: int) -> bool:
     return "\n" in _as_text(value)
 
 
+def _same(a: Any, b: Any) -> bool:
+    """`a == b` for deciding a nested field repeats its parent's; any comparison error means "not the same"."""
+    try:
+        return bool(a == b)
+    except Exception:  # noqa: BLE001 - e.g. numpy arrays; printing must never raise
+        return False
+
+
 def _print_field(name: str, value: Any, depth: int = 0, max_lines: int | None = _MAX_LINES,
                  parent: Any = None) -> None:
     if _is_empty(value):
@@ -350,7 +370,7 @@ def _print_field(name: str, value: Any, depth: int = 0, max_lines: int | None = 
         # A field the enclosing report already printed with the same value (the question, the run id) is
         # not repeated; when the values differ, both are printed.
         repeated = frozenset(n for n in _field_names(value) if n not in _HEAD_FIELDS
-                             and n in _field_names(parent) and getattr(value, n, None) == getattr(parent, n, None))
+                             and n in _field_names(parent) and _same(getattr(value, n, None), getattr(parent, n, None)))
         print(f"\n{pad}{name}:")
         _print_fields(value, depth + 1, skip=repeated)
         return
@@ -398,7 +418,7 @@ def _print_result(result: Any, as_json: bool, skip: frozenset[str] = frozenset()
     # Not a model: a dict, a string, whatever an agent handed back. Show all of it.
     status = getattr(result, "status", None)
     if status is not None:
-        print(f"\nstatus: {status}")
+        print(f"\nstatus: {_safe(status)}")
     print(_indent(_as_text(result)))
 
 
@@ -630,10 +650,11 @@ def print_curation(result: Any, stream: Any = None) -> None:
     out = stream if stream is not None else sys.stdout
     print(f"\ncuration (agent 4): {len(result.accepted)} accepted, {len(result.rejected)} rejected", file=out)
     for finding, reason in result.rejected:
-        statement = " ".join(str(getattr(finding, "statement", "")).split())
+        statement = " ".join(_safe(getattr(finding, "statement", "")).split())
         if len(statement) > _STATEMENT_CHARS:
             statement = statement[: _STATEMENT_CHARS - 3] + "..."
-        print(f"  rejected [{getattr(finding, 'kind', '?')}] {getattr(finding, 'hgnc_id', '?')}: {reason}", file=out)
+        print(f"  rejected [{_safe(getattr(finding, 'kind', '?'))}] {_safe(getattr(finding, 'hgnc_id', '?'))}: "
+              f"{_safe(reason)}", file=out)
         print(f"    {statement}", file=out)
 
 
@@ -734,8 +755,8 @@ def _print_dropped(dropped: Sequence[tuple[Any, str]], protein_of: Callable[[Any
     print(f"\ngene/protein pair check: {len(dropped)} finding(s) dropped, not curated", file=out)
     for finding, reason in dropped:
         protein = protein_of(finding) or "no protein named"
-        print(f"  dropped [{getattr(finding, 'kind', '?')}] {getattr(finding, 'hgnc_id', '?')} / {protein}: "
-              f"{reason}", file=out)
+        print(f"  dropped [{_safe(getattr(finding, 'kind', '?'))}] {_safe(getattr(finding, 'hgnc_id', '?'))} / "
+              f"{_safe(protein)}: {_safe(reason)}", file=out)
 
 
 def _curate_report(args: argparse.Namespace, conn_factory: Callable[[], Any], embedder: Any, result: Any,
@@ -1255,10 +1276,10 @@ def _print_review_items(title: str, items: Sequence[Any], empty: str = "no items
     for item in items:
         index = _item_value(item, "statement_index")
         where = f"statement {index}" if index is not None else "statement ?"
-        print(f"  - [{_item_value(item, 'severity')}] {where} ({_item_value(item, 'check')}): "
-              f"{_item_value(item, 'finding')}")
+        print(f"  - [{_safe(_item_value(item, 'severity'))}] {where} ({_safe(_item_value(item, 'check'))}): "
+              f"{_safe(_item_value(item, 'finding'))}")
         if _item_value(item, "required_fix"):
-            print(f"      required fix: {_item_value(item, 'required_fix')}")
+            print(f"      required fix: {_safe(_item_value(item, 'required_fix'))}")
         if _item_value(item, "statement"):
             print(f"      statement: {_clip_line(_item_value(item, 'statement'), _REVIEW_STATEMENT_CHARS)}")
 
@@ -1274,8 +1295,8 @@ def _print_critique(result: Any, as_json: bool) -> None:
     blockers = [item for item in items if _item_value(item, "severity") == "blocker"]
     print(f"\nblockers ({len(blockers)}):" if blockers else "\nblockers: none")
     for item in blockers:
-        print(f"  - statement {_item_value(item, 'statement_index')} ({_item_value(item, 'check')}): "
-              f"{_item_value(item, 'finding')}")
+        print(f"  - statement {_safe(_item_value(item, 'statement_index'))} ({_safe(_item_value(item, 'check'))}): "
+              f"{_safe(_item_value(item, 'finding'))}")
 
 
 def _print_orchestrator_report(result: Any, as_json: bool) -> None:
@@ -1291,7 +1312,7 @@ def _print_orchestrator_report(result: Any, as_json: bool) -> None:
     removed = list(getattr(result, "removed_sentences", None) or [])
     print(f"\nsentences removed by code before review: {len(removed)}")
     for sentence in removed:
-        print(f"  - [{_item_value(sentence, 'section')}] {_item_value(sentence, 'reason')}: "
+        print(f"  - [{_safe(_item_value(sentence, 'section'))}] {_safe(_item_value(sentence, 'reason'))}: "
               f"{_clip_line(_item_value(sentence, 'text'), _REVIEW_STATEMENT_CHARS)}")
     _print_review_items("agent 18 review", list(getattr(result, "review_items", None) or []),
                         empty="no items (none raised, or the review did not run: see status and message)")
@@ -1589,7 +1610,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--quiet", action="store_true",
                         help="print only the result (no progress note, warnings and errors still shown)")
     parser.add_argument("-v", "--verbose", action="count", default=0,
-                        help="-v prints each step as it happens (tool, model call, timing); -vv adds debug logging")
+                        help="-v prints progress logging as it happens (each tool call with its timing, each model API "
+                             "request); -vv adds debug logging. The full step log is in --log-file and run_steps")
     subs = parser.add_subparsers(dest="command", required=True)
 
     doctor = subs.add_parser("doctor", help="check keys, database, migrations, embedder, Vina")
@@ -1715,8 +1737,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     verbosity = int(args.verbose or 0)
-    # The default output is for a person (contract 19.16): the result, not the step log. Step lines and
-    # library chatter (HTTP requests, model loading, progress bars) appear with -v; -vv adds debug.
+    # The default output is for a person (contract 19.16): the result, not the progress log. Progress
+    # logging (tool calls with timings, HTTP requests, model loading) appears with -v; -vv adds debug.
+    # main() is the process entry point, so the environment defaults below are left in place.
     logging.basicConfig(
         level=logging.DEBUG if verbosity >= 2 else (logging.INFO if verbosity == 1 else logging.WARNING),
         format="%(levelname)s %(name)s: %(message)s",
@@ -1729,7 +1752,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         # torch prints "Redirects are currently not supported in MacOs" through its own logger at WARNING.
         logging.getLogger("torch.distributed.elastic.multiprocessing.redirects").setLevel(logging.ERROR)
     if args.command not in _NO_PROGRESS_NOTE and not args.quiet and verbosity == 0:
-        print(f"running {args.command} ... (this can take a minute; -v shows each step)", file=sys.stderr)
+        print(f"running {args.command} ... (this can take a minute; -v shows progress)", file=sys.stderr)
     # `load_settings` defaults to a bare ".env", i.e. relative to the current directory. The CLI must
     # work from anywhere, so resolve the repo's own .env explicitly; passing None would disable it and
     # silently report every key as missing.

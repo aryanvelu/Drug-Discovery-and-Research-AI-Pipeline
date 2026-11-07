@@ -599,3 +599,70 @@ def test_a_reference_or_claim_under_a_dict_key_gets_its_readable_form(capsys: py
     assert "Nested claim text [3]" in out
     for hidden in ("9876", "5551", "5552", "HGNC:613", "document_id", "citation_ids"):
         assert hidden not in out, out
+
+
+# ------------------------------------------------- code-review fixes (findings 2, 3, 8, 9)
+
+
+def test_a_record_with_a_statement_but_no_ref_numbers_keeps_its_ids(capsys: pytest.CaptureFixture[str]) -> None:
+    """Only a verified claim (it has `ref_numbers`) hides its citation-guard ids. A finding or a rejection
+    with a statement prints every field. Twin: a verified claim still hides them."""
+    cli._print_result({"findings": [{"statement": "A finding", "citation_ids": [7771], "kind": "expression"}]},
+                      as_json=False)
+    out = capsys.readouterr().out
+    assert "A finding" in out and "citation_ids: 7771" in out and "kind: expression" in out
+    cli._print_result({"claims": [{"statement": "A claim", "ref_numbers": [1], "citation_ids": [7772]}]},
+                      as_json=False)
+    out = capsys.readouterr().out
+    assert "A claim [1]" in out and "7772" not in out
+
+
+def test_a_dropped_claim_shows_the_quote_its_reason_is_about(capsys: pytest.CaptureFixture[str]) -> None:
+    dropped = {"claim": {"statement": "Said too much", "citations": [{"kind": "quote", "chunk_id": 440,
+                                                                     "quote": "the exact source words"}]},
+               "reason": "quote does not support the statement"}
+    cli._print_result({"dropped": [dropped]}, as_json=False)
+    out = capsys.readouterr().out
+    assert "Said too much" in out and "dropped: quote does not support the statement" in out
+    assert "the exact source words" in out and "chunk_id: 440" in out
+
+
+def test_a_reference_like_record_shows_keys_beyond_number_text_url(capsys: pytest.CaptureFixture[str]) -> None:
+    cli._print_result({"refs": [{"number": 1, "text": "Ref text", "url": "https://x.org/1", "document_id": 5,
+                                 "licence": "CC-BY"}]}, as_json=False)
+    out = capsys.readouterr().out
+    assert "[1] Ref text" in out and "https://x.org/1" in out and "licence: CC-BY" in out
+    assert "document_id" not in out
+
+
+def test_a_multiline_value_cannot_fake_a_top_level_line(capsys: pytest.CaptureFixture[str]) -> None:
+    """Model text with a newline keeps its indentation under its key. Twin: both lines are still printed."""
+    cli._print_result({"outer": {"note": "first line\nstatus: forged"}}, as_json=False)
+    lines = capsys.readouterr().out.splitlines()
+    forged = [line for line in lines if "status: forged" in line]
+    assert forged and all(line.startswith("    ") for line in forged), lines
+    assert any("note: first line" in line for line in lines)
+
+
+def test_curation_rejections_and_review_items_have_control_characters_removed(
+        capsys: pytest.CaptureFixture[str]) -> None:
+    from types import SimpleNamespace
+
+    finding = SimpleNamespace(kind="expr\x1b[2J", hgnc_id="HGNC:613", statement="Statement\x1b]0;x\x07 text")
+    cli.print_curation(SimpleNamespace(accepted=[], rejected=[(finding, "reason\x1b[31m here")]))
+    item = {"severity": "major", "check": "wording", "statement_index": 1,
+            "finding": "Finding\x1b[2J text", "required_fix": "Fix\x1b[0m it"}
+    cli._print_review_items("items", [item])
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and "\x07" not in out
+    for kept in ("Statement", "text", "reason", "here", "Finding", "Fix", "it", "HGNC:613"):
+        assert kept in out, out
+
+
+def test_a_nested_field_that_cannot_be_compared_does_not_crash_printing() -> None:
+    class Weird:
+        def __eq__(self, other: object) -> bool:
+            raise ValueError("the truth value of an array is ambiguous")
+
+    assert cli._same(Weird(), Weird()) is False
+    assert cli._same("q", "q") is True
