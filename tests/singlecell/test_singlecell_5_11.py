@@ -224,9 +224,6 @@ def test_a_moved_row_marks_significant_genes_for_the_exact_wording_and_not_the_o
     assert guard["genes"] == {} and guard["caveat_required"] is True
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "Reported gap: composition_guard treats a row as tested when fdr is not None, so a NaN FDR (a test that "
-    "produced no number) lifts the caveat. A NaN is not a p-value; the caveat should stay."))
 def test_a_nan_fdr_does_not_lift_the_caveat():
     guard = composition_guard(_de(significant=False), MG, _composition(_row(exploratory=False, fdr=float("nan"))))
     assert guard["caveat_required"] is True

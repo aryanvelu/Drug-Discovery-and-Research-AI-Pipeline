@@ -366,20 +366,16 @@ def test_the_caveat_rule_ignores_the_stored_caveat_text_and_recomputes_from_the_
     assert caveat_failures(found), found
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "Reported gap: the caveat check only looks for the word 'composition', so a statement that ASSERTS "
-    "composition did not differ passes on an exploratory result, where no p-value was computed and nothing "
-    "could be concluded about composition. The intended rule (17.8 item 2) is a caveat, not a contrary claim."))
 def test_saying_composition_did_not_differ_on_an_exploratory_result_is_rejected():
     record = de_record([APOE_ROW, TREM2_ROW], composition=EXPLORATORY)
     found = failures([record], ct(f"{BASE} Cell-type composition did not differ between the groups.", gene="TREM2"))
     assert found, "an exploratory composition result was reported as 'did not differ'"
 
 
-def test_pin_current_behaviour_composition_did_not_differ_on_an_exploratory_result_passes_today():
-    # Companion to the xfail above, so the current behaviour is visible in a normal run too.
+def test_the_accepted_twin_says_composition_could_not_be_tested():
+    # Accepted twin of the rejection above (contract 18.32): a caveat, not a contrary claim, passes.
     record = de_record([APOE_ROW, TREM2_ROW], composition=EXPLORATORY)
-    assert failures([record], ct(f"{BASE} Cell-type composition did not differ between the groups.",
+    assert failures([record], ct(f"{BASE} Cell-type composition could not be tested between the groups.",
                                  gene="TREM2")) == []
 
 

@@ -45,7 +45,7 @@ import re
 import threading
 import uuid
 from collections.abc import Callable
-from decimal import ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any, Literal
 
@@ -454,10 +454,35 @@ def _rounds_to(number: str, values: list[Decimal]) -> bool:
             continue
         if value == wanted:
             return True
-        if may_round and any(value.quantize(quantum, rounding=mode) == wanted
-                             for mode in (ROUND_HALF_UP, ROUND_HALF_EVEN)):
+        if may_round and _quantizes_to(value, quantum, wanted):
             return True
     return False
+
+
+# Precision ceiling for one rounding comparison: a JSON float spans about 1e-324 to 1e308, so this covers any
+# value against any statement number a result could hold; a wider span is treated as no match.
+_MAX_ROUNDING_PRECISION = 1000
+
+
+def _quantizes_to(value: Decimal, quantum: Decimal, wanted: Decimal) -> bool:
+    """True when `value` rounded to `quantum` (half-up or half-even) equals `wanted`; never raises.
+
+    The default 28-digit context cannot quantize, say, 11 to 1e-27 (it needs 29 digits) and raises
+    InvalidOperation, so the comparison runs in a local context wide enough for the value's digits plus the
+    statement's decimal places. A value still too wide, or not finite, is simply not a match.
+    """
+    if not value.is_finite():
+        return False
+    needed = max(value.adjusted(), 0) + 1 - min(quantum.as_tuple().exponent, 0) + 2  # type: ignore[operator]
+    if needed > _MAX_ROUNDING_PRECISION:
+        return False
+    try:
+        with localcontext() as ctx:
+            ctx.prec = max(ctx.prec, needed)
+            return any(value.quantize(quantum, rounding=mode) == wanted
+                       for mode in (ROUND_HALF_UP, ROUND_HALF_EVEN))
+    except InvalidOperation:
+        return False
 
 
 def _de_gene_row(record: ResultRecord, hgnc_id: str, ensembl_id: str | None) -> dict[str, Any] | None:
@@ -527,6 +552,21 @@ def _numbers_failure(prefix: str, claim: CellTypeClaim, view: dict[str, Any], id
             "is fine)")
 
 
+# A statement that ASSERTS composition did not change ("composition did not differ", "no compositional shift",
+# "composition was unchanged"). Where a caveat is required nothing was concluded about composition, so this is a
+# contrary claim, not a caveat. Narrow on purpose: "composition was not tested", "the composition test was
+# exploratory" and "may reflect composition or cell-state shift" (the suggested wordings) do not match.
+_COMPOSITION_DENIAL = re.compile(
+    r"\bcomposition(?:al)?\b(?:\s+[\w-]+){0,3}?\s+"
+    r"(?:did\s+not|didn't|does\s+not|doesn't|do\s+not|don't|has\s+not|hasn't|have\s+not|haven't)\s+"
+    r"(?:[\w-]+\s+)?(?:differ|change|shift|move|vary)"
+    r"|\bcomposition(?:al)?\b(?:\s+[\w-]+){0,3}?\s+(?:was|were|is|are|remained|stayed)\s+(?:[\w-]+\s+)?"
+    r"(?:unchanged|stable|similar|constant|comparable|the\s+same|not\s+(?:different|changed|altered|shifted))\b"
+    r"|\bno\s+(?:[\w-]+\s+)?composition(?:al)?\s+(?:shift|change|difference|move)"
+    r"|\bno\s+(?:[\w-]+\s+)?(?:shift|change|difference)s?\s+in\s+(?:[\w-]+\s+)?composition"
+)
+
+
 def _caveat_failure(prefix: str, statement: str, row: dict[str, Any], summary: dict[str, Any]) -> str | None:
     """Why a DE claim lacks the composition caveat its cell type needs (15.6 biology guard; contract 17.8 item 2).
 
@@ -545,7 +585,12 @@ def _caveat_failure(prefix: str, statement: str, row: dict[str, Any], summary: d
         moved=summary.get("composition_moved") is not False,
         tested=summary.get("composition_tested") is True,
     )
-    if not reason or re.search(rf"\b{COMPOSITION_CAVEAT_WORD}", text):
+    if not reason:
+        return None
+    if _COMPOSITION_DENIAL.search(text):
+        return (f"{prefix}: says composition did not change, which was not shown; give a composition caveat, "
+                f"for example: '{caveat_example(reason)}'")
+    if re.search(rf"\b{COMPOSITION_CAVEAT_WORD}", text):
         return None
     # Kept short so the example survives the failure-length cap (_MAX_FAILURE_CHARS); the reason is inside it.
     return (f"{prefix}: a composition caveat is required (mention composition), for example: "

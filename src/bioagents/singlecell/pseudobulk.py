@@ -25,6 +25,7 @@ No human confirmation step: the groups come from CELLxGENE's curated disease ont
 from __future__ import annotations
 
 import logging
+import math
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -453,7 +454,7 @@ def composition_guard(
         return {"composition_available": False, "reason": reason, "note": GUARD_NO_COMPOSITION, "genes": {},
                 "composition_exploratory": False, "composition_tested": False, "composition_moved": False,
                 "caveat_required": True, "caveat_reason": caveat, "caveat_wording": caveat_example(caveat)}
-    tested = (not row.exploratory) and row.fdr is not None
+    tested = (not row.exploratory) and row.fdr is not None and math.isfinite(row.fdr)  # a NaN FDR is no p-value
     caveat = composition_caveat_reason(available=True, exploratory=row.exploratory, moved=row.moved, tested=tested)
     genes = {
         gene.row_id or gene.symbol: (GUARD_BOTH_MOVE if gene.significant and row.moved else "")
