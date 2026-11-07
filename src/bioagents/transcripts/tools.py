@@ -1668,8 +1668,9 @@ TISSUE_USE_NOTE = (
     "tissue 'mainly uses' its dominant isoform (a GTEx fact). hit_fraction, not_hit_fraction, unmatched_fraction: "
     "our sums of fractions (computational_prediction). Unmatched: no transcript with that stable id in the current "
     "Ensembl release. version_differs: GTEx measured another version; exon_model_identical true: GTEx's exon model "
-    "of it equals the current one (chromosome, strand, every exon start/end), so dominant_hit is stated; otherwise "
-    "it is null. Coding consequences use the current model only. protein_length_aa: Ensembl length of the current "
+    "of it equals the current one (chromosome, strand, every exon start/end); variant_exon_identical true: the "
+    "variant lies in an exon identical in both, or outside every exon of both. Either way dominant_hit is stated; "
+    "otherwise it is null. Coding consequences use the current model only. protein_length_aa: Ensembl length of the current "
     "version (null: non-coding); no tool assigns literature isoform names."
 )
 MAP_FIELD_TIERS = {
@@ -1771,6 +1772,8 @@ def _isoform_row(hit: IsoformHit) -> dict[str, Any]:
             out["version_differs"] = True
             if hit.exon_model_identical:  # a difference or no comparison is summarised in gtex_exon_models
                 out["exon_model_identical"] = True
+            elif hit.variant_exon_identical:
+                out["variant_exon_identical"] = True  # what differs is named once, in tissue_version_note
     out = {k: v for k, v in out.items() if v is not None and v != []}
     if "protein_length_aa" not in out:
         out["protein_length_aa"] = None  # stated explicitly: null means non-coding (contract 17.8)
@@ -1795,7 +1798,8 @@ def _isoform_line(hit: IsoformHit) -> str:
     elif hit.intron:
         parts.append(f"intron {hit.intron}")
     if hit.version_differs:
-        same = " (exon model identical)" if hit.exon_model_identical else ""
+        same = (" (exon model identical)" if hit.exon_model_identical else
+                " (variant exon identical)" if hit.variant_exon_identical else "")
         parts.append(f"(GTEx version {hit.gtex_transcript_id} differs{same})")
     return " ".join(p for p in parts if p)
 
@@ -1834,7 +1838,9 @@ def _listed(ids: list[str]) -> str:
 def _tissue_version_note(mapping: VariantIsoformMap) -> str | None:
     """One plain statement for every tissue whose dominant isoform's versions differ (or cannot be compared)."""
     bridged = [t for t in mapping.tissues if t.dominant_version_differs and t.dominant_exon_model_identical]
-    differ = [t for t in mapping.tissues if t.dominant_version_differs and not t.dominant_exon_model_identical]
+    at_variant = [t for t in mapping.tissues if t.dominant_version_differs and not t.dominant_exon_model_identical
+                  and t.dominant_variant_exon_identical]
+    differ = [t for t in mapping.tissues if t.dominant_version_differs and t.dominant_hit is None]
     unknown = [t for t in mapping.tissues if t.note and not t.dominant_version_differs]
     parts: list[str] = []
     if bridged:
@@ -1843,12 +1849,21 @@ def _tissue_version_note(mapping: VariantIsoformMap) -> str | None:
             f"({_listed([str(t.dominant) for t in bridged])}) whose exon model is identical to Ensembl's current one, "
             "so dominant_hit is stated there."
         )
+    if at_variant:
+        by_gtex = {r.gtex_transcript_id: r for r in mapping.isoforms if r.gtex_transcript_id}
+        dominants = sorted({str(t.dominant) for t in at_variant})[:MAX_LISTED]
+        what = "; ".join(f"{d}: {by_gtex[d].exon_model_difference or 'not identical'}" for d in dominants if d in by_gtex)
+        parts.append(
+            f"In {len(at_variant)} tissues GTEx measured an older version of the dominant isoform whose exon model "
+            f"differs ({what}), but the variant lies in an identical exon of both models (or outside every exon of "
+            "both), so dominant_hit is stated there; coding consequences come from the current model only."
+        )
     if differ:
         compared = [t for t in differ if t.dominant_exon_model_identical is False]
         if not compared:  # nothing was compared: the 17.3 sentence, unchanged
             why = "The exon model may differ"
-        elif len(compared) == len(differ):
-            why = "GTEx's exon model of that version differs from the current one"
+        elif len(compared) == len(differ) and all(t.dominant_variant_exon_identical is False for t in differ):
+            why = "GTEx's exon model of that version differs from the current one at the variant"
         else:
             why = "The exon model differs or could not be compared (see gtex_exon_models)"
         parts.append(
@@ -1870,10 +1885,11 @@ def _tissue_summary(mapping: VariantIsoformMap) -> dict[str, Any]:
     the dominant isoform has a current Ensembl transcript, but GTEx measured a different version of it whose exon
     model is not shown identical. `dominant_exon_model_identical` is a subset of `dominant_hit` + `dominant_not_hit`:
     the versions differ but GTEx's exon model of its version equals Ensembl's current one (contract 17.8).
+    `dominant_variant_exon_identical` is likewise a subset: the full models differ but agree at the variant.
     """
     groups: dict[str, list[str]] = {"dominant_hit": [], "dominant_not_hit": [], "dominant_unmatched": [],
                                     "no_dominant": [], "dominant_version_differs": [],
-                                    "dominant_exon_model_identical": []}
+                                    "dominant_exon_model_identical": [], "dominant_variant_exon_identical": []}
     for use in mapping.tissues:
         if use.dominant is None:
             groups["no_dominant"].append(use.tissue)
@@ -1885,10 +1901,15 @@ def _tissue_summary(mapping: VariantIsoformMap) -> dict[str, Any]:
             groups["dominant_hit" if use.dominant_hit else "dominant_not_hit"].append(use.tissue)
             if use.dominant_version_differs and use.dominant_exon_model_identical:
                 groups["dominant_exon_model_identical"].append(use.tissue)
+            elif use.dominant_version_differs and use.dominant_variant_exon_identical:
+                groups["dominant_variant_exon_identical"].append(use.tissue)
     counts = {f"n_tissues_{key}": len(names) for key, names in groups.items()}
     # Names are listed for the smaller groups; a group of more than MAX_LISTED is counted (tissue_usage has each).
     return counts | {f"tissues_{key}": names for key, names in groups.items() if len(names) <= MAX_LISTED
-                     and (names or key != "dominant_exon_model_identical")}
+                     and (names or key not in _OPTIONAL_GROUPS)}
+
+
+_OPTIONAL_GROUPS = frozenset({"dominant_exon_model_identical", "dominant_variant_exon_identical"})
 
 
 def _map_message(identity: GeneIdentity, variant: NormalisedVariant, mapping: VariantIsoformMap,
@@ -1912,6 +1933,11 @@ def _map_message(identity: GeneIdentity, variant: NormalisedVariant, mapping: Va
                 f" For {summary['n_tissues_dominant_exon_model_identical']} of those tissues GTEx measured an older "
                 "version of the dominant isoform whose exon model is identical to the current one, so whether the "
                 "variant falls in it is stated; coding consequences are from the current Ensembl model."
+            )
+        if summary["n_tissues_dominant_variant_exon_identical"]:
+            message += (
+                f" For {summary['n_tissues_dominant_variant_exon_identical']} of them GTEx measured an older version "
+                "whose exon model differs elsewhere but is identical at the variant."
             )
         if summary["n_tissues_dominant_version_differs"]:
             message += (
@@ -1960,6 +1986,27 @@ def _needs_exon_models(usage: IsoformUsage | None, transcripts: list[Transcript]
         if stable in current and version and version != str(current[stable]):
             differ.append(gtex_id)
     return differ
+
+
+_ENSEMBL_RELEASE_RE = re.compile(r"Ensembl release (\d+)")
+
+
+def _model_labels(gene_model_version: str, dataset_id: str) -> tuple[str, str]:
+    """("GTEx v39", "Ensembl 116"): how the two exon models are named in a stated difference."""
+    match = _ENSEMBL_RELEASE_RE.search(gene_model_version or "")
+    return (f"GTEx {gtex_dataset_gencode_version(dataset_id)}",
+            f"Ensembl {match.group(1)}" if match else "Ensembl now")
+
+
+def _count_variant_exon_matches(exon_status: dict[str, Any], mapping: VariantIsoformMap) -> None:
+    """Add to an `ok` exon-model status how many version-changed isoforms agree with the current model at the
+    variant even though their full models differ (coordinator's amendment of 17.8)."""
+    if exon_status.get("status") != "ok":
+        return
+    changed = [r for r in mapping.isoforms if r.version_differs and r.exon_model_identical is False]
+    matched = [r.gtex_transcript_id for r in changed if r.variant_exon_identical]
+    exon_status["message"] += (f" At the variant, {len(matched)} of the {len(changed)} that differ agree (same exon "
+                               "containing it, or outside every exon of both).")
 
 
 def _exon_models_for_map(
@@ -2083,8 +2130,9 @@ def make_map_variant_tool(context: _Context) -> Tool:
         params["gencode_id"] = gtex_status.get("gencode_id")
         current_exons, gtex_exons, exon_status = _exon_models_for_map(
             context, ctx, gene, usage, transcripts, gtex_status.get("gencode_id"), args.dataset_id)
-        mapping = map_variant(vep, transcripts, identity.ensembl_id, usage,
-                              current_exons=current_exons, gtex_exons=gtex_exons)
+        mapping = map_variant(vep, transcripts, identity.ensembl_id, usage, current_exons=current_exons,
+                              gtex_exons=gtex_exons, labels=_model_labels(version, args.dataset_id))
+        _count_variant_exon_matches(exon_status, mapping)
         output = finish(_map_ok_output(identity, variant, mapping, gtex_status, args, version, exon_status), version)
         # Budget order: the tissue join first, then full rows for the MANE Select and every GTEx-listed transcript
         # (the rows the join rests on, hit or not), then every other transcript as one short line.
@@ -2108,7 +2156,8 @@ def make_map_variant_tool(context: _Context) -> Tool:
             "show which tissues mainly use the isoforms it falls in and which mainly use isoforms it does not. "
             "Each transcript carries protein_length_aa (Ensembl translation length, null if non-coding) for "
             "relating it to literature isoform names by length; when GTEx measured an older version, "
-            "exon_model_identical says whether GTEx's exon model equals the current one. No predictor scores "
+            "exon_model_identical / variant_exon_identical say whether GTEx's exon model equals the current one, "
+            "in full or at the variant. No predictor scores "
             "(agent 7's job)."
         ),
         input_model=MapVariantInput,

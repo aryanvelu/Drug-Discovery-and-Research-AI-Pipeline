@@ -35,9 +35,16 @@ Definitions (stated in every result):
 * `dominant_hit` is stated when the dominant isoform's GTEx version equals the current Ensembl version, or when
   the versions differ but GTEx's own exon model of its version is identical to Ensembl's current one (contract
   17.8: same chromosome, same strand and exactly the same set of exon start/end pairs; `exon_model_identical`
-  True, and `note` names both versions). Any difference, no GTEx exon model, or a failed fetch: it is None,
-  `dominant_version_differs` says so and `note` states it plainly. A coding consequence (hgvsc/hgvsp, missense
-  and so on) is always VEP's reading of the CURRENT Ensembl model: identical exons do not imply an identical CDS.
+  True, and `note` names both versions), or when the two models agree AT THE VARIANT (coordinator's amendment
+  of 17.8 item 1, 2026-11-06; `variant_exon_identical` True): either (a) the variant lies inside an exon of the
+  current model and GTEx's model has an exon with exactly the same chromosome, strand, start and end (which then
+  also contains it), so it falls in the transcript GTEx measured; or (b) the variant lies outside every exon of
+  BOTH models and VEP reports no hit on the current one (no splice-site hit either), so it does not. When the
+  full models differ but the variant's exon matches, `exon_model_difference` names what differs. Anything else
+  (the variant's exon boundaries differ, it overlaps an exon only partly, no GTEx exon model, a failed fetch):
+  `dominant_hit` is None, `dominant_version_differs` says so and `note` states it plainly. A coding consequence
+  (hgvsc/hgvsp, missense and so on) is always VEP's reading of the CURRENT Ensembl model: identical exons do not
+  imply an identical CDS.
 
 GTEx exon models, verified live 2026-11-06 (rule 10): `GET https://gtexportal.org/api/v2/reference/exon?gencodeId=
 ENSG00000142192.21&gencodeVersion=v39&genomeBuild=GRCh38%2Fhg38&itemsPerPage=1000&page=0` returned 174 exon rows
@@ -109,6 +116,10 @@ class IsoformHit(BaseModel):
     # Only for a version change: GTEx's exon model of its version equals Ensembl's current one (True), differs
     # (False), or could not be compared (None: no model on either side, or the fetch failed).
     exon_model_identical: bool | None = None
+    # Only for a version change: the two models agree at the variant (same exon contains it, or it lies outside
+    # every exon of both with no hit), False when they do not, None when not compared.
+    variant_exon_identical: bool | None = None
+    exon_model_difference: str | None = None  # what differs, when the full models differ but the variant exon matches
     protein_length_aa: int | None = None  # Ensembl translation length of the current version; None: non-coding
 
 
@@ -126,6 +137,7 @@ class TissueUse(BaseModel):
     unmatched_fraction: float | None
     dominant_version_differs: bool | None = None  # None: no matched dominant isoform, or a version is missing
     dominant_exon_model_identical: bool | None = None  # set only when the versions differ (see IsoformHit)
+    dominant_variant_exon_identical: bool | None = None  # likewise
     dominant_protein_length_aa: int | None = None  # current Ensembl translation length of the dominant isoform
     note: str | None = None
 
@@ -242,6 +254,62 @@ def exon_models_identical(
     return mine == theirs
 
 
+VariantSpan = tuple[str, int, int]  # (chromosome without "chr", lowest position, highest position)
+
+
+def variant_span(vep: dict[str, Any]) -> VariantSpan | None:
+    """The variant's genomic span from VEP's top-level `seq_region_name`/`start`/`end` (an insertion has
+    start = end + 1, so the span is the two flanking bases); None when VEP gives no usable position."""
+    chromosome, start, end = _chromosome(vep.get("seq_region_name")), _int(vep.get("start")), _int(vep.get("end"))
+    if chromosome is None or start is None or end is None:
+        return None
+    return chromosome, min(start, end), max(start, end)
+
+
+def variant_exon_matches(
+    current: ExonModel | None, gtex: ExonModel | None, span: VariantSpan | None, current_hit: bool
+) -> bool | None:
+    """Whether the two models agree at the variant (coordinator's amendment of 17.8): True when the current exon
+    containing the variant exists with exactly the same chromosome, strand, start and end in GTEx's model (and VEP
+    calls it a hit), or when the variant lies outside every exon of both models and VEP reports no hit; False
+    otherwise; None when a model or the position is missing."""
+    if current is None or gtex is None or span is None:
+        return None
+    chromosome, low, high = span
+    if (current.chromosome, current.strand) != (gtex.chromosome, gtex.strand) or chromosome != current.chromosome:
+        return False
+    containing = [exon for exon in current.exons if exon[0] <= low and high <= exon[1]]
+    if containing:
+        return current_hit and containing[0] in gtex.exons
+    touches = any(start <= high and low <= end for model in (current, gtex) for start, end in model.exons)
+    return not touches and not current_hit
+
+
+def _five_prime_order(model: ExonModel) -> list[tuple[int, int]]:
+    """Exons in transcript order (5' to 3'): descending coordinates on the minus strand."""
+    return sorted(model.exons, reverse=model.strand < 0)
+
+
+def describe_exon_difference(
+    current: ExonModel, gtex: ExonModel, labels: tuple[str, str] = ("GTEx", "Ensembl now"), limit: int = 2
+) -> str:
+    """A short statement of how two exon models differ, e.g. "exon 1 end 26170767 (GTEx v39) vs 26170830
+    (Ensembl 116)"; exons are numbered 5' to 3'."""
+    gtex_label, current_label = labels
+    if (current.chromosome, current.strand) != (gtex.chromosome, gtex.strand):
+        return f"chromosome or strand differs ({gtex_label} vs {current_label})"
+    theirs, mine = _five_prime_order(gtex), _five_prime_order(current)
+    if len(theirs) != len(mine):
+        return f"{len(theirs)} exons ({gtex_label}) vs {len(mine)} ({current_label})"
+    parts: list[str] = []
+    for number, (old, new) in enumerate(zip(theirs, mine, strict=True), start=1):
+        for side, index in (("start", 0), ("end", 1)):
+            if old[index] != new[index]:
+                parts.append(f"exon {number} {side} {old[index]} ({gtex_label}) vs {new[index]} ({current_label})")
+    shown = "; ".join(parts[:limit])
+    return shown + (f"; and {len(parts) - limit} more" if len(parts) > limit else "")
+
+
 def vep_all_transcripts(http: GenomicsHTTPClient, hgvs_g: str) -> dict[str, Any] | None:
     """VEP's answer for one GRCh38 genomic HGVS on every overlapping transcript; None when VEP returns nothing."""
     if not hgvs_g:
@@ -350,26 +418,42 @@ def _hit_from_consequence(
     )
 
 
-def _with_gene_model_facts(
-    row: IsoformHit, transcript: Transcript | None, current_exons: dict[str, ExonModel] | None,
-    gtex_exons: dict[str, ExonModel] | None,
-) -> IsoformHit:
-    """The row with its current protein length and, across a version change only, the exon-model comparison."""
-    identical = (exon_models_identical(row.transcript_id, row.gtex_transcript_id, current_exons, gtex_exons)
-                 if row.version_differs else None)
+class _ModelContext(BaseModel):
+    """What the exon-model comparison needs besides the row: both models, the variant span and display labels."""
+
+    current_exons: dict[str, ExonModel] | None = None
+    gtex_exons: dict[str, ExonModel] | None = None
+    span: VariantSpan | None = None
+    labels: tuple[str, str] = ("GTEx", "Ensembl now")
+
+
+def _with_gene_model_facts(row: IsoformHit, transcript: Transcript | None, models: _ModelContext) -> IsoformHit:
+    """The row with its current protein length and, across a version change only, the exon-model comparisons."""
     length = transcript.protein_length_aa if transcript is not None else None
-    return row.model_copy(update={"exon_model_identical": identical, "protein_length_aa": length})
+    if not row.version_differs:
+        return row.model_copy(update={"protein_length_aa": length})
+    identical = exon_models_identical(row.transcript_id, row.gtex_transcript_id, models.current_exons, models.gtex_exons)
+    mine = (models.current_exons or {}).get(row.transcript_id)
+    theirs = (models.gtex_exons or {}).get(row.gtex_transcript_id or "")
+    at_variant = True if identical else variant_exon_matches(mine, theirs, models.span, row.hit)
+    difference = (describe_exon_difference(mine, theirs, models.labels)
+                  if at_variant and identical is False and mine is not None and theirs is not None else None)
+    return row.model_copy(update={"exon_model_identical": identical, "variant_exon_identical": at_variant,
+                                  "exon_model_difference": difference, "protein_length_aa": length})
 
 
 def isoform_hits(
     vep: dict[str, Any], transcripts: list[Transcript], ensembl_gene_id: str, usage: IsoformUsage | None,
     *, current_exons: dict[str, ExonModel] | None = None, gtex_exons: dict[str, ExonModel] | None = None,
+    labels: tuple[str, str] = ("GTEx", "Ensembl now"),
 ) -> tuple[list[IsoformHit], list[str], list[str]]:
     """(one row per transcript of the gene, other genes VEP reported, VEP-only transcript ids). Pure.
 
     Rows: hits first (MANE Select first among them), then the rest; a transcript VEP does not report is "outside".
-    `current_exons` / `gtex_exons` (keyed by versioned ENST) fill `exon_model_identical` on version-changed rows.
+    `current_exons` / `gtex_exons` (keyed by versioned ENST) fill `exon_model_identical`, `variant_exon_identical`
+    and `exon_model_difference` on version-changed rows; `labels` name the two models in that difference.
     """
+    models = _ModelContext(current_exons=current_exons, gtex_exons=gtex_exons, span=variant_span(vep), labels=labels)
     gene = ensembl_gene_id.split(".", 1)[0].upper()
     consequences = [c for c in vep.get("transcript_consequences") or [] if isinstance(c, dict)]
     mine = {str(c.get("transcript_id")): c for c in consequences if str(c.get("gene_id") or "").upper() == gene}
@@ -390,16 +474,24 @@ def isoform_hits(
                 hit=False, location="outside", gtex_transcript_id=gtex.get(transcript.transcript_id),
                 version_differs=versions_differ(versioned, gtex.get(transcript.transcript_id)),
             )
-        rows.append(_with_gene_model_facts(row, transcript, current_exons, gtex_exons))
+        rows.append(_with_gene_model_facts(row, transcript, models))
     vep_only = [stable for stable in mine if stable not in listed]
-    rows.extend(_with_gene_model_facts(_hit_from_consequence(mine[stable], None, gtex), None, current_exons,
-                                       gtex_exons) for stable in vep_only)
+    rows.extend(_with_gene_model_facts(_hit_from_consequence(mine[stable], None, gtex), None, models)
+                for stable in vep_only)
     rows.sort(key=lambda r: (not r.hit, not r.is_mane_select, r.location, r.transcript_id))
     return rows, other_genes, vep_only
 
 
-def _version_note(gtex_id: str, current: str, identical: bool | None) -> str:
+def _version_note(gtex_id: str, current: str, identical: bool | None, row: IsoformHit | None = None) -> str:
     """The per-tissue note for a dominant isoform whose GTEx version differs from Ensembl's current one."""
+    if not identical and row is not None and row.variant_exon_identical:
+        where = ("lies in an exon with the same chromosome, strand, start and end in both" if row.hit else
+                 "lies outside every exon of both")
+        return (
+            f"The versions differ: GTEx measured {gtex_id}, Ensembl now serves {current}. Their exon models differ "
+            f"({row.exon_model_difference or 'not identical'}), but the variant {where}, so whether it falls in the "
+            "isoform GTEx measured is stated. Any coding consequence is from the current Ensembl model only."
+        )
     if identical:
         return (
             f"The versions differ: GTEx measured {gtex_id}, Ensembl now serves {current}. GTEx's exon model of "
@@ -410,8 +502,8 @@ def _version_note(gtex_id: str, current: str, identical: bool | None) -> str:
     if identical is False:
         return (
             f"The versions differ: GTEx measured {gtex_id}, Ensembl now serves {current}, and GTEx's exon model of "
-            f"{gtex_id} differs from the current one, so whether the variant falls in the isoform GTEx measured is "
-            "not stated."
+            f"{gtex_id} differs from the current one at the variant, so whether the variant falls in the isoform "
+            "GTEx measured is not stated."
         )
     return (  # not compared: the 17.3 note, unchanged
         f"The versions differ: GTEx measured {gtex_id}, Ensembl now serves {current}. The exon "
@@ -435,20 +527,22 @@ def _tissue_use(
     row = (rows_by_stable or {}).get(dominant_stable or "")
     dominant_differs: bool | None = None
     identical: bool | None = None
+    at_variant: bool | None = None
     note: str | None = None
     if dominant_stable is None or dominant_stable not in current_by_stable:
         dominant_hit = None
     else:
         current = current_by_stable[dominant_stable]
         dominant_differs = versions_differ(current, view.dominant)
-        if dominant_differs and row is not None and row.gtex_transcript_id == view.dominant:
-            identical = row.exon_model_identical  # compared against GTEx's model of exactly this GTEx version
-        if dominant_differs is False or identical is True:
+        compared = dominant_differs and row is not None and row.gtex_transcript_id == view.dominant
+        if compared and row is not None:  # compared against GTEx's model of exactly this GTEx version
+            identical, at_variant = row.exon_model_identical, row.variant_exon_identical
+        if dominant_differs is False or identical is True or at_variant is True:
             dominant_hit = dominant_stable in hit_stable
         else:
-            dominant_hit = None  # never claim a hit across a version change unless the exon models are identical
+            dominant_hit = None  # never across a version change unless the models agree at the variant
         if dominant_differs:
-            note = _version_note(view.dominant, current, identical)
+            note = _version_note(view.dominant, current, identical, row if compared else None)
         elif dominant_differs is None:
             note = (
                 f"The versions of {view.dominant} (GTEx) and {current} (Ensembl now) cannot be compared, so whether "
@@ -462,20 +556,21 @@ def _tissue_use(
         not_hit_fraction=round(sums["not_hit"], 4) if has else None,
         unmatched_fraction=round(sums["unmatched"], 4) if has else None,
         dominant_version_differs=dominant_differs, dominant_exon_model_identical=identical,
-        dominant_protein_length_aa=row.protein_length_aa if row is not None else None, note=note,
+        dominant_variant_exon_identical=at_variant, dominant_protein_length_aa=row.protein_length_aa if row is not None else None, note=note,
     )
 
 
 def map_variant(
     vep: dict[str, Any], transcripts: list[Transcript], ensembl_gene_id: str, usage: IsoformUsage | None,
     *, current_exons: dict[str, ExonModel] | None = None, gtex_exons: dict[str, ExonModel] | None = None,
+    labels: tuple[str, str] = ("GTEx", "Ensembl now"),
 ) -> VariantIsoformMap:
     """Per-isoform hits and, when GTEx isoform usage is given, the per-tissue split. Pure.
 
     Without both exon-model maps (keyed by versioned ENST) no version change is bridged: the 17.3 behaviour.
     """
-    rows, other_genes, vep_only = isoform_hits(vep, transcripts, ensembl_gene_id, usage,
-                                               current_exons=current_exons, gtex_exons=gtex_exons)
+    rows, other_genes, vep_only = isoform_hits(vep, transcripts, ensembl_gene_id, usage, current_exons=current_exons,
+                                               gtex_exons=gtex_exons, labels=labels)
     hit_stable = {r.transcript_id.split(".", 1)[0] for r in rows if r.hit}
     current_by_stable = {r.transcript_id.split(".", 1)[0]: r.transcript_id for r in rows}
     rows_by_stable = {r.transcript_id.split(".", 1)[0]: r for r in rows}
