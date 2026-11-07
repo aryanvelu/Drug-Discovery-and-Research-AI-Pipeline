@@ -272,12 +272,70 @@ class TestARegistryRecordIsNotAResult:
         assert banned_words_in_model_text(statement) == [], statement
 
     def test_only_a_verified_span_is_blanked_out(self) -> None:
-        evidence = [json.dumps({"why_stopped_as_recorded": SPONSOR_DECISION})]
+        """The evidence here is shaped like a real recorded result, `provenance` included.
+
+        It did not used to be, and that omission made this test vacuous against the production path: every
+        tool result in this project carries a `provenance` key, `"proven"` is a substring of `"provenance"`
+        and the exemption was a plain substring test, so in a real run one tool call -- any tool call --
+        exempted that word. The dict below therefore carries the envelope a real result carries, and the
+        twin test under it asks for the words the envelope spells.
+        """
+        evidence = [
+            json.dumps(
+                {
+                    "status": "ok",
+                    "body": {"records": [{"why_stopped_as_recorded": SPONSOR_DECISION}]},
+                    "provenance": {
+                        "source": "ClinicalTrials.gov",
+                        "tool_version": "0.1",
+                        "parameters": {"nct_ids": ["NCT10000003"]},
+                        "timestamp": "2026-11-06T09:00:00+00:00",
+                    },
+                }
+            )
+        ]
         text = f'recorded: "{SPONSOR_DECISION}" and invented: "Study failed to enrol"'
         blanked = blank_verified_quotes(text, evidence)
         assert SPONSOR_DECISION not in blanked
         assert "Study failed to enrol" in blanked
         assert banned_words_in_model_text(text, evidence) == ["failed"]
+
+    def test_the_provenance_of_a_result_spells_words_it_may_not_exempt(self) -> None:
+        """The rejected twin of the test above, and the defect it was blind to (audit, 2026-11-06).
+
+        A span is exempt only when it is a whole string VALUE of a recorded result. `provenance` is not a
+        value at all -- it is the envelope, excluded at every depth -- and a key name is never a value, so
+        neither `proven` nor `safe` can be bought with a tool call.
+        """
+        evidence = [
+            json.dumps(
+                {
+                    "status": "ok",
+                    "body": {"safety_liabilities_count": 0},
+                    "provenance": {"source": "ClinicalTrials.gov", "parameters": {"query.cond": "Vascular"}},
+                }
+            )
+        ]
+        for span in ("proven", "proved", "safe"):
+            statement = f'the registry record shows the drug was "{span}"'
+            assert blank_verified_quotes(statement, evidence) == statement, span
+            assert banned_words_in_model_text(statement, evidence) != [], span
+
+    def test_a_phrase_the_model_sent_as_an_argument_is_not_quotable(self) -> None:
+        """The echo twin: a result echoes the query it was given, which is the question, not a finding."""
+        planted = "the drug was safe and the readout proved efficacy"
+        evidence = [
+            json.dumps(
+                {
+                    "status": "ok",
+                    "body": {"query": planted, "studies": []},
+                    "provenance": {"parameters": {"query.term": planted}, "query_sent": {"query.term": planted}},
+                }
+            )
+        ]
+        statement = f'the registry records that "{planted}"'
+        assert blank_verified_quotes(statement, evidence) == statement
+        assert banned_words_in_model_text(statement, evidence) != []
 
     def test_a_quote_may_not_span_a_newline(self) -> None:
         evidence = ["Study failed to enrol"]

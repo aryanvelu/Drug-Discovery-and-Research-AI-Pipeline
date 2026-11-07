@@ -19,6 +19,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from bioagents.tools.evidence import QUOTED_SPAN_RE
+from bioagents.tools.evidence import blank_verified_quotes as shared_blank_verified_quotes
+
 EvidenceTier = Literal["literature", "database", "computational_prediction"]
 
 # Open Targets Platform data is CC0 1.0 (public domain dedication), so commercial use is allowed; the
@@ -114,10 +117,15 @@ BANNED_WORDS_RE = re.compile(
 #
 # The exemption is unconditional **only for the statements in this module**, which quote values this code
 # copied out of a response itself. Text the MODEL wrote goes through `banned_words_in_model_text`, where a
-# quoted span counts as data only if it really occurs in evidence from this run; otherwise a model could
-# put any wording it liked inside quotation marks and have it pass.
+# quoted span counts as data only when it is a whole string VALUE of a result from this run, provenance and
+# echoed arguments excluded (`bioagents.tools.evidence`); otherwise a model could put any wording it liked
+# inside quotation marks and have it pass -- and `"safe"` passed, because `provenance` contains `safe`'s
+# letters in `safety_liabilities_count` and every result carries a provenance.
+#
+# The "Open Targets" precondition below is deliberate and applies to OUR statements only: it is this
+# module's attribution rule, not part of the shared span check.
 _ATTRIBUTION_RE = re.compile(r"\bOpen Targets\b", re.IGNORECASE)
-_QUOTED_SPAN_RE = re.compile(r"\"[^\"\n]*\"")
+_QUOTED_SPAN_RE = QUOTED_SPAN_RE
 
 
 def quoted(value: Any) -> str:
@@ -135,19 +143,14 @@ def banned_words(statement: str) -> list[str]:
 
 
 def blank_verified_quotes(statement: str, evidence: Sequence[str]) -> str:
-    """The statement with only its *verified* quoted spans blanked out.
+    """The statement with only its *verified* quoted spans blanked out (the one shared span check).
 
-    A span is verified when its contents appear verbatim in one of the `evidence` texts (a tool result
-    recorded in this run, or a quote already checked against its chunk). Anything else stays in place and
-    is checked as the writer's own words.
+    A span is verified when it is a whole string value of a tool result recorded in this run, or a whole
+    word of a quote already checked against its chunk; a result's provenance and the arguments the model
+    passed are not evidence. Anything else stays in place and is checked as the writer's own words. The
+    rules live in `bioagents.tools.evidence`, shared with agents 11, 13 and 14 so a fix lands once.
     """
-    def replace(match: re.Match[str]) -> str:
-        inner = match.group(0)[1:-1].strip()
-        if inner and any(inner in text for text in evidence):
-            return " "
-        return match.group(0)
-
-    return _QUOTED_SPAN_RE.sub(replace, statement)
+    return shared_blank_verified_quotes(statement, evidence)
 
 
 def banned_words_in_model_text(statement: str, evidence: Sequence[str] = ()) -> list[str]:

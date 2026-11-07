@@ -538,6 +538,74 @@ def test_a_fabricated_quote_is_not_exempt_even_next_to_a_real_one() -> None:
     assert banned_words_in_model_text(bad, evidence) == ["drives"]
 
 
+# ------------------------------------ a quoted span is a whole VALUE of a result, never a piece of its JSON
+#
+# Fixed 2026-11-06 (audit): the exemption used to be `inner in text` over the serialised result, so any
+# substring of the JSON was data. Every result carries a `provenance` key, which spells `proven`, and STRING
+# results carry keys such as `safety`/`safe`-prefixed fields, so one tool call exempted those words. The span
+# check now lives in `bioagents.tools.evidence` in one copy for agents 11-14 and asks for a whole value.
+
+#: STRING's UniProt function blurb. `_TERM_NAME_KEYS` deliberately excludes it from the unquoted term-name
+#: route (it is a mechanism-phrase donor), which leaves the QUOTED route - and that route must still work.
+STRING_ANNOTATION = (
+    "Amyloid-beta precursor protein: functions as a cell surface receptor and mediates neurite growth in a "
+    "concentration-dependent manner."
+)
+
+
+def _recorded_neighbour_result(annotation: str) -> str:
+    """One `string_neighbours` result as it is recorded, with the provenance every result carries."""
+    return json.dumps(
+        {
+            "status": "ok",
+            "mapped": [{"string_id": "9606.ENSP00000284981", "annotation": annotation}],
+            "safety_liabilities_count": 0,
+            "provenance": {
+                "source": "STRING",
+                "tool_version": "0.1",
+                "parameters": {"gene": "APP", "species": 9606},
+                "timestamp": "2026-11-06T09:00:00+00:00",
+            },
+        }
+    )
+
+
+def test_a_whole_annotation_quoted_from_a_recorded_result_is_still_data() -> None:
+    """The accepted twin of the narrowing: the span is the WHOLE value STRING returned, so it is exempt."""
+    evidence = [_recorded_neighbour_result(STRING_ANNOTATION)]
+    assert banned_words_in_model_text(f'STRING records: "{STRING_ANNOTATION}"', evidence) == []
+    assert banned_words_in_model_text(f"STRING records: {STRING_ANNOTATION}", evidence) == ["mediates"]
+
+
+def test_a_phrase_cut_out_of_a_recorded_value_is_not_data() -> None:
+    """The rejected twin: half a value is the model's selection, which is how a blurb becomes a claim."""
+    evidence = [_recorded_neighbour_result(STRING_ANNOTATION)]
+    assert banned_words_in_model_text('APP "mediates neurite growth".', evidence) == ["mediates"]
+
+
+def test_the_provenance_of_a_result_exempts_nothing() -> None:
+    """The defect itself, on agent 13: `proven` is a substring of `provenance`, and `safe` of a key name."""
+    evidence = [_recorded_neighbour_result(STRING_ANNOTATION)]
+    assert banned_words_in_model_text('STRING shows APP is "safe".', evidence) == ["safe"]
+    assert banned_words_in_model_text('STRING has "proven" this edge.', evidence) == ["proven"]
+    assert banned_words_in_model_text('this is a "safety_liabilities_count" matter.', evidence) == []
+
+
+def test_a_gene_the_model_asked_about_does_not_become_quotable() -> None:
+    """The echo twin: the parameters a result echoes back are the question, not a finding."""
+    evidence = [_recorded_neighbour_result(STRING_ANNOTATION)]
+    assert banned_words_in_model_text('STRING was asked about "APP", which "drives" this.', evidence) == [
+        "drives"
+    ]
+
+
+def test_with_no_evidence_at_all_nothing_is_exempt() -> None:
+    """Fails closed, in both spellings of "no evidence": the default and an empty list."""
+    sentence = f'STRING records: "{STRING_ANNOTATION}"'
+    assert banned_words_in_model_text(sentence) == ["mediates"]
+    assert banned_words_in_model_text(sentence, []) == ["mediates"]
+
+
 # ------------------------------------------- what a database lists vs what papers report (18.5)
 
 

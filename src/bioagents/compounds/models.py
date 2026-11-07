@@ -26,6 +26,9 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from bioagents.tools.evidence import QUOTED_SPAN_RE
+from bioagents.tools.evidence import blank_verified_quotes as shared_blank_verified_quotes
+
 EvidenceTier = Literal["literature", "database", "computational_prediction"]
 DATABASE_TIER: EvidenceTier = "database"
 
@@ -154,10 +157,11 @@ BANNED_WORDS_RE = re.compile(
 #
 # That exemption is unconditional **only for statements this code writes**, where the quoted span is a
 # value we copied out of a tool result ourselves. Text the MODEL wrote goes through
-# `banned_words_in_model_text`, which exempts a quoted span only when that exact span really occurs in
-# evidence from this run: otherwise `the rows show it is "a potent, selective inhibitor with IC50 0.4 nM"`
-# would pass the check by quoting itself.
-_QUOTED_RE = re.compile(r"\"[^\"\n]*\"")
+# `banned_words_in_model_text`, which exempts a quoted span only when it is a whole string value of a tool
+# result from this run (provenance and echoed arguments removed first -- `bioagents.tools.evidence`):
+# otherwise `the rows show it is "a potent, selective inhibitor with IC50 0.4 nM"` would pass the check by
+# quoting itself, which is exactly what `resolve_compound(text=...)` used to let it do.
+_QUOTED_RE = QUOTED_SPAN_RE
 
 
 def banned_words(statement: str) -> list[str]:
@@ -167,19 +171,15 @@ def banned_words(statement: str) -> list[str]:
 
 
 def blank_verified_quotes(statement: str, evidence: Sequence[str]) -> str:
-    """The statement with only its *verified* quoted spans blanked out.
+    """The statement with only its *verified* quoted spans blanked out (the one shared span check).
 
-    A quoted span is verified when its contents appear verbatim in one of the `evidence` texts (a tool
-    result recorded in this run, or a quote already checked against its chunk). Every other quoted span is
-    left in place, so whatever it says is checked as the writer's own words.
+    A quoted span is verified when it is a whole string value of a tool result recorded in this run, or a
+    whole word of a quote already checked against its chunk; a result's provenance and the arguments the
+    model itself passed are not evidence. Every other quoted span is left in place, so whatever it says is
+    checked as the writer's own words. The rules live in `bioagents.tools.evidence`, in one copy for agents
+    11-14, because four copies of this function had already diverged (contract 18.19, 18.27, 18.34).
     """
-    def replace(match: re.Match[str]) -> str:
-        inner = match.group(0)[1:-1].strip()
-        if inner and any(inner in text for text in evidence):
-            return " "
-        return match.group(0)
-
-    return _QUOTED_RE.sub(replace, statement)
+    return shared_blank_verified_quotes(statement, evidence)
 
 
 def banned_words_in_model_text(statement: str, evidence: Sequence[str] = ()) -> list[str]:

@@ -109,6 +109,8 @@ from bioagents.pathways.string_db import (
     check_species,
     check_string_ids,
 )
+from bioagents.tools.evidence import QUOTED_SPAN_RE
+from bioagents.tools.evidence import blank_verified_quotes as shared_blank_verified_quotes
 
 logger = logging.getLogger(__name__)
 
@@ -236,7 +238,7 @@ BANNED_WORDS_RE = re.compile(
 # the real Reactome pathway "Deregulated CDK5 triggers multiple neurodegenerative pathways in Alzheimer's
 # disease models" could not be named at all.
 _ATTRIBUTION_RE = re.compile(r"\b(Reactome|STRING)\b", re.IGNORECASE)
-_QUOTED_SPAN_RE = re.compile(r"\"[^\"\n]*\"")
+_QUOTED_SPAN_RE = QUOTED_SPAN_RE
 # What makes a sentence an enrichment claim, and what makes it name its FDR.
 # "over-represented" is the same claim as "enriched" and must carry its FDR too.
 _ENRICHED_RE = re.compile(
@@ -308,21 +310,19 @@ def banned_words(statement: str) -> list[str]:
 
 
 def blank_verified_quotes(statement: str, evidence: Sequence[str]) -> str:
-    """The statement with only its *verified* quoted spans blanked out.
+    """The statement with only its *verified* quoted spans blanked out (the one shared span check).
 
-    A span counts as source material when its contents appear verbatim in one of the `evidence` texts (a
-    tool result recorded in this run, or a quote already checked against its chunk). Anything else inside
-    quotation marks stays and is checked as the writer's own words, so quotation marks are not a way to say
-    "drives" (contract 16.14, the wave 6 double-quote fix).
+    A span counts as source material when it is a whole string VALUE of a tool result recorded in this run
+    (provenance and the model's own arguments removed first), or a whole word of a quote already checked
+    against its chunk. Anything else inside quotation marks stays and is checked as the writer's own words,
+    so quotation marks are not a way to say "drives" (contract 16.14, the wave 6 double-quote fix). The
+    rules live in `bioagents.tools.evidence`, shared with agents 11, 12 and 14.
+
+    The two exemptions above this one are agent 13's own and stay local: `blank_vetted_notes` (this
+    package's mandatory caveats, which deny the banned verbs in order to state them) and
+    `blank_retrieved_term_names` (a Reactome or GO name the run really retrieved, quoted or not).
     """
-
-    def replace(match: re.Match[str]) -> str:
-        inner = match.group(0)[1:-1].strip()
-        if inner and any(inner in text for text in evidence):
-            return " "
-        return match.group(0)
-
-    return _QUOTED_SPAN_RE.sub(replace, statement)
+    return shared_blank_verified_quotes(statement, evidence)
 
 
 # A term NAME is the database's words, not ours, and a pathway-membership answer MUST be able to name the

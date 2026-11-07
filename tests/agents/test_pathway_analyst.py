@@ -244,17 +244,46 @@ def test_quoting_the_whole_vetted_caveat_is_allowed(monkeypatch: pytest.MonkeyPa
     accepted(run.blocks()[-1])
 
 
-def test_a_span_quoted_verbatim_from_a_tool_result_is_data(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The legal route past the wording guard, and the boundary of the exemption: the quoted span is a
-    sentence the tool really returned, so the banned verbs inside it are the source's words, not ours."""
-    quoted = "it does not say the protein drives the pathway, acts through it, or is required for it"
-    assert quoted in MEMBERSHIP_NOTE  # the tool result carries this note, so the span is verifiable
+def test_a_whole_value_quoted_from_a_tool_result_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The legal route past the wording guard: the quoted span is a WHOLE value the tool really returned.
+
+    This span is also covered by the vetted-note route, so it does not isolate the quoted-span check; the
+    test that isolates it is `tests/pathways/test_enrich.py::
+    test_a_whole_annotation_quoted_from_a_recorded_result_is_still_data`, which quotes a STRING annotation
+    (deliberately excluded from the term-name route). Every other banned-word-bearing value in agent 13's
+    own results is a vetted note or a term name, both exempt by their own route.
+
+    Changed 2026-11-06 (audit). This test used to quote HALF of `MEMBERSHIP_NOTE` and be accepted, because
+    the exemption was a substring test over the serialised result. That substring rule is the defect: every
+    result carries a `provenance` key, `"proven"` is a substring of `"provenance"` and `"safe"` of
+    `"safety_liabilities_count"`, so one tool call bought the model those words. A span is now exempt only
+    when it equals a whole string value of a recorded result, so this statement quotes the whole caveat as
+    the result carries it. Nothing the model legitimately needs is lost: the caveat is also sayable
+    unquoted, which `test_quoting_the_whole_vetted_caveat_is_allowed` covers, and the refused twin below
+    shows why half a sentence may not be quoted out of a denial.
+    """
     text = (
         f"Reactome v{RELEASE} lists UniProt {APP_UNIPROT} in {PLATELET_ST_ID}. The tool's own caveat says "
-        f'"{quoted}".'
+        f'"{MEMBERSHIP_NOTE}".'
     )
     run = rejecting_run(monkeypatch, pathway_statements=[statement(text)])
     accepted(run.blocks()[-1])
+
+
+def test_half_a_caveat_quoted_out_of_a_tool_result_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The refused twin: a phrase cut out of a value is the model's selection, not the source's words.
+
+    The caveat denies the banned verbs in order to state them ("it does not say the protein drives the
+    pathway"), so a rule that let the model quote any substring of it let the model quote
+    `"the protein drives the pathway"` and present a denial as the database's claim. Quoting the whole
+    value, or writing the caveat unquoted, are both still accepted.
+    """
+    half = "the protein drives the pathway, acts through it, or is required for it"
+    assert half in MEMBERSHIP_NOTE  # the result really carries the sentence this is cut out of
+    text = f'Reactome v{RELEASE} lists UniProt {APP_UNIPROT} in {PLATELET_ST_ID}, and "{half}".'
+    run = rejecting_run(monkeypatch, pathway_statements=[statement(text)])
+    failures = run.failures()
+    assert any("drives" in failure for failure in failures), failures
 
 
 def test_the_message_field_is_wording_checked_too(monkeypatch: pytest.MonkeyPatch) -> None:
