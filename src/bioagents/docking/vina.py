@@ -48,6 +48,7 @@ from bioagents.docking.box import (
     guarded_residue_box,
     point_in_box,
     read_coordinates,
+    select_ligand_copy,
 )
 from bioagents.docking.models import (
     NO_TOXICITY_NOTE,
@@ -65,6 +66,7 @@ from bioagents.docking.models import (
     Pose,
     PreparationError,
     ReceptorPrep,
+    RedockControl,
     VinaUnavailableError,
     assert_no_overclaim_all,
     batch_wording,
@@ -91,6 +93,17 @@ MAX_NUM_MODES = 20
 MAX_SEED = 2_147_483_647
 MAX_VINA_OUTPUT_BYTES = 20_000_000   # a pose file bigger than this is not something we parse
 DEFAULT_NUM_MODES = 9
+# Graph matches the symmetry-aware RMSD will consider. A ligand with several equivalent rings has many
+# automorphisms and enumerating all of them is factorial in the worst case, so the search is capped and the
+# cap recorded on the result: a capped search may report a slightly higher RMSD, never a lower one.
+MAX_SYMMETRY_MATCHES = 1_000
+# The redocking control runs at these seeds relative to the configured one, and refuses only when EVERY
+# seed misses the threshold (contract 18.44 item 2b). Vina's search is stochastic, so one seed landing
+# 2.17 A and another 1.97 A is the same setup, not two: a single seed makes the verdict a coin toss near
+# the limit. Two is the number the owner chose; it doubles the control's runtime (2 x `vina_timeout_s`,
+# 600 s by default), which still sits far inside `prepare_docking_setup`'s 1,800 s tool timeout and agent
+# 10's 3,600 s setup headroom, so the budget ordering in `agents/docking_agent.py` is unchanged.
+REDOCK_SEED_OFFSETS = (0, 1)
 
 # Every docking number has one home: `Settings` (contract 16.8). These are its *field defaults* only --
 # `Settings()` reads nothing from the environment, `load_settings()` does -- so the keyword defaults below
@@ -225,13 +238,21 @@ def parse_model_coordinates(text: str) -> list[list[tuple[float, float, float]]]
 def heavy_atom_rmsd(
     prep: LigandPrep, pose_coordinates: Sequence[tuple[float, float, float]]
 ) -> float:
-    """RMSD over heavy atoms between the ligand as written and one pose Vina returned.
+    """RMSD over heavy atoms between the ligand as written and one pose Vina returned, matched by file order.
 
-    Atoms are matched by position in the file, which is exact because Vina writes the atoms back in the
-    order it read them. Molecular symmetry is **not** resolved, so the RMSD of a symmetric ligand can come
-    out higher than the symmetry-aware value. That direction only ever makes the redocking control harder
-    to pass, which is the safe way to be wrong.
+    Atoms are paired by position in the file, which is exact because Vina writes the atoms back in the order
+    it read them, but molecular symmetry is **not** resolved: for a symmetric ligand this value can come out
+    higher than the symmetry-aware one, because it insists that each atom return to the position of the very
+    atom it started as. `symmetry_aware_rmsd` is what the redocking verdict uses; this is reported beside it.
     """
+    reference, pose = _heavy_pairs(prep, pose_coordinates)
+    return round(float(np.sqrt(((reference - pose) ** 2).sum(axis=1).mean())), 3)
+
+
+def _heavy_pairs(
+    prep: LigandPrep, pose_coordinates: Sequence[tuple[float, float, float]]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Heavy-atom (reference, pose) coordinate arrays in written order, refusing a comparison that cannot be made."""
     if len(pose_coordinates) != len(prep.coordinates):
         raise DockingError(
             f"the pose has {len(pose_coordinates)} atoms but the ligand was written with "
@@ -245,9 +266,63 @@ def heavy_atom_rmsd(
     ]
     if not pairs:
         raise DockingError("the ligand has no heavy atoms to compare")
-    reference = np.array([pair[0] for pair in pairs], dtype=float)
-    pose = np.array([pair[1] for pair in pairs], dtype=float)
-    return round(float(np.sqrt(((reference - pose) ** 2).sum(axis=1).mean())), 3)
+    return (
+        np.array([pair[0] for pair in pairs], dtype=float),
+        np.array([pair[1] for pair in pairs], dtype=float),
+    )
+
+
+def _heavy_written_positions(prep: LigandPrep) -> list[int]:
+    """The positions, in written order, of the heavy atoms (the ones a redocking RMSD is measured over)."""
+    types = prep.atom_types or ["C"] * len(prep.coordinates)
+    return [index for index, ad_type in enumerate(types) if ad_type.upper() != "HD"]
+
+
+def symmetry_aware_rmsd(
+    prep: LigandPrep,
+    pose_coordinates: Sequence[tuple[float, float, float]],
+    *,
+    mol: object | None = None,
+    max_matches: int = MAX_SYMMETRY_MATCHES,
+) -> tuple[float, int]:
+    """Heavy-atom RMSD with molecular symmetry resolved: the smallest RMSD over graph matches of the ligand on itself.
+
+    Returns `(rmsd, matches considered)`. A benzene ring, a tert-butyl group or imatinib's piperazine can
+    come back rotated onto itself: chemically the same pose, but file-order matching scores it as moved. The
+    matches come from RDKit graph (substructure) matching of the molecule against itself, i.e. its
+    automorphisms, and are **capped at `max_matches`** so a highly symmetric ligand cannot make the control
+    run unboundedly long; the cap is reported so a capped search is visible.
+
+    Without `mol`, or without the written-atom-to-graph-atom map, this falls back to the file-order value with
+    one match: the conservative direction, since symmetry can only lower the number.
+    """
+    file_order = heavy_atom_rmsd(prep, pose_coordinates)
+    positions = _heavy_written_positions(prep)
+    if mol is None or len(prep.atom_indices) != len(prep.coordinates):
+        return file_order, 1
+    written_of_graph = {prep.atom_indices[index]: index for index in positions}
+    try:
+        matches = mol.GetSubstructMatches(  # type: ignore[attr-defined]
+            mol, uniquify=False, useChirality=False, maxMatches=int(max_matches)
+        )
+    except Exception as exc:  # noqa: BLE001 - RDKit raises several types; a failure must not lose the control
+        logger.warning("symmetry matching failed (%s); the file-order RMSD stands", type(exc).__name__)
+        return file_order, 1
+    if not matches:
+        return file_order, 1
+    reference = np.array([prep.coordinates[index] for index in positions], dtype=float)
+    best = file_order
+    for match in matches:
+        try:
+            moved = np.array(
+                [pose_coordinates[written_of_graph[match[prep.atom_indices[index]]]] for index in positions],
+                dtype=float,
+            )
+        except (KeyError, IndexError):
+            continue  # a match that does not map heavy atoms onto heavy atoms tells us nothing
+        value = round(float(np.sqrt(((reference - moved) ** 2).sum(axis=1).mean())), 3)
+        best = min(best, value)
+    return best, len(matches)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -567,26 +642,33 @@ def redock_control(
     timeout_s: float = SETTINGS_DEFAULTS.vina_timeout_s,
     padding_a: float = SETTINGS_DEFAULTS.vina_box_padding_a,
     template_smiles: str | None = None,
+    seed_offsets: Sequence[int] = REDOCK_SEED_OFFSETS,
+    max_symmetry_matches: int = MAX_SYMMETRY_MATCHES,
     runner: Runner = subprocess.run,
     step_logger: StepLogger | None = None,
-) -> float:
-    """Re-dock the co-crystallised ligand into a box and return the RMSD to its crystal pose.
+) -> RedockControl:
+    """Re-dock the co-crystallised ligand at each seed and report the RMSDs to its crystal pose.
 
     A small RMSD says the box, the receptor preparation and the search can reproduce a pose that is known
     to be right. A large one says they cannot, and then no ranking of unknown compounds in this box means
-    anything, which is why the caller refuses above `Settings.redock_rmsd_max_a`.
+    anything, which is why the caller refuses above `Settings.redock_rmsd_max_a` -- but only when *every*
+    seed misses it, because Vina's search is stochastic and one run near the limit is not the setup.
 
     `box` is **the box that will be screened**, and the caller should always pass it: a control run in a
     different box (a tighter one around the ligand, say) measures a different setup from the one every
-    library compound is scored in. Only when no box is supplied is one built around the ligand here.
+    library compound is scored in. Only when no box is supplied is one built around the ligand here, on the
+    same copy of the ligand that is re-docked (`select_ligand_copy`).
     """
     directory = Path(dest_dir)
     directory.mkdir(parents=True, exist_ok=True)
-    mol, candidate = ligand_from_structure(structure_path, ligand_resname, template_smiles=template_smiles)
-    prep = prepare_ligand_from_mol(
-        mol,
-        directory / f"redock_{candidate.resname}.pdbqt",
-        warnings=[REDOCK_NOTE],
+    copy_chain, copy_seq_id, n_copies = _control_copy(structure_path, ligand_resname, box)
+    mol, candidate = ligand_from_structure(
+        structure_path, ligand_resname, template_smiles=template_smiles,
+        chain=copy_chain, seq_id=copy_seq_id,
+    )
+    copy_label = (
+        f"{candidate.resname} in chain {candidate.chain} at residue {candidate.seq_id} "
+        f"({n_copies} copy/copies in the file)"
     )
     receptor_file = (
         Path(receptor)
@@ -594,8 +676,86 @@ def redock_control(
         else prepare_receptor_detailed(structure_path, directory / "receptor.pdbqt").path
     )
     control_box = box if box is not None else box_from_ligand(
-        structure_path, candidate.resname, padding_a=padding_a
+        structure_path, candidate.resname, padding_a=padding_a,
+        chain=candidate.chain, seq_id=candidate.seq_id,
     )
+    seeds = [int(seed) + int(offset) for offset in (seed_offsets or (0,))]
+    symmetry: list[float] = []
+    file_order: list[float] = []
+    matches = 1
+    for run_seed in seeds:
+        # One directory per seed: the pose file is named after the ligand file, so sharing one would make
+        # the second run overwrite the first and the two RMSDs would be measured on one pose.
+        prep = prepare_ligand_from_mol(
+            mol,
+            directory / f"seed_{run_seed}" / f"redock_{candidate.resname}.pdbqt",
+            warnings=[REDOCK_NOTE],
+        )
+        models = _control_pose(
+            binary, receptor_file, prep, control_box, structure_path,
+            exhaustiveness=exhaustiveness, seed=run_seed, timeout_s=timeout_s,
+            runner=runner, step_logger=step_logger,
+        )
+        value, matches = symmetry_aware_rmsd(
+            prep, models[0], mol=mol, max_matches=max_symmetry_matches
+        )
+        symmetry.append(value)
+        file_order.append(heavy_atom_rmsd(prep, models[0]))
+    return RedockControl(
+        ligand=candidate.resname,
+        copy_label=copy_label,
+        rmsd_a=min(symmetry),
+        rmsds_a=symmetry,
+        file_order_rmsds_a=file_order,
+        seeds=seeds,
+        exhaustiveness=int(exhaustiveness),
+        symmetry_matches=matches,
+    )
+
+
+def _control_copy(
+    structure_path: str | Path, ligand_resname: str, box: DockingBox | None
+) -> tuple[str | None, int | None, int]:
+    """Which copy of a multi-copy ligand the control uses: the one inside the screened box, else the first.
+
+    2HYY holds four copies of STI, and the box and the reference ligand each used to take "the first in the
+    file" independently; identical settings then measured 1.97 A and 2.17 A. The copy is now chosen once,
+    preferring the copy that actually lies in the box being screened (otherwise the control would re-dock a
+    ligand from the far side of the protein into this box), and named on the result.
+    """
+    structure, _waters = read_coordinates(structure_path)
+    copies = find_ligand_residues(structure, ligand_resname)
+    if not copies:
+        return None, None, 0
+    if box is not None:
+        inside: list[tuple[str, int]] = []
+        for chain_name, residue in copies:
+            atoms = [atom for atom in residue.first_conformer() if not atom.is_hydrogen()]
+            if atoms and all(
+                point_in_box((atom.pos.x, atom.pos.y, atom.pos.z), box) for atom in atoms
+            ):
+                inside.append((chain_name.strip(), residue.seqid.num))
+        if inside:
+            chain_name, seq_id = min(inside)
+            return chain_name, seq_id, len(copies)
+    chain_name, residue = select_ligand_copy(copies)
+    return chain_name.strip(), residue.seqid.num, len(copies)
+
+
+def _control_pose(
+    binary: str | Path | None,
+    receptor_file: Path,
+    prep: LigandPrep,
+    control_box: DockingBox,
+    structure_path: str | Path,
+    *,
+    exhaustiveness: int,
+    seed: int,
+    timeout_s: float,
+    runner: Runner,
+    step_logger: StepLogger | None,
+) -> list[list[tuple[float, float, float]]]:
+    """Run one control docking and return its pose coordinates, refusing when it produced no pose."""
     result = dock(
         binary, receptor_file, prep.path, control_box, exhaustiveness=exhaustiveness, seed=seed,
         timeout_s=timeout_s, inchikey=prep.inchikey, receptor_label=Path(structure_path).stem,
@@ -614,7 +774,7 @@ def redock_control(
     )
     if not models:
         raise DockingError("the redocking control wrote no pose coordinates, so no RMSD can be reported")
-    return heavy_atom_rmsd(prep, models[0])
+    return models
 
 
 # --------------------------------------------------------------------------------------------------
@@ -736,6 +896,7 @@ class DockingWorkspace:
                 )
 
         rmsd: float | None = None
+        control: RedockControl | None = None
         control_ligand = self._control_ligand(candidates, box, path)
         if control_ligand is None:
             warnings.append(
@@ -745,7 +906,7 @@ class DockingWorkspace:
             )
         else:
             try:
-                rmsd = redock_control(
+                control = redock_control(
                     self._binary, path, control_ligand, dest_dir=directory / "control",
                     receptor=receptor.path, box=box, exhaustiveness=self.exhaustiveness, seed=self.seed,
                     timeout_s=self.timeout_s, padding_a=request.padding_a,
@@ -760,16 +921,22 @@ class DockingWorkspace:
                     redock_ligand=control_ligand,
                 )
             warnings.append(REDOCK_NOTE)
-            if rmsd > self.redock_rmsd_max_a:
+            rmsd = control.rmsd_a
+            # Refuse only when every seed missed the limit (18.44 item 2b): the best run is what says
+            # whether this setup *can* reproduce the known pose.
+            if all(value > self.redock_rmsd_max_a for value in control.rmsds_a):
                 return self._refused(
                     kind=kind, identifier=hit.identifier,
                     reasons=[
-                        f"the redocking control reproduced the known pose to only {rmsd:g} A RMSD, over "
-                        f"the {self.redock_rmsd_max_a:g} A limit. A box that cannot reproduce a known "
-                        "pose cannot rank unknown compounds, so this setup is refused."
+                        "the redocking control reproduced the known pose to only "
+                        f"{', '.join(f'{value:g}' for value in control.rmsds_a)} A RMSD at seeds "
+                        f"{', '.join(str(value) for value in control.seeds)} (exhaustiveness "
+                        f"{control.exhaustiveness}, reference {control.copy_label}), every run over the "
+                        f"{self.redock_rmsd_max_a:g} A limit. A box that cannot reproduce a known pose "
+                        "cannot rank unknown compounds, so this setup is refused."
                     ],
                     candidates=candidates, receptor=receptor, warnings=warnings, box=box,
-                    redock_ligand=control_ligand, rmsd=rmsd,
+                    redock_ligand=control_ligand, rmsd=rmsd, control=control,
                 )
 
         setup = DockingSetup(
@@ -783,6 +950,7 @@ class DockingWorkspace:
             redock_rmsd_a=rmsd,
             redock_ligand=control_ligand,
             redock_rmsd_max_a=self.redock_rmsd_max_a,
+            redock_control=control,
             box_plddt=plddt,
             candidate_ligands=candidates[:10],
             removals=[
@@ -791,7 +959,7 @@ class DockingWorkspace:
                 *receptor.removed_atoms,
             ],
             vina_version=self.version(),
-            wording=self._setup_wording(hit.identifier, box, rmsd),
+            wording=self._setup_wording(hit.identifier, box, control),
             warnings=warnings,
         )
         self._setups[(kind, hit.identifier.strip().upper())] = setup
@@ -861,17 +1029,27 @@ class DockingWorkspace:
                     return candidate.resname
         return None
 
-    def _setup_wording(self, identifier: str, box: DockingBox, rmsd: float | None) -> str:
-        """What the setup is, in code-generated words: the box, where it came from, and the control."""
-        control = (
-            f"The redocking control reproduced the known pose to {rmsd:g} A RMSD (limit "
-            f"{self.redock_rmsd_max_a:g} A)."
-            if rmsd is not None
-            else "No redocking control was possible on this receptor."
-        )
+    def _setup_wording(
+        self, identifier: str, box: DockingBox, control: RedockControl | None
+    ) -> str:
+        """What the setup is, in code-generated words: the box, where it came from, and the control.
+
+        The control sentence carries every RMSD, its seeds and the exhaustiveness (18.44 item 2c), because a
+        single number with no seed behind it cannot be judged: 1.97 A and 2.17 A came from the same setup.
+        """
+        if control is None:
+            sentence = "No redocking control was possible on this receptor."
+        else:
+            sentence = (
+                f"The redocking control re-docked {control.copy_label} and reproduced the known pose to "
+                f"{', '.join(f'{value:g}' for value in control.rmsds_a)} A RMSD (symmetry-aware; "
+                f"{', '.join(f'{value:g}' for value in control.file_order_rmsds_a)} A matching atoms in "
+                f"file order) at seeds {', '.join(str(value) for value in control.seeds)}, exhaustiveness "
+                f"{control.exhaustiveness}, limit {self.redock_rmsd_max_a:g} A."
+            )
         text = (
             f"Receptor {identifier} is prepared with a {box.size[0]:g} x {box.size[1]:g} x "
-            f"{box.size[2]:g} A box from {box.origin} (<reference>). {control} Scores from this setup "
+            f"{box.size[2]:g} A box from {box.origin} (<reference>). {sentence} Scores from this setup "
             f"order compounds against each other under exactly this box, seed {self.seed} and "
             f"exhaustiveness {self.exhaustiveness}."
         )
@@ -892,6 +1070,7 @@ class DockingWorkspace:
         box: DockingBox | None = None,
         redock_ligand: str | None = None,
         rmsd: float | None = None,
+        control: RedockControl | None = None,
     ) -> DockingSetup:
         """A refused setup, recorded so a later docking call cannot find a usable one."""
         setup = DockingSetup(
@@ -903,6 +1082,7 @@ class DockingWorkspace:
             redock_rmsd_a=rmsd,
             redock_ligand=redock_ligand,
             redock_rmsd_max_a=self.redock_rmsd_max_a,
+            redock_control=control,
             candidate_ligands=list(candidates)[:10],
             wording="No score may be produced from this receptor: the setup was refused.",
             warnings=list(warnings),

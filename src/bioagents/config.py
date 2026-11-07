@@ -37,11 +37,15 @@ class Settings(BaseModel):
     # embedder's own dim check or at Postgres rejecting the vector -- far from the setting that caused it.
     embedding_dim: int = Field(default=EMBEDDING_DIM, gt=0)
 
-    # How many distinct literature documents a gene needs before `ask --ingest` considers the index
-    # covered and skips ingestion. UNCALIBRATED: 5 is a judgement call, not a measured figure. It
-    # replaces a test for "any literature chunk at all", under which one paper -- even one that merely
-    # mentions the gene -- made --ingest a permanent silent no-op for that gene.
-    min_literature_documents: int = Field(default=5, gt=0)
+    # `ask --ingest` treats a gene as covered, and skips ingestion, only when BOTH counts are reached: distinct
+    # literature documents tagged with the gene >= min_literature_documents AND literature chunks tagged with it
+    # >= min_literature_chunks (contract 18.44 item 1). A JUDGEMENT bracketed by measurement, not a fit: on
+    # 2026-11-07 SNCA at 5 documents / 12 chunks (all passing mentions) gave 0 relevant hits, while APP 17/116,
+    # TREM2 18/342, MAPT 21/293 and APOE 34/566 answered well. 10/50 sits between those; nothing was measured
+    # between 5 and 17 documents. The chunk floor is what stops five papers that merely NAME a gene counting
+    # as coverage of it. This replaced a test for "any literature chunk at all" (18.23).
+    min_literature_documents: int = Field(default=10, gt=0)
+    min_literature_chunks: int = Field(default=50, gt=0)
 
     # Relevance floor for vector hits (cosine similarity), contract 18.43 item 1. Measured 2026-11-07 against
     # the live index, n=45 questions, one labeller: 0% of 900 junk/question pairs pass, 7 of 10 unanswerable
@@ -85,8 +89,10 @@ class Settings(BaseModel):
     vina_seed: int = 0                 # fixed and recorded on every result: a score without it is not reproducible
     vina_timeout_s: float = 300.0      # per ligand
     vina_box_padding_a: float = 4.0
-    # A redocking control above this RMSD refuses the setup: a box that cannot reproduce a known pose
-    # cannot rank unknown compounds. UNCALIBRATED in the sense that 2.0 A is the field's convention.
+    # A redocking control that misses this RMSD at *every* seed refuses the setup: a box that cannot
+    # reproduce a known pose cannot rank unknown compounds. 2.0 A is the field convention (Trott & Olson
+    # 2010; PoseBusters 2024), measured on our setup 2026-11-07: 6 of 7 complexes pass, 0.42-1.74 A. The
+    # RMSD it is compared against is symmetry-aware and the best of two seeds (contract 18.44 item 2).
     redock_rmsd_max_a: float = 2.0
     screen_max_ligands: int = 5000
     screen_total_budget_s: float = 36000.0
@@ -140,6 +146,7 @@ def load_settings(env_file: str | os.PathLike[str] | None = ".env", environ: dic
         ("embedder", "EMBEDDER"),             # 'local' or 'openai'
         ("embedding_dim", "EMBEDDING_DIM"),   # must match the chunks.embedding column
         ("min_literature_documents", "MIN_LITERATURE_DOCUMENTS"),  # ingest threshold for `ask --ingest`
+        ("min_literature_chunks", "MIN_LITERATURE_CHUNKS"),        # second ingest threshold, both must be met
         ("vina_binary", "VINA_BINARY"),   # path to the hand-installed AutoDock Vina binary (never in git)
     ]:
         if (v := get(env)) is not None:

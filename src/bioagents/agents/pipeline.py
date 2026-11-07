@@ -41,19 +41,21 @@ AGENT_NAME = "pipeline"  # the `agent` column of the runs row
 FINDING_SOURCE = "literature_qa"  # the agent whose verified claims become dossier findings
 TOOL_VERSION = "agents.pipeline/1"
 
-# A literature chunk for the gene (or any literature chunk at all) means the index is not empty for this subject.
-# Count DISTINCT literature documents, not chunks, and compare against a threshold.
+# Coverage is two counts for the gene (or for the whole index if no gene was named), fetched in one round trip:
+# DISTINCT literature documents and literature chunks. Both must reach their thresholds (contract 18.44 item 1).
 #
-# These used to be `SELECT 1 ... LIMIT 1`, so the index counted as covered the moment ONE literature
-# chunk existed. A single paper yields about twenty chunks, and a paper that merely mentions the gene is
-# tagged with it, so after any one ingest `--ingest` became a permanent no-op for that gene: it ran,
-# quietly did nothing, and the answer step then reported `not_found` from almost no evidence. The owner
-# never saw that ingestion had been skipped. Found by the other session re-ingesting APP/MAPT/TREM2.
+# History, so the next change does not repeat it. These were once `SELECT 1 ... LIMIT 1`, so the index counted
+# as covered the moment ONE literature chunk existed (18.23): after any one ingest `--ingest` became a silent
+# no-op for that gene. Counting documents alone fixed that, but a paper that merely mentions the gene is
+# tagged with it: SNCA held 5 documents / 12 chunks, all passing mentions in tau/amyloid papers, and retrieval
+# returned nothing relevant. The chunk count is what tells "five papers about SNCA" from "five papers that
+# name SNCA once".
 _ANY_LITERATURE_SQL = (
-    "SELECT count(DISTINCT document_id) AS n FROM chunks WHERE evidence_tier = 'literature'"
+    "SELECT count(DISTINCT document_id) AS documents, count(*) AS chunks "
+    "FROM chunks WHERE evidence_tier = 'literature'"
 )
 _GENE_LITERATURE_SQL = (
-    "SELECT count(DISTINCT document_id) AS n FROM chunks "
+    "SELECT count(DISTINCT document_id) AS documents, count(*) AS chunks FROM chunks "
     "WHERE evidence_tier = 'literature' AND gene_ids @> %s::text[]"
 )
 
@@ -120,25 +122,37 @@ def _gene_scope(conn: Connection[Any], gene: str | None) -> str | None:
     return str(resolved["hgnc_id"])
 
 
-def _literature_documents(conn: Connection[Any], hgnc_id: str | None) -> int:
-    """How many distinct literature documents the index holds for the gene (or in total if none was named)."""
+def _literature_coverage(conn: Connection[Any], hgnc_id: str | None) -> tuple[int, int]:
+    """(distinct literature documents, literature chunks) tagged with the gene, or in total if none was named."""
     sql, params = (_ANY_LITERATURE_SQL, ()) if hgnc_id is None else (_GENE_LITERATURE_SQL, ([hgnc_id],))
     with conn.cursor() as cur:
         cur.execute(sql, params)
         row = cur.fetchone()
     if row is None:
-        return 0
-    count = row["n"] if isinstance(row, dict) else row[0]
-    return int(count or 0)
+        return 0, 0
+    if isinstance(row, dict):
+        return int(row.get("documents") or 0), int(row.get("chunks") or 0)
+    return int(row[0] or 0), int(row[1] or 0)
+
+
+def _literature_documents(conn: Connection[Any], hgnc_id: str | None) -> int:
+    """How many distinct literature documents the index holds for the gene (or in total if none was named)."""
+    return _literature_coverage(conn, hgnc_id)[0]
+
+
+def _counts_are_thin(documents: int, chunks: int, settings: Settings) -> bool:
+    """True unless BOTH counts reach their thresholds: >= min_literature_documents AND >= min_literature_chunks."""
+    return documents < settings.min_literature_documents or chunks < settings.min_literature_chunks
 
 
 def _index_is_thin(conn: Connection[Any], hgnc_id: str | None, settings: Settings) -> bool:
-    """True when the index holds fewer than `Settings.min_literature_documents` documents for the gene.
+    """True when the gene has fewer documents or fewer chunks than the two `Settings` thresholds require.
 
-    A threshold, not "any evidence at all": see the comment on the SQL above. The count is returned to
-    the caller as well, so the step log shows how thin the index actually was rather than just a boolean.
+    A threshold, not "any evidence at all": see the comment on the SQL above. The run itself logs both counts
+    and both thresholds beside the verdict, so a skipped ingestion shows how much evidence was held.
     """
-    return _literature_documents(conn, hgnc_id) < settings.min_literature_documents
+    documents, chunks = _literature_coverage(conn, hgnc_id)
+    return _counts_are_thin(documents, chunks, settings)
 
 
 def _ingest_subject(question: str, gene: str | None) -> str:
@@ -318,19 +332,25 @@ def ask(
     try:
         # Inside the try, because the run row now exists: a failure here has to finish that row, not escape.
         thin = False
-        held = None
+        documents: int | None = None
+        chunks: int | None = None
         if ingest_if_thin:
             with _open(conn_factory) as conn:
-                held = _literature_documents(conn, hgnc_id)
-            thin = held < settings.min_literature_documents
+                documents, chunks = _literature_coverage(conn, hgnc_id)
+            thin = _counts_are_thin(documents, chunks, settings)
         step_logger.log(
             "guard",
             "index_check",
             {"gene": gene, "hgnc_id": hgnc_id, "ingest_if_thin": bool(ingest_if_thin)},
-            # The count and the threshold are logged, not just the verdict: when ingestion is skipped
-            # the owner needs to see how much evidence was already held and what the bar was.
-            output={"thin": thin, "literature_documents": held,
-                    "threshold": settings.min_literature_documents},
+            # Both counts and both thresholds are logged, not just the verdict: when ingestion is skipped
+            # the owner needs to see how much evidence was already held and what the bars were.
+            output={
+                "thin": thin,
+                "literature_documents": documents,
+                "literature_chunks": chunks,
+                "min_literature_documents": settings.min_literature_documents,
+                "min_literature_chunks": settings.min_literature_chunks,
+            },
         )
         if thin:
             coverage = _run_ingestion(

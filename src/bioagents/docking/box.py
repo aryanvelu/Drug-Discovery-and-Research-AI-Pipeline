@@ -159,6 +159,48 @@ def find_ligand_residues(
     return copies
 
 
+def select_ligand_copy(
+    copies: Sequence[tuple[str, gemmi.Residue]],
+    *,
+    chain: str | None = None,
+    seq_id: int | None = None,
+) -> tuple[str, gemmi.Residue]:
+    """Pick one copy of a multi-copy ligand deterministically: first by chain name, then by residue number.
+
+    2HYY holds four copies of STI. Until this existed, the box and the re-docked reference ligand each took
+    "the first copy in the file", which is file order and not the same thing when the file lists chains out
+    of order: identical settings measured 1.97 A and 2.17 A. One rule, used by both, makes the pair agree.
+    `chain` and `seq_id` pin an exact copy when the caller already knows which one the other side chose.
+    """
+    if not copies:
+        raise BoxError("no copy of that ligand to choose from")
+    if chain is not None or seq_id is not None:
+        wanted_chain = None if chain is None else str(chain).strip()
+        picked = [
+            copy
+            for copy in copies
+            if (wanted_chain is None or copy[0].strip() == wanted_chain)
+            and (seq_id is None or copy[1].seqid.num == int(seq_id))
+        ]
+        if not picked:
+            raise BoxError(
+                f"that structure has no copy of the ligand in chain {chain} at residue {seq_id}; the copies "
+                f"it holds are {', '.join(f'{name}/{res.seqid.num}' for name, res in copies)}"
+            )
+        copies = picked
+    return min(copies, key=lambda copy: (copy[0].strip(), copy[1].seqid.num))
+
+
+def ligand_copy_label(
+    chain_name: str, residue: gemmi.Residue, n_copies: int
+) -> str:
+    """Name the copy that was used, so a number measured on one copy is never read as "the ligand"."""
+    return (
+        f"{residue.name.strip().upper()} in chain {chain_name} at residue {residue.seqid.num} "
+        f"({n_copies} copy/copies in the file)"
+    )
+
+
 # --------------------------------------------------------------------------------------------------
 # Building a box
 # --------------------------------------------------------------------------------------------------
@@ -199,12 +241,19 @@ def _build_box(
 
 
 def box_from_ligand(
-    structure_path: str | Path, ligand_resname: str, *, padding_a: float = 4.0
+    structure_path: str | Path,
+    ligand_resname: str,
+    *,
+    padding_a: float = 4.0,
+    chain: str | None = None,
+    seq_id: int | None = None,
 ) -> DockingBox:
     """Box centred on a co-crystallised ligand that is really in the file (never on a guessed centre).
 
-    With several copies of the ligand the first copy in the file is used and named in `reference`, so the
-    choice is visible rather than hidden.
+    With several copies of the ligand one copy is chosen by `select_ligand_copy` -- first chain name, then
+    residue number -- and named in `reference`, so the choice is deterministic and visible. `chain` and
+    `seq_id` pin a specific copy, which is how the redocking control puts its reference ligand and its box
+    on the same copy.
     """
     structure, _waters = read_coordinates(structure_path)
     copies = find_ligand_residues(structure, ligand_resname)
@@ -215,15 +264,15 @@ def box_from_ligand(
             f"this structure has no residue named {ligand_resname.strip().upper()}; co-crystallised "
             f"ligands present: {names}"
         )
-    chain_name, residue = copies[0]
+    chain_name, residue = select_ligand_copy(copies, chain=chain, seq_id=seq_id)
     atoms = heavy_atoms(residue)
     if len(atoms) < MIN_LIGAND_HEAVY_ATOMS:
         raise BoxError(
             f"{residue.name.strip().upper()} has only {len(atoms)} heavy atoms, too small to define a site"
         )
     reference = (
-        f"co-crystallised {residue.name.strip().upper()} in chain {chain_name} at residue "
-        f"{residue.seqid.num} of {Path(structure_path).name} ({len(copies)} copy/copies in the file)"
+        f"co-crystallised {ligand_copy_label(chain_name, residue, len(copies))} of "
+        f"{Path(structure_path).name}"
     )
     return _build_box(_positions(atoms), origin="ligand", reference=reference, padding_a=padding_a)
 
