@@ -393,6 +393,45 @@ def test_number_matching_follows_the_rounding_and_sign_rule(written, haystack, m
     assert ta._number_in(written, haystack) is matches
 
 
+# ---------------------------------------------------- contract 18.34, decided for agent 8 and pinned here
+#
+# The same `_number_in` exists in four agents and the decision is NOT the same in all of them. Agent 8 keeps
+# a range's right-hand side readable -- the case above pins `_number_in("69", "60-69")` -- so it cannot take
+# agent 5's and agent 6's fail-closed direction. The identifier fix is narrowed instead: a hyphen with a
+# COMPLETE number on its left and no further hyphen on its right is a range, anything else glued to a word
+# character is an identifier and donates nothing. Do not flatten this into agent 5's decision.
+
+
+@pytest.mark.parametrize(
+    "number,haystack",
+    [
+        ("16", '{"encori_name": "hsa-miR-16-5p"}'),  # real mirBase names agent 8's ENCORI tools return
+        ("21", '{"mirnas": [{"encori_name": "hsa-miR-21-5p"}]}'),
+        ("9999", '{"unmapped_names": ["hsa-miR-9999-3p"]}'),
+        ("7", '{"encori_name": "hsa-let-7a-5p"}'),
+        ("25891784", '{"position": "21-25891784-C-T"}'),  # the genomic-position form agent 8 documents
+        ("6", '{"gene_name": "IL-6"}'),
+        ("8", '{"isoforms": ["P10636-8"]}'),
+    ],
+)
+def test_a_hyphenated_identifier_in_agent_8_output_donates_no_number(number, haystack):
+    assert ta._number_in(number, haystack) is False, (number, haystack)
+
+
+@pytest.mark.parametrize(
+    "number,haystack,matches",
+    [
+        ("69", '{"band": "60-69"}', True),  # the decision: a range's upper bound stays readable
+        ("60", '{"band": "60-69"}', True),
+        ("-69", '{"band": "60-69"}', False),  # but it is never a negative value
+        ("200", '{"window": "chr1:100-200"}', True),
+        ("8", '{"note": "miRNAs sharing nt 2-8"}', True),  # the seed family, agent 8's own wording
+    ],
+)
+def test_agent_8_keeps_a_range_right_hand_side_readable_unlike_agents_5_and_6(number, haystack, matches):
+    assert ta._number_in(number, haystack) is matches, (number, haystack)
+
+
 def test_a_rounded_median_is_accepted_and_a_wrong_one_rejected(ranked):
     assert check(ranked, RANK, HGNC, "In GTEx, the Liver median is 510.8 TPM (healthy post-mortem donors).") == []
     assert check(ranked, RANK, HGNC, "Brain_Cortex has a GTEx median of 95 TPM.") == []

@@ -14,6 +14,7 @@ The guard is driven directly with hand-built ledger records, so each case is exa
 """
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -363,3 +364,56 @@ def test_sign_rule_matching_signs_pass():
 def test_sign_rule_an_age_range_is_not_a_negative_number():
     statement = "APOE was computed in microglial cells with age modelled in bands such as 60-69."
     assert failures([de_record()], cell_type_claims=[_de_claim(statement)]) == []
+
+
+# ---------------------------------------------------- contract 18.34, decided for agent 9 and pinned here
+#
+# The same `_number_in` exists in four agents and the decision is NOT the same in all of them. Agent 9 keeps
+# a range's right-hand side readable, because its OWN output carries the age bands as free text
+# (`AGE_BAND_NOTE`, "age band 2: 60-69") and the test above requires a statement quoting one to be accepted.
+# So it cannot take agent 5's and agent 6's fail-closed direction; the identifier fix is narrowed instead.
+# Agent 9 has TWO readers of a result's numbers -- `_number_in` and `_result_numbers` behind `_rounds_to` --
+# and fixing only the first leaves the hole fully open through the second, so both are pinned here.
+# Do not flatten this into agent 5's decision.
+
+UUID_IN_OUTPUT = '{"collection_id": "1ca90a2d-2943-483d-b678-b809bf464c30"}'  # the real SEA-AD collection id
+
+
+@pytest.mark.parametrize(
+    "number,haystack",
+    [
+        ("2943", UUID_IN_OUTPUT),
+        ("483", UUID_IN_OUTPUT),
+        ("678", UUID_IN_OUTPUT),
+        ("2222", '{"dataset_id": "11111111-2222-4333-8444-555555555555"}'),
+        ("4333", '{"dataset_id": "11111111-2222-4333-8444-555555555555"}'),
+        ("6", '{"gene_name": "IL-6"}'),
+        ("11", '{"x": "2026-11-06"}'),
+    ],
+)
+def test_a_hyphenated_identifier_in_agent_9_output_donates_no_number_to_number_in(number, haystack):
+    assert sa._number_in(number, haystack) is False, (number, haystack)
+
+
+@pytest.mark.parametrize("number,haystack", [("2943", UUID_IN_OUTPUT), ("483", UUID_IN_OUTPUT)])
+def test_a_hyphenated_identifier_donates_no_number_through_result_numbers_either(number, haystack):
+    """The second reader: `_rounds_to` reads a result's numbers through `_result_numbers`.
+
+    A fix applied only to `_number_in` would leave this path wide open, which is why 18.34 is one function
+    in four files PLUS a second variant inside this one.
+    """
+    assert sa._result_numbers(haystack) == []
+    assert sa._rounds_to(number, sa._result_numbers(haystack)) is False
+
+
+def test_agent_9_keeps_a_range_right_hand_side_readable_because_its_age_bands_are_free_text():
+    assert sa._number_in("69", f'{{"notes": ["{AGE_BAND_NOTE}"]}}') is True
+    assert sa._number_in("60", f'{{"notes": ["{AGE_BAND_NOTE}"]}}') is True
+    assert sa._number_in("-69", f'{{"notes": ["{AGE_BAND_NOTE}"]}}') is False  # never a negative value
+    assert sa._result_numbers('"age band 2: 60-69"') == [Decimal("2"), Decimal("60"), Decimal("69")]
+
+
+def test_the_sign_rule_survives_the_identifier_fix():
+    assert sa._number_in("-1.25", '{"log2_fold_change": -1.25}') is True
+    assert sa._number_in("1.25", '{"log2_fold_change": -1.25}') is False
+    assert sa._result_numbers('{"log2_fold_change": -1.25, "n": 12}') == [Decimal("-1.25"), Decimal("12")]

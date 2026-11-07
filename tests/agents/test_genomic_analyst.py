@@ -624,17 +624,50 @@ class TestOutOfScope:
         run = ok_run(monkeypatch, tmp_path, status="unsupported", results=[stmt()])
         assert "unsupported must not carry results or claims" in " ".join(failures_of(run))
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "DEFECT: UNSUPPORTED matches the stem `surviv\\w*`, so a legitimate expression question about "
-            "surviving neurons is refused as 'survival analysis'. Same shape as contract 18.17 item 3 (FTO) "
-            "and 18.21 item 2 ('Heart Failure')."
-        ),
-    )
     def test_a_question_about_surviving_neurons_is_not_a_survival_analysis(self) -> None:
         question = "Which genes are differentially expressed in surviving dopaminergic neurons in Parkinson disease?"
         assert unsupported_reason(question) is None
+
+    # The accepted twins the standing rule of contract 18.32 requires: a legitimate sentence carrying the
+    # same letters as the ban, asserted to pass. A ban asserted only in the rejecting direction is
+    # half-tested, and this guard has already over-matched once.
+    @pytest.mark.parametrize(
+        "question",
+        [
+            "Which genes are differentially expressed in surviving dopaminergic neurons in Parkinson disease?",
+            "Compare surviving neurons with lost neurons in the substantia nigra.",
+            "Does APOE expression differ in surviving CA1 neurons?",
+            "Genes upregulated in the surviving population of dopaminergic cells.",
+            "How does neuronal survival relate to APOE expression?",
+        ],
+    )
+    def test_surviving_cells_are_ordinary_neurodegeneration_vocabulary_and_stay_in_scope(
+        self, question: str
+    ) -> None:
+        assert unsupported_reason(question) is None, question
+
+    # ...and the other half: narrowing the pattern must not open the door to an analysis we cannot run.
+    @pytest.mark.parametrize(
+        "question",
+        [
+            "Plot a Kaplan-Meier survival curve for high APOE expression.",
+            "Fit a Cox proportional hazards model on APOE expression.",
+            "Report the hazard ratio for TREM2 carriers.",
+            "Compare overall survival between APOE groups.",
+            "Do a survival analysis on LRRK2 expression.",
+            "What is the survival probability of high-MAPT patients?",
+            "Give me the median survival by APOE genotype.",
+            "Show 5-year survival for TCGA-GBM by SNCA expression.",
+            "Run a log-rank test on the two groups.",
+            "Use lifelines to model progression-free survival.",
+            "Plot survival curves per cluster.",
+            "A time-to-event analysis of MAPT carriers.",
+            "Estimate the survival function.",
+        ],
+    )
+    def test_a_real_survival_request_is_still_out_of_scope(self, question: str) -> None:
+        reason = unsupported_reason(question)
+        assert reason is not None and "survival analysis" in reason, question
 
 
 # =============================================================================== 4 tiers and findings
@@ -854,6 +887,59 @@ class TestCitations:
 # =============================================================================== 6 numbers
 
 
+class TestAgent5NumberDecisions:
+    """Contract 18.34, decided for agent 5 and pinned here so it cannot be flattened into agents 8 and 9.
+
+    The same `_number_in` exists in four agents and the decision is NOT the same in all of them. Agent 5
+    reports fold changes, FDRs, group sizes, GTEx medians and ledger denominators, all of which live in
+    numeric JSON fields, so it fails CLOSED like agent 6: a hyphenated identifier donates nothing, and
+    neither does the right-hand side of a free-text range. Agents 8 and 9 keep ranges readable, each for a
+    reason in its own output -- see `test_transcript_analyst_round3.py` and `test_review_round2_singlecell.py`.
+    """
+
+    @pytest.mark.parametrize(
+        "number,haystack",
+        [
+            ("3", '{"project_id": "CPTAC-3"}'),  # a real GDC project id
+            ("12", '{"samples": [{"title": "Control-12"}]}'),  # a real GEO sample title
+            ("11", '{"x": "2026-11-06"}'),  # a date is not a measurement
+            ("8", '{"isoforms": ["P10636-8"]}'),  # the shape found in agent 6
+            ("6", '{"name": "IL-6"}'),
+        ],
+    )
+    def test_a_hyphenated_identifier_in_agent_5_output_donates_no_number(
+        self, number: str, haystack: str
+    ) -> None:
+        assert ga._number_in(number, haystack) is False, (number, haystack)
+
+    def test_agent_5_fails_closed_so_a_range_upper_bound_may_not_back_a_statement(self) -> None:
+        """Agent 5's priced choice: no reportable figure of its is a range, so the band loses.
+
+        The cost is that "...in the 60-69 band" cannot be written about a GEO age band. Agents 8 and 9
+        decided the opposite on their own evidence; this assertion is the record of the difference.
+        """
+        assert ga._number_in("69", '{"characteristics": ["age: 60-69"]}') is False
+        assert ga._number_in("60", '{"characteristics": ["age: 60-69"]}') is True  # the lower bound is a token
+        assert ga._number_in("-69", '{"characteristics": ["age: 60-69"]}') is False  # and never a negative
+
+    @pytest.mark.parametrize(
+        "number,haystack,matches",
+        [
+            ("0.62", '{"log2_fold_change": 0.62}', True),
+            ("-1.25", '{"log2_fold_change": -1.25}', True),
+            ("1.25", '{"log2_fold_change": -1.25}', False),  # the sign may not be dropped
+            ("-1.25", '{"log2_fold_change": 1.25}', False),
+            ("-1.25", '{"log2_fold_change": "\\u22121.25"}', True),  # a JSON-escaped Unicode minus is a minus
+            ("56.3", '{"median": 56.3}', True),
+            ("1e-05", '{"fdr": 1e-05}', True),
+        ],
+    )
+    def test_a_real_measurement_still_backs_a_statement(
+        self, number: str, haystack: str, matches: bool
+    ) -> None:
+        assert ga._number_in(number, haystack) is matches, (number, haystack)
+
+
 class TestNumbersComeFromARecordedResult:
     def test_the_backed_statement_passes(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
         run = ok_run(monkeypatch, tmp_path, results=[stmt()])
@@ -916,15 +1002,6 @@ class TestNumbersComeFromARecordedResult:
         assert any("GSE999999" in f for f in failures_of(run))
         assert run.report.status == "error" and run.report.results == []
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "DEFECT (cosmetic but misleading): `_target_kind` tests GENE_SYMBOL_RE before the dataset "
-            "branch, and every GEO accession and GDC project id matches it, so an unknown dataset is "
-            "reported as an unresolved GENE and the model is told to 'call resolve_gene for it first'. "
-            "The dataset message is unreachable for any realistic id."
-        ),
-    )
     def test_an_unknown_dataset_is_named_as_a_dataset_not_as_an_unresolved_gene(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
     ) -> None:
@@ -1131,14 +1208,6 @@ class TestWording:
         )
         assert "has tier database" in " ".join(failures_of(run))
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "DEFECT: BANNED_WORDS bans the stem `confirm\\w*`, so agent 5 cannot say the split was "
-            "'confirmed by a human' -- the one fact its whole safety story rests on, and a phrase its own "
-            "system prompt uses. Same shape as contract 18.17 item 3 and 18.21 item 2."
-        ),
-    )
     def test_a_statement_may_say_the_split_was_confirmed_by_a_human(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
     ) -> None:
@@ -1148,6 +1217,61 @@ class TestWording:
         )
         run = ok_run(monkeypatch, tmp_path, results=[stmt(statement)])
         accepted(run.blocks()[-1])
+
+    # The accepted twins for the `confirm` ban (contract 18.32): the operational sense is sayable...
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "On the split confirmed by a human for GSE48350, our computed re-analysis gives 0.62.",
+            "The human-confirmed split had 6 cases and 6 controls.",
+            "On the confirmed split, our computed re-analysis gives a log2 fold change of 0.62.",
+            "A human confirmed the split before any statistics ran.",
+            "The case/control split was confirmed by the owner outside the loop.",
+            "No confirmed split is on file, so no statistics were run.",
+            "The groups are the confirmed proposal for this series.",
+            "The confirmation step happened outside this agent.",
+        ],
+    )
+    def test_the_operational_sense_of_confirm_is_sayable(self, text: str) -> None:
+        assert ga.banned_wording(text) is None, text
+
+    # ...and the epistemic sense is not. The last two are the adversarial pair 18.32 demands of a widening
+    # exemption: a banned verb sitting BESIDE an exempted phrase must still fail, because only the vetted
+    # phrase is blanked, never the rest of the sentence.
+    @pytest.mark.parametrize(
+        "text,word",
+        [
+            ("This confirms the hypothesis that APOE is upregulated.", "confirms"),
+            ("Our result confirms that APOE is upregulated.", "confirms"),
+            ("This confirms the finding of Smith et al.", "confirms"),
+            ("Our re-analysis confirms the association.", "confirms"),
+            ("The re-analysis confirms upregulation of APOE.", "confirms"),
+            ("The association is confirmed by our computed re-analysis.", "confirmed"),
+            ("On the split confirmed by a human, our re-analysis proves APOE is upregulated.", "proves"),
+            ("The split confirmed by a human confirms the hypothesis.", "confirms"),
+            ("The human-confirmed split validates the published claim.", "validates"),
+        ],
+    )
+    def test_the_epistemic_sense_of_confirm_and_its_neighbours_still_fail(self, text: str, word: str) -> None:
+        assert ga.banned_wording(text) == word, text
+
+    def test_the_system_prompt_states_the_rules_the_code_enforces(self) -> None:
+        """The prompt may not forbid wording the code allows, nor allow wording the code refuses.
+
+        A prompt that contradicted the code for five `confirm` words is what made the over-wide ban bite:
+        the agent was instructed in a vocabulary it was forbidden to use. Nothing else would catch that
+        recurring, so the two rules this debugger changed are pinned here.
+        """
+        prompt = ga.SYSTEM_PROMPT
+        # The prompt's own operational wording must survive the ban it describes.
+        assert ga.banned_wording("the split confirmed by a human") is None
+        assert '"Confirmed" is allowed only for the human confirmation of the split' in prompt
+        assert "never write that a result confirms a hypothesis, a finding or an association" in prompt
+        # It must no longer list "confirms" among the words that are never writable.
+        assert '"proves", "validated", "confirms"' not in prompt
+        # Scope: surviving cells are in scope, and the prompt must say so.
+        assert "A question about surviving cells or neuronal survival is NOT a survival analysis" in prompt
+        assert unsupported_reason("which genes are differentially expressed in surviving neurons") is None
 
 
 # =============================================================================== 7 loop discipline
@@ -1561,15 +1685,6 @@ class TestStatisticsMethodChoice:
         if not found:
             assert requirements, "a refusal must say what was missing"
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "DEFECT: `_eligible_methods` decides GEO vs GDC with `_GSE_RE.match(dataset_id)` and treats "
-            "anything that does not match as a GDC project. A QC result whose `dataset_id` is missing or "
-            "was trimmed therefore routes a GEO series to tcga_tumor_vs_normal instead of refusing. It "
-            "should fail closed: an unidentified dataset has no eligible method."
-        ),
-    )
     def test_a_qc_result_with_no_dataset_id_has_no_eligible_method(self) -> None:
         eligible, requirements = ga._eligible_methods(
             {"dataset_id": "", "n_case": 10, "n_control": 10, "integer_counts": True}

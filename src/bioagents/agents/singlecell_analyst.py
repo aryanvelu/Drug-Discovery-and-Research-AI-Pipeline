@@ -328,35 +328,81 @@ def _numbers(text: str) -> list[str]:
     return [n.replace("−", "-").replace(",", "") for n in _NUMBER.findall(text)]
 
 
+# A hyphen immediately before digits is one of three things, and only the first two carry a number
+# (contract 18.34). Agent 9 cannot take agent 6's fail-closed direction: a range's right-hand side genuinely
+# has to stay readable here, because agent 9's OWN output carries the age bands as free text
+# (`singlecell.pseudobulk.AGE_BANDS` / `AGE_BAND_NOTE`, "age band 2: 60-69"), and
+# `test_sign_rule_an_age_range_is_not_a_negative_number` pins the statement that quotes one as accepted.
+# So the identifier fix is narrowed instead, on two tests:
+#   minus sign       "-1.25", ": -5"       nothing word-like is glued before the hyphen
+#   range separator  "60-69"               a COMPLETE number is glued before it, and the digits are not
+#                                          themselves followed by another "-"
+#   identifier       "1ca90a2d-2943-..."   anything else: not a number at all, and skipped
+# The "complete number" test is what separates "60-" from "1ca90a2d-", which are both
+# word-character-then-hyphen; the "not followed by another hyphen" test is what stops a CELLxGENE dataset
+# UUID donating its middle groups and a date donating its month.
+# Priced residual, not an oversight: a BARE two-element identifier whose left element is purely numeric is
+# indistinguishable from a range by shape and still donates, and so does the final component of a date
+# ("2026-11-06" -> 6). Provenance -- where timestamps actually live -- is already outside the haystack (the
+# statement is checked against `record.summary` only). This is the price of range readability; agents 5
+# and 6 pay the opposite price and fail closed.
+_RANGE_LEFT = re.compile(r"(?<![\w.])\d+(?:\.\d+)?-\Z")
+_GLUED_LEFT = re.compile(r"[\w.]-\Z")
+
+
+def _sign_of_token(haystack: str, start: int, end: int) -> bool | None:
+    """Whether the numeric token at `start` is negative, or None when it is inside an identifier.
+
+    None means "this is not a number at all": the digits belong to a hyphenated identifier and may never
+    back a statement.
+    """
+    if start == 0 or haystack[start - 1] != "-":
+        return False
+    before = haystack[:start]
+    if _GLUED_LEFT.search(before) is None:
+        return True  # a real minus sign
+    if _RANGE_LEFT.search(before) is not None and haystack[end:end + 1] != "-":
+        return False  # the upper bound of a range, which is positive
+    return None  # inside an identifier
+
+
 def _number_in(number: str, haystack: str) -> bool:
     """True when the number occurs in the tool result as a whole token with the same sign.
 
     "-1.25" matches only a negative -1.25 and "1.25" only a non-negative one, so a log2 fold change cannot be
-    quoted with its direction flipped or its minus dropped. A hyphen glued to a preceding word or digit (the age
-    band "60-69") is a range, not a sign. The Unicode minus (raw or JSON-escaped) counts as a minus.
+    quoted with its direction flipped or its minus dropped. A hyphen between two complete numbers (the age band
+    "60-69") is a range, not a sign, and its right-hand side stays readable; digits inside a hyphenated
+    identifier are not a number at all, so a CELLxGENE dataset UUID cannot back one of its groups
+    (`_sign_of_token`). The Unicode minus (raw or JSON-escaped) counts as a minus.
     """
     haystack = haystack.replace("\\u2212", "-").replace("−", "-")
     negative = number.startswith("-")
     pattern = r"(?<![\w.])" + re.escape(number.lstrip("-")) + r"(?!\w|\.\d)"
     for match in re.finditer(pattern, haystack):
-        start = match.start()
-        signed = start > 0 and haystack[start - 1] == "-" and (start < 2 or re.match(r"[\w.]", haystack[start - 2]) is None)
+        signed = _sign_of_token(haystack, match.start(), match.end())
+        if signed is None:
+            continue
         if signed == negative:
             return True
     return False
 
 
-# A whole-token number in a result's JSON; a hyphen glued to a word or digit before it (the band "60-69") is a range.
-_RESULT_NUMBER = re.compile(r"(?<![\w.])-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?(?!\w|\.\d)")
+# A whole-token number in a result's JSON. The sign and the identifier test come from `_sign_of_token`, so
+# this second reader cannot drift from `_number_in`: fixing only `_number_in` would have left the hole fully
+# open through `_rounds_to`, which reads the result's numbers through here (contract 18.34).
+_RESULT_NUMBER = re.compile(r"(?<![\w.])\d+(?:\.\d+)?(?:[eE][-+]?\d+)?(?!\w|\.\d)")
 
 
 def _result_numbers(haystack: str) -> list[Decimal]:
     """Every whole-token number in a result's JSON, with its sign (the Unicode minus counts as a minus)."""
     text = haystack.replace("\\u2212", "-").replace("−", "-")
     out: list[Decimal] = []
-    for token in _RESULT_NUMBER.findall(text):
+    for match in _RESULT_NUMBER.finditer(text):
+        signed = _sign_of_token(text, match.start(), match.end())
+        if signed is None:  # digits inside a hyphenated identifier are not a number
+            continue
         try:
-            out.append(Decimal(token))
+            out.append(Decimal(("-" if signed else "") + match.group(0)))
         except InvalidOperation:
             continue
     return out

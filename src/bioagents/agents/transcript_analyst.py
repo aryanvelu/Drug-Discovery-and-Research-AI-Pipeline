@@ -362,6 +362,42 @@ def _numbers(text: str) -> list[str]:
 # A numeric token in tool output text: whole token, optional exponent (JSON may write 1e-05).
 _OUTPUT_NUMBER = re.compile(r"(?<![\w.])\d+(?:\.\d+)?(?:[eE][-+]?\d+)?(?!\w|\.\d)")
 
+# A hyphen immediately before digits is one of three things, and only the first two carry a number
+# (contract 18.34). Agent 8 cannot take agent 6's fail-closed direction, because a range's right-hand side
+# genuinely has to stay readable here (`test_number_matching_follows_the_rounding_and_sign_rule` pins
+# `_number_in("69", "60-69")`), so the identifier fix is narrowed instead, on two tests:
+#   minus sign       "-1.25", ": -5"        nothing word-like is glued before the hyphen
+#   range separator  "60-69", "chr1:100-200"  a COMPLETE number is glued before it, and the digits are not
+#                                             themselves followed by another "-"
+#   identifier       "hsa-miR-16-5p"        anything else: not a number at all, and skipped
+# The "complete number" test is what separates "60-" from "miR-" and "P10636-", which are both
+# word-character-then-hyphen. The "not followed by another hyphen" test is what separates a two-element
+# range from a multi-element identifier, and it is what stops the mirBase name "hsa-miR-21-5p" donating 21,
+# the genomic position "21-25891784-C-T" donating its coordinate, and a date donating its month.
+# Priced residual, not an oversight: a BARE two-element identifier whose left element is purely numeric
+# ("21-25891784" with no allele suffix) is indistinguishable from a range by shape and still donates, and
+# so does the final component of a date ("2026-11-06" -> 6). Provenance -- where timestamps actually live --
+# is already outside the haystack (`_target_view` drops it), so a date must sit in a result body to bite.
+# This is the price of range readability; agents 5 and 6 pay the opposite price and fail closed.
+_RANGE_LEFT = re.compile(r"(?<![\w.])\d+(?:\.\d+)?-\Z")
+_GLUED_LEFT = re.compile(r"[\w.]-\Z")
+
+
+def _sign_of_token(haystack: str, start: int, end: int) -> bool | None:
+    """Whether the numeric token at `start` is negative, or None when it is inside an identifier.
+
+    None means "this is not a number at all": the digits belong to a hyphenated identifier and may never
+    back a statement.
+    """
+    if start == 0 or haystack[start - 1] != "-":
+        return False
+    before = haystack[:start]
+    if _GLUED_LEFT.search(before) is None:
+        return True  # a real minus sign
+    if _RANGE_LEFT.search(before) is not None and haystack[end:end + 1] != "-":
+        return False  # the upper bound of a range, which is positive
+    return None  # inside an identifier
+
 
 def _significant_digits(number: Decimal) -> int:
     """Significant digits as written: leading zeros do not count, trailing ones do ("0.050" has two)."""
@@ -399,16 +435,18 @@ def _number_in(number: str, haystack: str) -> bool:
     statement's own precision (`_same_at_precision`).
 
     "-1.25" matches only a negative value and "1.25" only a non-negative one, so a fold change cannot be quoted
-    with its direction flipped or its minus dropped. A hyphen glued to a preceding word or digit ("60-69",
-    "chr1:100-200") is a range, not a sign. The Unicode minus (raw or JSON-escaped) counts as a minus.
+    with its direction flipped or its minus dropped. A hyphen between two complete numbers ("60-69",
+    "chr1:100-200") is a range, not a sign, and its right-hand side stays readable; digits inside a hyphenated
+    identifier are not a number at all, so the mirBase name "hsa-miR-16-5p" cannot back the number 16 and the
+    position "21-25891784-C-T" cannot back its coordinate (`_sign_of_token`, contract 18.34). The Unicode minus
+    (raw or JSON-escaped) counts as a minus.
     """
     haystack = haystack.replace("\\u2212", "-").replace("−", "-")
     negative = number.startswith("-")
     written = number.lstrip("-")
     for match in _OUTPUT_NUMBER.finditer(haystack):
-        start = match.start()
-        signed = start > 0 and haystack[start - 1] == "-" and (start < 2 or re.match(r"[\w.]", haystack[start - 2]) is None)
-        if signed != negative:
+        signed = _sign_of_token(haystack, match.start(), match.end())
+        if signed is None or signed != negative:
             continue
         try:
             value = Decimal(match.group(0))
