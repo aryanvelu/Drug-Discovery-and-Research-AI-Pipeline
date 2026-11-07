@@ -2,8 +2,10 @@
 
 * A cell-type claim is checked against the ONE ledger record it names: every number must be in that record's
   summary (not another record of the run, not its provenance), gene_by_celltype claims use no comparison words,
-  sc_pseudobulk_de claims say predicted/computed, carry the composition caveat when the guard is set, and are
-  refused for an unmeasured gene. Labels with digits ("L2/3 IT") are not read as numbers.
+  sc_pseudobulk_de claims say computed (predicted is still accepted), carry the composition caveat when the guard
+  is set, and are refused for an unmeasured gene. Labels with digits ("L2/3 IT") are not read as numbers.
+  Since contract 17.8 the DE fixtures record a cleared composition test by default (the only case that lifts the
+  composition caveat); tests/agents/test_singlecell_5_11.py covers the cases that require it.
 * Literature claims go through agent 3's `verify_claim` and the metadata-only rule, failing closed without a
   database (no DSN in the failure); a metadata citation on a cell-type claim must equal the database column.
 * Banned and absence wording apply to literature claims; "AD" (case-sensitive) counts as rewording "dementia".
@@ -52,10 +54,17 @@ def gbc_record(handle: str = H1, cell_type: str = MG, *, n_cells: int = 50, frac
                         summary={"rows": [row]}, **extra)
 
 
-def de_record(*, lfc: float = 1.25, measured: bool = True, guard: str = "", handle: str = H1) -> ResultRecord:
+def de_record(*, lfc: float = 1.25, measured: bool = True, guard: str = "", handle: str = H1,
+              composition_cleared: bool = True) -> ResultRecord:
     row = {"hgnc_id": "HGNC:613", "ensembl_id": APOE_ENSEMBL, "symbol": "APOE", "measured": measured,
            "log2_fold_change": lfc, "fdr": 0.031, "composition_guard": guard}
     summary = {"cell_type": MG, "genes": [row], "covariates_used": ["cov_sex"], "notes": [AGE_BAND_NOTE]}
+    if composition_cleared:
+        # Contract 17.8 item 2: a non-exploratory composition test with a p-value that found no shift is the only
+        # case that lifts the composition caveat, so these fixtures record one (moved when the gene guard is set),
+        # keeping each test about what it was written to check (signs, wording, the 15.6 guard).
+        summary.update({"composition_available": True, "composition_exploratory": False,
+                        "composition_tested": True, "composition_moved": bool(guard), "composition_caveat": ""})
     return ResultRecord(run_id="r", tool="sc_pseudobulk_de", handle_id=handle, dataset=make_dataset(),
                         primary_data=True, genes=(APOE,), cell_types=(MG,), disease_labels=("dementia", "normal"),
                         summary=summary)
@@ -175,7 +184,9 @@ CAVEAT = f" The difference {GUARD_BOTH_MOVE}."
 def test_a_pseudobulk_claim_without_predicted_or_computed_is_rejected():
     statement = "APOE was higher in microglial cells of dementia donors (log2 fold change 1.25)."
     found = failures([de_record()], cell_type_claims=[ct(statement, source_tool="sc_pseudobulk_de")])
-    assert any("say 'predicted' or 'computed'" in f for f in found), found
+    # Contract 17.8 item 4: the error asks for "computed" ("predicted" is still accepted, never asked for).
+    assert any("say 'computed'" in f for f in found), found
+    assert found == [f for f in found if "computed statistic" in f], found  # the only failure is the wording
 
 
 def test_a_pseudobulk_claim_without_the_caveat_when_the_guard_is_set_is_rejected():
@@ -190,7 +201,11 @@ def test_a_pseudobulk_claim_with_the_caveat_when_the_guard_is_set_is_accepted():
 
 
 def test_a_pseudobulk_claim_without_the_caveat_when_the_guard_is_empty_is_accepted():
+    # Holds when composition cleared the cell type (17.8 item 2); otherwise a composition caveat is required.
     assert failures([de_record(guard="")], cell_type_claims=[ct(COMPUTED, source_tool="sc_pseudobulk_de")]) == []
+    found = failures([de_record(guard="", composition_cleared=False)],
+                     cell_type_claims=[ct(COMPUTED, source_tool="sc_pseudobulk_de")])
+    assert any("a composition caveat is required" in f for f in found), found
 
 
 def test_a_claim_about_an_unmeasured_gene_is_rejected():
