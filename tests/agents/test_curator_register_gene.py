@@ -9,7 +9,9 @@ directions -- the accepted twin for every refusal:
 * refused, nothing written: no identity, a caller's reason, a dict / bare symbol / GeneIdentity in place of a
   VerifiedGene, an identity for another HGNC id, a symbol or Ensembl id held by another row;
 * never updated: an existing row stays exactly as it was whatever identity is offered for it;
-* `VerifiedGene` validation, alias filtering and the single-UniProt rule.
+* `VerifiedGene` validation, the symbol-only row (no aliases, contract 18.45.1) and the single-UniProt rule;
+* contract 18.45: a gene is registered only when at least one of its findings passes the content and run
+  checks; otherwise nothing is inserted, each finding keeps its own reason and a skipped step is logged.
 
 Everything runs on `GeneRegistryConn` (tests/agents/gene_registry_fakes.py), which raises on any statement
 it does not know -- an UPDATE of `genes` included. No database, network or API key.
@@ -17,6 +19,7 @@ it does not know -- an UPDATE of `genes` included. No database, network or API k
 from __future__ import annotations
 
 import copy
+import uuid
 from typing import Any
 
 import pytest
@@ -32,9 +35,11 @@ from tests.agents.gene_registry_fakes import (
     GBA1,
     GBA1_ENSEMBL,
     MYH7,
+    MYH7_DOC,
     MYH7_ENSEMBL,
     GeneRegistryConn,
     GeneRegistryDB,
+    hgnc_for,
 )
 
 PROVENANCE = Provenance(source="fake-agent", tool_version="0", parameters={}, timestamp="2026-11-07T00:00:00Z")
@@ -44,7 +49,7 @@ UNKNOWN = "HGNC:99999"
 def myh7(**overrides: Any) -> VerifiedGene:
     values: dict[str, Any] = {
         "source": "hgnc", "hgnc_id": MYH7, "symbol": "MYH7", "ensembl_id": MYH7_ENSEMBL,
-        "uniprot_ids": ["P12883"], "aliases": ["CMH1", "MPD1"],
+        "uniprot_ids": ["P12883"],
     }
     values.update(overrides)
     return VerifiedGene(**values)
@@ -92,7 +97,7 @@ def test_a_verified_non_starter_is_inserted_with_the_right_columns_and_its_findi
     assert result.rejected == [] and len(result.accepted) == 1
     assert env.db.genes[MYH7] == {
         "hgnc_id": MYH7, "symbol": "MYH7", "ensembl_id": MYH7_ENSEMBL,  # the version is cut off
-        "uniprot_id": "P12883", "name": "", "aliases": ["CMH1", "MPD1"],
+        "uniprot_id": "P12883", "name": "", "aliases": [],  # symbol only (contract 18.45.1)
     }
     (stored,) = env.db.findings.values()
     assert stored["hgnc_id"] == MYH7 and stored["evidence_tier"] == "database"
@@ -145,7 +150,7 @@ def test_gba1_registers_under_its_current_symbol(env: Env) -> None:
     # The fake table seeds only APOE, SNCA and MAPT; migration 0002 seeds GBA1, so this path is fake-only.
     assert GBA1 not in env.db.genes
     gene = VerifiedGene(source="hgnc", hgnc_id=GBA1, symbol="GBA1", ensembl_id=GBA1_ENSEMBL,
-                        uniprot_ids=["P04062"], aliases=["GLUC"])
+                        uniprot_ids=["P04062"])
     result = env.curate([env.finding(GBA1, "GBA1 is listed in the database record.")], {GBA1: gene})
 
     assert len(result.accepted) == 1
@@ -231,7 +236,7 @@ def test_the_register_step_records_a_refusal_reason(env: Env) -> None:
 def test_an_existing_row_is_never_updated_whatever_identity_is_offered(env: Env) -> None:
     before = copy.deepcopy(env.db.genes[APOE])
     changed = VerifiedGene(source="hgnc", hgnc_id=APOE, symbol="APOE2", ensembl_id="ENSG00000130203",
-                           uniprot_ids=["Q99999"], name="a different name", aliases=["NEWALIAS", "ANOTHER"])
+                           uniprot_ids=["Q99999"], name="a different name")
     result = env.curate([env.finding(APOE, "APOE is listed in the database record.")], {APOE: changed})
 
     assert env.db.genes[APOE] == before
@@ -243,7 +248,7 @@ def test_an_existing_row_is_never_updated_whatever_identity_is_offered(env: Env)
 def test_a_gene_registered_in_one_call_is_already_present_in_the_next(env: Env) -> None:
     env.curate([env.finding()], {MYH7: myh7()})
     stored = copy.deepcopy(env.db.genes[MYH7])
-    env.curate([env.finding(statement="Another MYH7 fact.")], {MYH7: myh7(symbol="MYH7B", aliases=["X1Y"])})
+    env.curate([env.finding(statement="Another MYH7 fact.")], {MYH7: myh7(symbol="MYH7B", name="other")})
 
     assert env.db.genes[MYH7] == stored
     assert [s.output["outcome"] for s in env.register_steps()] == ["inserted", "already present"]
@@ -284,17 +289,121 @@ def test_verified_gene_is_frozen() -> None:
 # ================================================================================== aliases and UniProt
 
 
-def test_short_aliases_and_aliases_of_other_genes_are_dropped(env: Env) -> None:
-    gene = myh7(aliases=["MY", "CMH1", "ApoE", "alpha-synuclein", "SNCA", "MYH7", "cmh1", "bad alias",
-                         "HGNC:5", "ENSG00000000001", "MYHCB"])
-    env.curate([env.finding()], {MYH7: gene})
-    assert env.db.genes[MYH7]["aliases"] == ["CMH1", "MYHCB"]
+def test_verified_gene_has_no_aliases_field() -> None:
+    """Contract 18.45.1: aliases are added only by hand, so the model refuses them (extra fields forbidden)."""
+    assert "aliases" not in VerifiedGene.model_fields
+    assert "aliases" not in myh7().model_dump()
+    with pytest.raises(ValidationError):
+        myh7(aliases=["CMH1"])
+    with pytest.raises(ValidationError):
+        myh7(aliases=[])
 
 
-def test_an_alias_of_three_characters_is_kept(env: Env) -> None:
-    """Accepted twin of the two-letter cut-off."""
-    env.curate([env.finding()], {MYH7: myh7(aliases=["MY", "CMH"])})
-    assert env.db.genes[MYH7]["aliases"] == ["CMH"]
+def test_the_registered_row_has_no_aliases_even_when_hgnc_returns_some(env: Env) -> None:
+    """HGNC's record for MYH7 lists CMH1 and MPD1; the row the curator writes is symbol only."""
+    from bioagents.cli import _hgnc_verified_gene
+
+    assert MYH7_DOC["alias_symbol"]  # the fixture really carries aliases
+    gene = _hgnc_verified_gene(hgnc_for(MYH7_DOC), MYH7)
+    assert isinstance(gene, VerifiedGene)
+    result = env.curate([env.finding()], {MYH7: gene})
+
+    assert len(result.accepted) == 1
+    assert env.db.genes[MYH7]["aliases"] == []
+    (insert,) = env.conn.gene_inserts
+    assert insert["aliases"] == []
+
+
+def test_registration_issues_no_taken_terms_read(env: Env) -> None:
+    """The alias filter (and its read of every other gene's terms) is gone with the aliases."""
+    env.curate([env.finding()], {MYH7: myh7()})
+    assert MYH7 in env.db.genes
+    assert env.conn.statements  # the fake really records what ran
+    assert not any("SELECT symbol, aliases FROM genes" in text for text in env.conn.statements)
+
+
+# ================================================================================== register only if a finding can pass (18.45)
+
+FORBIDDEN = "MYH7 is confirmed in the database record."  # 'confirmed' is banned for a database-tier statement
+FORBIDDEN_REASON = "database finding uses forbidden wording: 'confirmed'"
+SKIPPED_OUTPUT = {"outcome": "skipped", "reason": "no finding for this gene passes the content and run checks"}
+
+
+def test_a_gene_whose_only_finding_fails_content_is_not_registered(env: Env) -> None:
+    result = env.curate([env.finding(statement=FORBIDDEN)], {MYH7: myh7()})
+
+    assert only_reason(result) == FORBIDDEN_REASON  # its own reason, not "unknown gene"
+    assert env.conn.gene_inserts == [] and MYH7 not in env.db.genes
+    assert env.db.findings == {}
+    (step,) = env.register_steps()
+    assert step.inputs == {"hgnc_id": MYH7, "identity_source": "hgnc", "symbol": "MYH7"}
+    assert step.output == SKIPPED_OUTPUT
+
+
+def test_twin_one_passing_finding_registers_the_gene_once_with_no_aliases(env: Env) -> None:
+    findings = [env.finding(statement=FORBIDDEN), env.finding(), env.finding(statement="MYH7 second fact.")]
+    result = env.curate(findings, {MYH7: myh7()})
+
+    assert len(env.conn.gene_inserts) == 1
+    assert env.db.genes[MYH7]["aliases"] == []
+    assert len(result.accepted) == 2
+    assert [(f.statement, why) for f, why in result.rejected] == [(FORBIDDEN, FORBIDDEN_REASON)]
+    (step,) = env.register_steps()
+    assert step.output == {"outcome": "inserted", "reason": None}
+
+
+def test_twin_the_passing_finding_may_come_after_the_failing_one(env: Env) -> None:
+    """Registration looks ahead over the whole call, not only at the first finding of the gene."""
+    result = env.curate([env.finding(statement=FORBIDDEN), env.finding()], {MYH7: myh7()})
+    assert len(result.accepted) == 1 and len(env.conn.gene_inserts) == 1
+
+
+def test_a_gene_whose_only_finding_names_an_unknown_run_is_not_registered(env: Env) -> None:
+    missing_run = str(uuid.uuid4())
+    finding = env.finding().model_copy(update={"run_id": missing_run})
+    result = env.curate([finding], {MYH7: myh7()})
+
+    assert only_reason(result) == f"unknown run: {missing_run}"
+    assert env.conn.gene_inserts == [] and MYH7 not in env.db.genes
+    (step,) = env.register_steps()
+    assert step.output == SKIPPED_OUTPUT
+
+
+def test_each_failing_finding_keeps_its_own_reason_when_the_gene_is_skipped(env: Env) -> None:
+    missing_run = str(uuid.uuid4())
+    bad_run = env.finding(statement="MYH7 other fact.").model_copy(update={"run_id": missing_run})
+    result = env.curate([env.finding(statement=FORBIDDEN), bad_run], {MYH7: myh7()})
+
+    assert result.accepted == []
+    assert [why for _, why in result.rejected] == [FORBIDDEN_REASON, f"unknown run: {missing_run}"]
+    assert env.conn.gene_inserts == []
+    assert len(env.register_steps()) == 1  # skipped once per gene per call, not once per finding
+
+
+def test_a_skip_with_no_verified_gene_offered_logs_no_register_step(env: Env) -> None:
+    """The skipped step is logged only when a VerifiedGene was offered; the finding still gets its own reason."""
+    result = env.curate([env.finding(statement=FORBIDDEN)], {MYH7: "HGNC could not be read (TimeoutError)"})
+    assert only_reason(result) == FORBIDDEN_REASON
+    assert env.register_steps() == [] and env.conn.gene_inserts == []
+
+
+def test_a_skip_without_a_step_logger_still_refuses_with_the_reason(env: Env) -> None:
+    result = env.curate([env.finding(statement=FORBIDDEN)], {MYH7: myh7()}, logged=False)
+    assert only_reason(result) == FORBIDDEN_REASON and env.conn.gene_inserts == []
+
+
+def test_a_skipped_gene_does_not_block_another_genes_registration(env: Env) -> None:
+    other = VerifiedGene(source="hgnc", hgnc_id="HGNC:7576", symbol="MYH6", ensembl_id="ENSG00000197616")
+    findings = [env.finding(statement=FORBIDDEN), env.finding("HGNC:7576", "MYH6 is listed in the database record.")]
+    result = env.curate(findings, {MYH7: myh7(), "HGNC:7576": other})
+
+    assert len(result.accepted) == 1
+    assert [f["hgnc_id"] for f in env.db.findings.values()] == ["HGNC:7576"]
+    assert [why for _, why in result.rejected] == [FORBIDDEN_REASON]
+    assert "HGNC:7576" in env.db.genes and MYH7 not in env.db.genes
+    assert {s.inputs["hgnc_id"]: s.output["outcome"] for s in env.register_steps()} == {
+        MYH7: "skipped", "HGNC:7576": "inserted",
+    }
 
 
 @pytest.mark.parametrize(("accessions", "stored"), [

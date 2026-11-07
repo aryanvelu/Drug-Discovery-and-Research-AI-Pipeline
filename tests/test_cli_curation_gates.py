@@ -31,7 +31,7 @@ import pytest
 import bioagents.steplog as steplog
 from bioagents import cli
 from bioagents.agents.claims import Finding
-from bioagents.agents.curator import CurationResult, VerifiedGene
+from bioagents.agents.curator import VerifiedGene
 from tests.agents.gene_registry_fakes import hgnc_for
 from tests.test_cli import _settings, _subparsers
 from tests.test_cli_recording import (  # noqa: F401 - `rec` is a fixture, used by name
@@ -405,39 +405,81 @@ def _profile(n: int) -> Any:
 
 @pytest.mark.parametrize("run_status", ["ok", "error", "refused", "max_steps"])
 def test_gene_profile_curates_only_an_ok_run(run_status: str, rec: Recorder, capsys: Any) -> None:
-    from bioagents.agents.gene_profile import _curate_profile, _curation_outcome
+    from bioagents.agents.gene_profile import _curate_profile
 
     sink = steplog.MemorySink()
     logger = steplog.StepLogger(str(uuid.uuid4()), [sink])
     profile = _profile(3)
-    result = _curate_profile(_profile_args(), True, rec.conn_factory, None, profile, logger,
-                             run_status=run_status)
+    outcome = _curate_profile(_profile_args(), True, rec.conn_factory, None, profile, logger,
+                              run_status=run_status)
     out = capsys.readouterr().out
     (step,) = [r for r in sink.records if (r.kind, r.name) == ("guard", "curate")]
     if run_status == "ok":
-        assert result is not None and len(result.accepted) == 3
+        assert outcome == {"accepted": 3, "rejected": [], "edges": 0, "chunks": 3}
         assert rec.curate_calls == [profile.findings]
         assert step.output["accepted"] == 3
-        assert _curation_outcome(_profile_args(), True, run_status, profile, result)["accepted"] == 3
     else:
-        assert result is None
+        assert outcome == f"skipped (status {run_status})"
         assert rec.curate_calls == []
         assert step.output == {"outcome": "skipped", "reason": f"the run ended {run_status}, not ok"}
         assert f"skipped, the run ended {run_status} (only an ok run is curated); 3 finding(s) not filed" in out
-        assert _curation_outcome(_profile_args(), True, run_status, profile, None) == f"skipped (status {run_status})"
 
 
-def test_gene_profile_curation_outcome_labels() -> None:
-    from bioagents.agents.gene_profile import _curation_outcome
+def _profile_outcome(rec: Recorder, *, no_curate: bool = False, recorded: bool = True, run_status: str = "ok",
+                     n: int = 1) -> Any:
+    from bioagents.agents.gene_profile import _curate_profile
 
-    curation = CurationResult(accepted=[1], rejected=[], edges=0, chunks=1)
-    assert _curation_outcome(_profile_args(), True, "ok", _profile(0), curation) is None
-    assert _curation_outcome(_profile_args(True), True, "ok", _profile(1), None) == "skipped (--no-curate)"
-    assert _curation_outcome(_profile_args(), True, "error", _profile(1), None) == "skipped (status error)"
-    assert _curation_outcome(_profile_args(), False, "ok", _profile(1), None) == "skipped (no run row)"
-    assert _curation_outcome(_profile_args(), True, "ok", _profile(1), None) == "failed"
-    assert _curation_outcome(_profile_args(), True, "ok", _profile(1), curation) == {
-        "accepted": 1, "rejected": [], "edges": 0, "chunks": 1}
+    logger = steplog.StepLogger(str(uuid.uuid4()), [steplog.MemorySink()])
+    return _curate_profile(_profile_args(no_curate), recorded, rec.conn_factory, None, _profile(n), logger,
+                           run_status=run_status)
+
+
+def test_gene_profile_curation_outcome_labels(rec: Recorder, capsys: Any) -> None:
+    """Every value `_curate_profile` can hand to `runs.output["curation"]` (it returns cli._curate_report's)."""
+    assert _profile_outcome(rec, n=0) is None
+    assert _profile_outcome(rec, no_curate=True) == "skipped (--no-curate)"
+    assert _profile_outcome(rec, run_status="error") == "skipped (status error)"
+    assert _profile_outcome(rec, recorded=False) == "skipped (no run row)"
+    assert rec.curate_calls == []  # none of the above reached the curator
+    assert _profile_outcome(rec) == {"accepted": 1, "rejected": [], "edges": 0, "chunks": 1}
+    rec.curate_rejects_all = True
+    assert _profile_outcome(rec, n=2) == {"accepted": 0, "rejected": ["unknown gene: HGNC:0"] * 2,
+                                          "edges": 0, "chunks": 0}
+    rec.curate_error = RuntimeError(f"boom {FAKE_DSN}")
+    assert _profile_outcome(rec) == "failed"
+    out = capsys.readouterr().out
+    assert FAKE_PASSWORD not in out
+
+
+def test_gene_profile_label_order_matches_the_cli(rec: Recorder, capsys: Any) -> None:
+    """--no-curate wins over a bad status, a bad status over a missing run row (the CLI's own order)."""
+    assert _profile_outcome(rec, no_curate=True, run_status="error", recorded=False) == "skipped (--no-curate)"
+    assert _profile_outcome(rec, run_status="max_steps", recorded=False) == "skipped (status max_steps)"
+    assert rec.curate_calls == []
+    capsys.readouterr()
+
+
+def test_gene_profile_returns_what_cli_curate_report_returns(rec: Recorder, monkeypatch: pytest.MonkeyPatch,
+                                                             capsys: Any) -> None:
+    """One code path (18.45): the profile's outcome IS cli._curate_report's, with --json kept off stdout's way."""
+    from bioagents.agents.gene_profile import _curate_profile
+
+    seen: list[tuple[Any, Any]] = []
+    sentinel = object()
+
+    def fake_report(args: Any, conn_factory: Any, embedder: Any, result: Any, run_id: Any, step_logger: Any,
+                    identity_http: Any = None, *, run_status: str = "ok", protein_of: Any = None) -> Any:
+        seen.append((args, run_id))
+        return sentinel
+
+    monkeypatch.setattr(cli, "_curate_report", fake_report)
+    logger = steplog.StepLogger(str(uuid.uuid4()), [steplog.MemorySink()])
+    assert _curate_profile(_profile_args(), True, rec.conn_factory, None, _profile(1), logger) is sentinel
+    assert _curate_profile(_profile_args(), False, rec.conn_factory, None, _profile(1), logger) is sentinel
+    (args_recorded, run_id_recorded), (_, run_id_unrecorded) = seen
+    assert args_recorded.json is None and args_recorded.no_curate is False
+    assert run_id_recorded == logger.run_id and run_id_unrecorded is None
+    capsys.readouterr()
 
 
 def test_gene_profile_passes_the_identity_client_to_curation(rec: Recorder, capsys: Any) -> None:

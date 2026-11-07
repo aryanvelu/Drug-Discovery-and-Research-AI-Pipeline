@@ -20,7 +20,7 @@ from bioagents.db import connect
 from bioagents.dossier.tools import make_dossier_lookup_tool
 from bioagents.steplog import MemorySink, StepLogger
 from bioagents.tools import ToolContext, ToolRegistry
-from tests.agents.gene_registry_fakes import GBA1, GBA1_ENSEMBL, MYH7, MYH7_ENSEMBL
+from tests.agents.gene_registry_fakes import GBA1, GBA1_ENSEMBL, MYH7, MYH7_DOC, MYH7_ENSEMBL, hgnc_for
 from tests.dossier.helpers import APOE, new_run
 
 pytestmark = [
@@ -35,7 +35,7 @@ UNKNOWN = "HGNC:99999"
 def myh7(**overrides: Any) -> VerifiedGene:
     values: dict[str, Any] = {
         "source": "hgnc", "hgnc_id": MYH7, "symbol": "MYH7", "ensembl_id": MYH7_ENSEMBL,
-        "uniprot_ids": ["P12883"], "aliases": ["CMH1", "MPD1"],
+        "uniprot_ids": ["P12883"],
     }
     values.update(overrides)
     return VerifiedGene(**values)
@@ -88,12 +88,12 @@ def test_myh7_is_inserted_its_finding_filed_and_dossier_lookup_resolves_it(
     assert row is not None
     del row["xmin"]
     assert row == {"hgnc_id": MYH7, "symbol": "MYH7", "ensembl_id": MYH7_ENSEMBL, "uniprot_id": "P12883",
-                   "name": "", "aliases": ["CMH1", "MPD1"]}
+                   "name": "", "aliases": []}  # symbol only (contract 18.45.1)
     assert len(register_steps(setup)) == 1
 
     registry = ToolRegistry()
     registry.register(make_dossier_lookup_tool(lambda: connect(dsn=temp_db_dsn)))
-    for term in ("MYH7", MYH7, MYH7_ENSEMBL, "CMH1"):
+    for term in ("MYH7", MYH7, MYH7_ENSEMBL):  # no alias is stored, so none is looked up (18.45.1)
         looked = registry.execute("dossier_lookup", {"gene": term}, ToolContext(run_id="run-1"))
         assert looked.ok is True, (term, looked)
         assert looked.data["hgnc_id"] == MYH7
@@ -104,7 +104,7 @@ def test_an_existing_row_is_never_rewritten(setup: dict[str, Any], fake_embedder
     conn = setup["conn"]
     before = gene_row(conn, APOE)
     changed = VerifiedGene(source="hgnc", hgnc_id=APOE, symbol="APOE2", ensembl_id="ENSG00000130203",
-                           uniprot_ids=["Q99999"], name="changed", aliases=["NEWALIAS"])
+                           uniprot_ids=["Q99999"], name="changed")
     result = run_curate(setup, [finding(setup, APOE, "APOE is listed in the record.")], {APOE: changed},
                         fake_embedder)
 
@@ -157,11 +157,28 @@ def test_no_identity_refuses_and_inserts_nothing(setup: dict[str, Any], fake_emb
     assert gene_count(conn) == count
 
 
-def test_aliases_of_seeded_genes_and_short_aliases_are_dropped(setup: dict[str, Any], fake_embedder: Any) -> None:
-    gene = myh7(aliases=["MY", "PARK8", "TREM-2", "ApoE", "apoe", "CMH1"])
+def test_the_registered_row_stores_no_aliases_even_when_hgnc_lists_some(
+        setup: dict[str, Any], fake_embedder: Any) -> None:
+    """Contract 18.45.1: HGNC's record for MYH7 lists CMH1 and MPD1; the stored row is symbol only."""
+    from bioagents.cli import _hgnc_verified_gene
+
+    gene = _hgnc_verified_gene(hgnc_for(MYH7_DOC), MYH7)
+    assert isinstance(gene, VerifiedGene)
     run_curate(setup, [finding(setup)], {MYH7: gene}, fake_embedder)
     row = gene_row(setup["conn"], MYH7)
-    assert row is not None and row["aliases"] == ["CMH1"]
+    assert row is not None and row["aliases"] == []
+
+
+def test_a_gene_whose_only_finding_fails_content_inserts_no_row(setup: dict[str, Any], fake_embedder: Any) -> None:
+    """Contract 18.45: nothing is registered when no finding of the gene could pass."""
+    conn = setup["conn"]
+    count = gene_count(conn)
+    result = run_curate(setup, [finding(setup, statement="MYH7 is confirmed in the record.")], {MYH7: myh7()},
+                        fake_embedder)
+    assert result.rejected[0][1] == "database finding uses forbidden wording: 'confirmed'"
+    assert gene_count(conn) == count and gene_row(conn, MYH7) is None
+    (step,) = register_steps(setup)
+    assert step.output["outcome"] == "skipped"
 
 
 def test_several_uniprot_accessions_store_null(setup: dict[str, Any], fake_embedder: Any) -> None:
