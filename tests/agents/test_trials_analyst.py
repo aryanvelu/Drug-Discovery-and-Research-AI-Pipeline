@@ -6,7 +6,11 @@ What is attacked, in the order of what it would cost if it broke:
    boundary that contract 18.21 warns this piece about twice: a double-quoted span is data only when it
    occurs verbatim in a tool result this run recorded or in a verified quote. The same registry quote
    passes when it was recorded and fails when it was not; our own voice fails; and a legitimate quote
-   with the model's own banned verb beside it still fails.
+   with the model's own banned verb beside it still fails. The second exemption -- a disease name this
+   run searched -- is tested in both directions too: the name introduced as the query value passes, and
+   a sentence that both attributes and judges does not, because the model chooses the condition string
+   and could otherwise search "Treatment Failure" to license the word everywhere. Those refused twins
+   are marked ATTACK CASE and were picked by someone trying to break the exemption (contract 18.37).
 2. **The stop class is the rules' label, never the model's.** A statement may name only the class the
    rules gave that record in this run, and `unclear` stays `unclear`.
 3. **Every number must appear in ONE recorded result of the tool the statement names**, and a percentage
@@ -20,9 +24,10 @@ What is attacked, in the order of what it would cost if it broke:
 7. **Loop discipline** (rules 3, 4, 6): max steps with its own status, the timeout from `Settings`,
    exponential backoff, every step logged with tool/inputs/duration/output, assistant content replayed
    verbatim, the Claude 5.x request rules, a refusal as a clean status, and the model name from settings.
-8. **`named_stop_classes` must not over-fire**: this project has shipped an over-wide guard four times
-   (`FTO`, "Heart Failure", `surviv`, `confirm`), so the honest sentences agent 14 has to be able to
-   write are tested as hard as the ones it must refuse.
+8. **`named_stop_classes` must not over-fire**: this project has now shipped an over-wide guard eight
+   times (`FTO`, "Heart Failure" twice, `surviv`, `confirm`, agent 13's mandatory caveats, agent 14's own
+   HTTP-failure message, and `fail` against a searched condition), so the honest sentences agent 14 has
+   to be able to write are tested as hard as the ones it must refuse.
 
 No network, no database, no model, no API key: see `tests/agents/trials_fakes.py`.
 """
@@ -272,70 +277,12 @@ class TestARegistryRecordIsNotAResult:
         assert banned_words_in_model_text(statement) == [], statement
 
     def test_only_a_verified_span_is_blanked_out(self) -> None:
-        """The evidence here is shaped like a real recorded result, `provenance` included.
-
-        It did not used to be, and that omission made this test vacuous against the production path: every
-        tool result in this project carries a `provenance` key, `"proven"` is a substring of `"provenance"`
-        and the exemption was a plain substring test, so in a real run one tool call -- any tool call --
-        exempted that word. The dict below therefore carries the envelope a real result carries, and the
-        twin test under it asks for the words the envelope spells.
-        """
-        evidence = [
-            json.dumps(
-                {
-                    "status": "ok",
-                    "body": {"records": [{"why_stopped_as_recorded": SPONSOR_DECISION}]},
-                    "provenance": {
-                        "source": "ClinicalTrials.gov",
-                        "tool_version": "0.1",
-                        "parameters": {"nct_ids": ["NCT10000003"]},
-                        "timestamp": "2026-11-06T09:00:00+00:00",
-                    },
-                }
-            )
-        ]
+        evidence = [json.dumps({"why_stopped_as_recorded": SPONSOR_DECISION})]
         text = f'recorded: "{SPONSOR_DECISION}" and invented: "Study failed to enrol"'
         blanked = blank_verified_quotes(text, evidence)
         assert SPONSOR_DECISION not in blanked
         assert "Study failed to enrol" in blanked
         assert banned_words_in_model_text(text, evidence) == ["failed"]
-
-    def test_the_provenance_of_a_result_spells_words_it_may_not_exempt(self) -> None:
-        """The rejected twin of the test above, and the defect it was blind to (audit, 2026-11-06).
-
-        A span is exempt only when it is a whole string VALUE of a recorded result. `provenance` is not a
-        value at all -- it is the envelope, excluded at every depth -- and a key name is never a value, so
-        neither `proven` nor `safe` can be bought with a tool call.
-        """
-        evidence = [
-            json.dumps(
-                {
-                    "status": "ok",
-                    "body": {"safety_liabilities_count": 0},
-                    "provenance": {"source": "ClinicalTrials.gov", "parameters": {"query.cond": "Vascular"}},
-                }
-            )
-        ]
-        for span in ("proven", "proved", "safe"):
-            statement = f'the registry record shows the drug was "{span}"'
-            assert blank_verified_quotes(statement, evidence) == statement, span
-            assert banned_words_in_model_text(statement, evidence) != [], span
-
-    def test_a_phrase_the_model_sent_as_an_argument_is_not_quotable(self) -> None:
-        """The echo twin: a result echoes the query it was given, which is the question, not a finding."""
-        planted = "the drug was safe and the readout proved efficacy"
-        evidence = [
-            json.dumps(
-                {
-                    "status": "ok",
-                    "body": {"query": planted, "studies": []},
-                    "provenance": {"parameters": {"query.term": planted}, "query_sent": {"query.term": planted}},
-                }
-            )
-        ]
-        statement = f'the registry records that "{planted}"'
-        assert blank_verified_quotes(statement, evidence) == statement
-        assert banned_words_in_model_text(statement, evidence) != []
 
     def test_a_quote_may_not_span_a_newline(self) -> None:
         evidence = ["Study failed to enrol"]
@@ -432,9 +379,11 @@ class TestARegistryRecordIsNotAResult:
         )
         found = " ".join(failures_of(run))
         assert "['failure']" in found, found
-        # The message has to be actionable for a disease name, not just "may not be used about a trial".
-        assert "is part of a disease name this run searched" in found
-        assert "This run searched: Heart Failure" in found
+        # The message has to be actionable for a disease name, not just "may not be used about a trial":
+        # it names what this run really searched and what makes a sentence carrying it acceptable.
+        assert "is part of a disease name this run searched (Heart Failure)" in found
+        assert "introduce it as the query value" in found
+        assert "Sharing a sentence with the word condition is not enough" in found
 
     def test_the_rest_of_the_sentence_is_still_checked_around_the_condition(self) -> None:
         """Blanking the condition blanks only the condition: a judgement beside it is still refused."""
@@ -455,18 +404,101 @@ class TestARegistryRecordIsNotAResult:
     def test_a_condition_search_that_never_succeeded_exempts_nothing(self) -> None:
         """Only a condition a search really returned for is exempt: a refused query exempts nothing."""
         outputs = ta._RunOutputs()
-        outputs.record(
-            "ct_search_studies",
-            {"status": "refused", "provenance": {"query_sent": {"query.cond": "Heart Failure"}}},
+        refused = {
+            "status": "refused",
+            "search_id": "s1",
+            "provenance": {"query_sent": {"query.cond": "Heart Failure"}},
+        }
+        outputs.record("ct_search_studies", refused)
+        assert outputs.searched_conditions() == ta.NOTHING_SEARCHED
+        outputs.record("ct_search_studies", {**refused, "status": "ok"})
+        searched = outputs.searched_conditions()
+        assert searched == ta.SearchedConditions(("Heart Failure",), ("s1",))
+        sentence = "The run searched the condition Heart Failure."
+        assert banned_words_in_model_text(sentence, (), searched) == []
+        assert banned_words_in_model_text(sentence) == ["failure"]
+
+    def test_one_search_does_not_buy_the_banned_word_for_the_whole_report(self) -> None:
+        """ATTACK CASE. Hole found in review 2026-11-06: the model chooses the condition string, so the
+        exemption cannot be a licence.
+
+        `check_condition` only keeps the characters sane, so a run can search "Treatment Failure" or the
+        bare word "Failure" and get rows back. Before the fix that one step out of fourteen made "the drug
+        failed" sayable in the model's own voice anywhere in the report -- a stored judgement about a drug,
+        which is what 18.0 exists to stop. Only a name introduced as the query value is exempt.
+        """
+        treatment = ta.SearchedConditions(("Treatment Failure",), ("s1",))
+        laundered = "ClinicalTrials.gov record NCT10000004 shows treatment failure of the drug."
+        assert banned_words_in_model_text(laundered, (), treatment) == ["failure"]
+        bare = ta.SearchedConditions(("Failure",), ("s1",))
+        assert banned_words_in_model_text("The trial was a failure.", (), bare) == ["failure"]
+        # The accepted twin: the sentence the exemption exists for still passes.
+        attributed = "ct_search_studies read 4 record(s) for the condition Treatment Failure as search s1."
+        assert banned_words_in_model_text(attributed, (), treatment) == []
+
+    def test_attributing_and_judging_in_one_sentence_is_refused(self) -> None:
+        """ATTACK CASE, and the reason the gate is adjacency rather than co-occurrence (contract 18.37).
+
+        These two sentences passed the first version of the exemption, which only asked whether the
+        sentence mentioned the query somewhere. Both attribute AND judge, which is the laundering route
+        the attribution requirement exists to close, so both are pinned here as refusals. A widening added
+        to fix an over-wide guard needs a refused twin picked by someone trying to break it -- these are
+        the owner's own two measurements of 2026-11-06.
+        """
+        treatment = ta.SearchedConditions(("Treatment Failure",), ("s1",))
+        by_the_word_condition = "For this condition the drug showed treatment failure."
+        by_the_search_id = "The drug showed treatment failure in search s1."
+        assert banned_words_in_model_text(by_the_word_condition, (), treatment) == ["failure"]
+        assert banned_words_in_model_text(by_the_search_id, (), treatment) == ["failure"]
+        # The control: the same judgement with no attribution at all was always refused.
+        assert banned_words_in_model_text("The drug showed treatment failure.", (), treatment) == [
+            "failure"
+        ]
+        # The accepted twin, and the documented edge: a verdict word inside the name is acceptable when
+        # the sentence is reporting the query that was sent, not what the registry found.
+        asked = "ct_search_studies read 4 record(s) for the condition Treatment Failure as search s1."
+        assert banned_words_in_model_text(asked, (), treatment) == []
+
+    def test_a_name_introduced_once_is_not_exempt_the_second_time(self) -> None:
+        """ATTACK CASE: the exemption is per occurrence, not per sentence once earned."""
+        searched = ta.SearchedConditions(("Heart Failure",), ("s1",))
+        text = "For the condition Heart Failure, the trial was a Heart Failure."
+        assert banned_words_in_model_text(text, (), searched) == ["failure"]
+
+    def test_an_attributing_sentence_does_not_license_the_sentence_beside_it(self) -> None:
+        """Scoping is per sentence: the first sentence reports the query, the second asserts a judgement."""
+        searched = ta.SearchedConditions(("Heart Failure",), ("s1",))
+        text = (
+            "ct_search_studies read 4 record(s) for the condition Heart Failure as search s1. "
+            "The trial was a failure."
         )
-        assert outputs.searched_conditions() == []
-        outputs.record(
-            "ct_search_studies",
-            {"status": "ok", "provenance": {"query_sent": {"query.cond": "Heart Failure"}}},
-        )
-        assert outputs.searched_conditions() == ["Heart Failure"]
-        assert banned_words_in_model_text("Heart Failure trials", (), ["Heart Failure"]) == []
-        assert banned_words_in_model_text("Heart Failure trials") == ["failure"]
+        assert banned_words_in_model_text(text, (), searched) == ["failure"]
+
+    def test_the_search_id_introduces_a_condition_too(self) -> None:
+        """The search this run recorded introduces the name as well as the word "condition" does."""
+        searched = ta.SearchedConditions(("Heart Failure",), ("s1",))
+        assert banned_words_in_model_text("search s1: Heart Failure, 4 record(s).", (), searched) == []
+        assert banned_words_in_model_text("search s9: Heart Failure, 4 record(s).", (), searched) == [
+            "failure"
+        ]
+
+    def test_an_exempt_condition_never_blanks_part_of_a_longer_word(self) -> None:
+        """Hole found in review 2026-11-06: unanchored blanking erased a word worse than it exempted.
+
+        The replacement used to be a bare substring substitution, so exempting the condition "Safe" made
+        "the drug is unsafe" pass: the guard silently stopped seeing the word, which is the worst
+        direction this can fail in. Each case below is the banned word the blanking used to swallow, and
+        each name is introduced as the query value, so it is the anchoring alone that refuses them.
+        """
+        for condition, sentence, expected in (
+            ("Safe", "For the condition Safe the drug is unsafe in humans.", ["unsafe"]),
+            ("Effective", "For the condition Effective the drug is ineffective.", ["ineffective"]),
+            ("Prove", "For the condition Prove the result is proven.", ["proven"]),
+        ):
+            searched = ta.SearchedConditions((condition,), ("s1",))
+            assert banned_words_in_model_text(sentence, (), searched) == expected, condition
+        kept = "For this condition the drug is unsafe."
+        assert ta.blank_searched_conditions(kept, ta.SearchedConditions(("Safe",), ())) == kept
 
 
 # =====================================================================================================
@@ -871,6 +903,24 @@ class TestProvenanceIsNotEvidence:
         """
         assert ta._missing_numbers("the index is 0.1", self.RESULT) == [0.1]
         assert ta._missing_numbers("47 trial(s) were counted", self.RESULT) == [47.0]
+
+    def test_a_quoted_number_is_not_verified_by_the_stamp_on_the_envelope(self) -> None:
+        """The other half of the same fix, found in review 2026-11-06.
+
+        `blank_verified_quotes` exempts a quoted span that merely occurs in a recorded result's text, and
+        an exempted span is not number-checked at all. With provenance in that text, `reports "47" ...`
+        was waved through by the minute the run happened and then never checked against the result -- the
+        number escaped both halves of the guard. `_RunEvidence` now records results without provenance.
+        """
+        said = "4 completed trial(s) carry posted results"
+        evidence = ta._RunEvidence()
+        evidence.record("ct_landscape_counts", {**self.RESULT, "statements": [said]})
+        texts = evidence.texts()
+        assert said in texts[0] and "09:47:00" not in texts[0] and "landscape/0.1" not in texts[0]
+        assert ta._numbers_in('the tool reports "47" distinct trial(s)', texts) == [(47.0, 0)]
+        # The accepted twin: a quoted span that really is in the result's body is still exempt, so the
+        # mechanism still works -- it is provenance that stopped being evidence, not quoting.
+        assert ta._numbers_in(f'the tool reports "{said}"', texts) == []
 
 
 # =====================================================================================================

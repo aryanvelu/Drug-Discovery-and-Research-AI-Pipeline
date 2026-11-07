@@ -891,7 +891,11 @@ class TestFailuresAndLogging:
             body = harness.search()
             assert body["status"] == "error"
             assert body["error_type"] == "LLMServerError"
-            assert NOT_FOUND_NOTE in body["notes"]
+            # The not-found note used to be attached here too, which said the registry holds no matching
+            # record while the message said the opposite (owner's decision 2026-11-06: an error states
+            # nothing about what the registry holds; contract 18.1 keeps absence and failure apart).
+            assert NOT_FOUND_NOTE not in body["notes"]
+            assert set(CTGOV_NOTES) <= set(body["notes"])
         finally:
             harness.close()
 
