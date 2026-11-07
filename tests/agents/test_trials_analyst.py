@@ -606,12 +606,167 @@ class TestTheStopClassIsTheRules:
         [
             ("ct_data_version", "computational_prediction"),
             ("ct_search_studies", "computational_prediction"),
-            ("ct_landscape_counts", "database"),
+            ("ct_landscape_counts", "computational_prediction"),
         ],
     )
     def test_each_tool_has_the_tier_the_contract_gives_it(self, tool: str, tier: str) -> None:
+        """Each of these is the WRONG tier for its tool, so each is refused (18.41: counts are database)."""
         run = Run(one_statement(stmt("The registry holds 4 record(s).", tool=tool, tier=tier)))
-        assert f"{tool} statements have tier" in " ".join(failures_of(run))
+        assert f"{tool} statements have tier database" in " ".join(failures_of(run))
+
+    def test_the_tool_tier_table_files_counts_as_database(self) -> None:
+        assert ta.TOOL_TIERS["ct_landscape_counts"] == "database"
+        assert "ct_stop_reasons" not in ta.TOOL_TIERS, "the stop tool's tier is decided by content"
+        assert set(ta.TOOL_TIERS.values()) == {"database"}
+
+
+class TestCountsAreDatabaseFacts:
+    """Contract 18.41 / 18.43 item 2: counts read off curated records are `database`; the stop class is
+    still ours, and must never reach the database tier by riding on a count."""
+
+    def test_a_counts_statement_as_database_is_accepted(self) -> None:
+        run = Run(one_statement(stmt(COUNTS_STATEMENT, tool="ct_landscape_counts", tier="database")))
+        accepted(run.blocks()[-1])
+
+    def test_a_counts_statement_as_a_prediction_is_refused(self) -> None:
+        run = Run(
+            one_statement(stmt(COUNTS_STATEMENT, tool="ct_landscape_counts", tier="computational_prediction"))
+        )
+        assert "ct_landscape_counts statements have tier database" in " ".join(failures_of(run))
+
+    def test_a_count_of_stopped_records_naming_no_class_is_database(self) -> None:
+        statement = (
+            "ct_stop_reasons over search s1 reports 2 record(s) carrying a stopped registry status or a "
+            "whyStopped text, NCT10000003 among them."
+        )
+        run = Run(
+            one_statement(stmt(statement, tool="ct_stop_reasons", nct_id="NCT10000003", tier="database"))
+        )
+        accepted(run.blocks()[-1])
+
+    def test_a_count_of_stopped_records_as_a_prediction_is_refused(self) -> None:
+        statement = (
+            "ct_stop_reasons over search s1 reports 2 record(s) carrying a stopped registry status or a "
+            "whyStopped text, NCT10000003 among them."
+        )
+        run = Run(
+            one_statement(
+                stmt(statement, tool="ct_stop_reasons", nct_id="NCT10000003", tier="computational_prediction")
+            )
+        )
+        assert "as is one that only counts stopped records" in " ".join(failures_of(run))
+
+    def test_a_class_naming_statement_as_database_is_still_refused(self) -> None:
+        run = Run(
+            one_statement(
+                stmt(STOP_CLASS_STATEMENT, tool="ct_stop_reasons", nct_id="NCT10000004", tier="database")
+            )
+        )
+        found = " ".join(failures_of(run))
+        assert "a statement naming the assigned stop class is tier computational_prediction" in found
+
+    def test_a_count_by_class_cannot_launder_the_class_into_the_database_tier(self) -> None:
+        # ATTACK CASE: a count is now database, so wrap the class in a count and file it as database.
+        statement = (
+            "ct_stop_reasons over search s1 reports 2 stopped record(s); the rules in code class 1 of them "
+            "efficacy_readout_recorded, NCT10000004 among them."
+        )
+        run = Run(
+            one_statement(stmt(statement, tool="ct_stop_reasons", nct_id="NCT10000004", tier="database"))
+        )
+        found = " ".join(failures_of(run))
+        assert "a statement naming the assigned stop class is tier computational_prediction" in found
+
+    def test_the_accepted_twin_of_the_count_by_class_is_a_prediction(self) -> None:
+        statement = (
+            "ct_stop_reasons over search s1 reports 2 stopped record(s); the rules in code class 1 of them "
+            "efficacy_readout_recorded, NCT10000004 among them."
+        )
+        run = Run(
+            one_statement(
+                stmt(statement, tool="ct_stop_reasons", nct_id="NCT10000004", tier="computational_prediction")
+            )
+        )
+        accepted(run.blocks()[-1])
+
+    @pytest.mark.parametrize("tier", ["database", "computational_prediction"])
+    def test_a_counts_statement_naming_a_class_is_refused_at_either_tier(self, tier: str) -> None:
+        # ATTACK CASE: the landscape tool is database now, so a class smuggled into ITS statement would be
+        # filed as a database fact. Only a ct_stop_reasons statement may name a class, at any tier.
+        statement = (
+            "ct_landscape_counts over search s1 reports 4 trial(s), one of them classed "
+            "efficacy_readout_recorded."
+        )
+        run = Run(one_statement(stmt(statement, tool="ct_landscape_counts", tier=tier)))
+        assert "only a ct_stop_reasons statement may name a stop class" in " ".join(failures_of(run))
+
+
+def _agent14_fixed_texts() -> dict[str, str]:
+    """Every caveat / note constant agent 14 ships, found by NAME across its modules, not hand-listed.
+
+    A string constant whose name ends in CAVEAT, NOTE or FALLBACK, and every string inside a tuple constant
+    whose name ends in CAVEATS or NOTES. Enumerated so a caveat added later is checked without anyone
+    remembering to add it here (CLAUDE.md: prefer a test that enumerates).
+    """
+    import importlib
+    import re as _re
+
+    single = _re.compile(r"(?:^|_)(CAVEAT|NOTE|FALLBACK)$")
+    many = _re.compile(r"(?:^|_)(CAVEATS|NOTES)$")
+    found: dict[str, str] = {}
+    for module_name in (
+        "bioagents.trials.ctgov",
+        "bioagents.trials.landscape",
+        "bioagents.trials.tools",
+        "bioagents.agents.trials_analyst",
+    ):
+        module = importlib.import_module(module_name)
+        short = module_name.rsplit(".", 1)[1]
+        for name, value in vars(module).items():
+            if isinstance(value, str) and single.search(name):
+                found.setdefault(value, f"{short}.{name}")
+            elif isinstance(value, tuple) and many.search(name):
+                for index, item in enumerate(value):
+                    if isinstance(item, str):
+                        found.setdefault(item, f"{short}.{name}[{index}]")
+    return {label: text for text, label in found.items()}
+
+
+_FIXED_TEXTS = _agent14_fixed_texts()
+
+
+class TestAgent14OwnTextPassesItsOwnGuard:
+    """Accepted twins for `banned_words_in_model_text` (contract 18.32/18.34, 18.39): the guard has refused
+    its own agent's mandatory text before. Every caveat agent 14 ships must pass it."""
+
+    def test_the_enumeration_found_the_caveats(self) -> None:
+        # Non-vacuous: the known constants are among those enumerated.
+        texts = set(_FIXED_TEXTS.values())
+        assert set(LANDSCAPE_CAVEATS) <= texts
+        assert STOP_CLASS_CAVEAT in texts and COVERAGE_NOTE in texts
+        assert set(CTGOV_NOTES) <= texts
+        assert ta.NO_FINDINGS_NOTE in texts and COVERAGE_FALLBACK in texts
+        from bioagents.trials.landscape import AGGREGATE_TIER_CAVEAT, DEDUP_CAVEAT
+
+        assert AGGREGATE_TIER_CAVEAT in texts and DEDUP_CAVEAT in texts
+
+    @pytest.mark.parametrize("label", sorted(_FIXED_TEXTS))
+    def test_every_caveat_passes_the_wording_guard(self, label: str) -> None:
+        assert banned_words_in_model_text(_FIXED_TEXTS[label]) == [], label
+
+    def test_the_dedup_caveat_no_longer_says_caused(self) -> None:
+        from bioagents.trials.landscape import DEDUP_CAVEAT
+
+        assert "caused" not in DEDUP_CAVEAT
+        assert "shared identifiers behind it" in DEDUP_CAVEAT
+
+    def test_the_guard_still_bites_on_the_same_vocabulary(self) -> None:
+        # The refused direction, so the passing tests above are not passing a guard that is switched off.
+        assert banned_words_in_model_text("The trial failed and the drug was ineffective.") != []
+
+    @pytest.mark.xfail(strict=True, reason="18.39: SYSTEM_PROMPT refused by its own guard; not yet fixed for agent 14")
+    def test_the_system_prompt_passes_its_own_guard(self) -> None:
+        assert banned_words_in_model_text(ta.SYSTEM_PROMPT) == []
 
 
 class TestNamedStopClassesDoesNotOverFire:
