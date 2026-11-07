@@ -772,6 +772,59 @@ def afdb_predictions(http: StructureHttp, uniprot_or_model_id: str) -> list[Stru
     return hits
 
 
+# An AlphaFold DB entry id names the exact sequence the model was built on, isoform included, and the
+# API answers per isoform: verified live 2026-11-07, `/api/prediction/P10636-8` returns the single entry
+# AF-P10636-8-F1 (441 aa, uniprotAccession "P10636-8") while `/api/prediction/P10636` returns nine
+# entries (the 758-aa canonical plus AF-P10636-2-F1 ... AF-P10636-9-F1). An isoform with no model 404s
+# (P10636-99, P04062-9, P02649-2, Q9NZC2-7 all 404 with `{}`), which `afdb_predictions` turns into [].
+_AFDB_ENTRY_RE = re.compile(r"AF-(?P<accession>[A-Z0-9]+(?:-\d+)?)-F\d+", re.IGNORECASE)
+
+
+def afdb_entry_accession(identifier: str) -> str | None:
+    """The accession an AlphaFold DB entry id is numbered on ("AF-P10636-8-F1" -> "P10636-8"), or None.
+
+    None means the identifier is not an AFDB entry id, so it says nothing about a numbering frame. This
+    is the one place that reads a frame out of an entry id; `geometry._frame_mismatch` uses it too.
+    """
+    match = _AFDB_ENTRY_RE.fullmatch((identifier or "").strip())
+    return match.group("accession").upper() if match is not None else None
+
+
+def _other_frame_note(requested: str, modelled: str | None, *, experimental: bool) -> str:
+    """The label put on a structure that is not numbered in the frame that was asked for."""
+    if experimental:
+        canonical, _isoform = split_accession(requested)
+        return (
+            f"[OTHER NUMBERING FRAME: SIFTS maps this entry to canonical {canonical}, not to the "
+            f"requested isoform {requested}, so an isoform position cannot be placed in it in this "
+            f"version]"
+        )
+    return (
+        f"[OTHER NUMBERING FRAME: this model is numbered on {modelled or 'another sequence'}, not on the "
+        f"requested {requested}, so a position checked in {requested} cannot be measured in it]"
+    )
+
+
+def _frame_labelled(hit: StructureHit, requested: str) -> StructureHit:
+    """The hit, with its title labelled when its numbering frame is not the one that was asked for.
+
+    The label goes at the FRONT of the title, where a truncated title cannot hide it, and it is the only
+    thing that keeps the frame refusal in `measure_geometry` actionable: without it the caller is told to
+    name a model it was never shown. The structure is still offered, never silently dropped.
+    """
+    if hit.kind == "experimental":
+        _canonical, isoform = split_accession(requested)
+        if isoform is None:
+            return hit
+        note = _other_frame_note(requested, None, experimental=True)
+    else:
+        modelled = afdb_entry_accession(hit.identifier)
+        if modelled is None or modelled == requested.upper():
+            return hit
+        note = _other_frame_note(requested, modelled, experimental=False)
+    return hit.model_copy(update={"title": f"{note} {hit.title}"})
+
+
 def find_structures(
     http: StructureHttp, uniprot_id: str, *, include_predicted: bool = True, max_results: int = 10
 ) -> list[StructureHit]:
@@ -779,14 +832,35 @@ def find_structures(
 
     `max_results` caps the whole list (validated 1..50). When a predicted model exists it keeps the last
     slot, so the AlphaFold fallback stays visible even if many experimental entries were found.
+
+    An isoform accession ("P10636-8") is answered with that isoform's **own** AlphaFold DB model, because
+    that is the only structure numbered in the frame the residue guard checked. If AFDB has no model for
+    the isoform, the canonical models are offered instead and labelled as a different numbering frame, so
+    the caller can see why a measurement on them will be refused rather than finding a dead end.
     """
-    accession, _isoform = split_accession(uniprot_id)
+    accession, isoform = split_accession(uniprot_id)
     if not 1 <= max_results <= 50:
         raise ValueError("max_results must be between 1 and 50")
-    predicted = afdb_predictions(http, accession) if include_predicted else []
+    requested = f"{accession}-{isoform}" if isoform else accession
+    predicted: list[StructureHit] = []
+    if include_predicted:
+        if isoform is not None:
+            predicted = afdb_predictions(http, requested)
+            if not predicted:
+                logger.info(
+                    "AlphaFold DB has no model for isoform %s; offering the canonical models, labelled "
+                    "as another numbering frame", requested,
+                )
+        if not predicted:
+            predicted = afdb_predictions(http, accession)
+        # A plain accession returns every isoform model too (nine for P10636), and only one predicted
+        # slot survives the cap below, so the entry numbered in the requested frame goes first. The sort
+        # is stable, so the rest keep the order the API gave them.
+        predicted.sort(key=lambda hit: afdb_entry_accession(hit.identifier) != requested.upper())
     experimental_limit = max_results - 1 if predicted and max_results > 1 else max_results
     experimental = _experimental_structures(http, accession, experimental_limit)
-    return [*experimental, *predicted][:max_results]
+    hits = [*experimental, *predicted][:max_results]
+    return [_frame_labelled(hit, requested) for hit in hits]
 
 
 # --------------------------------------------------------------------------------------------------

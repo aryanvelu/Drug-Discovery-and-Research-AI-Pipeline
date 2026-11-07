@@ -38,6 +38,7 @@ from bioagents.structure.geometry import (
     measure_geometry,
     summarise_range,
 )
+from bioagents.structure.sources import find_structures
 from bioagents.structure.numbering import STOP_MESSAGE
 from bioagents.steplog import MemorySink, StepLogger
 
@@ -185,14 +186,19 @@ def test_the_apoe_legacy_position_also_stops_the_run(geo_http):
 
 
 def test_the_same_claim_measures_once_the_right_isoform_is_named(geo_http, store):
-    """P301 exists in P10636-8 (441 aa), so the identical claim is measurable in that frame."""
+    """P301 exists in P10636-8 (441 aa), so the identical claim is measurable in that frame.
+
+    The model named here must be the isoform's own one: AlphaFold DB serves AF-P10636-8-F1 (441 aa,
+    residue 301 = P) next to the canonical AF-P10636-F1 (758 aa, residue 301 = F), and only the first is
+    numbered in the frame the guard checked.
+    """
     tau = store(
         [{"A": [c.aa("P", 301, x=0.0, b=90.0), c.aa("A", 350, x=4.0, b=90.0)]}],
-        identifier="AF-P10636-F1",
+        identifier="AF-P10636-8-F1",
     )
     report = measure_geometry(
         geo_http, tau,
-        uniprot_id=h.TAU_ISOFORM_ID, kind="predicted", identifier="AF-P10636-F1",
+        uniprot_id=h.TAU_ISOFORM_ID, kind="predicted", identifier="AF-P10636-8-F1",
         target_a=ResidueTarget(wild_type="P", uniprot_position=301),
         target_b=ResidueTarget(wild_type="A", uniprot_position=350),
     )
@@ -200,9 +206,121 @@ def test_the_same_claim_measures_once_the_right_isoform_is_named(geo_http, store
     assert [check.ok for check in report.numbering] == [True, True]
     assert report.uniprot_id == h.TAU_ISOFORM_ID
     assert tau.calls == [
-        {"kind": "predicted", "identifier": "AF-P10636-F1", "uniprot_id": h.TAU_ISOFORM_ID}
+        {"kind": "predicted", "identifier": "AF-P10636-8-F1", "uniprot_id": h.TAU_ISOFORM_ID}
     ]
     assert report.usable_measurements == 1
+
+
+def test_an_isoform_frame_measured_in_the_canonical_model_is_refused(geo_http, store):
+    """The frame the guard checked must be the frame the coordinates use, letters or no letters.
+
+    `P10636-8` is the 441-aa 2N4R frame; `AF-P10636-F1` is the 758-aa canonical model. Residues 350 and
+    400 are filler in both sequences, so the coordinates' own residue letters cannot catch the swap: only
+    comparing the frames can. Agent 7 hands MAPT over in exactly this isoform frame (contract 17.7).
+    """
+    tau = store(
+        [{"A": [c.aa("A", 350, x=0.0, b=90.0), c.aa("A", 400, x=3.0, b=90.0)]}],
+        identifier="AF-P10636-F1",
+    )
+    report = measure_geometry(
+        geo_http, tau,
+        uniprot_id=h.TAU_ISOFORM_ID, kind="predicted", identifier="AF-P10636-F1",
+        target_a=ResidueTarget(wild_type="A", uniprot_position=350),
+        target_b=ResidueTarget(wild_type="A", uniprot_position=400),
+    )
+    assert report.status == "frame_mismatch"
+    assert report.forces_inconclusive is True
+    assert report.measurements == []
+    assert report.distance_range is None
+    assert [check.ok for check in report.numbering] == [True, True], "the guard itself passed: 350/400 are A"
+    reason = " ".join(report.reasons)
+    assert h.TAU_ISOFORM_ID in reason and "AF-P10636-F1" in reason
+    assert "AF-P10636-8-F1" in reason, "the refusal must name the model that would be right"
+
+
+def test_the_canonical_frame_measured_in_an_isoform_model_is_refused(geo_http, store):
+    """The mismatch is refused in both directions: canonical positions in an isoform model too."""
+    tau = store(
+        [{"A": [c.aa("A", 350, x=0.0, b=90.0), c.aa("A", 400, x=3.0, b=90.0)]}],
+        identifier="AF-P10636-8-F1",
+    )
+    report = measure_geometry(
+        geo_http, tau,
+        uniprot_id=h.TAU_ID, kind="predicted", identifier="AF-P10636-8-F1",
+        target_a=ResidueTarget(wild_type="A", uniprot_position=350),
+        target_b=ResidueTarget(wild_type="A", uniprot_position=400),
+    )
+    assert report.status == "frame_mismatch"
+    assert report.forces_inconclusive is True
+    assert "AF-P10636-8-F1" in " ".join(report.reasons)
+
+
+def test_an_isoform_accession_is_refused_for_an_experimental_entry(geo_http, store):
+    """SIFTS maps onto the canonical sequence, so an isoform position cannot be placed in a PDB entry."""
+    entry = store(
+        [{"A": [c.aa("A", 350, x=0.0, b=25.0), c.aa("A", 400, x=3.0, b=25.0)]}],
+        kind="experimental", identifier="1OGS",
+    )
+    report = measure_geometry(
+        geo_http, entry,
+        uniprot_id=h.TAU_ISOFORM_ID, kind="experimental", identifier="1OGS",
+        target_a=ResidueTarget(wild_type="A", uniprot_position=350),
+        target_b=ResidueTarget(wild_type="A", uniprot_position=400),
+    )
+    assert report.status == "frame_mismatch"
+    assert report.forces_inconclusive is True
+    assert report.measurements == []
+    reason = " ".join(report.reasons)
+    assert "all_isoforms" in reason, "the refusal must say which endpoint is missing"
+    assert h.TAU_ID in reason, "and which accession to ask with instead"
+
+
+def test_the_model_find_structures_offers_for_an_isoform_is_the_one_that_measures(geo_http, geo_api, store):
+    """The refusal above must not be a dead end: the listed model is the one the frame check accepts.
+
+    `find_structures("P10636-8")` asks AlphaFold DB for that isoform's own entry (AF-P10636-8-F1, which
+    the live API serves), so the caller can discover the model the refusal tells it to name.
+    """
+    geo_api.afdb[h.TAU_ISOFORM_ID] = [
+        h.afdb_item(
+            "AF-P10636-8-F1",
+            pdb_url="https://alphafold.ebi.ac.uk/files/AF-P10636-8-F1-model_v6.pdb",
+            latest_version=6,
+        )
+    ]
+    listed = find_structures(geo_http, h.TAU_ISOFORM_ID, include_predicted=True, max_results=5)
+    offered = [hit for hit in listed if hit.kind == "predicted"]
+    assert [hit.identifier for hit in offered] == ["AF-P10636-8-F1"]
+
+    tau = store(
+        [{"A": [c.aa("P", 301, x=0.0, b=90.0), c.aa("A", 350, x=4.0, b=90.0)]}],
+        identifier=offered[0].identifier,
+    )
+    report = measure_geometry(
+        geo_http, tau,
+        uniprot_id=h.TAU_ISOFORM_ID, kind="predicted", identifier=offered[0].identifier,
+        target_a=ResidueTarget(wild_type="P", uniprot_position=301),
+        target_b=ResidueTarget(wild_type="A", uniprot_position=350),
+    )
+    assert report.status == "ok", report.reasons
+    assert report.usable_measurements == 1
+
+
+def test_the_canonical_accession_still_measures_in_its_own_model(geo_http, store):
+    """The accepted twin: naming the model of the checked frame measures exactly as before."""
+    tau = store(
+        [{"A": [c.aa("F", 301, x=0.0, b=90.0), c.aa("A", 350, x=4.0, b=90.0)]}],
+        identifier="AF-P10636-F1",
+    )
+    report = measure_geometry(
+        geo_http, tau,
+        uniprot_id=h.TAU_ID, kind="predicted", identifier="AF-P10636-F1",
+        target_a=ResidueTarget(wild_type="F", uniprot_position=301),
+        target_b=ResidueTarget(wild_type="A", uniprot_position=350),
+    )
+    assert report.status == "ok"
+    assert report.usable_measurements == 1
+    assert report.distance_range is not None and report.distance_range.min_a == 4.0
 
 
 def test_the_guard_is_logged_as_its_own_step_with_inputs_and_outcome(geo_http):

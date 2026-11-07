@@ -199,6 +199,34 @@ def test_a_stopped_run_cannot_submit_an_ok_report(tmp_path):
     assert run.report.status == "refused"
 
 
+def test_a_guard_stop_after_an_accepted_submission_still_refuses_the_run(tmp_path):
+    """The stop wins even when a report was already stored and accepted.
+
+    `submit_report` can only have been accepted before the guard stopped the run, so the stored report is
+    about a run that then turned out to have asked for a residue that is not there. The final report must
+    be the refusal, not the stored submission.
+    """
+    run = Run(
+        [
+            _turn(search()),
+            _turn(resolve()),
+            _turn(submit(results=[statement("resolve_protein", RESOLVE_STATEMENT)])),
+            # Only now does the model ask to measure a residue the guard refuses (canonical 370 is F).
+            _turn(evaluate(wild_type_b="N", position_b=370)),
+            done(),
+        ],
+        tmp_path=tmp_path,
+    )
+    assert run.last_result_for("submit_report")["accepted"] is True, "the submission was stored"
+    assert run.last_result_for("evaluate_claim")["stop"] is True
+    assert run.report.status == "refused"
+    assert "the residue-numbering guard stopped this run" in run.report.message
+    assert "N370 does not match P04062" in run.report.message
+    assert run.report.results == [], "a refused run must not carry the stored statements"
+    assert run.report.verdicts == []
+    assert run.report.findings == []
+
+
 def test_a_refused_report_must_not_carry_results_or_claims(tmp_path):
     run = Run(
         [

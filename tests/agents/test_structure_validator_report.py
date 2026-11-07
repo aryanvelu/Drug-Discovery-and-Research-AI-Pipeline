@@ -7,12 +7,15 @@ each rejection test has an accepted twin so a rejection cannot pass for the wron
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from bioagents.agents.structure_validator import (
     SubmitReportInput,
     ToolStatement,
     _backing_failures,
+    _number_in,
 )
 from bioagents.tools import ToolContext
 from tests.agents.structure6_fakes import (  # noqa: F401  (_no_real_network is an autouse fixture)
@@ -238,6 +241,146 @@ def test_an_invented_number_is_rejected(tmp_path):
     )
     assert any("do not appear in the evaluate_claim result" in f for f in failures(run))
     assert any("'7'" in f for f in failures(run))
+
+
+# `evaluate_claim` echoes the caller's own arguments back in its result body: the whole `Claim` (its
+# free-text `claim_statement` included), the claim as tested, and the support ids it was handed. A number
+# found only there was never measured by anything, so it may not back a statement.
+INVENTED_CLAIM_STATEMENT = "N409 lies within 4.2 A of D127 at pLDDT 99 in 7 copies."
+
+
+def test_a_number_only_in_the_models_own_claim_statement_backs_nothing(tmp_path):
+    """The model may not launder its invented numbers through the arguments evaluate_claim echoes back.
+
+    The fixture measures 5 A at pLDDT 95 and 92 in one copy. Every number in the statement below comes
+    from the model's own `claim_statement` and from nothing else.
+    """
+    text = (
+        "evaluate_claim is consistent with the paper: the distance measured 4.2 A at pLDDT 99 in 7 copies."
+    )
+    run = run_with(
+        tmp_path,
+        search(),
+        evaluate(claim_statement=INVENTED_CLAIM_STATEMENT),
+        submit(results=[statement("evaluate_claim", text)], because=PRIORITY_REASON),
+    )
+    reported = failures(run)
+    assert any("do not appear in the evaluate_claim result" in f for f in reported)
+    assert any("'4.2'" in f and "'99'" in f and "'7'" in f for f in reported)
+    # The echo really is in the result the model saw: the rejection is not an accident of a thin fixture.
+    assert run.last_result_for("evaluate_claim")["claim"]["statement"] == INVENTED_CLAIM_STATEMENT
+
+
+@pytest.mark.parametrize(
+    "support, number",
+    [(["PMID:99"], "99"), (["10.1038/s41586-020-2547-7"], "10.1038")],
+)
+def test_a_number_only_in_the_claimed_support_ids_backs_nothing(tmp_path, support, number):
+    """An identifier the model listed as support donates no measurement either."""
+    text = f"evaluate_claim is consistent with the paper: the distance measured 5 A at pLDDT {number}."
+    run = run_with(
+        tmp_path,
+        search(),
+        evaluate(independent_support=support),
+        submit(results=[statement("evaluate_claim", text)], because=PRIORITY_REASON),
+    )
+    reported = failures(run)
+    assert any(f"'{number}'" in f for f in reported)
+    assert run.last_result_for("evaluate_claim")["independent_support"] == support
+
+
+def test_the_measured_numbers_of_that_same_result_are_still_accepted(tmp_path):
+    """The twin: the same call, with the statement quoting only what was measured."""
+    run = run_with(
+        tmp_path,
+        search(),
+        find(),  # source priority: the experimental entries are listed before the model is measured
+        evaluate(claim_statement=INVENTED_CLAIM_STATEMENT, independent_support=["PMID:99"]),
+        submit(results=[statement("evaluate_claim", EVALUATE_STATEMENT)], because=PRIORITY_REASON),
+    )
+    accepted_body(run)
+    assert run.report.verdicts[0].verdict == "consistent_with"
+
+
+def test_the_model_may_not_retype_the_claimed_distance_itself(tmp_path):
+    """The paper's own threshold is not a measurement, so the model may not state it as one.
+
+    `claimed_distance_a` is a float the *model* chose. Code quotes it back in `wording` ("...the claim
+    that the distance is less than 8 A", `structure/verdict.py`), which is why it used to back a
+    statement -- and one model-chosen float per call is all it takes to fake a confidence value:
+    `claimed_distance_a=99.0` made "at pLDDT 99" sayable against a real pLDDT of 95 and 92.
+
+    Nothing is lost by refusing it. That same code-built sentence, verbatim and unalterable, is already
+    in the report as `VerdictRecord.wording`, and the threshold is in `claim_as_tested` as well, so the
+    reader is told what the paper claimed by code. The model only has to not retype it. Do not "fix"
+    this test by putting `wording` back in the haystack.
+    """
+    text = (
+        "evaluate_claim is consistent with the paper's claim of less than 8 A: the distance measured 5 A "
+        "at pLDDT 95 and 92."
+    )
+    run = run_with(
+        tmp_path,
+        search(),
+        find(),
+        evaluate(),
+        submit(results=[statement("evaluate_claim", text)], because=PRIORITY_REASON),
+    )
+    assert any("'8'" in f for f in failures(run))
+
+
+def test_the_claimed_distance_still_reaches_the_report_by_code(tmp_path):
+    """The other half of the test above: code says what the paper claimed, so nothing is hidden."""
+    run = run_with(
+        tmp_path,
+        search(),
+        find(),
+        evaluate(),
+        submit(results=[statement("evaluate_claim", EVALUATE_STATEMENT)], because=PRIORITY_REASON),
+    )
+    accepted_body(run)
+    record = run.report.verdicts[0]
+    assert record.claim_as_tested == "the distance is less than 8 A"
+    assert "the claim that the distance is less than 8 A" in record.wording
+
+
+def test_a_number_check_on_a_real_evaluate_claim_result(tmp_path):
+    """Unit-level, but on a REAL result body rather than a hand-built dict.
+
+    Every other number test in this file feeds `_backing_failures` a dict such as `{"distance_a": 5.0}`,
+    which holds none of the keys that echo the caller's arguments -- which is how the laundering above
+    survived. This one takes the result the tool actually produced.
+    """
+    run = run_with(
+        tmp_path,
+        search(),
+        find(),
+        evaluate(claim_statement=INVENTED_CLAIM_STATEMENT, independent_support=["PMID:99"]),
+        submit(results=[statement("evaluate_claim", EVALUATE_STATEMENT)], because=PRIORITY_REASON),
+    )
+    accepted_body(run)
+    output = run.last_result_for("evaluate_claim")
+    for key in ("claim", "claim_as_tested", "independent_support", "provenance", "wording"):
+        assert key in output, f"{key} is no longer echoed; the exclusion list needs updating"
+    # The measured numbers are backed by the code-built measurement keys, not by any excluded one.
+    measured_only = json.dumps(
+        {key: output[key] for key in ("measured_range_a", "measurements", "structure_confidence")},
+        default=str,
+    )
+    assert all(_number_in(number, measured_only) for number in ("5", "95", "92"))
+
+    def check(text: str) -> list[str]:
+        return _backing_failures(
+            ToolStatement(
+                tool="evaluate_claim", statement=text, evidence_tier="computational_prediction"
+            ),
+            output,
+        )
+
+    assert check(EVALUATE_STATEMENT) == [], "the measured numbers back the statement"
+    assert check(
+        "evaluate_claim is consistent with the paper: the distance measured 4.2 A at pLDDT 99."
+    ) == ["number(s) ['4.2', '99'] do not appear in the evaluate_claim result"]
 
 
 def test_numbers_from_two_results_of_the_same_tool_are_not_pooled(tmp_path):

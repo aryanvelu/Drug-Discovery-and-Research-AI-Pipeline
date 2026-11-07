@@ -24,6 +24,7 @@ from bioagents.structure import (
     ResourceNotFound,
     StructureHit,
     StructureHttp,
+    afdb_entry_accession,
     afdb_predictions,
     fetch_protein,
     fetch_structure_file,
@@ -500,9 +501,118 @@ def test_find_structures_validates_max_results(http, max_results):
         find_structures(http, h.GBA_ID, max_results=max_results)
 
 
-def test_an_isoform_id_searches_on_its_base_accession(http, api):
+def test_an_isoform_id_searches_experimental_entries_on_its_base_accession(http, api):
+    """RCSB and SIFTS index the canonical accession, so the suffix is dropped for those calls only.
+
+    AlphaFold DB is the exception: it serves one model per isoform, so the isoform id is asked for there
+    (the test below). Verified live 2026-11-07.
+    """
     find_structures(http, "P04062-1", include_predicted=True, max_results=2)
-    assert all("P04062-1" not in url for url in api.urls)
+    structure_urls = [
+        url for url in api.urls if "rcsb.org" in url or "/pdbe/" in url or "uniprotkb" in url
+    ]
+    assert structure_urls, "the experimental lookup did not happen at all"
+    assert all("P04062-1" not in url for url in structure_urls)
+
+
+def test_an_isoform_id_asks_alphafold_for_that_isoforms_own_model(make_http):
+    """The isoform's own model is the only structure numbered in the frame the guard checked."""
+    api = Api().seed_proteins()
+    api.afdb["P10636-8"] = [
+        h.afdb_item(
+            "AF-P10636-8-F1",
+            cif_url="https://alphafold.ebi.ac.uk/files/AF-P10636-8-F1-model_v6.cif",
+            latest_version=6,
+            description="microtubule-associated protein tau",
+        )
+    ]
+    http, _ = make_http(api)
+    hits = find_structures(http, h.TAU_ISOFORM_ID, include_predicted=True, max_results=5)
+    predicted = [hit for hit in hits if hit.kind == "predicted"]
+    assert [hit.identifier for hit in predicted] == ["AF-P10636-8-F1"]
+    assert "NUMBERING FRAME" not in predicted[0].title, "the frames agree: nothing to label"
+    assert any(url.endswith("/prediction/P10636-8") for url in api.urls)
+
+
+def test_an_isoform_without_a_model_falls_back_to_canonical_and_labels_the_frame(make_http):
+    """A 404 for the isoform must not end in silence: the canonical model is offered, labelled.
+
+    Verified live 2026-11-07: `/api/prediction/P10636-99` (and P04062-9, P02649-2, Q9NZC2-7) answer 404,
+    so this fallback is a real case, not a hypothetical one.
+    """
+    api = Api().seed_proteins()
+    api.afdb[h.TAU_ID] = [
+        h.afdb_item(
+            "AF-P10636-F1",
+            cif_url="https://alphafold.ebi.ac.uk/files/AF-P10636-F1-model_v6.cif",
+            latest_version=6,
+        )
+    ]
+    http, _ = make_http(api)
+    hits = find_structures(http, h.TAU_ISOFORM_ID, include_predicted=True, max_results=5)
+    predicted = [hit for hit in hits if hit.kind == "predicted"]
+    assert [hit.identifier for hit in predicted] == ["AF-P10636-F1"], "the structure is still offered"
+    title = predicted[0].title
+    assert title.startswith("[OTHER NUMBERING FRAME:"), "a label that a cut title could hide is no label"
+    assert "P10636-8" in title and "P10636," in title
+    assert any(url.endswith("/prediction/P10636-8") for url in api.urls), "the isoform was tried first"
+
+
+def test_an_experimental_entry_listed_for_an_isoform_is_labelled_too(http):
+    """SIFTS cannot place an isoform position, so those entries carry the same warning."""
+    hits = find_structures(http, "P04062-1", include_predicted=False, max_results=2)
+    assert hits, "the experimental entries are still listed"
+    for hit in hits:
+        assert hit.title.startswith("[OTHER NUMBERING FRAME:")
+        assert "all_isoforms" not in hit.title  # that detail belongs in the geometry refusal
+        assert "P04062-1" in hit.title and "canonical P04062" in hit.title
+
+
+def test_the_entry_in_the_requested_frame_is_offered_first(make_http):
+    """AFDB returns every isoform model for a plain accession (nine for P10636, verified live).
+
+    Only one predicted slot survives the cap, so the canonical entry must not lose it to an isoform
+    model: that would hand a canonical request a structure its own frame check will refuse.
+    """
+    api = Api().seed_proteins()
+    api.afdb[h.TAU_ID] = [
+        h.afdb_item("AF-P10636-9-F1", cif_url="https://alphafold.ebi.ac.uk/files/AF-P10636-9-F1.cif"),
+        h.afdb_item("AF-P10636-8-F1", cif_url="https://alphafold.ebi.ac.uk/files/AF-P10636-8-F1.cif"),
+        h.afdb_item("AF-P10636-F1", cif_url="https://alphafold.ebi.ac.uk/files/AF-P10636-F1.cif"),
+    ]
+    http, _ = make_http(api)
+    hits = find_structures(http, h.TAU_ID, include_predicted=True, max_results=3)
+    assert [hit.identifier for hit in hits][0] == "AF-P10636-F1"
+    assert "NUMBERING FRAME" not in hits[0].title
+    # The others are still offered, and they say which frame they are in.
+    assert [hit.identifier for hit in hits[1:]] == ["AF-P10636-9-F1", "AF-P10636-8-F1"]
+    assert all(hit.title.startswith("[OTHER NUMBERING FRAME:") for hit in hits[1:])
+
+
+def test_a_canonical_request_labels_nothing(http):
+    """The accepted twin: when the frames agree no title is touched."""
+    hits = find_structures(http, h.GBA_ID, include_predicted=True, max_results=5)
+    assert hits
+    assert all("NUMBERING FRAME" not in hit.title for hit in hits)
+    assert any(hit.kind == "predicted" for hit in hits)
+
+
+@pytest.mark.parametrize(
+    "identifier, expected",
+    [
+        ("AF-P10636-F1", "P10636"),
+        ("AF-P10636-8-F1", "P10636-8"),
+        ("af-p10636-8-f1", "P10636-8"),
+        ("AF-A0A024R161-F1", "A0A024R161"),
+        ("1OGS", None),
+        ("", None),
+        ("AF-P10636", None),
+        ("P10636-8", None),
+    ],
+)
+def test_afdb_entry_accession_reads_the_frame_out_of_an_entry_id(identifier, expected):
+    """One place reads a numbering frame out of an AFDB entry id; geometry's check uses this too."""
+    assert afdb_entry_accession(identifier) == expected
 
 
 def test_a_pdb_entry_with_no_title_gets_a_plain_label_not_an_invented_one(make_http):
@@ -656,6 +766,36 @@ def test_map_residue_validates_the_position_before_any_request(http, api, positi
     with pytest.raises(ValueError, match="uniprot_position"):
         map_residue(http, "1ogs", h.GBA_ID, position)  # type: ignore[arg-type]
     assert api.requests == []
+
+
+def test_map_residue_reads_only_the_segments_of_the_protein_it_was_asked_about(make_http):
+    """A multi-protein entry must not map a UniProt position through the other protein's segment.
+
+    Any complex -- the common case for APP, TREM2 and LRRK2 -- lists several accessions under one PDB
+    entry. Chain B here carries a different protein whose segment is a different offset, so without the
+    accession filter position 409 would also come back as author residue 908 of chain B: a confident
+    number for the wrong chain of the wrong protein.
+    """
+    api = Api().seed_proteins()
+    api.pdbe_mappings["1ogs"] = h.pdbe_mappings(
+        "1ogs",
+        {
+            h.GBA_ID: [h.sifts_segment("A", unp_start=40, unp_end=536)],
+            h.APOE_ID: [
+                h.sifts_segment("B", unp_start=1, unp_end=500, pdb_start=500, author_start=500, entity_id=2)
+            ],
+        },
+    )
+    for chain, number in (("A", 370), ("B", 908)):
+        api.pdbe_residues[("1ogs", chain)] = h.pdbe_residue_listing(
+            "1ogs", chain, [(number, "ASN", 1.0)]
+        )
+    http, _ = make_http(api)
+    mapped = map_residue(http, "1ogs", h.GBA_ID, 409)
+    assert [(m.chain, m.author_residue_number) for m in mapped] == [("A", 370)]
+    # And the other protein's own position is mapped through its own segment, not through GBA1's.
+    other = map_residue(http, "1ogs", h.APOE_ID, 409)
+    assert [(m.chain, m.author_residue_number) for m in other] == [("B", 908)]
 
 
 def test_map_residue_sorts_by_chain_then_residue(make_http):
