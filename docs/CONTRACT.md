@@ -1520,3 +1520,53 @@ Not changed here, because it is the owner's call whether agent 6 should instead 
 ### 18.29 Wave 8 (in progress, 2026-11-06)
 
 Agent 13 had pieces 7.1 and 7.2 only; agent 14 had 7.6 only. Neither had a loop, so no model could drive either one. In build now, against the specs already written above: **7.3, 7.4, 7.5** (agent 13) and **7.7, 7.8, 7.9** (agent 14), plus the tests 18.27 says are missing for agents 5 and 6. No contract change is needed for any of the six pieces; 18.5 and 18.9 were specced in wave 7 and never built.
+
+### 18.30 Contract error in 18.3: Reactome's AnalysisService takes no background list (verified 2026-11-06)
+
+18.3 gives `reactome_overrepresentation(http, symbols, *, background=None)`. There is no such parameter. Read from Reactome's own OpenAPI document, `https://reactome.org/AnalysisService/v3/api-docs`, confirmed independently by the coordinator on 2026-11-06, `POST /identifiers/projection` accepts exactly: `interactors, pageSize, page, sortBy, order, resource, pValue, includeDisease, min, max, importableOnly`.
+
+So the 18.3 rule "when a caller supplies a gene list derived from agent 5's statistics, a `background` is **required**" is unsatisfiable on Reactome. The built behaviour, which stands as the amendment: passing a `background` raises `BackgroundNotSupported`, and a statistics-derived list is **refused before any HTTP request**, by name, pointing the caller at `string_enrichment`, which does accept `background_string_identifiers` (verified live: 675 rows reduced to 3 under a 20-gene background). The rule's intent — never inflate a differential-expression list against the whole genome — is preserved by refusing rather than by passing a parameter that does not exist.
+
+Open, and the owner's call: how the code learns that a list "came from agent 5's statistics" is unspecified in 18.3. The build added an explicit required boolean (`from_differential_expression`, tool field `genes_from_differential_expression`). A model that sets it `false` evades the requirement. The alternative — always demand a background — would block legitimate curated-list enrichment. Noted rather than decided.
+
+### 18.31 The property ceiling is not always the binding constraint (measured 2026-11-06)
+
+Measured on the real registries of the four agents checked this wave:
+
+| agent | tools | properties / 60 | optional / 22 | union / 14 | chars / 10,000 | downgraded |
+|---|---|---|---|---|---|---|
+| 5 `genomic_analyst` | 19 | **65** | **31** | 11 | — | 8 tools, **then a live HTTP 400 and a 9th** |
+| 6 `structure_validator` | 14 | **74** | **28** | **18** | — | 6 tools |
+| 13 `pathway_analyst` | 11 | 41 | 19 | **14 (at cap)** | 9,150 | 1 tool (`dossier_lookup`) |
+| 14 `trials_analyst` | 11 | 35 | 12 | 10 | 9,237 | none |
+
+Two corrections to the model in 18.26 follow.
+
+**First: 60 properties is not a sufficient bound.** Agent 5's pre-filter sheds eight tools to get under the ceiling and the live API **still** refuses: `compiled grammar too large; sending propose_groups non-strict, attempt 1/3`, observed in a real run on 2026-11-06. The run completed because 18.25's runtime fallback caught it. So the ceiling is empirical and still too generous for at least one real registry, and 18.25 is load-bearing in production rather than a theoretical backstop — which also retires the gap noted in 18.28, where the fallback had only ever been exercised against a fake.
+
+**Second: for agents 13 and 6 the binding constraint is `union` or `optional`, not properties.** Agent 13 sits at 41 properties but `union` is exactly at its cap of 14, spent almost entirely by the shared `Citation`/`Claim` models that `submit_report` uses twice. Trimming its property count would not buy it a single strict tool. Agent 6's six-tool downgrade is produced by all three margins at once.
+
+The lesson of 18.26 was that margin on the wrong measurement is indistinguishable from safety. Its own fix inherited the flaw in smaller form: one honest ceiling, treated as *the* ceiling, while three other caps were live. Any future claim that an agent "fits" must name which of the four margins it was measured against.
+
+Note for whoever adds a tool to agent 14: `schema_chars` is 9,237 of the advisory 10,000, so the weak pre-filter trips long before the real limit, and the symptom will be an unexplained non-strict tool rather than a refusal.
+
+### 18.32 The over-wide guard: the fourth and fifth instances (2026-11-06)
+
+A wording guard whose pattern matches a legitimate domain term has now shipped **five** times in this project:
+
+1. 18.17: `FTO` banned as a bare token in the patent linter. FTO is a human gene (HGNC:24678), in scope.
+2. 18.21: `coverage_statement` raised on the disease **"Heart Failure"** — the `fail` stem — breaking the binding "coverage is stated, always" rule.
+3. Agent 5, `UNSUPPORTED` pattern `\bsurviv\w*\b`: *"Which genes are differentially expressed in surviving dopaminergic neurons in Parkinson disease?"* is refused as a survival analysis. Verified by the coordinator, with controls: a real Kaplan-Meier request is correctly refused and a plain differential-expression question correctly passes, so the pattern genuinely over-matches.
+4. Agent 5, `BANNED_WORDS` pattern `confirm\w*`: agent 5 may not state that its case/control split **was confirmed by a human** — the single fact its whole safety story rests on. Verified: the pattern matches `confirmed by a human`, and agent 5's own `SYSTEM_PROMPT` uses a `confirm` word **five times**, so the agent is instructed in a vocabulary it is forbidden to use. The intended ban is the epistemic sense ("this confirms the hypothesis").
+5. Agent 13, during its own build: the package's mandatory `MEMBERSHIP_NOTE` and `ENRICHMENT_NOTE` caveats tripped agent 13's own wording guard, and the **mandated** text-mining label ("co-mention in papers") failed the database-versus-literature separation rule. Fixed in the build by blanking the vetted phrases before the checks.
+
+The shape is always the same: a stem chosen for one sense, matched in another. The direction of failure is what makes it dangerous — a guard that over-matches **refuses correct output**, so it shows up as the agent being useless rather than as the agent being wrong, and in case 2 and case 5 the guard refused the very sentence another binding rule required.
+
+Standing requirement from here on: **every wording guard needs an accepted twin in its tests** — a legitimate sentence containing the same letters, asserted to pass. A ban asserted only in the rejecting direction is half-tested. Note instance 5's fix (blanking vetted phrases before checking) is itself a widening exemption, so its tests must show that a model sentence *adding* a banned verb beside a quoted mandatory caveat still fails.
+
+### 18.33 Held for the owner from wave 8
+
+- **No `pathway` `FindingKind`.** Migration 0004 added `compound` and `target` only. Agent 13's memberships are filed as `kind="other"` with `payload.subkind="pathway_membership"`, the workaround 16.11/16.12 record the owner disliking. Adding a kind is migration 0006 plus a contract change. `graph_edges` already accepts `object_type='pathway'`, so the edge itself is clean.
+- **No CLI subcommand for agents 13 or 14.** 18.22's table has no entry for either, and `cli.py` is piece 7.16. Both need wiring (their HTTP clients, embedder, conn factory, `RetrievalSession`, `StepLogger`) plus a line in 18.22 before `python -m bioagents pathways` / `trials` exists.
+- **Tier of an aggregate.** 18.0 says `database` for fields and `computational_prediction` for "any class we assign". Agent 14 reads a *count* as ours too, so `ct_landscape_counts` and `ct_stop_reasons` carry `computational_prediction` with `derived_from="database"` while the underlying fields stay `database`. One constant plus `TOOL_TIERS` if the owner wants counts to be `database`.
+- **A third copy of the banned-words/verified-quote helpers** now exists (`compounds/models.py`, `targets/models.py`, `agents/trials_analyst.py`). A shared core helper wants a contract line; not done.
