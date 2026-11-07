@@ -12,10 +12,13 @@ composition test, and searches the literature before (which cell types matter, k
 * A cell-type claim about a gene needs BOTH a tool result recorded in this run (gene_by_celltype or
   sc_pseudobulk_de, for that handle, gene and cell type) AND a verbatim quote from a retrieved chunk that names
   the gene. Its statement is checked against that one result (15.12): every number must appear in it as a whole
-  token; a gene_by_celltype claim may not use comparison words; a sc_pseudobulk_de claim must say "predicted" or
-  "computed", must carry the composition caveat when that gene's guard is set, and is refused for an unmeasured
-  gene. It may not use the banned words of contract 15.0, may not call a gene absent or not expressed, and may not
-  say "Alzheimer" or "AD" when the dataset's disease labels do not ("dementia" is never reworded).
+  token, against the claim's own row only (its gene for sc_pseudobulk_de, its cell type for gene_by_celltype;
+  contract 17.8); a gene_by_celltype claim may not use comparison words; a sc_pseudobulk_de claim must say
+  "computed" (the prompt never asks for "predicted", which is still not refused), must carry the 15.6 wording when
+  that gene's guard is set and a composition caveat whenever composition did not clear the cell type (absent,
+  exploratory, no p-value or moved), and is refused for an unmeasured gene. It may not use the banned words of
+  contract 15.0, may not call a gene absent or not expressed, and may not say "Alzheimer" or "AD" when the
+  dataset's disease labels do not ("dementia" is never reworded).
 * The numbers in the report come from the tool results, not from the model: `results` is built from the run's
   ledger in code. Findings (kind `expression_result`, tier `database`) are written from fixed templates and only
   for per-cell-type expression read against the authors' labels. Pseudobulk DE and composition results are our
@@ -26,8 +29,9 @@ composition test, and searches the literature before (which cell types matter, k
   required quote naming the gene; every other check still runs) or "not_found". The reason is recorded from the
   failures in code and stated in the report. If vector_search was never attempted, the old rule holds.
 * Numbers in a cell-type claim match a value of the named result when they equal it rounded to the statement's own
-  decimal places (95 matches 95.0; 0.2936 matches 0.29358), still whole-token and sign-aware, against that one
-  record's summary only (provenance excluded).
+  decimal places (95 matches 95.0; 0.2936 matches 0.29358), still whole-token and sign-aware, against the claim's
+  row of that one record's summary (provenance excluded), at full precision or as displayed (4 significant figures).
+* Every float the tools and `_result_view` show is rounded to 4 significant figures; the ledger keeps full precision.
 * compare_cell_types (17.1) and expression_across_body (17.2) come with `make_singlecell_tools`. Here they are
   informational: a cell_type_claim may not cite them (source_tool is unchanged) and they are not in the ledger.
 * ONE StepLogger per run, passed to `run_agent` and to the tools through `logger_factory=lambda run_id: logger`
@@ -76,9 +80,15 @@ from bioagents.singlecell.tools import (
     SingleCellSupport,
     make_singlecell_tools,
     pick_gene,
+    round_for_display,
 )
 from bioagents.singlecell.load import primary_note
-from bioagents.singlecell.pseudobulk import GUARD_BOTH_MOVE
+from bioagents.singlecell.pseudobulk import (
+    COMPOSITION_CAVEAT_WORD,
+    GUARD_BOTH_MOVE,
+    caveat_example,
+    composition_caveat_reason,
+)
 from bioagents.steplog import MemorySink, StepLogger
 from bioagents.tools import Tool, ToolContext, ToolRegistry
 
@@ -108,7 +118,7 @@ COMPARISON_RE = re.compile(
     r"(up|down)[-\s]?regulat\w*)\b",
     re.IGNORECASE,
 )
-# Our statistics are worded as predictions (contract 15.0, 15.12).
+# Our statistics are worded as computed (contract 17.8 item 4; "predicted" from 15.12 is still not refused).
 PREDICTION_WORD_RE = re.compile(r"\b(predicted|computed)\b", re.IGNORECASE)
 # Agent 8's whole-token number rule (copied, not imported): a token of digits not glued to a letter (so TREM2 is a
 # name), except an ordinal suffix (95th), which is still a number.
@@ -129,7 +139,9 @@ per-donor values. Cells are not replicates: always read numbers with their donor
 4. sc_pseudobulk_de tests one cell type at the donor level (case versus control, labels exactly as the dataset states \
 them). sc_composition tests whether the share of each cell type differs between groups. A DE result is always read \
 together with the composition result for that cell type; when both differ, say the difference "may reflect \
-composition or cell-state shift". Sampled fractions are not tissue fractions.
+composition or cell-state shift". Sampled fractions are not tissue fractions. Pseudobulk DE, composition and QC \
+numbers are our own computed statistics (a re-analysis of the deposited data): call them "computed", never \
+"predicted".
 5. Retrieve again: check whether published single-cell studies agree or conflict with what you found.
 6. Finish by calling submit_report. Text outside submit_report is never shown as a report.
 
@@ -141,17 +153,22 @@ chunk_id, quote) or document records (kind "metadata", document_id, field, value
 - A cell_type_claim states something about one gene in one author cell type. It names the gene, the cell_type label \
 exactly as the tool returned it, the handle_id and the source_tool (gene_by_celltype or sc_pseudobulk_de) whose result \
 supports it, AND cites at least one quote from a retrieved chunk that names the gene. Both are checked in code.
-- A cell_type_claim's statement is checked against the result it names: every number must appear in that result \
-exactly as returned. gene_by_celltype makes no comparison, so its claims never say case, control, higher, lower, \
-increased, decreased, differ, significant, change or up-/down-regulated. A sc_pseudobulk_de claim says "predicted" \
-or "computed", and when that gene's composition_guard is set it must say the difference "may reflect composition or \
-cell-state shift". A gene that was not measured is never the subject of a claim.
+- A cell_type_claim's statement is checked against its own row of the result it names: for sc_pseudobulk_de the row \
+of the claim's gene, for gene_by_celltype the row of the claim's cell type (plus result-wide counts such as n_case). \
+Every number must appear in that row as returned (floats are shown to 4 significant figures; quoting them as shown, \
+or rounded to fewer decimals with at least two significant digits, is fine). Never quote another gene's or cell \
+type's numbers. gene_by_celltype makes no comparison, so its claims never say case, control, higher, lower, \
+increased, decreased, differ, significant, change or up-/down-regulated. A sc_pseudobulk_de claim says "computed" \
+(for example "a computed log2 fold change of ..."). When that gene's composition_guard is set it must say the \
+difference "may reflect composition or cell-state shift". When the result's composition.caveat_required is true \
+(composition not tested for that cell type, exploratory, or shifted) it must carry a composition caveat that mentions \
+composition, as in composition.caveat_wording. A gene that was not measured is never the subject of a claim.
 - Disease labels are used exactly as the dataset states them: "dementia" stays "dementia" and is never reworded as \
 Alzheimer disease, AD or any other diagnosis.
-- Our statistics (pseudobulk DE, composition, QC) are computational predictions derived from database data: never \
-present them as established fact. Never write proves, validates, confirms, establishes, causes, regulates, causal, \
-pathogenic, benign or damaging about our results. A gene missing from a dataset is "not found in this source", never \
-absent or not expressed.
+- Our statistics (pseudobulk DE, composition, QC) are computed by us from database data (evidence tier \
+computational_prediction): call them computed, never present them as established fact. Never write proves, \
+validates, confirms, establishes, causes, regulates, causal, pathogenic, benign or damaging about our results. A \
+gene missing from a dataset is "not found in this source", never absent or not expressed.
 - If a result has primary_data false, its cells are a subset of a larger primary dataset and are not combinable with \
 other datasets; say so.
 - If every vector_search you tried failed with an infrastructure error (for example the embedding service \
@@ -454,41 +471,114 @@ def _de_gene_row(record: ResultRecord, hgnc_id: str, ensembl_id: str | None) -> 
     return None
 
 
-def _result_text_failures(prefix: str, claim: CellTypeClaim, record: ResultRecord, identity: Any) -> list[str]:
-    """Contract 15.12: the statement is checked against the one tool result it names, never the run's pool."""
-    out: list[str] = []
+def _celltype_rows(record: ResultRecord, cell_type: str) -> list[dict[str, Any]]:
+    """The rows of a gene_by_celltype result for one author cell type (exact label)."""
+    rows = record.summary.get("rows", [])
+    return [row for row in rows if isinstance(row, dict) and row.get("cell_type") == cell_type]
+
+
+def _claim_view(claim: CellTypeClaim, record: ResultRecord, identity: Any) -> tuple[dict[str, Any] | None, str]:
+    """The part of a result a claim may quote: its own gene's row (DE) or its own cell type's row (per cell type).
+
+    Contract 17.8 item 1, matching agents 5 and 8 (`_target_view`): the per-entity lists keep only the claim's row,
+    so a TREM2 claim can never borrow APOE's fold change. Scalars outside the rows (n_case, n_control) stay. Any other
+    list of rows is dropped (fail closed). None, with the reason, when the claim's gene or cell type has no row.
+    """
+    view: dict[str, Any] = {}
+    for key, value in record.summary.items():
+        if key == "genes" and isinstance(value, list):
+            row = _de_gene_row(record, identity.hgnc_id, identity.ensembl_id)
+            if row is None:
+                return None, (f"the {record.tool} result has no row for {identity.symbol} ({identity.hgnc_id}), "
+                              "so no number in it can back this claim")
+            view[key] = [row]
+        elif key == "rows" and isinstance(value, list):
+            rows = _celltype_rows(record, claim.cell_type)
+            if not rows:
+                return None, (f"the {record.tool} result has no row for cell type {claim.cell_type!r}, so no number "
+                              "in it can back this claim")
+            view[key] = rows
+        elif isinstance(value, list) and any(isinstance(item, dict) for item in value):
+            continue  # rows about other entities are never this claim's evidence
+        else:
+            view[key] = value
+    return view, ""
+
+
+def _numbers_failure(prefix: str, claim: CellTypeClaim, view: dict[str, Any], identity: Any) -> str | None:
+    """Numbers in the statement that are not in the claim's own view, at full precision or as displayed."""
     # The claim's own cell-type label and gene names may hold digits ("L2/3 IT", "TREM2"); they were matched to
     # the record already, so they are taken out before the numbers are read.
     text = claim.statement
     names = {claim.cell_type, claim.gene, identity.symbol, identity.hgnc_id, identity.ensembl_id or ""}
     for name in sorted((n for n in names if n), key=len, reverse=True):
         text = text.replace(name, " ")
-    haystack = json.dumps(record.summary, default=str)  # the summary only; provenance is not evidence
+    # The stored record keeps full precision; the model was shown floats at 4 significant figures (17.8 item 3).
+    # Both are evidence, so a number copied from the display always matches and 17.6 rounding applies to either.
+    haystack = json.dumps(view, default=str) + " " + json.dumps(round_for_display(view), default=str)
     values = _result_numbers(haystack)
     missing = [n for n in dict.fromkeys(_numbers(text)) if not (_number_in(n, haystack) or _rounds_to(n, values))]
-    if missing:
-        out.append(f"{prefix}: the number(s) {', '.join(missing[:5])} do not appear in the {claim.source_tool} "
-                   "result it names; use numbers as the tool returned them (rounding to fewer decimals is fine)")
+    if not missing:
+        return None
+    scope = (f"{identity.symbol}'s row" if claim.source_tool == "sc_pseudobulk_de"
+             else f"the {claim.cell_type!r} row")
+    return (f"{prefix}: the number(s) {', '.join(missing[:5])} do not appear in the {claim.source_tool} result it "
+            f"names (checked against {scope} only); use numbers as the tool returned them (rounding to fewer decimals "
+            "is fine)")
+
+
+def _caveat_failure(prefix: str, statement: str, row: dict[str, Any], summary: dict[str, Any]) -> str | None:
+    """Why a DE claim lacks the composition caveat its cell type needs (15.6 biology guard; contract 17.8 item 2).
+
+    Fails closed: the caveat is lifted only when the result records a non-exploratory composition test with a
+    p-value that found no shift. A gene that differs while composition moved needs the exact 15.6 wording.
+    """
+    text = " ".join(normalize_text(statement).lower().split())
+    if row.get("composition_guard"):
+        if GUARD_BOTH_MOVE in text:
+            return None
+        return (f"{prefix}: this cell type's composition also differs, so the statement must say the "
+                f"difference '{GUARD_BOTH_MOVE}'")
+    reason = composition_caveat_reason(
+        available=summary.get("composition_available") is True,
+        exploratory=summary.get("composition_exploratory") is not False,
+        moved=summary.get("composition_moved") is not False,
+        tested=summary.get("composition_tested") is True,
+    )
+    if not reason or re.search(rf"\b{COMPOSITION_CAVEAT_WORD}", text):
+        return None
+    # Kept short so the example survives the failure-length cap (_MAX_FAILURE_CHARS); the reason is inside it.
+    return (f"{prefix}: a composition caveat is required (mention composition), for example: "
+            f"'{caveat_example(reason)}'")
+
+
+def _result_text_failures(prefix: str, claim: CellTypeClaim, record: ResultRecord, identity: Any) -> list[str]:
+    """Contract 15.12 / 17.8: the statement is checked against its own row of the one result it names."""
+    view, reason = _claim_view(claim, record, identity)
+    if view is None:
+        return [f"{prefix}: {reason}"]
+    out: list[str] = []
+    numbers = _numbers_failure(prefix, claim, view, identity)
+    if numbers:
+        out.append(numbers)
     if claim.source_tool == "gene_by_celltype":
         compared = COMPARISON_RE.search(claim.statement)
         if compared:
             out.append(f"{prefix}: gene_by_celltype makes no comparison, so {compared.group(0)!r} may not be "
                        "used; cite sc_pseudobulk_de for a case-versus-control statement")
         return out
-    row = _de_gene_row(record, identity.hgnc_id, identity.ensembl_id)
-    if row is None:
-        out.append(f"{prefix}: the sc_pseudobulk_de result has no row for {identity.symbol}")
-        return out
+    if not view.get("genes"):
+        return [*out, f"{prefix}: the sc_pseudobulk_de result has no row for {identity.symbol}"]
+    row = view["genes"][0]
     if not row.get("measured", False):
         out.append(f"{prefix}: {identity.symbol} was not measured in this sc_pseudobulk_de result (not found in "
                    "this source), so nothing may be claimed about it")
     if not PREDICTION_WORD_RE.search(claim.statement):
-        out.append(f"{prefix}: a pseudobulk DE result is our statistic (computational_prediction); say "
-                   "'predicted' or 'computed'")
-    guard = row.get("composition_guard") or ""
-    if guard and GUARD_BOTH_MOVE not in " ".join(normalize_text(claim.statement).lower().split()):
-        out.append(f"{prefix}: this cell type's composition also differs, so the statement must say the "
-                   f"difference '{GUARD_BOTH_MOVE}'")
+        out.append(f"{prefix}: a pseudobulk DE result is our own computed statistic (a re-analysis of the "
+                   "deposited counts); say 'computed', for example 'a computed log2 fold change of ...'")
+    caveat = _caveat_failure(prefix, claim.statement, row, record.summary)
+    if caveat:
+        out.append(caveat)
     return out
 
 
@@ -662,7 +752,7 @@ def _result_view(record: ResultRecord) -> dict[str, Any]:
         "genes": [{"symbol": g.symbol, "hgnc_id": g.hgnc_id, "ensembl_id": g.ensembl_id} for g in record.genes],
         "cell_types": list(record.cell_types),
         "disease_labels_as_stated": list(record.disease_labels),
-        "summary": record.summary,
+        "summary": round_for_display(record.summary),  # shown at 4 significant figures; the ledger keeps all
         "sha256": record.sha256,
         "timestamp": record.timestamp,
     }
