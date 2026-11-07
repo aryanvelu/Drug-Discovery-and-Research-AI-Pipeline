@@ -212,13 +212,6 @@ def test_no_description_of_agent_sixs_own_tools_uses_a_banned_word(live):
     assert hits == []
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "src/bioagents/dossier/tools.py: the shared dossier_lookup description contains 'established', "
-        "which OVERCLAIM_RE (and so agent 6's banned_wording) bans; not agent 6's code"
-    ),
-)
 def test_the_shared_dossier_lookup_descriptions_pass_agent_sixs_guard(live):
     registry, _ = live
     hits = [
