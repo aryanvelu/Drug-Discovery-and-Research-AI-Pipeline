@@ -8,7 +8,7 @@ every factual sentence traces to a verified ledger entry. What code decides, nev
   Otherwise one cheap call (`settings.agent_model`) chooses between agent 2 alone and orchestration; a failed
   or unreadable call orchestrates (the guarded path). A literature question goes straight to agent 2 through
   its adapter: no plan, no synthesis, the report is agent 2's own verified claims.
-* **Plan.** 1-8 tasks (`settings.reasoning_model`, `submit_plan`), depth 1: the plan may name only the
+* **Plan.** 1-8 tasks (`settings.report_model`, `submit_plan`), depth 1: the plan may name only the
   specialists in `PLANNABLE` (never agent 18, which code runs on the draft, and never the orchestrator). Each
   task is checked as a `SpecialistTask` before anything runs. Agent 18's review counts as a specialist call,
   so the planner is asked for at most `report_max_specialist_calls - 1` tasks; a longer plan (up to 8) still
@@ -100,6 +100,8 @@ MAX_QUESTION_CHARS = 2_000
 MAX_REVIEW_STATEMENTS = 25  # agent 18 reviews at most 25 statements (hypothesis_critic.MAX_STATEMENTS)
 MAX_MARKERS_PER_SENTENCE = 5  # agent 18 takes at most 5 citations per statement
 MAX_SUMMARY_SENTENCES = 6
+MAX_REPORT_SENTENCES = 15   # contract 19.11, owner 2026-11-07: "shorten reports to about 15 sentences" (<= 25 above)
+assert MAX_REPORT_SENTENCES <= MAX_REVIEW_STATEMENTS, "agent 18 must be able to review every kept sentence"
 MAX_SENTENCE_CHARS = 1_000
 _ROUTE_MAX_TOKENS = 4_000   # room for default thinking; a truncated reply orchestrates (fails toward the guarded path)
 _MAX_ENTRY_CHARS = 1_500    # an entry's text shown to the writer is clipped to this (the full text is still checked)
@@ -571,7 +573,7 @@ class DraftTopic(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     title: str = Field(max_length=120, description="The topic heading.")
-    sentences: list[str] = Field(max_length=MAX_REVIEW_STATEMENTS, description="Sentences, each with its markers.")
+    sentences: list[str] = Field(max_length=MAX_REPORT_SENTENCES, description="Sentences, each with its markers.")
 
 
 class SubmitDraftInput(BaseModel):
@@ -581,15 +583,15 @@ class SubmitDraftInput(BaseModel):
 
     summary: list[str] = Field(max_length=MAX_SUMMARY_SENTENCES, description="Summary sentences.")
     topics: list[DraftTopic] = Field(max_length=MAX_PLAN_TASKS, description="Findings by topic.")
-    computational: list[str] = Field(max_length=MAX_REVIEW_STATEMENTS,
+    computational: list[str] = Field(max_length=MAX_REPORT_SENTENCES,
                                      description="Sentences about computational predictions, labelled as such.")
 
 
 def _draft_shape_failures(args: SubmitDraftInput) -> list[str]:
     failures: list[str] = []
     sentences = [*args.summary, *(s for t in args.topics for s in t.sentences), *args.computational]
-    if len(sentences) > MAX_REVIEW_STATEMENTS:
-        failures.append(f"the draft has {len(sentences)} sentences; at most {MAX_REVIEW_STATEMENTS} are allowed")
+    if len(sentences) > MAX_REPORT_SENTENCES:
+        failures.append(f"the draft has {len(sentences)} sentences; at most {MAX_REPORT_SENTENCES} are allowed")
     for sentence in sentences:
         if len(sentence) > MAX_SENTENCE_CHARS:
             failures.append(f"a sentence is longer than {MAX_SENTENCE_CHARS} characters: {sentence[:80]!r}")
@@ -642,7 +644,7 @@ Never state a prediction as an observation.
 - Where entries disagree, say so and cite both. Where the evidence is thin, say so.
 - Do not write proves, establishes, validated, confirms or definitive.
 - summary: at most {MAX_SUMMARY_SENTENCES} sentences. topics: use the topics given. At most \
-{MAX_REVIEW_STATEMENTS} sentences in total.
+{MAX_REPORT_SENTENCES} sentences in total.
 - If submit_draft returns accepted false, fix the failures and call it again; if accepted true, end your turn.
 """
 
@@ -749,8 +751,8 @@ def guard_sentences(sections: Iterable[tuple[str, str]], entries: dict[int, Ledg
     for section, text in sections:
         text = " ".join(str(text).split())
         reason, ids = sentence_failure(text, entries)
-        if reason is None and len(kept) >= MAX_REVIEW_STATEMENTS:
-            reason = f"over agent 18's limit of {MAX_REVIEW_STATEMENTS} statements per review"
+        if reason is None and len(kept) >= MAX_REPORT_SENTENCES:
+            reason = f"over the report's limit of {MAX_REPORT_SENTENCES} sentences (MAX_REPORT_SENTENCES)"
         if reason is None:
             kept.append(KeptSentence(section=section, text=text, ledger_ids=ids))
             continue
@@ -1196,7 +1198,7 @@ def _plan(run: _Run) -> tuple[list[PlannedTask] | None, str]:
         "budget": {"max_usd": run.settings.report_max_usd, "max_model_calls": run.settings.report_max_steps,
                    "max_specialist_calls": run.settings.report_max_specialist_calls},
     })
-    config = LoopConfig(model=run.settings.reasoning_model, system=PLAN_SYSTEM, max_steps=PLAN_MAX_STEPS,
+    config = LoopConfig(model=run.settings.report_model, system=PLAN_SYSTEM, max_steps=PLAN_MAX_STEPS,
                         llm_timeout_s=run.settings.llm_timeout_s)
     result = run_agent(run.llm, registry, json.dumps(payload, ensure_ascii=False), config,
                        ToolContext(run_id=run.run_id, settings=run.settings), logger=run.log)
@@ -1218,7 +1220,7 @@ def _draft(run: _Run, entries: dict[int, LedgerEntry], topics: Sequence[str]) ->
               "topic": run.topics.get(e.id, e.produced_by), "claim_text": _clip(e.claim_text, _MAX_ENTRY_CHARS),
               "quote": e.quote} for e in entries.values()]
     payload = round_for_display({"question": run.question, "topics": list(dict.fromkeys(topics)), "entries": shown})
-    config = LoopConfig(model=run.settings.reasoning_model, system=DRAFT_SYSTEM, max_steps=DRAFT_MAX_STEPS,
+    config = LoopConfig(model=run.settings.report_model, system=DRAFT_SYSTEM, max_steps=DRAFT_MAX_STEPS,
                         llm_timeout_s=run.settings.llm_timeout_s)
     result = run_agent(run.llm, registry, json.dumps(payload, ensure_ascii=False), config,
                        ToolContext(run_id=run.run_id, settings=run.settings), logger=run.log)

@@ -31,6 +31,9 @@ class Settings(BaseModel):
 
     agent_model: str = "claude-haiku-5-5"       # loops and bulk steps
     reasoning_model: str = "claude-opus-5-5"    # hard reasoning only
+    # Agent 19's planner and writer (contract 19.11, owner 2026-11-07: "Change it to sonnet"). Agent 18's review
+    # inside a report stays on reasoning_model.
+    report_model: str = "claude-sonnet-5-5"
     embedder: Literal["local", "openai"] = "local"  # 'local' = BAAI/bge-large-en-v1.5 on this machine
     embedding_model: str = "text-embedding-3-large"  # only used when embedder == 'openai'
     # gt=0 because without it EMBEDDING_DIM=0 or -1024 loaded happily and only failed much later, at an
@@ -78,6 +81,8 @@ class Settings(BaseModel):
     model_prices_usd_per_mtok: dict[str, tuple[float, float]] = Field(
         default_factory=lambda: {
             "claude-haiku-5-5": (0.10, 0.50),
+            # From Anthropic's model docs (checked 2026-11-07; CLAUDE.md does not list Sonnet): $2 / $10.
+            "claude-sonnet-5-5": (2.0, 10.0),
             "claude-opus-5-5": (4.0, 20.0),
             "claude-fable-5-1": (10.0, 50.0),
         }
@@ -172,6 +177,7 @@ def load_settings(env_file: str | os.PathLike[str] | None = ".env", environ: dic
         ("database_url", "DATABASE_URL"),
         ("agent_model", "AGENT_MODEL"),
         ("reasoning_model", "REASONING_MODEL"),
+        ("report_model", "REPORT_MODEL"),
         ("embedder", "EMBEDDER"),             # 'local' or 'openai'
         ("embedding_dim", "EMBEDDING_DIM"),   # must match the chunks.embedding column
         ("min_literature_documents", "MIN_LITERATURE_DOCUMENTS"),  # ingest threshold for `ask --ingest`
