@@ -43,16 +43,19 @@ from bioagents.variants.models import (
     UnsupportedVariant,
 )
 from bioagents.variants.normalise import SERVICE_CLINGEN, SERVICE_VV
-from tests.transcripts.helpers import Router, json_response, t1
+from tests.transcripts.helpers import FakeEnsembl, Router, json_response, t1
 from tests.transcripts.piece59_helpers import (
     GENCODE,
     GENE,
     GENE_LOOKUP,
+    GTEX_EXON,
     GTEX_REF,
     GTEX_TX,
     VEP,
     build_registry,
     csq,
+    gtex_exon_page,
+    gtex_exon_rows,
     gtex_ref,
     html_response,
     keys_anywhere,
@@ -163,11 +166,14 @@ def variant_client(make_client):
     return client, router
 
 
-def map_routes(*, vep: Any = None, gtex_tx: Any = None, ref: Any = None) -> dict[str, Any]:
+def map_routes(*, vep: Any = None, gtex_tx: Any = None, ref: Any = None, exon: Any = None) -> dict[str, Any]:
+    """The default GTEx `reference/exon` answer is GTEx's real answer for an id it does not list (`data: []`),
+    so a version change is compared with nothing and stays withheld exactly as in 17.3 (contract 17.8)."""
     return {
         VEP: vep if vep is not None else json_response(vep_payload(consequences())),
         GTEX_REF: ref if ref is not None else gtex_ref(),
         GTEX_TX: gtex_tx if gtex_tx is not None else transcript_medians(ISOFORM_TABLE),
+        GTEX_EXON: exon if exon is not None else gtex_exon_page([]),
     }
 
 
@@ -545,19 +551,28 @@ def test_the_mapping_lists_every_transcript_with_full_rows_for_mane_and_gtex_one
     # MANE Select and every GTEx-listed transcript get a full row, MANE first
     rows = data["isoforms"]
     assert [r["transcript_id"] for r in rows] == ["ENST00000000001.3", "ENST00000000021.2"]
+    # protein_length_aa (contract 17.8 piece 5.12): Ensembl's translation length (T1 is MAKEL, 5 aa), stated as
+    # null for a non-coding transcript rather than left out
     assert rows[0] == {"transcript_id": "ENST00000000001.3", "hit": True, "location": "cds",
-                       "biotype": "protein_coding", "mane_select": True, "consequence_terms": ["missense_variant"],
+                       "biotype": "protein_coding", "mane_select": True, "protein_length_aa": 5,
+                       "consequence_terms": ["missense_variant"],
                        "exon": "5/9", "hgvsc": "c.902C>T", "hgvsp": "p.Pro301Leu", "gtex_transcript_id": GTEX_A}
     assert rows[1] == {"transcript_id": "ENST00000000021.2", "hit": False, "location": "intron",
-                       "biotype": "retained_intron", "intron": "4/8", "gtex_transcript_id": GTEX_B}
+                       "biotype": "retained_intron", "protein_length_aa": None, "intron": "4/8",
+                       "gtex_transcript_id": GTEX_B}
+    assert data["gtex_exon_models"]["status"] == "not_needed"  # no version differs: GTEx's exons never fetched
+    assert not requests_to(router, GTEX_EXON)
     # every other transcript is one line; VEP-silent ones say "outside"
+    # (piece 5.12: a coding line also states Ensembl's protein length; a non-coding or VEP-only one does not)
     lines = data["other_transcripts"]
-    assert "ENST00000000027.1 outside protein_coding" in lines
-    assert "ENST00000000025.1 upstream protein_coding" in lines
-    assert "ENST00000000026.1 downstream protein_coding" in lines
-    assert "ENST00000000029.1 cds protein_coding exon 5/9 c.903G>A p.Pro301=" in lines
-    assert "ENST00000000024.1 splice_site protein_coding c.1000+1G>A" in lines
-    assert "ENST00000000022.1 utr3 protein_coding exon 9/12 c.*20C>T" in lines
+    assert "ENST00000000027.1 outside protein_coding 5 aa" in lines
+    assert "ENST00000000025.1 upstream protein_coding 5 aa" in lines
+    assert "ENST00000000026.1 downstream protein_coding 5 aa" in lines
+    assert "ENST00000000029.1 cds protein_coding 5 aa exon 5/9 c.903G>A p.Pro301=" in lines
+    assert "ENST00000000024.1 splice_site protein_coding 5 aa c.1000+1G>A" in lines
+    assert "ENST00000000022.1 utr3 protein_coding 5 aa exon 9/12 c.*20C>T" in lines
+    assert "ENST00000000023.1 noncoding_exon processed_transcript exon 2/3 n.150C>T" in lines
+    assert "ENST00000000099.1 cds protein_coding exon 4/8 c.700C>T" in lines  # not in the lookup: no length
     listed = {r["transcript_id"].split(".")[0] for r in rows} | {line.split(".")[0] for line in lines}
     assert listed == {A, B, C, D, E, F, G, H, I, J, VEP_ONLY}
     assert data["other_genes_at_position"] == ["TST1-AS1"] and data["vep_only_transcripts"] == [VEP_ONLY]
@@ -598,9 +613,38 @@ def test_the_tissue_join_reports_hit_fractions_as_computed_and_dominant_isoforms
     assert "versions differ" not in data["message"]
 
 
+def _located_gene_lookup(transcripts: list[Any]) -> Any:
+    """FakeEnsembl's gene lookup plus a chromosome and strand, so the current exon models can be read (17.8)."""
+    fake = FakeEnsembl(*transcripts)
+
+    def lookup(request: Any) -> Any:
+        body = json.loads(fake.lookup(request).content)
+        if body.get("object_type") == "Gene":
+            body.update(seq_region_name="1", strand=1)
+        return json_response(body)
+
+    return lookup
+
+
 def test_the_tissue_join_states_no_dominant_hit_across_a_version_change(build, ctx):
-    registry, _, _ = build(FakeNormaliser(), routes=map_routes(gtex_tx=transcript_medians(ISOFORM_TABLE_OLD)))
+    # Contract 17.8 amendment: a hit is stated across a version change only when the two exon models agree AT THE
+    # VARIANT. Here they do not. The variant (chr1:1010) lies in A's current exon 1001-1044; GTEx's A.2 has
+    # 1001-1045 (one base off at the variant's own exon). It lies outside B's current exon 1001-1008 but inside
+    # GTEx's B.1 exon 1001-1020. Both stay withheld.
+    vep = vep_payload(consequences())
+    vep[0].update(seq_region_name="1", start=1010, end=1010)
+    exons = gtex_exon_page(gtex_exon_rows({GTEX_A_OLD: [(1001, 1045)], GTEX_B_OLD: [(1001, 1020)]},
+                                          chromosome="chr1", strand="+"))
+    routes = {GENE_LOOKUP: _located_gene_lookup(gene_transcripts()),
+              **map_routes(vep=json_response(vep), gtex_tx=transcript_medians(ISOFORM_TABLE_OLD), exon=exons)}
+    registry, router, _ = build(FakeNormaliser(), routes=routes)
     data = run_map(registry, ctx).data
+    block = data["gtex_exon_models"]
+    assert block["status"] == "ok" and len(requests_to(router, GTEX_EXON)) == 1
+    assert "2 of 2 version-changed isoforms compared" in block["message"]
+    assert "0 identical, 2 different" in block["message"]
+    assert "At the variant, 0 of the 2 that differ agree" in block["message"]
+    assert "at the variant" in data["tissue_version_note"]
     usage = {t["tissue"]: t for t in data["tissue_usage"]}
     assert usage["Brain_Cortex"] == {"tissue": "Brain_Cortex", "dominant": GTEX_A_OLD, "dominant_hit": None,
                                      "dominant_fraction": 0.6, "hit_fraction": 0.6, "not_hit_fraction": 0.2,
@@ -621,6 +665,8 @@ def test_the_tissue_join_states_no_dominant_hit_across_a_version_change(build, c
     assert rows["ENST00000000001.3"]["gtex_transcript_id"] == GTEX_A_OLD
     assert rows["ENST00000000001.3"]["version_differs"] is True
     assert rows["ENST00000000021.2"]["version_differs"] is True
+    for row in rows.values():  # neither agreement flag is shown when the models disagree at the variant
+        assert "exon_model_identical" not in row and "variant_exon_identical" not in row
 
 
 def test_wording_is_falls_in_never_causes_and_no_predictor_score_is_requested_or_echoed(build, ctx):

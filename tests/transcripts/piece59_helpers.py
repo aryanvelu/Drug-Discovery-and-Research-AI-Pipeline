@@ -30,6 +30,7 @@ GENCODE = "ENSG00000000001.5"  # the gene's versioned id in the GTEx dataset (GE
 GTEX_REF = "gtexportal.org/api/v2/reference/gene"
 GTEX_GENE = "gtexportal.org/api/v2/expression/medianGeneExpression"
 GTEX_TX = "gtexportal.org/api/v2/expression/medianTranscriptExpression"
+GTEX_EXON = "gtexportal.org/api/v2/reference/exon"  # contract 17.8 piece 5.12: GTEx's own exon models
 VEP = "rest.ensembl.org/vep/human/hgvs/"
 GENE_LOOKUP = f"rest.ensembl.org/lookup/id/{GENE}"
 
@@ -52,6 +53,25 @@ def transcript_medians(table: dict[str, dict[str, float]], *, gencode: str = GEN
     rows = [{"median": value, "transcriptId": transcript, "tissueSiteDetailId": tissue, "geneSymbol": symbol,
              "gencodeId": gencode} for tissue, by_tx in table.items() for transcript, value in by_tx.items()]
     return json_response({"data": rows, "paging_info": {"numberOfPages": 1, "page": 0}})
+
+
+def gtex_exon_rows(models: dict[str, list[tuple[int, int]]], *, chromosome: Any = "chr21", strand: Any = "-",
+                   gencode: str = GENCODE) -> list[dict[str, Any]]:
+    """GTEx `reference/exon` rows in the live shape (verified 2026-11-06 on APP): one per exon per transcript."""
+    rows: list[dict[str, Any]] = []
+    for transcript, exons in models.items():
+        for number, (start, end) in enumerate(exons, start=1):
+            rows.append({"featureType": "exon", "start": start, "end": end, "exonId": f"ENSE{number:011d}.1",
+                         "chromosome": chromosome, "transcriptId": transcript, "strand": strand,
+                         "exonNumber": str(number), "gencodeVersion": "v39", "gencodeId": gencode,
+                         "geneSymbol": "TST1"})
+    return rows
+
+
+def gtex_exon_page(rows: list[dict[str, Any]], *, page: int = 0, pages: int = 1) -> httpx.Response:
+    """One page of GTEx `reference/exon` with its `paging_info`."""
+    return json_response({"data": rows, "paging_info": {"numberOfPages": pages, "page": page,
+                                                        "maxItemsPerPage": 1000, "totalNumberOfItems": len(rows)}})
 
 
 def html_response(status: int = 200) -> httpx.Response:

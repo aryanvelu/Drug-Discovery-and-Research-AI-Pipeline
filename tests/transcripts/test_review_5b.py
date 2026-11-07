@@ -137,6 +137,9 @@ def test_tool_rows_flag_only_the_transcripts_whose_version_changed(build, ctx):
     assert "version_differs" not in rows[A_CURRENT]  # same version: no key at all
     assert rows[B_CURRENT]["version_differs"] is True
     assert all("version_differs" not in r for r in data["isoforms"] if "gtex_transcript_id" not in r)
+    # map_routes answers GTEx reference/exon with `data: []`: nothing compared, nothing bridged (contract 17.8)
+    assert data["gtex_exon_models"]["status"] == "not_found"
+    assert "exon_model_identical" not in rows[B_CURRENT] and "variant_exon_identical" not in rows[B_CURRENT]
 
 
 # ------------------------------------------------------------------------------ dominant isoform across a version change
@@ -183,6 +186,9 @@ def test_the_message_names_the_version_change_only_when_the_count_is_positive(bu
     assert ("For 1 tissues the versions differ between the dominant isoform GTEx measured and the one Ensembl "
             "serves now, so no hit is stated for them.") in changed["message"]
     assert "0 of 2 tissues" in changed["message"]  # Brain_Cortex is no longer counted as a hit
+    assert same["gtex_exon_models"]["status"] == "not_needed"
+    assert changed["gtex_exon_models"]["status"] == "not_found"
+    assert "identical at the variant" not in changed["message"]
 
 
 def test_an_unversioned_dominant_adds_no_version_sentence_to_the_message(build, ctx):
@@ -219,6 +225,8 @@ def test_54_tissues_with_every_dominant_version_changed_still_fit_the_budget(bui
     assert "54 tissues" in data["tissue_version_note"] and GTEX_A_OLD in data["tissue_version_note"]
     assert "For 54 tissues the versions differ" in data["message"]
     assert data["n_hit"] == 51 and len(data["transcripts_hit"]) == 51
+    assert data["gtex_exon_models"]["status"] == "not_found"
+    assert "no hit is stated across a version change" in data["gtex_exon_models"]["message"]
 
 
 # ------------------------------------------------------------------------------ counts beyond the listed caps
