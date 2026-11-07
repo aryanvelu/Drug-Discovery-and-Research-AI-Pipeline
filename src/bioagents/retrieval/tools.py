@@ -12,7 +12,7 @@ from psycopg import Connection
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_core import to_json
 
-from bioagents.config import DEFAULT_RETRIEVAL_MIN_SCORE, MIN_PUB_YEAR, Settings
+from bioagents.config import DEFAULT_RETRIEVAL_MIN_SCORE, EMBEDDING_DIM, MIN_PUB_YEAR, Settings
 from bioagents.retrieval.embedder import Embedder
 from bioagents.retrieval.search import RetrievedChunk, hybrid_search
 from bioagents.retrieval.session import RetrievalSession
@@ -165,11 +165,14 @@ def make_vector_search_tool(
 
     Only chunks that are in the returned output are recorded in the session, and only if the tool is still within
     its time budget. `min_score` is the similarity floor for vector hits; None means `settings.retrieval_min_score`
-    (or DEFAULT_RETRIEVAL_MIN_SCORE when no settings are given). Nothing here reads the environment.
+    (or DEFAULT_RETRIEVAL_MIN_SCORE when no settings are given). The embedder must make `settings.embedding_dim`
+    vectors (EMBEDDING_DIM without settings); a mismatch fails the call before any SQL. Nothing here reads the
+    environment.
     """
     floor = min_score if min_score is not None else (
         settings.retrieval_min_score if settings is not None else DEFAULT_RETRIEVAL_MIN_SCORE
     )
+    embedding_dim = settings.embedding_dim if settings is not None else EMBEDDING_DIM
 
     def run(args: BaseModel, ctx: ToolContext) -> list[dict[str, Any]]:
         assert isinstance(args, VectorSearchInput)
@@ -178,7 +181,7 @@ def make_vector_search_tool(
             chunks = hybrid_search(
                 conn, embedder, args.query, k=args.k, gene_id=args.gene_id,
                 min_year=args.year_from if args.year_from is not None else MIN_PUB_YEAR,
-                min_score=floor,
+                min_score=floor, embedding_dim=embedding_dim,
             )
         included, items = _fit_chunks(chunks)
         deadline.check()

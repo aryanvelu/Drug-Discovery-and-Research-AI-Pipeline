@@ -145,7 +145,7 @@ def _index_article(
     embeddings = embedder.embed([draft.text for draft in drafts])
     gene_ids = [tag_genes(draft.text, article.title, genes) for draft in drafts]
     document_id, _ = upsert_document(conn, enriched, "pmc" if enriched.has_full_text else "pubmed")
-    insert_chunks(conn, document_id, drafts, embeddings, gene_ids)
+    insert_chunks(conn, document_id, drafts, embeddings, gene_ids, embedding_dim=embedder.dim)
     conn.commit()
     report.new_documents += 1
     report.full_text_documents += int(enriched.has_full_text)

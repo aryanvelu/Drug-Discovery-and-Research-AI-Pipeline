@@ -88,10 +88,33 @@ def _above_floor(chunks: list[RetrievedChunk], min_score: float | None) -> list[
     return chunks if min_score is None else [c for c in chunks if c.score >= min_score]
 
 
-def _validate_embedding(query_embedding: Sequence[float]) -> None:
-    """The vector must have the schema's dimension and contain only finite numbers."""
-    if len(query_embedding) != EMBEDDING_DIM:
-        raise ValueError(f"query_embedding must have {EMBEDDING_DIM} values, got {len(query_embedding)}")
+def _check_embedding_dim(embedding_dim: int) -> int:
+    """A configured embedding dimension must be a positive int (a bool is refused); returns it unchanged."""
+    if isinstance(embedding_dim, bool) or not isinstance(embedding_dim, int) or embedding_dim < 1:
+        raise ValueError(f"embedding_dim must be a positive integer, got {embedding_dim!r}")
+    return embedding_dim
+
+
+def _check_embedder_dim(embedder: Embedder, embedding_dim: int) -> None:
+    """Refuse an embedder whose `dim` is not the configured dimension, before any text is embedded.
+
+    Settings.embedding_dim (env EMBEDDING_DIM) and the embedder are set separately, and the chunks.embedding
+    column is a third, fixed size (vector(1024), migration 0005). Saying which two disagree here is clearer
+    than a vector-length error later, or Postgres refusing the vector after the work was done.
+    """
+    actual = getattr(embedder, "dim", None)
+    if actual != embedding_dim:
+        raise ValueError(
+            f"the embedder makes {actual}-dimensional vectors but the configured embedding_dim is {embedding_dim} "
+            f"(Settings.embedding_dim / env EMBEDDING_DIM; the chunks.embedding column is vector({EMBEDDING_DIM}) "
+            "as of migration 0005)"
+        )
+
+
+def _validate_embedding(query_embedding: Sequence[float], embedding_dim: int = EMBEDDING_DIM) -> None:
+    """The vector must have the configured dimension and contain only finite numbers."""
+    if len(query_embedding) != embedding_dim:
+        raise ValueError(f"query_embedding must have {embedding_dim} values, got {len(query_embedding)}")
     if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in query_embedding):
         raise ValueError("query_embedding must contain only finite numbers")
 
@@ -172,14 +195,16 @@ def vector_search(
     gene_id: str | None = None,
     document_id: int | None = None,
     min_score: float | None = None,
+    embedding_dim: int = EMBEDDING_DIM,
 ) -> list[RetrievedChunk]:
     """Top-k chunks by cosine similarity (1 - cosine distance); chunks without an embedding never match.
 
     With `min_score`, hits whose similarity is below it are dropped, so fewer than k (or none) may come back.
+    `embedding_dim` is the dimension in use (pass Settings.embedding_dim); the vector must have exactly that many.
     """
     _, params = _validate_filters(k, evidence_tiers, min_year, gene_id, document_id)
     _validate_min_score(min_score)
-    _validate_embedding(query_embedding)
+    _validate_embedding(query_embedding, _check_embedding_dim(embedding_dim))
     return _above_floor(_run_vector(conn, query_embedding, k, params), min_score)
 
 
@@ -221,17 +246,20 @@ def hybrid_search(
     gene_id: str | None = None,
     document_id: int | None = None,
     min_score: float | None = None,
+    embedding_dim: int = EMBEDDING_DIM,
 ) -> list[RetrievedChunk]:
     """Vector and keyword search fused by reciprocal rank fusion (constant 60) over the top 3*k of each.
 
     `min_score` is a similarity floor for the vector leg only: vector hits below it are dropped before fusion.
-    Keyword hits are not affected (their ts_rank is not a similarity).
+    Keyword hits are not affected (their ts_rank is not a similarity). `embedding_dim` is the dimension in use
+    (pass Settings.embedding_dim): the embedder's `dim` and the query vector must both match it.
     """
     _, params = _validate_filters(k, evidence_tiers, min_year, gene_id, document_id)
     _validate_min_score(min_score)
     _validate_query(query)
+    _check_embedder_dim(embedder, _check_embedding_dim(embedding_dim))
     embedding = _embed_query(embedder, query)
-    _validate_embedding(embedding)
+    _validate_embedding(embedding, embedding_dim)
     pool = _HYBRID_POOL_FACTOR * k
     vector_hits = _above_floor(_run_vector(conn, embedding, pool, params), min_score)
     keyword_hits = _run_keyword(conn, query, pool, params)

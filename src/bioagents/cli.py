@@ -1198,6 +1198,18 @@ def _safe_detail(exc: BaseException, limit: int = 90) -> str:
     return str(redact_default(str(exc)))[:limit]
 
 
+def _chunk_embedding_column_dim(cur: Any) -> int | None:
+    """The dimension of the chunks.embedding column as Postgres declares it (vector(N)), or None if it has none."""
+    cur.execute(
+        "SELECT format_type(atttypid, atttypmod) AS t FROM pg_attribute "
+        "WHERE attrelid = 'chunks'::regclass AND attname = 'embedding' AND NOT attisdropped"
+    )
+    row = cur.fetchone()
+    declared = (row["t"] if isinstance(row, dict) else row[0]) if row is not None else ""
+    match = re.fullmatch(r"vector\((\d+)\)", declared or "")
+    return int(match.group(1)) if match else None
+
+
 def cmd_doctor(args: argparse.Namespace, deps: Deps) -> int:
     """Check what is actually ready: keys, database, migrations, embedder, Vina. No agent is run."""
     settings = deps.settings
@@ -1234,6 +1246,10 @@ def cmd_doctor(args: argparse.Namespace, deps: Deps) -> int:
             missing = [v for v in shipped if v not in applied]
             line("migrations", not missing,
                  f"{len(applied)}/{len(shipped)} applied" + (f"; missing {missing}" if missing else ""))
+            column_dim = _chunk_embedding_column_dim(cur)
+            line("embedding column", column_dim == settings.embedding_dim,
+                 f"chunks.embedding is vector({column_dim}), EMBEDDING_DIM is {settings.embedding_dim}"
+                 + ("" if column_dim == settings.embedding_dim else "; they must match (no migration changes it)"))
             for table in ("documents", "chunks", "genes", "dossier_findings", "runs"):
                 cur.execute(f"SELECT count(*) AS n FROM {table}")  # noqa: S608 - fixed names, not input
                 row = cur.fetchone()
@@ -1245,8 +1261,15 @@ def cmd_doctor(args: argparse.Namespace, deps: Deps) -> int:
     print("\nembedder")
     try:
         embedder = _embedder(settings)
-        vector = embedder.embed_documents(["Amyloid precursor protein is cleaved by beta secretase."])
-        line("embed", len(vector[0]) == settings.embedding_dim, f"{len(vector[0])} dims")
+        dim = getattr(embedder, "dim", None)
+        line("embedder dim", dim == settings.embedding_dim,
+             f"embedder.dim {dim}, EMBEDDING_DIM {settings.embedding_dim}"
+             + ("" if dim == settings.embedding_dim else "; they must match"))
+        # `embed` is the Embedder protocol's method; only LocalEmbedder also has `embed_documents`.
+        vector = embedder.embed(["Amyloid precursor protein is cleaved by beta secretase."])
+        line("embed", len(vector[0]) == settings.embedding_dim,
+             f"{len(vector[0])} dims" + ("" if len(vector[0]) == settings.embedding_dim
+                                         else f", expected EMBEDDING_DIM {settings.embedding_dim}"))
         if hasattr(embedder, "max_tokens"):
             print(f"       token window     {embedder.max_tokens}")
     except Exception as exc:  # noqa: BLE001

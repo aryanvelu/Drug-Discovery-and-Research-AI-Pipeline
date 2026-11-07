@@ -118,12 +118,15 @@ def _check_chunk_inputs(
     drafts: Sequence[ChunkDraft],
     embeddings: Sequence[Sequence[float]],
     gene_ids_per_chunk: Sequence[Sequence[str]],
+    embedding_dim: int,
 ) -> None:
+    if isinstance(embedding_dim, bool) or not isinstance(embedding_dim, int) or embedding_dim < 1:
+        raise ValueError(f"embedding_dim must be a positive integer, got {embedding_dim!r}")
     if not len(drafts) == len(embeddings) == len(gene_ids_per_chunk):
         raise ValueError("drafts, embeddings and gene_ids_per_chunk must have the same length")
     for embedding in embeddings:
-        if len(embedding) != EMBEDDING_DIM:
-            raise ValueError(f"an embedding has {len(embedding)} values, expected {EMBEDDING_DIM}")
+        if len(embedding) != embedding_dim:
+            raise ValueError(f"an embedding has {len(embedding)} values, expected {embedding_dim}")
 
 
 def insert_chunks(
@@ -132,9 +135,15 @@ def insert_chunks(
     drafts: Sequence[ChunkDraft],
     embeddings: Sequence[Sequence[float]],
     gene_ids_per_chunk: Sequence[Sequence[str]],
+    *,
+    embedding_dim: int = EMBEDDING_DIM,
 ) -> list[int]:
-    """Store chunks as `literature` tier with their embeddings and gene tags; returns chunk ids. Does not commit."""
-    _check_chunk_inputs(drafts, embeddings, gene_ids_per_chunk)
+    """Store chunks as `literature` tier with their embeddings and gene tags; returns chunk ids. Does not commit.
+
+    Every embedding must have `embedding_dim` values (the embedder's `dim`). Postgres still refuses a vector that
+    does not fit the chunks.embedding column (vector(1024), migration 0005), so a mismatch there is never silent.
+    """
+    _check_chunk_inputs(drafts, embeddings, gene_ids_per_chunk, embedding_dim)
     chunk_ids: list[int] = []
     with conn.cursor() as cur:
         for draft, embedding, gene_ids in zip(drafts, embeddings, gene_ids_per_chunk, strict=True):
