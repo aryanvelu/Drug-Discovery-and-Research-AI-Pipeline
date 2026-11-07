@@ -608,10 +608,13 @@ def _status_stated(doc: CitedDocument, status: str, citing: list[int], items: Se
     names = [n.casefold() for n in (doc.doi, f"pmid {doc.pmid}" if doc.pmid else None, doc.pmid,
                                      f"document {doc.document_id}", f"document_id {doc.document_id}") if n]
     word = re.compile(_STATUS_WORDS.get(status, re.escape(status)), re.IGNORECASE)
+    # Whole tokens only, so PMID 123 is not "named" by "document 1234" and a DOI not by a longer one; a sentence's
+    # closing full stop after the name is allowed.
+    named = [re.compile(rf"(?<![\w./\-]){re.escape(n)}(?![\w/\-]|\.[\w/\-])") for n in names]
     for item in items:
         text = f"{item.finding} {item.required_fix}"
         if (item.check == "retraction" and item.statement_index in citing and word.search(text)
-                and any(n in text.casefold() for n in names)):
+                and any(pattern.search(text.casefold()) for pattern in named)):
             return True
     return False
 

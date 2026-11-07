@@ -314,12 +314,18 @@ def _plain_number(token: str) -> str:
 
 
 def _canonical_token(token: str, sign: str) -> str:
-    """One digit-holding token as a number ("N:"), a number with a unit ("U:") or an identifier ("I:")."""
+    """One digit-holding token as a number ("N:"), a number with a unit ("U:") or an identifier ("I:").
+
+    A bare allele written "e4" or "ε4" is tagged "A:" so a statement's allele is backed only by an allele (lower
+    case e or ε) in the evidence, never by an upper-case "E4" ("E4 ligase"); see `_number_tokens` for the evidence.
+    """
     if not any(ch.isalpha() for ch in token) or _SCIENTIFIC.fullmatch(token):
         return f"N:{sign}{_plain_number(token)}"
     match = _NUMBER_WITH_UNIT.fullmatch(token)
     if match and (unit := _unit(match.group(2))):
         return f"U:{sign}{_plain_number(match.group(1))}{unit}"
+    if _ALLELE.fullmatch(token):
+        return "A:" + token.translate(_IDENTIFIER_DROP)
     return _identifier_key(token)
 
 
@@ -495,7 +501,10 @@ def _number_tokens(text: str, *, joined: bool = False) -> set[str]:
     for match in _TOKEN.finditer(normalized):
         token = match.group()
         if any(ch.isdigit() for ch in token):
-            tokens.add(_canonical_token(token, _sign(normalized, match.start())))
+            canonical = _canonical_token(token, _sign(normalized, match.start()))
+            tokens.add(canonical)
+            if joined and canonical.startswith("A:"):  # evidence "e4" still backs a statement's identifier "E4"
+                tokens.add(_identifier_key(token))
         if joined and previous is not None and _TOKEN_GAP.fullmatch(normalized[previous.end():match.start()]):
             tokens |= _joined_forms(previous.group(), token, _sign(normalized, previous.start()))
         previous = match

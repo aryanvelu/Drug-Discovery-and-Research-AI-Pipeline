@@ -418,8 +418,44 @@ class ExperimentDesignReport(BaseModel):
 
 
 def numbers_in(text: str) -> list[str]:
-    """Every number written in `text`, as written (Unicode minus and thousands separators normalised)."""
-    return [n.replace("−", "-").replace(",", "") for n in _NUMBER.findall(text or "")]
+    """Every number written in `text`, as written (Unicode minus and thousands separators normalised).
+
+    Digits that are part of an identifier are not numbers: digits glued by '-' or ':' to a letter-bearing token
+    ("IL-6", "P10636-8", "HGNC:4177", "IL-6-dependent"), and every digit of a date ("2026-11-07") or a variant
+    coordinate ("19-44908684-T-C"). A minus sign after a space ("-1.25") and a range between pure numbers
+    ("60-69", contract 17.6) still give numbers.
+    """
+    text = text or ""
+    found: list[str] = []
+    for match in _NUMBER.finditer(text):
+        if _in_identifier(text, match):
+            continue
+        found.append(match.group().replace("−", "-").replace(",", ""))
+    return found
+
+
+# The whitespace-delimited token around a number, minus surrounding brackets, quotes and trailing punctuation.
+_TOKEN_EDGE = "()[]{}\"'“”‘’<>;,"
+_DATE_TOKEN = re.compile(r"\d{4}-\d{2}-\d{2}(?:T[\d:.]+(?:Z|[+-]\d{2}:?\d{2})?)?")
+_VARIANT_TOKEN = re.compile(r"(?:chr)?(?:\d{1,2}|X|Y|MT?)[-:]\d+[-:][ACGTN]+[-:>/][ACGTN]+", re.IGNORECASE)
+
+
+def _in_identifier(text: str, match: re.Match[str]) -> bool:
+    """True when the number `match` found is part of an identifier token rather than a value."""
+    start = match.start()
+    while start > 0 and not text[start - 1].isspace() and text[start - 1] not in _TOKEN_EDGE:
+        start -= 1
+    end = match.end()
+    while end < len(text) and not text[end].isspace() and text[end] not in _TOKEN_EDGE:
+        end += 1
+    token = text[start:end].rstrip(".")
+    if _DATE_TOKEN.fullmatch(token) or _VARIANT_TOKEN.fullmatch(token):
+        return True
+    # A number with its own sign is a value ("x: -1.25"); an unsigned one right after '-' or ':' belongs to the
+    # token before it when that token holds a letter ("IL-6"), and is a range end when it does not ("60-69").
+    if match.group()[0] in "-−" or match.start() == 0 or text[match.start() - 1] not in "-‐−:":
+        return False
+    return any(ch.isalpha() for ch in text[start:match.start() - 1])
 
 
 def _decimal(value: float | int) -> Decimal | None:
@@ -764,6 +800,21 @@ def _check_effect_size(
                               effect_size_result_id=convert.result_id if convert else None), convert
 
 
+_FOLD_NUMBER = r"([-−]?\d+(?:\.\d+)?)"
+# A number written next to "fold": "1.5-fold", "1.5 fold", "fold change of 1.5", "fold-change = 1.5".
+_FOLD_BEFORE = re.compile(rf"(?<![\w.]){_FOLD_NUMBER}\s*[-‐–]?\s*fold\b", re.IGNORECASE)
+_FOLD_AFTER = re.compile(
+    rf"\bfold(?:[\s\-‐]+(?:changes?|increases?|decreases?|differences?|enrichment))?\s*(?:of|was|were|is|=|:)?\s*"
+    rf"{_FOLD_NUMBER}(?![\w]|\.\d)", re.IGNORECASE,
+)
+
+
+def _fold_numbers(quote: str) -> list[str]:
+    """The numbers a quote gives as a fold change, i.e. written next to the word "fold"."""
+    found = [m.group(1) for m in _FOLD_BEFORE.finditer(quote)] + [m.group(1) for m in _FOLD_AFTER.finditer(quote)]
+    return [n.replace("−", "-") for n in found]
+
+
 def _literature_effect(
     check: _Check, args: SubmitPlanInput, sample: DesignResult, convert: DesignResult | None, used: Any,
     passing_claims: Sequence[int],
@@ -773,11 +824,16 @@ def _literature_effect(
     if sample.tool == "rnaseq_power_approx":
         scope = NumberScope(full=[d for d in [_decimal(used)] if d is not None],
                             shown=[d for d in [_decimal(round_for_display(used))] if d is not None])
+        # The claim must state the number, and its verified quote must give it as a fold change: "1.5 mM
+        # glutamate" in a quote is not a fold change of 1.5.
         backed = any(any(number_in_scope(n, scope) for n in numbers_in(args.literature_claims[i].statement))
+                     and any(number_in_scope(n, scope) for c in args.literature_claims[i].citations
+                             if c.kind == "quote" for n in _fold_numbers(c.quote or ""))
                      for i in passing_claims)
         if not backed:
             check.fail(f"effect_size: no literature claim that passes its citation check states the fold change "
-                       f"{used} of {sample.result_id}; cite it or use basis assumed")
+                       f"{used} of {sample.result_id} with a quote giving it next to \"fold\"; cite it or use "
+                       f"basis assumed")
             return None
         return ProposedEffectSize(basis="literature", value=used, label="published, citation checked",
                                   statement=plan.statement)

@@ -94,9 +94,17 @@ class AuditResult(BaseModel):
 
 
 def _negated(text: str, start: int) -> bool:
-    """True when one of `_NEGATORS` is among the three words before position `start`."""
-    before = re.findall(r"\w+", text[:start].lower())[-_NEGATION_WINDOW:]
-    return any(word in _NEGATORS for word in before)
+    """True when one of `_NEGATORS` is among the three words before position `start`.
+
+    A negator that negates doubt ("no doubt", "not doubt") affirms the claim instead, so it does not count:
+    "There is no doubt this proves X" is an overclaim, "could not confirm" is not.
+    """
+    words = re.findall(r"\w+", text[:start].lower())
+    first = max(len(words) - _NEGATION_WINDOW, 0)
+    return any(
+        words[i] in _NEGATORS and not (i + 1 < len(words) and words[i + 1].startswith("doubt"))
+        for i in range(first, len(words))
+    )
 
 
 def _matches(pattern: re.Pattern[str], text: str, *, skip_negated: bool = False) -> list[str]:
