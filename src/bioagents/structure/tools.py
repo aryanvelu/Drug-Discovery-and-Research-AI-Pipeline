@@ -7,8 +7,8 @@ argument is validated before anything runs (rule 4) and every result carries pro
 version, parameters, timestamp).
 
 The verdict is decided by code in `bioagents.structure.verdict`, never by the model, and is worded only
-`consistent_with`, `inconsistent_with` or `inconclusive`. The geometry tools take a structure's `kind` and
-`identifier`, exactly as `fetch_structure` does, and read coordinates only from the file that
+`consistent_with`, `inconsistent_with` or `inconclusive`. The geometry tools take a structure's
+`identifier`, exactly as `fetch_structure` does (its `kind` is read from the identifier), and read coordinates only from the file that
 `fetch_structure_file` wrote into the server-side directory: no path from the model is ever opened.
 
 Deliberately absent (contract section 14.3): `submit_prediction` (needs a rented GPU the owner has not
@@ -19,12 +19,13 @@ zero, so a wild-type versus mutant prediction is never evidence).
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 from pydantic_core import to_json
 
 from bioagents.steplog import StepLogger
@@ -40,6 +41,7 @@ from bioagents.structure.geometry import (
 )
 from bioagents.structure.numbering import STOP_MESSAGE, check_residue_numbering
 from bioagents.structure.sources import (
+    _PDB_ID_RE,
     TOOL_VERSION,
     ResidueMapping,
     StructureHit,
@@ -51,7 +53,13 @@ from bioagents.structure.sources import (
     map_residue,
     pdb_entry_hit,
 )
-from bioagents.structure.verdict import CONTACT_RELATIONS, NUMERIC_RELATIONS, Claim, evaluate_claim
+from bioagents.structure.verdict import (
+    CONTACT_RELATIONS,
+    DEFAULT_TOLERANCE_A,
+    NUMERIC_RELATIONS,
+    Claim,
+    evaluate_claim,
+)
 from bioagents.tools import Tool, ToolContext
 from bioagents.tools.registry import MAX_CONTENT_CHARS
 
@@ -73,8 +81,54 @@ def _uniprot_field() -> Any:
     """A fresh UniProt-accession field (a FieldInfo must not be shared between models)."""
     return Field(
         min_length=6, max_length=16, pattern=r"^[A-Za-z0-9-]+$",
-        description="UniProt accession, optionally with an isoform suffix, e.g. P10636 or P10636-8.",
+        description="e.g. P10636, or isoform P10636-8.",
     )
+
+
+def _without_titles(node: Any) -> Any:
+    """A copy of a JSON schema with every `title` keyword removed (property names are kept)."""
+    if isinstance(node, list):
+        return [_without_titles(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    out: dict[str, Any] = {}
+    for key, value in node.items():
+        if key in ("properties", "$defs") and isinstance(value, dict):
+            out[key] = {name: _without_titles(sub) for name, sub in value.items()}
+        elif key != "title":
+            out[key] = _without_titles(value)
+    return out
+
+
+class ToolInput(BaseModel):
+    """Base for agent 6's argument models: the advertised schema carries no pydantic `title`s.
+
+    Titles repeat each field name, and the model-level descriptions repeat docstrings (the top-level
+    model's and any nested model's in `$defs`), which the tool's own description covers; all of them
+    cost strict-grammar size for nothing (contract 18.40 item 2). Field descriptions are kept.
+    Validation is untouched: only `model_json_schema` changes.
+    """
+
+    @classmethod
+    def model_json_schema(cls, *args: Any, **kwargs: Any) -> dict[str, Any]:  # type: ignore[override]
+        """The pydantic schema, minus `title` keywords and the top-level docstring description."""
+        schema = _without_titles(super().model_json_schema(*args, **kwargs))
+        schema.pop("description", None)
+        for definition in (schema.get("$defs") or {}).values():  # nested models' docstrings, likewise
+            if isinstance(definition, dict):
+                definition.pop("description", None)
+        return schema
+
+
+def structure_kind(identifier: str) -> Literal["experimental", "predicted"]:
+    """experimental for a PDB entry id (1OGS, pdb_00001ogs); predicted for anything else.
+
+    The two identifier spaces are disjoint (a PDB id is 4 characters starting with a digit, or `pdb_`
+    plus 8; a UniProt accession is 6 or 10 characters starting with a letter; an AlphaFold DB id starts
+    with `AF-`), so the kind is read from the identifier instead of being a second argument that could
+    disagree with it.
+    """
+    return "experimental" if _PDB_ID_RE.fullmatch((identifier or "").strip()) else "predicted"
 
 
 def _utcnow() -> datetime:
@@ -141,7 +195,7 @@ def _mapping_view(mapping: ResidueMapping, uniprot_residue: str | None) -> dict[
 # --------------------------------------------------------------------------------------------------
 
 
-class ResolveProteinInput(BaseModel):
+class ResolveProteinInput(ToolInput):
     """Arguments for resolve_protein."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -149,62 +203,66 @@ class ResolveProteinInput(BaseModel):
     uniprot_id: str = _uniprot_field()
 
 
-class CheckNumberingInput(BaseModel):
-    """Arguments for check_residue_numbering."""
+class CheckNumberingInput(ToolInput):
+    """Arguments for check_residue_numbering.
+
+    An isoform frame is checked by passing the isoform id as `uniprot_id` (e.g. P10636-8 for 2N4R tau):
+    `uniprot_id` already accepts one, so the former separate `isoform` argument was a second way to say
+    the same thing and is gone (contract 18.40 item 2).
+    """
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
     uniprot_id: str = _uniprot_field()
     wild_type: str = Field(
         min_length=1, max_length=1, pattern=r"^[ACDEFGHIKLMNPQRSTVWYacdefghiklmnpqrstvwy]$",
-        description="The paper's wild-type residue as one letter, e.g. P in P301L.",
+        description="Wild-type letter, e.g. P in P301L.",
     )
-    position: int = Field(ge=1, le=100_000, description="The paper's residue position, e.g. 301 in P301L.")
-    isoform: str | None = Field(
-        default=None, min_length=6, max_length=16, pattern=r"^[A-Za-z0-9-]+$",
-        description="Check against this isoform instead, e.g. P10636-8 for 2N4R tau numbering.",
-    )
+    position: int = Field(ge=1, le=100_000, description="Position, e.g. 301 in P301L.")
 
 
-class FindStructuresInput(BaseModel):
-    """Arguments for find_structures."""
+class FindStructuresInput(ToolInput):
+    """Arguments for find_structures. AlphaFold DB models are always listed, after the PDB entries."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
     uniprot_id: str = _uniprot_field()
-    include_predicted: bool = Field(default=True, description="Also list AlphaFold DB predicted models.")
     max_results: int = Field(default=5, ge=1, le=10, description="Most structures to return.")
 
 
-class MapResidueInput(BaseModel):
+class MapResidueInput(ToolInput):
     """Arguments for map_residue."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
     pdb_id: str = Field(
-        min_length=4, max_length=12, pattern=r"^[A-Za-z0-9_]+$",
-        description="PDB entry id, 4-character (1TUP) or 12-character (pdb_00001tup).",
+        min_length=4, max_length=12, pattern=r"^[A-Za-z0-9_]+$", description="PDB entry id, e.g. 1TUP.",
     )
     uniprot_id: str = _uniprot_field()
-    uniprot_position: int = Field(ge=1, le=100_000, description="Position in UniProt numbering.")
+    uniprot_position: int = Field(ge=1, le=100_000, description="UniProt position.")
 
 
-class FetchStructureInput(BaseModel):
-    """Arguments for fetch_structure."""
+class _StructureInput(ToolInput):
+    """A structure named the way fetch_structure names it; its kind is read from the identifier."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    kind: Literal["experimental", "predicted"] = Field(
-        description="experimental for a PDB entry, predicted for an AlphaFold DB model."
-    )
     identifier: str = Field(
         min_length=4, max_length=40, pattern=r"^[A-Za-z0-9_.-]+$",
-        description="PDB entry id for experimental, UniProt accession or AlphaFold model id for predicted.",
+        description="PDB id, UniProt accession or AlphaFold id.",
     )
-    uniprot_id: str | None = Field(
-        default=None, min_length=6, max_length=16, pattern=r"^[A-Za-z0-9-]+$",
-        description="Optional: for an experimental entry, also list the chains carrying this protein.",
-    )
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def kind(self) -> Literal["experimental", "predicted"]:
+        """experimental for a PDB entry id, predicted otherwise (see `structure_kind`)."""
+        return structure_kind(self.identifier)
+
+
+class FetchStructureInput(_StructureInput):
+    """Arguments for fetch_structure."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -263,8 +321,7 @@ def make_check_residue_numbering_tool(http: StructureHttp, *, now: Now = _utcnow
 
     def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
         assert isinstance(args, CheckNumberingInput)
-        target = args.isoform or args.uniprot_id
-        protein = fetch_protein(http, target)
+        protein = fetch_protein(http, args.uniprot_id)  # an isoform id checks that isoform's frame
         check = check_residue_numbering(protein, args.wild_type, args.position)
         result: dict[str, Any] = {
             "ok": check.ok,
@@ -299,7 +356,8 @@ def make_check_residue_numbering_tool(http: StructureHttp, *, now: Now = _utcnow
         name="check_residue_numbering",
         description=(
             "Check that the paper's wild-type residue really is that residue at that position of the "
-            "UniProt sequence (for example P301 of tau, or N370 of GBA1). This must return ok=true "
+            "UniProt sequence (for example P301 of tau, or N370 of GBA1). To check an isoform's frame, "
+            "pass the isoform id as uniprot_id (e.g. P10636-8 for 2N4R tau). This must return ok=true "
             "before any distance or contact is measured. If it returns ok=false, stop: the result lists "
             "candidate numbering frames (canonical, mature-protein offset, named isoforms) and the run "
             "may only continue once the paper's own numbering statement is cited."
@@ -315,10 +373,9 @@ def make_find_structures_tool(http: StructureHttp, *, now: Now = _utcnow) -> Too
 
     def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
         assert isinstance(args, FindStructuresInput)
-        hits = find_structures(
-            http, args.uniprot_id,
-            include_predicted=args.include_predicted, max_results=args.max_results,
-        )
+        # AlphaFold DB is always asked as well: with predictions switchable off, a run could see count 0,
+        # report not_found, and never learn that a model exists (contract 18.40 item 2).
+        hits = find_structures(http, args.uniprot_id, include_predicted=True, max_results=args.max_results)
         return {
             "uniprot_id": args.uniprot_id.upper(),
             "count": len(hits),
@@ -328,7 +385,7 @@ def make_find_structures_tool(http: StructureHttp, *, now: Now = _utcnow) -> Too
                 "RCSB PDB Search and Data APIs; AlphaFold DB API",
                 {
                     "uniprot_id": args.uniprot_id.upper(),
-                    "include_predicted": args.include_predicted,
+                    "include_predicted": True,
                     "max_results": args.max_results,
                 },
                 now,
@@ -434,7 +491,9 @@ def make_fetch_structure_tool(
     def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
         assert isinstance(args, FetchStructureInput)
         if args.kind == "experimental":
-            hit = pdb_entry_hit(http, args.identifier, args.uniprot_id)
+            # No accession: the chain list it would buy is not part of this tool's result, and
+            # map_residue gives the chains per residue from SIFTS anyway.
+            hit = pdb_entry_hit(http, args.identifier)
         else:
             candidates = afdb_predictions(http, args.identifier)
             wanted = args.identifier.upper()
@@ -470,9 +529,10 @@ def make_fetch_structure_tool(
         name="fetch_structure",
         description=(
             "Download one structure file (mmCIF, or PDB format when that is all AlphaFold DB offers) to "
-            "the server for later analysis. Give kind='experimental' with a PDB entry id, or "
-            "kind='predicted' with a UniProt accession or AlphaFold model id. The download location is "
-            "fixed by the server. Nothing is measured here."
+            "the server for later analysis. Give a PDB entry id (e.g. 1OGS) for an experimental entry, or "
+            "a UniProt accession or AlphaFold model id (e.g. P04062, AF-P04062-F1) for an AlphaFold DB "
+            "predicted model; the kind is read from the identifier. The download location is fixed by "
+            "the server. Nothing is measured here."
         ),
         input_model=FetchStructureInput,
         fn=run,
@@ -507,20 +567,41 @@ _VERDICT_NOTE = (
 )
 
 
-def _structure_field() -> Any:
-    """A fresh structure-identifier field (PDB entry id, UniProt accession or AlphaFold model id)."""
-    return Field(
-        min_length=4, max_length=40, pattern=r"^[A-Za-z0-9_.-]+$",
-        description=(
-            "PDB entry id for kind='experimental' (e.g. 1TUP), or a UniProt accession or AlphaFold model "
-            "id for kind='predicted' (e.g. P10636 or AF-P10636-F1). Fetch it with fetch_structure first."
-        ),
-    )
+# One residue as the paper names it, in UniProt numbering, optionally pinned to one chain of the file:
+# "N409" or "N409:A". It replaces three arguments per residue (wild type, position, chain), which is
+# what lets agent 6's registry fit the strict-tool limits (contract 18.40 item 2). The letter is still
+# one of the 20 standard residues and the chain still an author chain id; the position bound is 99999.
+_RESIDUE_RE = re.compile(
+    r"^(?P<wt>[ACDEFGHIKLMNPQRSTVWYacdefghiklmnpqrstvwy])(?P<pos>[1-9][0-9]{0,4})"
+    r"(?::(?P<chain>[A-Za-z0-9_]{1,8}))?$"
+)
 
 
-def _kind_field() -> Any:
-    """A fresh structure-kind field."""
-    return Field(description="experimental for a PDB entry, predicted for an AlphaFold DB model.")
+def _residue_field(description: str) -> Any:
+    """A fresh residue field: wild-type letter, UniProt position and an optional `:chain`.
+
+    The format is enforced by `MeasureGeometryInput._residue_format` against `_RESIDUE_RE` rather than by
+    a `pattern=`, which would be copied into the advertised schema as a 70-character hint per field.
+    """
+    return Field(description=description)
+
+
+def _check_residue(value: str) -> str:
+    """Rule 4: refuse anything that is not a residue string ("N409" or "N409:A")."""
+    if _RESIDUE_RE.fullmatch(value) is None:
+        raise ValueError(
+            "a residue is a standard wild-type letter plus a UniProt position 1-99999, optionally "
+            "followed by :chain, e.g. N409 or N409:A"
+        )
+    return value
+
+
+def _residue_part(residue: str, part: str) -> str | None:
+    """One named part of a validated residue string (`_check_residue` guarantees it parses)."""
+    match = _RESIDUE_RE.fullmatch(residue)
+    if match is None:  # unreachable after validation; refuse rather than guess
+        raise ValueError(f"not a residue: {residue!r}")
+    return match.group(part)
 
 
 def _chain_field(description: str, *, optional: bool) -> Any:
@@ -585,98 +666,104 @@ def _clip_reasons(reasons: Any) -> list[str]:
     ]
 
 
-class MeasureGeometryInput(BaseModel):
-    """Arguments for measure_geometry: two residues in UniProt numbering, in a structure already fetched."""
+class MeasureGeometryInput(_StructureInput):
+    """Arguments for measure_geometry: two residues in UniProt numbering, in a structure already fetched.
+
+    Each residue is one string, "N409" or "N409:A" (pinned to chain A). The parts are exposed as the
+    computed fields `wild_type_a`, `position_a`, `chain_a` (and `_b`), so the numbering gate, the
+    geometry targets, provenance and the recorded arguments read exactly what they read before.
+    """
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    kind: Literal["experimental", "predicted"] = _kind_field()
-    identifier: str = _structure_field()
     uniprot_id: str = _uniprot_field()
-    wild_type_a: str = Field(
-        min_length=1, max_length=1, pattern=r"^[ACDEFGHIKLMNPQRSTVWYacdefghiklmnpqrstvwy]$",
-        description="First residue's wild-type letter as the paper states it, e.g. R in R273.",
-    )
-    position_a: int = Field(ge=1, le=100_000, description="First residue's position in UniProt numbering.")
-    chain_a: str | None = _chain_field(
-        "Optional: measure the first residue only in this chain of the file.", optional=True
-    )
-    wild_type_b: str = Field(
-        min_length=1, max_length=1, pattern=r"^[ACDEFGHIKLMNPQRSTVWYacdefghiklmnpqrstvwy]$",
-        description="Second residue's wild-type letter.",
-    )
-    position_b: int = Field(ge=1, le=100_000, description="Second residue's position in UniProt numbering.")
-    chain_b: str | None = _chain_field(
-        "Optional: measure the second residue only in this chain of the file.", optional=True
-    )
+    residue_a: str = _residue_field("e.g. N409, or N409:A for chain A only.")
+    residue_b: str = _residue_field("Second residue, same form.")
     distance_type: Literal["closest_heavy_atom", "ca", "centroid"] = Field(
-        default="closest_heavy_atom",
-        description=(
-            "closest_heavy_atom for a contact-style claim, ca for a CA-CA distance, centroid for "
-            "side-chain-centre to side-chain-centre."
-        ),
+        default="closest_heavy_atom", description="closest_heavy_atom for contact claims.",
     )
 
+    @field_validator("residue_a", "residue_b")
+    @classmethod
+    def _residue_format(cls, value: str) -> str:
+        """Each residue must parse; the gate and the geometry read its parts."""
+        return _check_residue(value)
 
-class InterfaceContactsInput(BaseModel):
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def wild_type_a(self) -> str:
+        """First residue's wild-type letter, as written."""
+        return str(_residue_part(self.residue_a, "wt"))
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def position_a(self) -> int:
+        """First residue's UniProt position."""
+        return int(str(_residue_part(self.residue_a, "pos")))
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def chain_a(self) -> str | None:
+        """First residue's chain, or None for every chain carrying it."""
+        return _residue_part(self.residue_a, "chain")
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def wild_type_b(self) -> str:
+        """Second residue's wild-type letter, as written."""
+        return str(_residue_part(self.residue_b, "wt"))
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def position_b(self) -> int:
+        """Second residue's UniProt position."""
+        return int(str(_residue_part(self.residue_b, "pos")))
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def chain_b(self) -> str | None:
+        """Second residue's chain, or None for every chain carrying it."""
+        return _residue_part(self.residue_b, "chain")
+
+
+class InterfaceContactsInput(_StructureInput):
     """Arguments for interface_contacts."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    kind: Literal["experimental", "predicted"] = _kind_field()
-    identifier: str = _structure_field()
-    chain_a: str = _chain_field("One side of the interface, as the coordinate file names it.", optional=False)
-    chain_b: str = _chain_field("The other side of the interface; must differ from chain_a.", optional=False)
+    chain_a: str = _chain_field("One chain, as the file names it.", optional=False)
+    chain_b: str = _chain_field("The other chain; not chain_a.", optional=False)
     cutoff_a: float = Field(
-        default=DEFAULT_THRESHOLDS.contact_cutoff_a, ge=1.0, le=20.0,
-        description="Heavy-atom distance in angstroms below which two residues count as in contact.",
+        default=DEFAULT_THRESHOLDS.contact_cutoff_a, ge=1.0, le=20.0, description="Contact cutoff, angstroms.",
     )
 
 
-class GetConfidenceInput(BaseModel):
+class GetConfidenceInput(_StructureInput):
     """Arguments for get_confidence."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    kind: Literal["experimental", "predicted"] = _kind_field()
-    identifier: str = _structure_field()
-    chain: str | None = _chain_field("Optional: only this chain of the file.", optional=True)
+    chain: str | None = _chain_field("Only this chain.", optional=True)
 
 
 class EvaluateClaimInput(MeasureGeometryInput):
-    """Arguments for evaluate_claim: the same two residues, plus the paper's claim as numbers."""
+    """Arguments for evaluate_claim: the same two residues, plus the paper's claim as numbers.
+
+    There is no tolerance argument: "about" uses the code's `DEFAULT_TOLERANCE_A`, so the model cannot
+    widen "about" until any distance agrees with the claim (contract 18.40 item 2).
+    """
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    claim_statement: str = Field(
-        min_length=1, max_length=600,
-        description="The paper's own wording of the claim, quoted (at most 40 words are kept).",
-    )
+    claim_statement: str = Field(min_length=1, max_length=600, description="The paper's words.")
     relation: Literal[
         "less_than", "at_most", "about", "at_least", "greater_than", "in_contact", "not_in_contact"
-    ] = Field(description="How the claim relates the measured distance to its number.")
+    ] = Field(description="Distance vs the number.")
     claimed_distance_a: float | None = Field(
-        default=None, gt=0.0, le=1000.0,
-        description="The distance in angstroms the paper states. Required unless the relation is a contact.",
+        default=None, gt=0.0, le=1000.0, description="Angstroms; null for contact.",
     )
-    tolerance_a: float = Field(
-        default=0.5, ge=0.0, le=100.0,
-        description="Only for relation='about': how far from the stated distance still counts as 'about'.",
-    )
-    compares_wild_type_and_mutant: bool = Field(
-        default=False,
-        description=(
-            "True if the claim is about a difference between a wild-type and a mutant structure. Such a "
-            "claim is always inconclusive here: no tool predicts a mutant structure."
-        ),
-    )
-    independent_support: list[str] = Field(
-        default=[], max_length=10,
-        description=(
-            "PMIDs, PMCIDs, DOIs or retrieved chunk ids that support the interaction independently of the "
-            "structure. Required before a cross-chain measurement on a predicted model means anything."
-        ),
-    )
+    compares_wild_type_and_mutant: bool = Field(default=False, description="Wild type vs mutant claim.")
+    independent_support: list[str] = Field(default=[], max_length=10, description="PMIDs, DOIs, chunk ids.")
 
     @model_validator(mode="after")
     def _distance_matches_relation(self) -> EvaluateClaimInput:
@@ -791,7 +878,10 @@ def make_measure_geometry_tool(
         name="measure_geometry",
         description=(
             "Measure the distance between two residues (given in UniProt numbering) in a structure you "
-            "have fetched. The residue-numbering guard runs first and stops the measurement if the "
+            "have fetched, named by the same identifier you gave fetch_structure. Write each residue as "
+            "its wild-type letter as the paper states it plus its UniProt position (R273), adding :A to "
+            "measure it only in chain A of the file (R273:A). The residue-numbering guard runs first and "
+            "stops the measurement if the "
             "paper's wild-type residue is not that residue in UniProt. Every chain copy and every model "
             "is measured and the range is reported, with pLDDT beside every distance for a predicted "
             "model. A distance with counts=false did not pass the confidence gate. This tool gives no "
@@ -922,7 +1012,7 @@ def make_evaluate_claim_tool(
             statement=args.claim_statement,
             relation=args.relation,
             distance_a=args.claimed_distance_a,
-            tolerance_a=args.tolerance_a,
+            tolerance_a=DEFAULT_TOLERANCE_A,  # set in code, never by the model
             compares_wild_type_and_mutant=args.compares_wild_type_and_mutant,
         )
         target_a, target_b = _targets(args)
@@ -948,7 +1038,7 @@ def make_evaluate_claim_tool(
                         **_geometry_parameters(args, thresholds),
                         "relation": args.relation,
                         "claimed_distance_a": args.claimed_distance_a,
-                        "tolerance_a": args.tolerance_a,
+                        "tolerance_a": claim.tolerance_a,
                     },
                     now,
                 ),
@@ -960,10 +1050,18 @@ def make_evaluate_claim_tool(
         description=(
             "Check a paper's structural claim against a structure you have fetched and return the verdict, "
             "which code decides from the measurements: 'consistent_with', 'inconsistent_with' or "
-            "'inconclusive'. Give the claim as a relation and a distance, not as prose. Weak evidence (an "
-            "unobserved residue, pLDDT below 50, copies that disagree, a predicted complex with no "
-            "independent literature support, or a wild-type versus mutant comparison) always returns "
-            "'inconclusive'. Never report the result as proof or validation."
+            "'inconclusive'. The residues are written as for measure_geometry (N409, or N409:A for chain "
+            "A only). Give the claim as a relation and a distance, not as prose: claimed_distance_a is the "
+            "distance in angstroms the paper states, and null for in_contact / not_in_contact, which use "
+            "the configured contact cutoff. 'about' uses a fixed tolerance set in code. Set "
+            "compares_wild_type_and_mutant true when the claim is about a difference between a wild-type "
+            "and a mutant structure: no tool predicts a mutant structure, so such a claim is always "
+            "inconclusive. independent_support lists PMIDs, PMCIDs, DOIs or retrieved chunk ids that "
+            "support the interaction independently of the structure; it is required before a cross-chain "
+            "measurement on a predicted model means anything. Weak evidence (an unobserved residue, pLDDT "
+            "below 50, copies that disagree, a predicted complex with no independent literature support, "
+            "or a wild-type versus mutant comparison) always returns 'inconclusive'. Report the verdict "
+            "word unchanged and claim nothing stronger than it."
         ),
         input_model=EvaluateClaimInput,
         fn=run,
