@@ -153,7 +153,7 @@ def _preceded_by_sign(haystack: str, start: int) -> bool:
 def _reference_number_follows(haystack: str, end: int) -> bool:
     """True for a full stop or comma with a digit right behind it at `end`, as in "factors.9" or "risk,12".
 
-    After a word that ends in two letters this is a citation number flattened into the text, not part of the word.
+    After a word ending in a letter (not a lone letter) this is a citation number flattened into the text.
     """
     return end + 1 < len(haystack) and haystack[end] in ".," and haystack[end + 1].isdigit()
 
@@ -162,21 +162,23 @@ def _on_word_boundaries(needle: str, haystack: str) -> bool:
     """True if some occurrence of `needle` in `haystack` does not start or end in the middle of a word.
 
     The side is only checked when the quote's own edge character is a letter or digit. A quote that starts with
-    a digit must also not be preceded by a sign or comparison character (see `_SIGN_CHARS`). A quote that ends in two
-    letters may stop before a citation number such as the ".9" of "factors.9"; one ending in a digit may not ("0.5").
+    a digit must also not be preceded by a sign or comparison character (see `_SIGN_CHARS`). A quote that ends in a
+    word (not a lone letter) may stop before a citation number such as the ".9" of "factors.9"; one ending in a digit
+    may not ("0.5").
     """
     check_before = needle[0].isalnum()
     check_sign = needle[0].isdigit()
     check_after = needle[-1].isalnum()
-    # Two letters, so a one-letter HGVS prefix ("c" of "c.388T>C") is not taken for a word before a citation.
-    ends_in_two_letters = len(needle) >= 2 and needle[-1].isalpha() and needle[-2].isalpha()
+    # Not a lone letter, so a one-letter HGVS prefix ("c" of "c.388T>C") is not taken for a word before a citation;
+    # "TNF-α" and "Aβ" still are words.
+    ends_in_word = needle[-1].isalpha() and len(needle) >= 2 and not needle[-2].isspace()
     start = haystack.find(needle)
     while start != -1:
         end = start + len(needle)
         before_ok = not (check_before and _continues_word(haystack, start - 1, start - 2))
         before_ok = before_ok and not (check_sign and _preceded_by_sign(haystack, start))
         after_ok = not (check_after and _continues_word(haystack, end, end + 1))
-        after_ok = after_ok or (ends_in_two_letters and _reference_number_follows(haystack, end))
+        after_ok = after_ok or (ends_in_word and _reference_number_follows(haystack, end))
         if before_ok and after_ok:
             return True
         start = haystack.find(needle, start + 1)  # step by one so overlapping occurrences are seen too
