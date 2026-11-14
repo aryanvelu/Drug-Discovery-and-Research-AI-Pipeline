@@ -150,21 +150,32 @@ def _preceded_by_sign(haystack: str, start: int) -> bool:
     return i >= 0 and haystack[i] in _SIGN_CHARS
 
 
+def _reference_number_follows(haystack: str, end: int) -> bool:
+    """True for a full stop or comma with a digit right behind it at `end`, as in "factors.9" or "risk,12".
+
+    After a word that ends in a letter this is a citation number flattened into the text, not part of the word.
+    """
+    return end + 1 < len(haystack) and haystack[end] in ".," and haystack[end + 1].isdigit()
+
+
 def _on_word_boundaries(needle: str, haystack: str) -> bool:
     """True if some occurrence of `needle` in `haystack` does not start or end in the middle of a word.
 
     The side is only checked when the quote's own edge character is a letter or digit. A quote that starts with
-    a digit must also not be preceded by a sign or comparison character (see `_SIGN_CHARS`).
+    a digit must also not be preceded by a sign or comparison character (see `_SIGN_CHARS`). A quote that ends in a
+    letter may stop before a citation number such as the ".9" of "factors.9"; one ending in a digit may not ("0.5").
     """
     check_before = needle[0].isalnum()
     check_sign = needle[0].isdigit()
     check_after = needle[-1].isalnum()
+    ends_in_letter = needle[-1].isalpha()
     start = haystack.find(needle)
     while start != -1:
         end = start + len(needle)
         before_ok = not (check_before and _continues_word(haystack, start - 1, start - 2))
         before_ok = before_ok and not (check_sign and _preceded_by_sign(haystack, start))
         after_ok = not (check_after and _continues_word(haystack, end, end + 1))
+        after_ok = after_ok or (ends_in_letter and _reference_number_follows(haystack, end))
         if before_ok and after_ok:
             return True
         start = haystack.find(needle, start + 1)  # step by one so overlapping occurrences are seen too
