@@ -158,6 +158,24 @@ def _reference_number_follows(haystack: str, end: int) -> bool:
     return end + 1 < len(haystack) and haystack[end] in ".," and haystack[end + 1].isdigit()
 
 
+def _cuts_number(needle: str, haystack: str, start: int, end: int) -> bool:
+    """True if the match keeps a number's "." or "," at its edge but cuts off the digits beyond it.
+
+    "1," inside "1,234" or "p = 0." inside "p = 0.05" at the end, ",234 patients" or ".05" at the start. The
+    edge character is not a letter or digit, so the ordinary boundary check skips that side, and the number
+    check would then read a different number ("1") from the quote than the chunk states.
+    """
+    cut_at_end = (
+        len(needle) >= 2 and needle[-1] in ".," and needle[-2].isdigit()
+        and end < len(haystack) and haystack[end].isdigit()
+    )
+    cut_at_start = (
+        len(needle) >= 2 and needle[0] in ".," and needle[1].isdigit()
+        and start > 0 and haystack[start - 1].isdigit()
+    )
+    return cut_at_end or cut_at_start
+
+
 def _on_word_boundaries(needle: str, haystack: str) -> bool:
     """True if some occurrence of `needle` in `haystack` does not start or end in the middle of a word.
 
@@ -179,7 +197,7 @@ def _on_word_boundaries(needle: str, haystack: str) -> bool:
         before_ok = before_ok and not (check_sign and _preceded_by_sign(haystack, start))
         after_ok = not (check_after and _continues_word(haystack, end, end + 1))
         after_ok = after_ok or (ends_in_word and _reference_number_follows(haystack, end))
-        if before_ok and after_ok:
+        if before_ok and after_ok and not _cuts_number(needle, haystack, start, end):
             return True
         start = haystack.find(needle, start + 1)  # step by one so overlapping occurrences are seen too
     return False
