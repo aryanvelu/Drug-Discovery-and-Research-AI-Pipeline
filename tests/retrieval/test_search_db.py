@@ -189,10 +189,18 @@ def test_no_matching_rows_gives_an_empty_list(seeder, db_conn) -> None:
 
 
 def test_vector_search_does_not_change_session_settings_for_later_statements(seeder, db_conn) -> None:
+    # Compare with the value before the call, not a hard-coded default: pgvector 0.8 defaults to "off",
+    # pgvector 1.0 to "strict_order" (CI pulls the latest image; contract 19.18).
+    setting = "SELECT current_setting('hnsw.iterative_scan', true) AS v"
+    before = db_conn.execute(setting).fetchone()["v"]
+    db_conn.rollback()
     vector_search(db_conn, E0, k=1, gene_id=seeder.gene)
-    db_conn.rollback()  # ends the transaction in which the setting was made
-    value = db_conn.execute("SELECT current_setting('hnsw.iterative_scan', true) AS v").fetchone()["v"]
-    assert value in (None, "", "off")  # transaction-local: nothing leaks to later transactions
+    # Commit, not rollback: Postgres undoes any set_config on rollback, so a rollback here would pass even
+    # if the setting were session-wide. The search wrote nothing, so the commit changes no data.
+    db_conn.commit()
+    after = db_conn.execute(setting).fetchone()["v"]
+    assert after != "relaxed_order"  # the value vector_search sets must not outlive its transaction
+    assert after == before or (before in (None, "") and after in ("off", "strict_order"))
 
 
 # ================================================================================== keyword_search

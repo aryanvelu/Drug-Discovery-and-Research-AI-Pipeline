@@ -1016,7 +1016,7 @@ class TestReport:
         assert seen["sensitivity"][0]["power_at_n_biological"] == 0.293
         assert seen["n_biological"] == 17  # integers exact
         # the plan's sensitivity table is copied at full precision
-        assert run.report.plan.sensitivity[0]["power_at_n_biological"] == 0.2929571394446654
+        assert run.report.plan.sensitivity[0]["power_at_n_biological"] == full(0.2929571394446654)
 
     def test_every_result_id_is_shown_to_the_model(self, monkeypatch):
         run = Run(monkeypatch, literature_script())
