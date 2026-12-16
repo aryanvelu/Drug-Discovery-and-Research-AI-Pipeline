@@ -1001,9 +1001,14 @@ class TestReport:
     def test_results_are_full_precision_while_the_model_saw_4_significant_figures(self, monkeypatch):
         run = Run(monkeypatch, literature_script())
         stored = {r.result_id: r for r in run.report.results}
-        assert stored["r2"].output["achieved_power"] == 0.8070367151472196
-        assert stored["r2"].output["n_biological_unrounded"] == 16.714722446954013
-        assert stored["r2"].output["sensitivity"][0]["power_at_n_biological"] == 0.2929571394446654
+        # Full precision means agreement to ~12 significant figures, not bit-for-bit: the root
+        # finder's last digits differ between macOS and Linux (CI saw ...54024 vs ...54013).
+        # 1e-12 is still eight orders tighter than the 4 significant figures the model saw.
+        full = lambda x: pytest.approx(x, rel=1e-12, abs=0)  # noqa: E731
+        assert stored["r2"].output["achieved_power"] == full(0.8070367151472196)
+        assert stored["r2"].output["n_biological_unrounded"] == full(16.714722446954013)
+        assert stored["r2"].output["sensitivity"][0]["power_at_n_biological"] == full(0.2929571394446654)
+        assert stored["r2"].output["n_biological_unrounded"] != full(16.71)
         seen = payload(run.results_for("power_sample_size")[0])
         assert seen["result_id"] == "r2"
         assert seen["achieved_power"] == 0.807

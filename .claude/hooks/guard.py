@@ -7,7 +7,6 @@ and the stderr message is shown to the subagent. Exit 0 allows it.
 Usage (from a subagent's frontmatter hooks):
     guard.py tests-only-write   Write/Edit: only files under tests/
     guard.py builder-write      Write/Edit: only files under src/
-    guard.py ml-write           Write/Edit: only files under ml/
     guard.py safe-write         Write/Edit: anything except .env files
     guard.py readonly-git       Bash: only read-only git commands
     guard.py pytest-or-git      Bash: only pytest or read-only git commands
@@ -39,7 +38,6 @@ DESTRUCTIVE = [
 WRITE_ALLOWED = {
     "tests-only-write": ("tests/",),
     "builder-write": ("src/",),
-    "ml-write": ("ml/",),
 }
 
 

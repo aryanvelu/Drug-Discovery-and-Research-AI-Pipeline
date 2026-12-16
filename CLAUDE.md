@@ -1,12 +1,12 @@
 # Drug Discovery and Research AI Pipeline
 
-A fleet of 17 planned deployable AI agents (14 built; 15 and 16 cut 2026-11-06; 17-19 not started) (Claude API + RAG over Postgres/pgvector) that speed up biotech research and drug discovery, starting with **neurodegenerative and other chronic diseases**: literature mining, genomic analysis, structure-based claim validation, compound screening and more. Findings from every agent flow back into one shared knowledge base, so knowledge about each gene **compounds over time**.
+A fleet of 17 deployable AI agents (1-14 and 17-19, all built; 15 and 16 cut 2026-11-06) (Claude API + RAG over Postgres/pgvector) that speed up biotech research and drug discovery, starting with **neurodegenerative and other chronic diseases**: literature mining, genomic analysis, structure-based claim validation, compound screening and more. Findings from every agent flow back into one shared knowledge base, so knowledge about each gene **compounds over time**.
 
-Two tracks:
-- **Track A, the platform:** the agents, shared core, API and UI below.
-- **Track B, the model lab:** training our own models for the computation and discovery agents (6-19): tokenizers, supervised and unsupervised models, LSTM/Transformer SMILES generators, reinforcement learning, and a fine-tuned open-source LLM. Research first, training only after the approvals listed under "Track B".
+**Scope is the agent platform only.** The planned "Track B" model lab (training our own models: tokenizers, SMILES generators, reinforcement learning, LLM fine-tuning) was dropped by the owner on 2026-12-16 and is a possible separate future project; its research note and `ml-experimenter` subagent are deleted (CONTRACT 19.18).
 
-**Status (2026-11-07):** shared core plus **agents 1-14 all have a full agentic layer** (loop, tools, guards, mocked-LLM tests) and a CLI subcommand. Waves 5-7 done (agents 7-12, contracts 15-16, and contract 17's tissue/cell-type expression). **Wave 8 done 2026-11-06** (contract 18.27-18.35): agents 5 and 6 got the tests they had shipped without, agents 13 (Reactome + STRING) and 14 (ClinicalTrials.gov) got pieces 7.3-7.5 and 7.7-7.9 — enrichment, tools and loops — and eleven defects were fixed. Agents 13 and 14 have both been run live. **Agents 15 and 16 were cut on 2026-11-06** (CONTRACT 18.36) — their code and tests are deleted, since both were guard layers whose data layers were blocked on owner-only approvals and accounts; **Wave 9 done 2026-11-07** (CONTRACT 19): agents **17** (experiment designer: proposals only, every number traced to a calculation), **18** (hypothesis critic: Crossref + Europe PMC retraction checks, a retracted or failing citation blocks) and **19** (report writer / orchestrator: budget $1 / 40 steps / 8 calls, traced `[L<id>]` sentences, agent 18 review, evidence ledger in migration 0007) are built, tested, reviewed and run live; one shared citation check replaces eight copies; body-wide tissue ranking uses healthy donors and a Wilson lower bound. The fleet is **17 agents** (15 and 16 cut). **Open owner decision:** with Opus planning, writing and critiquing and no prompt caching, a full reviewed report does not fit the $1 cap (live runs stop before or during review; see 19.9). Suite on `origin/main`: **15,152 passed, 3 skipped, 2 xfailed** (RUN_DB_TESTS=1).
+**Status (2026-12-16):** feature-complete for its scope; CI green after the 2026-12-16 float-tolerance fix (CONTRACT 19.18). Reviewed reports cost $0.30-0.44 with prompt caching (19.10, 19.15).
+
+**History (to 2026-11-07):** shared core plus **agents 1-14 all have a full agentic layer** (loop, tools, guards, mocked-LLM tests) and a CLI subcommand. Waves 5-7 done (agents 7-12, contracts 15-16, and contract 17's tissue/cell-type expression). **Wave 8 done 2026-11-06** (contract 18.27-18.35): agents 5 and 6 got the tests they had shipped without, agents 13 (Reactome + STRING) and 14 (ClinicalTrials.gov) got pieces 7.3-7.5 and 7.7-7.9 — enrichment, tools and loops — and eleven defects were fixed. Agents 13 and 14 have both been run live. **Agents 15 and 16 were cut on 2026-11-06** (CONTRACT 18.36) — their code and tests are deleted, since both were guard layers whose data layers were blocked on owner-only approvals and accounts; **Wave 9 done 2026-11-07** (CONTRACT 19): agents **17** (experiment designer: proposals only, every number traced to a calculation), **18** (hypothesis critic: Crossref + Europe PMC retraction checks, a retracted or failing citation blocks) and **19** (report writer / orchestrator: budget $1 / 40 steps / 8 calls, traced `[L<id>]` sentences, agent 18 review, evidence ledger in migration 0007) are built, tested, reviewed and run live; one shared citation check replaces eight copies; body-wide tissue ranking uses healthy donors and a Wilson lower bound. The fleet is **17 agents** (15 and 16 cut). **Open owner decision:** with Opus planning, writing and critiquing and no prompt caching, a full reviewed report does not fit the $1 cap (live runs stop before or during review; see 19.9). Suite on `origin/main`: **15,152 passed, 3 skipped, 2 xfailed** (RUN_DB_TESTS=1).
 
 **What wave 8 taught, worth reading before adding a guard (18.32, 18.34):** a wording pattern chosen for one sense has matched another **six** times now — `FTO` the gene, "Heart Failure" the disease, `surviv` in "surviving neurons", `confirm` in "confirmed by a human" (which agent 5's own prompt used five times while its guard banned it), agent 13's own mandatory caveats, and agent 14's HTTP-failure message being refused by its own guard. An over-wide guard **refuses correct output**, so it looks like the agent being useless rather than wrong. **Every wording guard needs an accepted twin in its tests** — a legitimate sentence with the same letters, asserted to pass. And a guard duplicated across agents is fixed in one place and left wrong in the others: see 18.19, 18.27 and 18.34. Prefer a test that *enumerates* the agents over a hand-written list.
 
@@ -50,7 +50,6 @@ Subagents in `.claude/agents/`, skills in `.claude/skills/`, guard hook in `.cla
 - `test-writer`: writes pytest tests with a mocked LLM, only under `tests/` (hook-enforced).
 - `debugger`: reproduces a failing test, finds the root cause, **explains the smallest fix before editing anything**, edits only after approval, then recommends `code-reviewer`.
 - `code-reviewer`: read-only; reviews a git diff for bugs, security problems, clarity and violations of these rules.
-- `ml-experimenter`: Track B; runs structured model experiments, only under `ml/` (hook-enforced). Not run until the Track B approvals below.
 - Editing agents use `isolation: worktree`: a second checkout of this repo in `.claude/worktrees/<name>/` on its own branch, sharing the same git history, so parallel agents cannot overwrite each other. `.claude/settings.json` sets `worktree.baseRef: "head"` so worktrees start from the current local commit (not the remote default branch). Uncommitted work is never visible to a worktree: commit before spawning. `.env` is never copied into worktrees; DB tests are skipped there (`RUN_DB_TESTS=1` is set only in the main checkout).
 
 ## Git and GitHub
@@ -105,7 +104,7 @@ Claude 5.x rules the code must respect: no `temperature`/`top_p`/`top_k`, no ass
 | 12 | Target prioritisation | Open Targets style evidence ranking |
 | 13 | Pathway / network | Reactome, STRING context for a gene |
 | 14 | Clinical trials landscape | ClinicalTrials.gov mining |
-| ~~15~~ | ~~Safety / off-target~~ | **Cut 2026-11-06** (CONTRACT 18.36). Its Track B reward-sign check must be rebuilt in `ml/` before RL runs |
+| ~~15~~ | ~~Safety / off-target~~ | **Cut 2026-11-06** (CONTRACT 18.36). |
 | ~~16~~ | ~~Patent / IP landscape~~ | **Cut 2026-11-06** (CONTRACT 18.36) — blocked on EPO/USPTO accounts only the owner can register |
 | 17 | Experiment designer | Assays, controls, sample sizes |
 | 18 | Hypothesis critic | Challenges claims; checks evidence tier and citations |
@@ -119,18 +118,6 @@ Agents 6-19 are researched in `research/` (see below) before their tool specs ar
 - Residue-numbering guard in code: before measuring, check that the paper's wild-type residue (e.g. R273) is actually that residue at that position in the reference sequence. A mismatch stops the run.
 - AlphaFold-type models are weak at the structural effect of single point mutations; do not use a predicted wild-type vs mutant difference as evidence without a purpose-built tool (research and approval first).
 
-## Track B: model lab
-
-Goal: models trained by us for the computation and discovery agents, aimed at neurodegenerative and chronic disease drug discovery. Planned ladder, each rung a fixed benchmark with seeds, config and metrics logged under `ml/`:
-1. Tokenizers for molecules and proteins (SMILES regex, SELFIES, BPE).
-2. Supervised baselines (fingerprints + classical models, then graph/sequence models) for bioactivity, ADMET and brain-penetration prediction.
-3. Unsupervised and self-supervised: SMILES language-model pretraining, autoencoders/VAEs, clustering.
-4. Generative models: LSTM baseline, then Transformer, producing SMILES.
-5. **Reinforcement learning** (the main one): policy-gradient fine-tuning of the generator against a reward built from predicted activity, ADMET/brain-penetration, drug-likeness and synthesizability. Reward design is reviewed by me; rewards that maximise toxicity are never allowed. **The code that enforced that lived in the deleted `safety/guards.py`** (`check_reward_signs`, which failed any config carrying a positive sign on a toxicity or off-target term — the Urbina 2022 inversion made impossible rather than discouraged). It must be rebuilt inside `ml/`, beside the reward, **before this rung runs**. See CONTRACT 18.36.
-6. Fine-tuning an open-source LLM (LoRA/QLoRA). **Legal blocker:** Anthropic's Commercial Terms D.4(a) (effective 2025-06-17, checked 2026-10-29) forbid using the Services "to train competing AI models" and make no exception for outputs. Until Anthropic clarifies in writing, never train on text written by Claude (including our agent traces). Allowed: the open model's own outputs scored by the citation verifier as a programmatic reward, human-written data, and public data with a checked licence. Only after the question is answered, enough verified data exists, and the open model's licence is checked.
-
-Rules: research is in `research/06-model-lab.md` (read it first); no cloud GPU spend, large downloads, or dataset licence assumptions without my approval; generated molecules are computational predictions only, never claims of efficacy; weights and datasets are never committed.
-
 ## Decided vs open
 
 **Decided:**
@@ -143,7 +130,7 @@ Rules: research is in `research/06-model-lab.md` (read it first); no cloud GPU s
 - **Citations (agent 3):** numbered, Nature style, linked by DOI (PMID link if no DOI). Quotes <= 40 words, verbatim. A claim whose quote fails is dropped. Metadata facts (e.g. publication year) cite the document record.
 - **Gene dossier:** append-only. Findings stored: expression results, structures, variants.
 - **Agent 5:** differential expression on GEO processed matrices, GTEx, TCGA via GDC. Controlled-access data (e.g. ROSMAP) out of scope. Python only to start.
-- **Compute:** laptop for everything except structure prediction, docking and model training, which run on cloud GPU (provider not chosen).
+- **Compute:** laptop for everything except structure prediction and docking, which run on cloud GPU (provider not chosen).
 - **Test questions for agent 2:** for ~10 ingested papers: what year was it published, plain-language abstract summary, key results in plain language.
 - Starter genes: APOE, TREM2, MAPT, APP, SNCA, LRRK2, GBA1.
 
@@ -151,7 +138,6 @@ Rules: research is in `research/06-model-lab.md` (read it first); no cloud GPU s
 - Whether embeddings should stay on OpenAI or move to a local open-source model.
 - Chunking strategy; UI framework; cloud GPU provider; which structure-prediction tools are allowed (licences and terms of use).
 - Whether to use Claude's built-in citations feature for agent 3 (evaluated in piece 1.4; our own verification stays either way).
-- Which open-source LLM to fine-tune (licence check required).
 - Whether the LLM may propose case/control sample groups from messy GEO metadata, with a confirmation step before stats run (proposal: yes).
 
 ## Needed from me per agent

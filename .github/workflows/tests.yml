@@ -63,7 +63,7 @@ jobs:
         # above is what keeps this from dominating the run.
         run: |
           python -m pip install --upgrade pip
-          pip install -e . pytest
+          pip install -r requirements.txt -e .
 
       - name: Create the main database too
         # The service creates bioagents_test; a few fixtures derive DSNs from DATABASE_URL (bioagents).
