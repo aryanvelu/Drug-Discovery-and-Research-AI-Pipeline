@@ -43,13 +43,15 @@ Research use only. Not medical advice.
 git clone https://github.com/aryanvelu/Drug-Discovery-and-Research-AI-Pipeline.git
 cd Drug-Discovery-and-Research-AI-Pipeline
 python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt -e .        # exact tested versions
+pip install -r requirements.txt -e .        # exact tested versions (Linux: see the note below first)
 
 cp .env.example .env                        # fill in ANTHROPIC_API_KEY, NCBI_EMAIL, POSTGRES_PASSWORD
 docker compose up -d                        # starts Postgres 16 + pgvector on 127.0.0.1
 python -c "from bioagents.db import connect, apply_migrations; print(apply_migrations(connect()))"
 python -m bioagents doctor                  # checks keys, database and embedder; prints [ok] or what is missing
 ```
+
+On **Linux**, run `pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu` before the `requirements.txt` line: the default Linux build of torch adds several GB of GPU libraries this project never uses.
 
 Docker runs only the database; the Python code runs directly on your machine. The first `doctor` run downloads the local embedding model (`BAAI/bge-large-en-v1.5`). Everything is configured through `.env`, with no machine-specific paths. `doctor` shows `[XX] VINA_BINARY` until you set it up, which only matters for `dock`: to use it, install the [AutoDock Vina](https://github.com/ccsb-scripps/AutoDock-Vina/releases) binary and set `VINA_BINARY` in `.env`.
 

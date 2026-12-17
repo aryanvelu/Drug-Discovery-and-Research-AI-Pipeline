@@ -59,11 +59,15 @@ jobs:
           cache: pip
 
       - name: Install
-        # The dependency set includes torch (via sentence-transformers) and so is large; the pip cache
-        # above is what keeps this from dominating the run.
+        # torch (via sentence-transformers) comes first, from PyTorch's CPU-only index: the default Linux
+        # build pulls several GB of NVIDIA libraries that nothing here uses, and on 2026-12-17 that filled the
+        # runner's disk. The CPU build (2.15.0+cpu) satisfies requirements.txt's torch==2.15.0 pin.
         run: |
           python -m pip install --upgrade pip
+          TORCH=$(grep -E '^torch==' requirements.txt)
+          pip install "$TORCH" --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements.txt -e .
+          python -c "import torch; print('torch', torch.__version__)"
 
       - name: Create the main database too
         # The service creates bioagents_test; a few fixtures derive DSNs from DATABASE_URL (bioagents).
