@@ -1,0 +1,79 @@
+# Fly.io configuration for the FastAPI service. The UI lives on Vercel and the database is a managed
+# Postgres with pgvector; see docs/DEPLOY.md for the whole procedure, the placeholders and the costs.
+#
+# PLACEHOLDERS the owner must replace before the first deploy: `app` and `primary_region`.
+# NO SECRET BELONGS IN THIS FILE. Everything under [env] below is public configuration; keys, the
+# database URL and the NCBI contact address are set with `fly secrets set` (docs/DEPLOY.md, step 3).
+
+app = "bioagents-api"          # PLACEHOLDER: the Fly app name the owner creates
+primary_region = "iad"         # PLACEHOLDER: a region near the owner and near the managed database
+
+[build]
+  dockerfile = "Dockerfile"
+
+# Migrations run here, once per deploy, in a temporary machine that has the app's env and secrets. It
+# must succeed before the new version goes live, so a database the code cannot migrate blocks the deploy
+# instead of producing a half-working API. This is the repo's own runner (src/bioagents/db/migrate.py) via
+# the command README.md documents -- no second copy of the migration logic.
+# NOTE: `0008_run_cost.sql` has never been applied anywhere; this is where it first runs.
+[deploy]
+  release_command = "python -c \"from bioagents.db import connect, apply_migrations; print(apply_migrations(connect()))\""
+
+[env]
+  # Requirement 2. Without it the API would start with no keys and 401 everything; with it, an empty
+  # BIOAGENTS_API_KEYS stops the boot. Booting loudly is the point.
+  BIOAGENTS_API_ENV = "production"
+
+  # Requirement 3. PLACEHOLDER: the Vercel origin, exactly, with its scheme and no trailing slash. "*" is
+  # refused at start-up by design (app.py `_origins_from_env`), because these requests carry an
+  # Authorization header. Add the preview-deployment origin as a second comma-separated entry if the UI
+  # needs one; `https://<project>-*.vercel.app` wildcards are NOT supported by this API.
+  BIOAGENTS_CORS_ORIGINS = "https://REPLACE-ME.vercel.app"
+
+  # Per-key limits. THESE ARE PER PROCESS (ratelimit.py). This deployment runs one uvicorn worker on one
+  # machine, so the numbers below are the true numbers. If the owner scales to N machines or N workers,
+  # the effective allowance becomes N x these values -- raise the numbers deliberately instead, or put a
+  # shared store in front, which this project does not have.
+  BIOAGENTS_RATE_PER_MINUTE = "20"
+  BIOAGENTS_MAX_CONCURRENT_RUNS = "2"
+
+  BIOAGENTS_RUN_TIMEOUT_S = "600"
+  BIOAGENTS_MAX_BODY_BYTES = "262144"
+
+  # Local embeddings (BAAI/bge-large-en-v1.5, baked into the image). Set to "openai" only with an
+  # OPENAI_API_KEY secret, and only after reading the embedding-dimension note in docs/DEPLOY.md.
+  EMBEDDER = "local"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_start_machines = true
+  # Never suspend: a cold machine would reload a 1.3 GB model on the next run, and the project's own
+  # concurrency accounting assumes a single long-lived process.
+  auto_stop_machines = "off"
+  min_machines_running = 1
+  processes = ["app"]
+
+  [http_service.concurrency]
+    type = "requests"
+    # Well above BIOAGENTS_MAX_CONCURRENT_RUNS: the rate limiter, not Fly's load balancer, is what
+    # protects the model bill. These numbers only stop the proxy queueing without bound.
+    soft_limit = 20
+    hard_limit = 40
+
+  # Requirement: a health check with no model call and no API key. GET /health is unauthenticated and
+  # touches neither the database nor the embedder.
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "60s"
+    method = "GET"
+    path = "/health"
+
+# `cpu_kind`/`cpus`/`memory` rather than `size`: Fly rejects a [[vm]] block that gives both. The
+# equivalent preset is "shared-cpu-2x" with 4 GB of memory.
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 2
+  memory = "4gb"            # torch + the 1.3 GB model + scanpy/pydeseq2; 1 GB (the Fly default) OOMs
+  processes = ["app"]

@@ -1,0 +1,60 @@
+# What the build context must NOT carry. First rule first: no secrets ever reach the build context, so
+# they cannot end up in an image layer or in the registry.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Git history and CI config: not needed to run the service.
+.git
+.gitignore
+.github
+
+# Claude Code helpers -- "helpers for *building* the project, not part of the app" (CLAUDE.md). The
+# worktrees directory in particular can contain whole second checkouts.
+.claude
+
+# Local environments and caches.
+.venv
+venv
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Local runtime scratch. The image creates empty /app/.cache, /app/.work and /app/reports instead; a
+# developer's cached HTTP responses and docking files must not be baked in.
+.cache/
+.work/
+reports/
+data/
+/data
+
+# Tests, docs and research notes: the image serves the API, it does not run the suite.
+tests/
+docs/
+research/
+README.md
+CLAUDE.md
+LOCAL_NOTES.md
+docker-compose.yml
+fly.toml
+render.yaml
+
+# Model weights and datasets are never in git and never in the context; the image downloads the embedding
+# model itself at build time (see Dockerfile).
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.gguf
+ml/
+
+# Editor and OS leftovers.
+.DS_Store
+.vscode/
+.idea/
+.Rhistory
