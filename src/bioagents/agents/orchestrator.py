@@ -50,6 +50,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import re
 import threading
 import uuid
@@ -66,7 +67,7 @@ from bioagents.agent import LoopConfig, run_agent
 from bioagents.agents.citation import format_reference
 from bioagents.agents.experiment_designer import numbers_in
 from bioagents.agents.gene_profile import number_matches
-from bioagents.config import Settings
+from bioagents.config import ModelPrice, Settings
 from bioagents.critic.audit import CAUSAL_RE, PREDICTION_LABEL_RE, AuditStatement, tier_and_wording_audit
 from bioagents.critic.retraction import check_retraction
 from bioagents.llm.types import LLMRequest, LLMResponse, Message, ToolSpec, Usage
@@ -83,7 +84,6 @@ from bioagents.orchestrator.models import (
     SpecialistName,
     SpecialistTask,
     call_cost_usd,
-    estimate_cost,
 )
 from bioagents.singlecell.tools import round_for_display
 from bioagents.steplog import StepLogger
@@ -177,7 +177,7 @@ class Budget:
     max_usd: float
     max_steps: int
     max_specialist_calls: int
-    prices: dict[str, tuple[float, float]]
+    prices: dict[str, ModelPrice]
     reserve_usd: float = 0.0  # kept for drafting and review: no planned specialist starts once spent > max - reserve
     reserve_steps: int = 0    # likewise for model calls: steps + largest_specialist_steps > max_steps - reserve_steps
     largest_specialist_steps: int = 0  # the most model calls one specialist of this report has used (measured)
@@ -186,6 +186,11 @@ class Budget:
     usage: dict[str, dict[str, int]] = field(default_factory=dict)
     stop_reason: str | None = None
     _last_input: dict[str, int] = field(default_factory=dict, repr=False)  # loop key -> last call's input tokens
+    # One cost per call, each priced on its own prompt size (ticket T12). `cost_usd` adds them with
+    # `math.fsum`, whose result is the exact sum rounded once, so ten calls of $0.10 come to exactly $1.00
+    # and the cap trips on the call that crosses it -- not one call early, not one late.
+    _call_costs: list[float] = field(default_factory=list, repr=False)
+    _unpriced_call: bool = field(default=False, repr=False)  # a call whose model had no price: cost is unknown
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     @classmethod
@@ -198,8 +203,16 @@ class Budget:
                    reserve_steps=settings.report_review_reserve_steps)
 
     def cost_usd(self) -> float | None:
-        """Estimated USD so far; None when a model used has no price."""
-        return estimate_cost(self.usage, self.prices)
+        """Estimated USD so far; None when a model used has no price.
+
+        The sum of what each call cost at its own prompt size, never one price tier applied to the report's
+        summed tokens: fifteen 10K-token Haiku calls are fifteen base-tier calls, not one 150K-token call at
+        the above-100K rates (ticket T12, defect A). `None` means "unknown", and every caller fails closed
+        on it -- an unknown cost is never reported, or spent, as $0.00.
+        """
+        if self._unpriced_call:
+            return None
+        return math.fsum(self._call_costs)
 
     def projected_cost(self, request: LLMRequest) -> float | None:
         """Upper-bound USD for one call before it is sent: the input tokens of the previous call in the same loop
@@ -250,11 +263,23 @@ class Budget:
             self.steps += 1
 
     def after_call(self, model: str, usage: Usage, request: LLMRequest | None = None) -> None:
-        """Add one call's measured token usage (and remember its input size for the next call in its loop)."""
+        """Add one call's measured token usage and its cost (and remember its input size for the next call in
+        its loop).
+
+        The cost is priced here, from this call's own tokens, because this is the only place that sees one
+        call on its own: the token totals below are the report's sum, and a tiered price read off a sum is
+        read at the wrong tier.
+        """
+        call_usage = {key: int(value or 0) for key, value in usage.model_dump().items()}
+        cost = call_cost_usd(model, call_usage, self.prices)
         with self._lock:
+            if cost is None:
+                self._unpriced_call = True  # unknown stays unknown; it must never collapse to 0.0
+            else:
+                self._call_costs.append(cost)
             total = self.usage.setdefault(model, {k: 0 for k in Usage.model_fields})
-            for key, value in usage.model_dump().items():
-                total[key] = total.get(key, 0) + int(value or 0)
+            for key, value in call_usage.items():
+                total[key] = total.get(key, 0) + value
             if request is not None:
                 self._last_input[_loop_key(request)] = (int(usage.input_tokens or 0) + int(usage.cache_read_tokens or 0)
                                                         + int(usage.cache_write_tokens or 0))

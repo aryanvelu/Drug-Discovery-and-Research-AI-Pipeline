@@ -22,6 +22,7 @@ cannot reach past them).
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -30,7 +31,7 @@ from pathlib import Path
 from typing import Any, Final, Protocol
 
 from bioagents.api.schemas import REQUEST_MODELS, StrictModel, UsageSummary
-from bioagents.config import Settings, load_settings
+from bioagents.config import ModelPrice, Settings, load_settings
 
 _log = logging.getLogger(__name__)
 
@@ -160,16 +161,23 @@ class _SharedEmbedder:
         return target
 
 
-def usage_from_steps(records: Sequence[Any], prices: Mapping[str, tuple[float, float]]) -> UsageSummary:
+def usage_from_steps(records: Sequence[Any], prices: Mapping[str, ModelPrice]) -> UsageSummary:
     """Sum the token usage the run's `llm` steps recorded, and estimate what it cost.
 
     The step log is the one place every agent reports its model calls the same way (the loop writes
     `meta["usage"]` and `meta["model"]` for each), so this works for all fourteen without any of them
     needing a usage field on its report.
+
+    Each step is priced on its own tokens and the per-call costs are added with `math.fsum` (the exact sum,
+    rounded once, so a long run does not drift). Pricing the summed totals instead would read a tiered price
+    at the wrong tier -- fifteen 10K-token Haiku calls summed to 150K bill at the above-100K rates and
+    overstate the run 5x (ticket T12, defect A).
     """
-    from bioagents.orchestrator.models import estimate_cost
+    from bioagents.orchestrator.models import call_cost_usd
 
     by_model: dict[str, dict[str, int]] = {}
+    costs: list[float] = []
+    unpriced_call = False
     calls = 0
     for record in records:
         if getattr(record, "kind", None) != "llm":
@@ -180,9 +188,16 @@ def usage_from_steps(records: Sequence[Any], prices: Mapping[str, tuple[float, f
             continue
         model = str(meta.get("model") or getattr(record, "name", "") or "unknown")
         bucket = by_model.setdefault(model, {})
+        call_usage: dict[str, int] = {}
         for key in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"):
             value = usage.get(key, 0)
-            bucket[key] = bucket.get(key, 0) + (int(value) if isinstance(value, (int, float)) else 0)
+            call_usage[key] = int(value) if isinstance(value, (int, float)) else 0
+            bucket[key] = bucket.get(key, 0) + call_usage[key]
+        cost = call_cost_usd(model, call_usage, prices)
+        if cost is None:
+            unpriced_call = True  # one unpriced model makes the run's cost unknown, never zero
+        else:
+            costs.append(cost)
         calls += 1
     totals = UsageSummary(
         model_calls=calls,
@@ -194,7 +209,7 @@ def usage_from_steps(records: Sequence[Any], prices: Mapping[str, tuple[float, f
     )
     if by_model:
         # None when a model that was used has no price on file: an unknown cost is never shown as zero.
-        totals.estimated_usd = estimate_cost(by_model, prices)
+        totals.estimated_usd = None if unpriced_call else math.fsum(costs)
     return totals
 
 
