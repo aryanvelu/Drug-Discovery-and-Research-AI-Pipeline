@@ -25,6 +25,9 @@ from tests.db.conftest import (  # noqa: F401  (imported so pytest can resolve t
 )
 from tests.genomics.helpers import Router
 
+# Autouse: a clean process-wide request throttle per test (see tests/throttle_isolation.py).
+from tests.throttle_isolation import fresh_shared_throttle  # noqa: F401
+
 CONTACT_EMAIL = "tester@example.org"
 FAKE_NCBI_KEY = "KEY-0123456789abcdef-SECRET"
 

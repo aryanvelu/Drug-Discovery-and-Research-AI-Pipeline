@@ -21,6 +21,9 @@ import pytest
 
 from bioagents.structure import ResponseCache, StructureHit, StructureHttp
 
+# Autouse: a clean process-wide request throttle per test (see tests/throttle_isolation.py).
+from tests.throttle_isolation import fresh_shared_throttle  # noqa: F401
+
 from . import coords as c
 from . import helpers as h
 

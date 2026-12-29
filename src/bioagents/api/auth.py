@@ -77,7 +77,11 @@ class ApiKeyStore:
                 continue
             name, separator, key = entry.partition(":")
             name, key = name.strip(), key.strip()
-            where = f"entry {position} ({name!r})" if name else f"entry {position}"
+            # Only name the entry when a separator actually split it. Without one, `partition`
+            # returns the WHOLE entry as `name` -- and the likeliest way to write a separator-less
+            # entry is pasting the secret on its own, so quoting `name` here would print the key
+            # into the error, the log and whatever collects it. The position is enough to find it.
+            where = f"entry {position} ({name!r})" if separator and name else f"entry {position}"
             if not separator or not name or not key:
                 raise AuthConfigError(f"{ENV_API_KEYS} {where} is not in the form name:key")
             if not _NAME_PATTERN.match(name):
