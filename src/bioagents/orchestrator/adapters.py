@@ -80,7 +80,7 @@ from bioagents.orchestrator.models import (
     NewLedgerEntry,
     SpecialistName,
     SpecialistTask,
-    estimate_cost,
+    step_usage,
 )
 from bioagents.steplog import MemorySink, StepLogger, StepRecord
 
@@ -152,18 +152,6 @@ def _usage(records: Sequence[StepRecord]) -> dict[str, int]:
         if record.kind == "llm":
             _add_usage(total, record.meta.get("usage"))
     return total
-
-
-def usage_by_model(records: Sequence[StepRecord]) -> dict[str, dict[str, int]]:
-    """Token counts per model id over the specialist's model calls (the loop names each llm step by its model)."""
-    totals: dict[str, dict[str, int]] = {}
-    for record in records:
-        if record.kind != "llm":
-            continue
-        model = record.meta.get("model")
-        model = model if isinstance(model, str) and model else record.name
-        _add_usage(totals.setdefault(model, dict.fromkeys(_USAGE_KEYS, 0)), record.meta.get("usage"))
-    return totals
 
 
 def _ran_tools(records: Sequence[StepRecord]) -> frozenset[str]:
@@ -744,10 +732,15 @@ def run_specialist(env: SpecialistEnv, task: SpecialistTask) -> AgentResult:
 
 
 def _with_usage(env: SpecialistEnv, result: AgentResult, records: Sequence[StepRecord]) -> AgentResult:
-    """The result with its per-model token usage, and a cost estimate when the specialist made a model call."""
-    by_model = usage_by_model(records)
-    cost = estimate_cost(by_model, env.deps.settings.model_prices_usd_per_mtok) if by_model else None
-    return result.model_copy(update={"usage": by_model, "cost_usd": cost})
+    """The result with its per-model token usage, and a cost estimate when the specialist made a model call.
+
+    `step_usage` prices each model call on its own prompt (the shared implementation, also used by the API's
+    `usage_from_steps`): pricing a model's summed tokens read a tiered price at the wrong tier and could
+    overstate a specialist 5x (ticket T15). `cost_usd` stays None, never 0.0, when there was no model call
+    or a model has no price -- agent 19 fails closed on an unknown cost.
+    """
+    counted = step_usage(records, env.deps.settings.model_prices_usd_per_mtok)
+    return result.model_copy(update={"usage": counted.by_model, "cost_usd": counted.cost_usd})
 
 
 def _run(env: SpecialistEnv, task: SpecialistTask, call: _Call, extract: _Extract, child: StepLogger,
