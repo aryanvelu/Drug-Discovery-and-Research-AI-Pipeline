@@ -27,6 +27,7 @@ from bioagents.steplog import MemorySink, StepLogger
 from tests.agents.test_orchestrator import (
     HAIKU,
     OPUS,
+    SONNET,
     World,
     draft,
     end,
@@ -220,7 +221,9 @@ def test_overrun_never_exceeds_the_cap_with_realistic_growing_loops() -> None:
 
 def test_many_cheap_calls_still_run_up_to_the_cap() -> None:
     b = Budget.from_settings(Settings())
-    fake = FakeLLMClient([usage(1_000_000) for _ in range(11)])  # haiku: $0.10 each
+    # $0.10 of Haiku each: a 200k-token prompt is above the 100K threshold, so $0.50/M (contract 20.2). Every
+    # call, and their sum, sit in the same tier, so the arithmetic of "ten cheap calls reach the cap" is unchanged.
+    fake = FakeLLMClient([usage(200_000) for _ in range(11)])
     llm = BudgetedLLM(fake, b)
     for _ in range(9):
         llm.complete(req(HAIKU))
@@ -248,7 +251,8 @@ def test_reserve_setting_default() -> None:
 
 def test_planned_specialists_stop_at_the_reserve_but_the_review_may_start() -> None:
     b = Budget.from_settings(Settings())
-    b.after_call(HAIKU, Usage(input_tokens=6_500_000))  # $0.65: not past 1.00 - 0.35
+    # $0.65, exactly 1.00 - 0.35: 1.3M prompt tokens at Haiku's above-100K rate of $0.50/M (contract 20.2)
+    b.after_call(HAIKU, Usage(input_tokens=1_300_000))
     assert b.before_specialist(keep_reserve=True) is None
     b.after_call(HAIKU, Usage(input_tokens=100))        # just past
     reason = b.before_specialist(keep_reserve=True)
@@ -260,7 +264,7 @@ def test_planned_specialists_stop_at_the_reserve_but_the_review_may_start() -> N
 
 def test_a_zero_reserve_changes_nothing() -> None:
     b = Budget.from_settings(Settings(report_review_reserve_usd=0.0))
-    b.after_call(HAIKU, Usage(input_tokens=9_900_000))
+    b.after_call(HAIKU, Usage(input_tokens=1_980_000))  # $0.99 at the above-100K rate: inside the cap, no reserve
     assert b.before_specialist(keep_reserve=True) is None
 
 
@@ -282,12 +286,14 @@ def test_specialists_stop_at_the_reserve_and_draft_and_review_still_run(tmp_path
         return result("critique", verdict="pass")
 
     script = [plan(ptask(), ptask("variant", "ClinVar on TREM2 R47H?", topic="Variants")), end(),
-              usage(7_000_000),  # the literature specialist's own call: $0.70 on haiku
+              # the literature specialist's own call: $0.70 on Haiku, as 1.4M prompt tokens at the above-100K rate
+              # of $0.50/M (contract 20.2). What this test is about is the $0.70, not the token count.
+              usage(1_400_000),
               draft(topics=[("Literature", ["TREM2 is expressed by microglia [L2]."])]), end(),
               usage(100_000)]    # the review's call
     settings = Settings(reasoning_model=HAIKU)
     w = World(tmp_path, monkeypatch, script, settings=settings, ids={"variant": [4]},
-              behaviours={"literature_qa": _spends(7_000_000, [2]), "critique": review})
+              behaviours={"literature_qa": _spends(1_400_000, [2]), "critique": review})
     report = w.run()
     assert w.agents_called == ["literature_qa", "critique"]
     assert any("Variants (variant): not started" in item and "drafting and review" in item
@@ -296,12 +302,34 @@ def test_specialists_stop_at_the_reserve_and_draft_and_review_still_run(tmp_path
     assert report.cost_usd is not None and report.cost_usd <= 1.0
 
 
+def test_a_long_haiku_specialist_prompt_now_costs_five_times_as_much_and_stops_the_review(tmp_path,
+                                                                                         monkeypatch) -> None:
+    """The behaviour change of contract 20.2, pinned rather than papered over: the same scripted run with a
+    7M-token Haiku specialist call, which the old flat price put at $0.70, now costs $3.50 and passes the $1 cap,
+    so drafting and agent 18's review never start. Before the fix the report said the cap was respected."""
+    reviewed: list[Any] = []
+
+    def review(env: Any, task: Any) -> Any:
+        reviewed.append(task)
+        return result("critique", verdict="pass")
+
+    script = [plan(ptask(), ptask("variant", "ClinVar on TREM2 R47H?", topic="Variants")), end(), usage(7_000_000)]
+    w = World(tmp_path, monkeypatch, script, settings=Settings(reasoning_model=HAIKU), ids={"variant": [4]},
+              behaviours={"literature_qa": _spends(7_000_000, [2]), "critique": review})
+    report = w.run()
+    assert w.agents_called == ["literature_qa"]  # no second specialist, and no review
+    assert reviewed == []
+    assert report.status == "budget_stopped" and "report_max_usd" in (report.budget_stop_reason or "")
+    assert report.cost_usd == pytest.approx(3.5)  # 7,000,000 x $0.50/M, the rate Anthropic bills above 100K
+    assert report.finalised is False
+
+
 def test_with_opus_drafting_a_reserve_stop_cannot_overrun_the_cap(tmp_path, monkeypatch) -> None:
     """Opus as the writer (report_model, set explicitly: the default is Sonnet since contract 19.11): once the
-    reserve is passed ($0.70), an Opus draft call projects $0.42 ($0.10 input at the cache-write rate + $0.32 output) and is refused, so the report is
+    reserve is passed ($0.70, scripted as 1.4M Haiku prompt tokens at $0.50/M), an Opus draft call projects $0.42 ($0.10 input at the cache-write rate + $0.32 output) and is refused, so the report is
     budget-stopped, but the spend never crosses the cap (recorded for the owner: the UNCALIBRATED $0.35 reserve
     is smaller than one projected Opus call)."""
-    script = [plan(ptask(), ptask("variant", "ClinVar on TREM2 R47H?", topic="Variants")), end(), usage(7_000_000)]
+    script = [plan(ptask(), ptask("variant", "ClinVar on TREM2 R47H?", topic="Variants")), end(), usage(1_400_000)]
     w = World(tmp_path, monkeypatch, script, settings=Settings(report_model=OPUS), ids={"variant": [4]},
               behaviours={"literature_qa": _spends(0, [2])})
     report = w.run()
@@ -311,18 +339,18 @@ def test_with_opus_drafting_a_reserve_stop_cannot_overrun_the_cap(tmp_path, monk
 
 
 def test_with_sonnet_drafting_the_same_reserve_stop_still_drafts_and_reviews(tmp_path, monkeypatch) -> None:
-    """The default writer, Sonnet ($2/$10): the same $0.70 spend leaves room for a draft call (projected about
+    """The default writer, Sonnet ($2/$10, untiered): the same $0.70 spend leaves room for a draft call (projected about
     $0.21 for a first call), so drafting and the review run and the report is finalised inside the cap."""
     def review(env: Any, task: Any) -> Any:
         env.llm.complete(LLMRequest(model=HAIKU, system="critic", messages=[Message(role="user", content="r")]))
         return result("critique", verdict="pass")
 
-    script = [plan(ptask(), ptask("variant", "ClinVar on TREM2 R47H?", topic="Variants")), end(), usage(7_000_000),
+    script = [plan(ptask(), ptask("variant", "ClinVar on TREM2 R47H?", topic="Variants")), end(), usage(1_400_000),
               draft(topics=[("Literature", ["TREM2 is expressed by microglia [L2]."])]), end(), usage(0)]
     w = World(tmp_path, monkeypatch, script, ids={"variant": [4]},
               behaviours={"literature_qa": _spends(0, [2]), "critique": review})
     report = w.run()
-    assert w.settings.report_model == "claude-sonnet-5-5"
+    assert w.settings.report_model == SONNET == "claude-sonnet-5-6"  # owner 2026-12-29, contract 20.2
     assert w.agents_called == ["literature_qa", "critique"]
     assert report.status == "ok", report.message
     assert report.cost_usd is not None and report.cost_usd <= 1.0

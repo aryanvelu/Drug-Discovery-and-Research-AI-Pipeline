@@ -60,7 +60,11 @@ CTX = ToolContext(run_id=RUN)
 LIT_Q = "When was the TREM2 microglia paper in the index published?"
 ORCH_Q = "What do TREM2 variants and TREM2 levels tell us about Alzheimer disease?"
 
-HAIKU, SONNET, OPUS, FABLE = "claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1"
+# The routed defaults (CLAUDE.md's model-routing block, contract 20.2, owner 2026-12-29): the reasoning, report and
+# critic routes moved to the 5-6 generation at identical prices. The superseded 5-5 ids stay priced so they can be
+# pinned through the environment, and are written out in full wherever a test pins one on purpose.
+HAIKU, SONNET, OPUS, FABLE = "claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6", "claude-fable-5-1"
+OLD_SONNET, OLD_OPUS = "claude-sonnet-5-5", "claude-opus-5-5"
 
 
 # ====================================================================== ledger entries
@@ -281,9 +285,27 @@ def budget(settings: Settings | None = None, **overrides: Any) -> Budget:
 
 
 def test_prices_are_the_claude_md_ones() -> None:
-    # Sonnet from Anthropic's model docs (contract 19.11; CLAUDE.md now lists it too); the others from CLAUDE.md.
-    assert Settings().model_prices_usd_per_mtok == {HAIKU: (0.10, 0.50), SONNET: (2.0, 10.0), OPUS: (4.0, 20.0),
-                                                    FABLE: (10.0, 50.0)}
+    """Exactly the table CLAUDE.md's model-routing block and contract 20.2 document, so the code's prices and the
+    documented prices cannot drift apart.
+
+    CLAUDE.md: Haiku 5.5 "$0.10 / $0.50 per M tokens up to a 100K-token prompt, $0.50 / $2.50 above it"; Opus 5.6
+    $4 / $20; Sonnet 5.6 $2 / $10; Fable 5.1 $10 / $50; and "the previous IDs stay priced in
+    model_prices_usd_per_mtok, so REASONING_MODEL / REPORT_MODEL / CRITIC_MODEL can pin them without the budget
+    failing closed" -- hence the 5-5 rows at the same prices as their 5-6 replacements.
+    """
+    documented = {
+        HAIKU: (0.10, 0.50, 100_000, 0.50, 2.50),
+        SONNET: (2.0, 10.0), OLD_SONNET: (2.0, 10.0),
+        OPUS: (4.0, 20.0), OLD_OPUS: (4.0, 20.0),
+        FABLE: (10.0, 50.0),
+    }
+    prices = Settings().model_prices_usd_per_mtok
+    assert set(prices) == set(documented)  # no model priced in code that the docs do not list, and none missing
+    for model, value in documented.items():
+        assert prices[model] == pytest.approx(value), model
+    # and every model the defaults actually route to is one of them (an unpriced default fails every run closed)
+    s = Settings()
+    assert {s.agent_model, s.reasoning_model, s.report_model, s.critic_model} <= set(prices)
 
 
 def test_the_owner_budget_is_the_default() -> None:
@@ -292,15 +314,21 @@ def test_the_owner_budget_is_the_default() -> None:
 
 
 @pytest.mark.parametrize("model, usage, expected", [
-    (HAIKU, {"input_tokens": 1_000_000}, 0.10),
-    (HAIKU, {"output_tokens": 1_000_000}, 0.50),
+    # Haiku's input price is $0.10/M only inside its base tier, so the rate is read off a 100,000-token prompt
+    # (contract 20.2); a 1M-token prompt is above the threshold and is billed at $0.50/M.
+    (HAIKU, {"input_tokens": 100_000}, 0.01),
+    (HAIKU, {"input_tokens": 1_000_000}, 0.50),
+    (HAIKU, {"output_tokens": 1_000_000}, 0.50),  # output alone: the prompt is empty, so the base tier
     (OPUS, {"input_tokens": 1_000_000, "output_tokens": 1_000_000}, 24.0),
     (FABLE, {"input_tokens": 1_000_000, "output_tokens": 1_000_000}, 60.0),
     # cache tokens at Anthropic's documented rates (contract 19.10): a read at 0.1x the input price, a 5-minute
     # write at 1.25x it
     (OPUS, {"cache_read_tokens": 1_000_000}, 0.4),
     (OPUS, {"cache_write_tokens": 1_000_000}, 5.0),
-    (HAIKU, {"cache_read_tokens": 500_000, "cache_write_tokens": 500_000}, 0.0675),
+    # The mixed read/write shape, inside one Haiku tier and then above it: (0.1 x reads + 1.25 x writes) at the
+    # tier's input rate. 100,000 prompt tokens -> $0.10/M; 1,000,000 -> $0.50/M, five times as much.
+    (HAIKU, {"cache_read_tokens": 50_000, "cache_write_tokens": 50_000}, 0.00675),
+    (HAIKU, {"cache_read_tokens": 500_000, "cache_write_tokens": 500_000}, 0.3375),
 ])
 def test_call_cost_from_tokens(model: str, usage: dict[str, int], expected: float) -> None:
     assert call_cost_usd(model, usage, Settings().model_prices_usd_per_mtok) == pytest.approx(expected)
@@ -334,7 +362,8 @@ def test_cost_reaching_one_dollar_refuses_the_next_call_before_it_is_sent() -> N
 def test_a_call_whose_projection_fits_is_sent_near_the_cap() -> None:
     """Live-run fix 4a: near the cap, a call is still sent when its projected cost fits (a small Haiku call)."""
     b = budget()
-    fake = FakeLLMClient([usage_response(9_700_000), usage_response(0)])  # Haiku: $0.97 spent
+    # 1.94M prompt tokens are above Haiku's 100K threshold, so they bill at $0.50/M (contract 20.2): $0.97 spent.
+    fake = FakeLLMClient([usage_response(1_940_000), usage_response(0)])
     llm = BudgetedLLM(fake, b)
     llm.complete(request(HAIKU))
     small = request(HAIKU).model_copy(update={"max_tokens": 1000})
@@ -350,11 +379,14 @@ def test_ten_calls_of_ten_cents_stop_exactly_at_one_dollar_with_no_float_drift()
         running += 0.1  # a running total, as a per-call cost accumulator would keep it (sum() compensates)
     assert running < 1.0
     b = budget()
-    fake = FakeLLMClient([usage_response(1_000_000) for _ in range(11)])  # haiku: 1M input tokens = $0.10
+    # Ten cents of Haiku each: every call's prompt is 200k tokens, above the 100K threshold, so $0.50/M applies
+    # to all ten and to their sum (contract 20.2) -- one tier throughout, so "ten calls of ten cents" still holds.
+    fake = FakeLLMClient([usage_response(200_000) for _ in range(11)])
     llm = BudgetedLLM(fake, b)
     for _ in range(10):
         llm.complete(request(HAIKU))
-    assert b.cost_usd() == 1.0
+    assert b.cost_usd() == pytest.approx(1.0)
+    # the non-drift proof: a running float total would be under $1 here and would let an eleventh call through
     with pytest.raises(BudgetExceeded):
         llm.complete(request(HAIKU))
     assert len(fake.requests) == 10
@@ -1123,7 +1155,8 @@ def test_specialist_model_calls_go_through_the_budget(tmp_path, monkeypatch) -> 
         env.llm.complete(request(HAIKU))
         return result("literature_qa", [2])
 
-    script = [plan(ptask()), end(), usage_response(1_000_000),  # the specialist's own call: $0.10 on haiku
+    # the specialist's own call: 200k prompt tokens on Haiku, above its 100K tier, so $0.50/M = $0.10
+    script = [plan(ptask()), end(), usage_response(200_000),
               draft(topics=[("Literature", ["TREM2 is expressed by microglia [L2]."])]), end()]
     w = World(tmp_path, monkeypatch, script, behaviours={"literature_qa": calls_the_model})
     report = w.run()
@@ -1139,7 +1172,7 @@ def test_a_specialist_spending_the_dollar_stops_the_next_specialist(tmp_path, mo
         return result("literature_qa", [2])
 
     script = [plan(ptask(), ptask("variant", "ClinVar on TREM2 R47H?", topic="Variants")), end(),
-              usage_response(10_000_000)]  # haiku: 10M input = $1.00
+              usage_response(10_000_000)]  # haiku above its 100K tier: 10M input at $0.50/M = $5.00, past the cap
     w = World(tmp_path, monkeypatch, script, behaviours={"literature_qa": expensive}, ids={"variant": [4]})
     report = w.run()
     assert w.agents_called == ["literature_qa"]

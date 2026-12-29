@@ -199,17 +199,24 @@ class TestCallCost:
     def test_multipliers(self):
         assert (CACHE_READ_INPUT_MULTIPLIER, CACHE_WRITE_INPUT_MULTIPLIER) == (0.1, 1.25)
 
+    # n is a prompt inside the base tier of every priced model (Haiku's threshold is 100,000 tokens since contract
+    # 20.2, Opus has no tier at all): the multiplier property holds *within* a tier, so the usages compared here
+    # must sit in the same one or the test would be measuring the tier instead of the multiplier.
+    BASE_TIER_TOKENS = 100_000
+
     @pytest.mark.parametrize("model", [HAIKU, OPUS])
     def test_reads_only_cost_a_tenth_of_input(self, model):
-        n = 1_000_000
+        n = self.BASE_TIER_TOKENS
         assert call_cost_usd(model, {"cache_read_tokens": n}, PRICES) == pytest.approx(
             0.1 * call_cost_usd(model, {"input_tokens": n}, PRICES))
-        assert call_cost_usd(model, {"cache_read_tokens": n}, PRICES) == pytest.approx(0.1 * PRICES[model][0])
+        assert call_cost_usd(model, {"cache_read_tokens": n}, PRICES) == pytest.approx(
+            0.1 * PRICES[model][0] * n / 1_000_000)
 
     @pytest.mark.parametrize("model", [HAIKU, OPUS])
     def test_writes_only_cost_one_and_a_quarter_input(self, model):
-        n = 1_000_000
-        assert call_cost_usd(model, {"cache_write_tokens": n}, PRICES) == pytest.approx(1.25 * PRICES[model][0])
+        n = self.BASE_TIER_TOKENS
+        assert call_cost_usd(model, {"cache_write_tokens": n}, PRICES) == pytest.approx(
+            1.25 * PRICES[model][0] * n / 1_000_000)
 
     def test_mixed_case_by_hand(self):
         # Opus $4 in / $20 out per M: 2,000 uncached + 0.1 * 80,000 reads + 1.25 * 4,000 writes = 15,000 input-
@@ -244,8 +251,10 @@ class TestCallCost:
         assert estimate_cost({HAIKU: {"cache_read_tokens": 10}, "claude-mystery-9": usage}, PRICES) is None
 
     def test_estimate_cost_sums_cache_priced_models(self):
-        usage = {HAIKU: {"cache_read_tokens": 1_000_000}, OPUS: {"cache_write_tokens": 1_000_000}}
-        assert estimate_cost(usage, PRICES) == pytest.approx(0.01 + 5.0)
+        # Haiku's 100,000 reads stay inside its base tier ($0.10/M, contract 20.2): 0.1 x 100,000 x $0.10/M =
+        # $0.001. Opus is untiered: 1.25 x 1,000,000 x $4/M = $5.00.
+        usage = {HAIKU: {"cache_read_tokens": self.BASE_TIER_TOKENS}, OPUS: {"cache_write_tokens": 1_000_000}}
+        assert estimate_cost(usage, PRICES) == pytest.approx(0.001 + 5.0)
 
 
 # ====================================================================== the report budget

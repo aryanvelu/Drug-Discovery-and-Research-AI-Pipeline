@@ -111,7 +111,7 @@ def plain(n: int, word: str = "evidence") -> list[str]:
 def test_report_model_default_and_price() -> None:
     s = Settings()
     assert s.report_model == SONNET
-    assert s.model_prices_usd_per_mtok[SONNET] == (2.0, 10.0)
+    assert s.model_prices_usd_per_mtok[SONNET] == pytest.approx((2.0, 10.0))  # the 5-6 generation costs the same
     # the other routes are unchanged
     assert (s.agent_model, s.reasoning_model) == (HAIKU, OPUS)
 
@@ -167,6 +167,9 @@ def test_critic_model_defaults_to_sonnet_and_reasoning_model_stays_opus() -> Non
     assert s.critic_model == SONNET and s.reasoning_model == OPUS
 
 
+# The override values are the superseded `claude-opus-5-5` and the current `claude-haiku-5-5` on purpose: both are
+# still priced (contract 20.2), so pinning either is a legitimate thing an owner may do. The point of these two tests
+# is that the override reaches exactly one field, so the *untouched* expectations are the current 5-6 defaults.
 @pytest.mark.parametrize("value", ["claude-opus-5-5", "claude-haiku-5-5"])
 def test_critic_model_env_override(tmp_path: Path, value: str) -> None:
     s = load_settings(env_file=tmp_path / "missing.env", environ={"CRITIC_MODEL": value})
@@ -183,7 +186,7 @@ def test_report_model_env_override(tmp_path: Path, value: str) -> None:
 
 def test_report_model_from_an_env_file(tmp_path: Path) -> None:
     env_file = tmp_path / "test.env"
-    env_file.write_text("REPORT_MODEL=claude-opus-5-5\n")
+    env_file.write_text(f"REPORT_MODEL={OPUS}\n")
     assert load_settings(env_file=env_file, environ={}).report_model == OPUS
 
 
@@ -202,7 +205,7 @@ def test_report_model_env_reaches_the_planner(tmp_path, monkeypatch) -> None:
 # ====================================================================== fail closed
 
 
-@pytest.mark.parametrize("model", ["claude-mystery-9", "claude-sonnet-4-5", "Claude-Sonnet-5-5", ""])
+@pytest.mark.parametrize("model", ["claude-mystery-9", "claude-sonnet-4-5", "Claude-Sonnet-5-6", ""])
 def test_an_unknown_report_model_fails_closed_before_any_request(tmp_path, monkeypatch, model) -> None:
     w = World(tmp_path, monkeypatch, [HAPPY_PLAN, end(), HAPPY_DRAFT, end()], settings=Settings(report_model=model))
     report = w.run()
@@ -212,11 +215,35 @@ def test_an_unknown_report_model_fails_closed_before_any_request(tmp_path, monke
 
 
 def test_removing_sonnet_from_the_price_table_fails_closed(tmp_path, monkeypatch) -> None:
-    """The reason the price was added (19.11): without it the default planner's first call is refused."""
+    """The reason the price was added (19.11): without it the default planner's first call is refused.
+
+    It must be the id the default *actually uses* that is removed. Since contract 20.2 the superseded
+    `claude-sonnet-5-5` row is kept in the table on purpose (so REPORT_MODEL can pin it), and removing that row
+    alone would leave the run perfectly healthy -- see the twin below, which is what stops this test passing for
+    the wrong reason.
+    """
+    assert Settings().report_model == SONNET
     prices = {k: v for k, v in PRICES.items() if k != SONNET}
+    assert "claude-sonnet-5-5" in prices  # still listed, still unused by the default, and no rescue
     w = World(tmp_path, monkeypatch, [HAPPY_PLAN, end()], settings=Settings(model_prices_usd_per_mtok=prices))
     report = w.run()
     assert w.fake.requests == [] and report.status == "budget_stopped"
+    # refused for the right reason: the planner's own model has no price, not some later limit
+    reason = report.budget_stop_reason or ""
+    assert "cost unknown" in reason and SONNET in reason
+    assert report.cost_usd == 0.0 and report.steps_used == 0
+
+
+def test_removing_only_the_superseded_sonnet_price_changes_nothing(tmp_path, monkeypatch) -> None:
+    """The accepted twin for the test above: the previous generation's row is priced but unused, so dropping it
+    leaves a default report running normally. Together the two tests pin *which* row the budget depends on."""
+    prices = {k: v for k, v in PRICES.items() if k != "claude-sonnet-5-5"}
+    assert SONNET in prices
+    w = World(tmp_path, monkeypatch, [HAPPY_PLAN, end(), HAPPY_DRAFT, end()],
+              settings=Settings(model_prices_usd_per_mtok=prices))
+    report = w.run()
+    assert report.status == "ok", report.message
+    assert [r.model for r in w.fake.requests] == [SONNET] * 4
 
 
 # ====================================================================== 15 sentences: submit_draft
