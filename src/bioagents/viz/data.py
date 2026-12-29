@@ -685,27 +685,40 @@ def target_evidence_spec(ranking: Any, *, top_n: int = 10, title: str | None = N
                 names.append(name)
     names.sort()
 
+    # One label per row, de-duplicated once across the rows rather than per series: a series that
+    # leaves an excluded component out is shorter than the others, so numbering clipped twins inside
+    # each series would put two rows' segments on one bar.
+    row_labels = [
+        point.label
+        for point in _deduplicate_labels([
+            ChartPoint(label=_text(row.get("target_symbol") or row.get("target_id"), 40) or "unnamed target")
+            for row in shown
+        ])
+    ]
+
     excluded: list[ChartPoint] = []
     series: list[ChartSeries] = []
     hatches = ("", "//", "..", "xx", "\\\\", "++")
     markers: tuple[MarkerShape, ...] = ("circle", "square", "triangle", "diamond", "cross")
     for index, name in enumerate(names):
         points: list[ChartPoint] = []
-        for row in shown:
-            label = _text(row.get("target_symbol") or row.get("target_id"), 40) or "unnamed target"
+        for row, label in zip(shown, row_labels, strict=True):
             component = next(
                 (item for item in _rows(row.get("components")) if _text(item.get("name"), 40) == name), None
             )
             weighted = _number(component.get("weighted")) if component is not None else 0.0
             if component is not None and not component.get("present", True):
+                # Excluded means not plotted: the row keeps its reason and its place in the excluded
+                # count, and contributes no segment (the stacked drawer reads a missing label as 0.0).
                 excluded.append(
                     ChartPoint(label=f"{label} / {name}", reason="Open Targets lists no evidence of these datatypes")
                 )
+                continue
             note = "text-mined co-mention" if component is not None and component.get("text_mined") else ""
             points.append(ChartPoint(label=label, value=weighted if weighted is not None else 0.0, note=note))
         series.append(
             ChartSeries(
-                name=name, points=_deduplicate_labels(points), hatch=hatches[index % len(hatches)],
+                name=name, points=points, hatch=hatches[index % len(hatches)],
                 marker=markers[index % len(markers)],
             )
         )
@@ -880,11 +893,18 @@ def trials_landscape_spec(
     field = {"phase": "by_phase", "status": "by_status", "sponsor_class": "by_sponsor_class"}[by]
     heading = title or f"Clinical trials by {by.replace('_', ' ')}"
     rows = _rows(data.get(field))
-    points = [
-        ChartPoint(label=_text(row.get("key"), 40) or "not stated", value=count)
-        for row in rows
-        if (count := _number(row.get("n"))) is not None
-    ]
+    points: list[ChartPoint] = []
+    excluded: list[ChartPoint] = []
+    for row in rows:
+        label = _text(row.get("key"), 40) or "not stated"
+        count = _number(row.get("n"))
+        if count is None:
+            # A count that vanished with no trace is the failure this module exists to prevent.
+            excluded.append(
+                ChartPoint(label=label, reason="the registry's count for this row could not be read")
+            )
+            continue
+        points.append(ChartPoint(label=label, value=count))
     extra_points: list[ChartPoint] = []
     if by == "phase":
         for label, key in (
@@ -894,11 +914,12 @@ def trials_landscape_spec(
             count = _number(data.get(key))
             if count:
                 extra_points.append(ChartPoint(label=label, value=count))
+    kept_excluded, cut_notes = _clip_excluded(excluded)
     if not points and not extra_points:
         return no_data_spec(
             "bar", heading, f"this landscape carries no {by.replace('_', ' ')} counts",
             source=source, tier=tier, x_label=by.replace("_", " "), y_label="trials",
-            notes=_notes_from(data, "caveats"),
+            notes=_notes_from(data, "caveats") + cut_notes, excluded=kept_excluded,
         )
     series = [
         ChartSeries(
@@ -921,6 +942,7 @@ def trials_landscape_spec(
     if registry_total and trials:
         notes.append(f"{int(trials)} of the registry's own {int(registry_total)} matching record(s) were read.")
     notes.extend(_notes_from(data, "caveats"))
+    notes.extend(cut_notes)
     return ChartSpec(
         kind="bar",
         title=heading,
@@ -928,6 +950,7 @@ def trials_landscape_spec(
         x_label=by.replace("_", " "),
         y_label="number of trials",
         series=series,
+        excluded=kept_excluded,
         notes=notes[:MAX_NOTES],
         data_source=_text(source, 400),
         evidence_tier=tier,
