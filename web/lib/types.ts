@@ -119,7 +119,43 @@ export interface AgentDescriptor {
   name: string;
   description?: string;
   input_schema?: InputSchema | null;
+  /**
+   * False when this deployment cannot run the agent at all — a missing NCBI contact address, no Vina
+   * binary — so a run would be refused with 503 before it started. Optional on purpose: an API that
+   * predates this field sends neither, and `agentAvailability` then treats the agent as runnable.
+   */
+  available?: boolean;
+  /** The service's own sentence for why, naming the capability and its environment variable. */
+  unavailable_reason?: string | null;
   [key: string]: unknown;
+}
+
+/** An agent's availability as the UI needs it: a definite boolean and a sentence that is never empty. */
+export interface AgentAvailability {
+  available: boolean;
+  /** Empty when available. Otherwise always something a person can read, even if the API sent no reason. */
+  reason: string;
+}
+
+/**
+ * Whether this deployment can run the agent, read defensively.
+ *
+ * Only an explicit `available: false` marks an agent as unrunnable. An absent field, a null, or
+ * anything that is not a boolean means "the API did not say", and the UI must then behave exactly as it
+ * did before this field existed: show the form and let the run decide. Refusing to run an agent because
+ * an older API did not describe it would break the UI against the very deployments it has to keep
+ * working with.
+ */
+export function agentAvailability(agent: AgentDescriptor): AgentAvailability {
+  if (agent.available !== false) return { available: true, reason: "" };
+  const given = typeof agent.unavailable_reason === "string" ? agent.unavailable_reason.trim() : "";
+  return {
+    available: false,
+    reason:
+      given.length > 0
+        ? given
+        : "This deployment is not configured to run this agent, and gave no further detail.",
+  };
 }
 
 // ---------------------------------------------------------------------------- claims

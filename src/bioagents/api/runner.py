@@ -27,7 +27,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Final, Protocol
 
 from bioagents.api.schemas import REQUEST_MODELS, StrictModel, UsageSummary
 from bioagents.config import Settings, load_settings
@@ -44,6 +44,69 @@ class AgentUnavailable(RuntimeError):
 
 class RunNotRecorded(RuntimeError):
     """The run needs a `runs` row and the database could not give it one (agent 19 only)."""
+
+
+# ------------------------------------------------------------------- what this deployment can run at all
+#
+# One source of truth for "can this deployment run that agent". `AgentRunner.run` refuses on it (through
+# `_check_available`) and `/v1/agents` reports it (through `AgentRunner.unavailable_reason`), so the
+# listing and the run path read the same predicate and the same sentence and cannot drift apart: a
+# listing that says "available" followed by a run that raises `AgentUnavailable` is impossible by
+# construction, not by two copies of a condition happening to match.
+
+
+@dataclass(frozen=True)
+class Capability:
+    """Something a deployment must provide, and the agents that cannot run without it.
+
+    `requirement` names the missing *capability* and the environment variable that supplies it -- never a
+    path, a hostname or a value. The variable's name is in the public deployment docs; what it is set to
+    is not, and a reason string is shown to anyone who can list the agents.
+    """
+
+    agents: frozenset[str]
+    requirement: str
+    configured: Callable[[Settings], bool]
+
+    @property
+    def reason(self) -> str:
+        """The sentence a caller is given: the requirement, plus the fact that it is not met here."""
+        return f"{self.requirement} and this deployment has none"
+
+
+# Agents 1-4 call NCBI with a contact address (E-utilities requires one); agent 10 shells out to the
+# hand-installed AutoDock Vina binary, which no container image contains.
+NCBI_CONTACT: Final = Capability(
+    agents=frozenset({"ask"}),
+    requirement="agents 1-4 need a contact address for NCBI (NCBI_EMAIL)",
+    configured=lambda settings: bool(settings.ncbi_email),
+)
+VINA_BINARY: Final = Capability(
+    agents=frozenset({"dock"}),
+    requirement="agent 10 needs the AutoDock Vina binary (VINA_BINARY)",
+    configured=lambda settings: settings.vina_binary is not None,
+)
+
+CAPABILITIES: Final[tuple[Capability, ...]] = (NCBI_CONTACT, VINA_BINARY)
+
+# A capability guarding an agent name no endpoint serves would gate nothing and be reported about nothing.
+assert set().union(*(capability.agents for capability in CAPABILITIES)) <= set(REQUEST_MODELS), (
+    "every capability must name agents this API actually serves"
+)
+
+
+def unavailable_reason(agent: str, settings: Settings) -> str | None:
+    """Why this deployment cannot run `agent` at all, or None when it can.
+
+    Only configuration is inspected: nothing here calls a model, touches the database or reaches the
+    network, so `/v1/agents` can ask it for all fourteen agents on every request. An agent needing two
+    missing capabilities is reported by the first of them, since one blocking reason is enough to stop a
+    caller filling in the form.
+    """
+    for capability in CAPABILITIES:
+        if agent in capability.agents and not capability.configured(settings):
+            return capability.reason
+    return None
 
 
 @dataclass(frozen=True)
@@ -63,6 +126,15 @@ class Runner(Protocol):
     def run(self, agent: str, payload: StrictModel, *, caller: str,
             on_run_id: Callable[[str], None] | None = None) -> RunOutcome:
         """Run one agent for one request and return its outcome."""
+        ...
+
+    def unavailable_reason(self, agent: str) -> str | None:
+        """Why this deployment cannot run that agent at all, or None when it can.
+
+        `/v1/agents` calls this so a caller is told before filling in a form, and `run` refuses on the
+        very same answer. A runner that answered one thing here and did another in `run` would be the
+        bug this method exists to prevent, so implement it by asking it inside `run` as well.
+        """
         ...
 
 
@@ -262,7 +334,7 @@ class AgentRunner:
 
         email = self._settings.ncbi_email
         if not email:  # `_check_available` has already said so; never let an empty contact reach NCBI
-            raise AgentUnavailable("agents 1-4 need a contact address for NCBI (NCBI_EMAIL)")
+            raise AgentUnavailable(NCBI_CONTACT.requirement)
         # A placeholder id carrying the Postgres sink: the pipeline re-points the logger at the run row it
         # creates, and keeps the sinks, so the steps land on that row (as `cli.cmd_ask` does).
         step_logger, memory, postgres = self._build_logger(None, to_postgres=True)
@@ -294,16 +366,18 @@ class AgentRunner:
 
     # ------------------------------------------------------------------------------- availability checks
 
+    def unavailable_reason(self, agent: str) -> str | None:
+        """Why this deployment cannot run `agent`, or None when it can (see the module's `CAPABILITIES`).
+
+        This is what `/v1/agents` reports and what `run` refuses on, so the two cannot disagree.
+        """
+        return unavailable_reason(agent, self._settings)  # the module function above, not this method
+
     def _check_available(self, agent: str) -> None:
         """Refuse before any run row or model call when this deployment cannot run the agent at all."""
-        if agent == "ask" and not self._settings.ncbi_email:
-            raise AgentUnavailable(
-                "agents 1-4 need a contact address for NCBI (NCBI_EMAIL) and this deployment has none"
-            )
-        if agent == "dock" and self._settings.vina_binary is None:
-            raise AgentUnavailable(
-                "agent 10 needs the AutoDock Vina binary (VINA_BINARY) and this deployment has none"
-            )
+        reason = self.unavailable_reason(agent)
+        if reason is not None:
+            raise AgentUnavailable(reason)
 
     # ---------------------------------------------------------------------------- run rows and step logs
 
@@ -645,10 +719,15 @@ assert set(_HANDLERS) | {"ask"} == set(REQUEST_MODELS), "every agent needs a han
 
 
 __all__ = [
+    "CAPABILITIES",
+    "NCBI_CONTACT",
+    "VINA_BINARY",
     "AgentRunner",
     "AgentUnavailable",
+    "Capability",
     "RunNotRecorded",
     "RunOutcome",
     "Runner",
+    "unavailable_reason",
     "usage_from_steps",
 ]
