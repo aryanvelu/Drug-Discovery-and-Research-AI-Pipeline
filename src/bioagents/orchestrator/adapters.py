@@ -25,6 +25,13 @@ orchestrator cites only verified ones. Raw tool outputs the reports also carry (
 agent 12 `rankings`, agent 13 memberships, agent 14 landscapes) are not ledgered: a model-written
 statement about them is, and only after the specialist's guard accepted it.
 
+HTTP clients are the process's, not the specialist's (ticket T8): every client above comes from the
+CLI's `_*_http` helpers, which hand out one client -- one connection pool -- per source from
+`Deps.http` when the run has one, so eight specialists share one set of clients instead of building
+(and leaking) one set each. `run_specialist` holds a lease on the pool for the length of each specialist, so
+the clients cannot be closed under a running one. Nothing about a request changes: same hosts, same
+headers, same per-host spacing, same retries, same caches.
+
 Runs: the specialist logs into the orchestrator's run (its steps are relayed to the orchestrator's step
 logger, so they land under that run id in order), its findings carry that run id, and they go to agent 4
 through the CLI's `curate_findings`, as every CLI run does (19's rule: specialists' findings still go
@@ -36,6 +43,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -43,16 +51,25 @@ from pydantic import ValidationError
 
 from bioagents.cli import (
     Deps,
+    _cellxgene_http,
+    _chembl_http,
     _conn_factory,
+    _ctgov_http,
     _embedder,
     _final_run_status,
     _genomics_http,
-    _http_cache,
+    _gnomad_http,
+    _http_cache,  # kept: the adapters no longer build caches themselves, but callers reach it through here
     _identity_http,
     _llm,
+    _opentargets_http,
+    _reactome_http,
     _safe_detail,
     _session,
+    _string_http,
     _structure_http,
+    _transcripts_http,
+    _variant_http,
     check_gene_protein_pairs,
     curate_findings,
     structure_finding_protein,
@@ -223,29 +240,24 @@ def _call_structure(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -
 
 def _call_variant(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> Any:
     from bioagents.agents.variant_interpreter import interpret_variant
-    from bioagents.variants.gnomad import gnomad_http_client
-    from bioagents.variants.normalise import variant_http_client
 
     # Agent 7's own clients (as gene_profile.make_profile_clients builds them): the variant client reaches the
     # normalisers, ClinVar, Ensembl and dbSNP, and gnomAD's client is spaced by Settings.gnomad_min_interval_s,
     # which the variant tools check before they are built. The generic genomics client passes neither check.
     deps = env.deps
-    return interpret_variant(env.llm, env.conn_factory, env.embedder,
-                             variant_http_client(deps.settings, _http_cache(deps, "variants")),
-                             gnomad_http_client(deps.settings, _http_cache(deps, "gnomad")), task.question,
-                             settings=deps.settings, session=_session(), logger=log,
+    return interpret_variant(env.llm, env.conn_factory, env.embedder, _variant_http(deps), _gnomad_http(deps),
+                             task.question, settings=deps.settings, session=_session(), logger=log,
                              structure_http=_structure_http(deps))
 
 
 def _call_transcripts(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> Any:
     from bioagents.agents.transcript_analyst import analyse_transcripts
-    from bioagents.transcripts.ensembl import make_transcripts_client
 
     # `http` must be agent 8's transcripts client (Ensembl REST, NCBI FTP, GTEx; make_transcript_tools); the
     # generic genomics client cannot reach Ensembl. Its cache is kept apart from the background directory.
     deps = env.deps
-    return analyse_transcripts(env.llm, env.conn_factory, env.embedder,
-                               make_transcripts_client(deps.cache_dir / "transcripts_http"), _identity_http(deps),
+    return analyse_transcripts(env.llm, env.conn_factory, env.embedder, _transcripts_http(deps),
+                               _identity_http(deps),
                                task.question, gene=task.gene or "", settings=deps.settings, session=_session(),
                                cache_dir=deps.cache_dir / "transcripts", structure_http=_structure_http(deps),
                                logger=log)
@@ -253,19 +265,17 @@ def _call_transcripts(env: SpecialistEnv, task: SpecialistTask, log: StepLogger)
 
 def _call_singlecell(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> Any:
     from bioagents.agents.singlecell_analyst import analyse_single_cell
-    from bioagents.singlecell.catalogue import make_cellxgene_client
 
     # `cxg_http` must reach the CELLxGENE curation API, which the generic genomics client's host list lacks.
     deps = env.deps
     return analyse_single_cell(env.llm, env.conn_factory, env.embedder, _genomics_http(deps),
-                               make_cellxgene_client(deps.cache_dir / "cellxgene"), task.question,
+                               _cellxgene_http(deps), task.question,
                                settings=deps.settings,
                                session=_session(), cache_dir=deps.cache_dir / "singlecell", logger=log)
 
 
 def _call_dock(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> Any:
     from bioagents.agents.docking_agent import run_docking_screen
-    from bioagents.compounds.chembl import compounds_http_client
 
     deps = env.deps
     if deps.settings.vina_binary is None:
@@ -273,7 +283,7 @@ def _call_dock(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> Any
         return AgentResult(agent="dock", status="refused",
                            summary="VINA_BINARY is not set, so agent 10 (local Vina only) did not run")
     return run_docking_screen(env.llm, env.conn_factory, env.embedder, _structure_http(deps),
-                              compounds_http_client(deps.settings, cache=_http_cache(deps, "chembl")),
+                              _chembl_http(deps),
                               task.question, settings=deps.settings, session=_session(),
                               work_dir=deps.work_dir / "docking", library=tuple(task.smiles),
                               hgnc_id=task.hgnc_id, uniprot_id=task.uniprot_id, logger=log)
@@ -281,11 +291,9 @@ def _call_dock(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> Any
 
 def _call_compound(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> Any:
     from bioagents.agents.medchem import analyse_compound
-    from bioagents.compounds.chembl import compounds_http_client
 
     deps = env.deps
-    return analyse_compound(env.llm, env.conn_factory, env.embedder,
-                            compounds_http_client(deps.settings, cache=_http_cache(deps, "chembl")),
+    return analyse_compound(env.llm, env.conn_factory, env.embedder, _chembl_http(deps),
                             task.question, settings=deps.settings, session=_session(),
                             gene_hgnc_id=task.hgnc_id, gene_uniprot_id=task.uniprot_id,
                             identity_http=_identity_http(deps), logger=log)
@@ -293,35 +301,27 @@ def _call_compound(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) ->
 
 def _call_targets(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> Any:
     from bioagents.agents.target_prioritiser import prioritise_targets
-    from bioagents.compounds.chembl import compounds_http_client
-    from bioagents.targets.opentargets import opentargets_http_client
 
     deps = env.deps
-    return prioritise_targets(env.llm, env.conn_factory, env.embedder,
-                              opentargets_http_client(cache=_http_cache(deps, "opentargets")),
+    return prioritise_targets(env.llm, env.conn_factory, env.embedder, _opentargets_http(deps),
                               _identity_http(deps), task.question, settings=deps.settings, session=_session(),
-                              logger=log,
-                              chembl_http=compounds_http_client(deps.settings, cache=_http_cache(deps, "chembl")))
+                              logger=log, chembl_http=_chembl_http(deps))
 
 
 def _call_pathways(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> Any:
     from bioagents.agents.pathway_analyst import analyse_pathways
-    from bioagents.pathways.enrich import reactome_analysis_client
-    from bioagents.pathways.string_db import string_http_client
 
     deps = env.deps
-    return analyse_pathways(env.llm, env.conn_factory, env.embedder,
-                            reactome_analysis_client(cache=_http_cache(deps, "reactome")),
-                            string_http_client(cache=_http_cache(deps, "string")), _identity_http(deps),
+    return analyse_pathways(env.llm, env.conn_factory, env.embedder, _reactome_http(deps), _string_http(deps),
+                            _identity_http(deps),
                             task.question, settings=deps.settings, session=_session(), logger=log)
 
 
 def _call_trials(env: SpecialistEnv, task: SpecialistTask, log: StepLogger) -> Any:
     from bioagents.agents.trials_analyst import analyse_trials
-    from bioagents.trials.ctgov import ctgov_http_client
 
     deps = env.deps
-    return analyse_trials(env.llm, env.conn_factory, env.embedder, ctgov_http_client(cache=_http_cache(deps, "ctgov")),
+    return analyse_trials(env.llm, env.conn_factory, env.embedder, _ctgov_http(deps),
                           task.question, settings=deps.settings, session=_session(), logger=log)
 
 
@@ -717,6 +717,17 @@ def _task_inputs(task: SpecialistTask) -> dict[str, Any]:
     return task.model_dump(exclude_defaults=True)
 
 
+def _http_lease(deps: Deps) -> Any:
+    """Hold the process's HTTP clients open for one specialist (ticket T8), or nothing when there is no pool.
+
+    The specialists share one client per source, so a specialist must not be able to finish while another
+    is mid-request, nor may the pool be closed under a running one: the lease defers the close until the
+    last specialist has returned. With no pool each specialist builds (and leaks) its own clients, as before.
+    """
+    pool = deps.http
+    return nullcontext(None) if pool is None else pool.lease()
+
+
 def run_specialist(env: SpecialistEnv, task: SpecialistTask) -> AgentResult:
     """Run one specialist on a checked task and ledger what it verified. Never raises for a specialist failure."""
     task = SpecialistTask.model_validate(task.model_dump())  # rule 4, even for a model built without validation
@@ -724,7 +735,7 @@ def run_specialist(env: SpecialistEnv, task: SpecialistTask) -> AgentResult:
     call, extract = ADAPTERS[agent]
     memory = MemorySink()
     child = StepLogger(run_id=env.step_logger.run_id, sinks=[memory, _RelaySink(env.step_logger)])
-    with env.step_logger.timed("guard", f"specialist:{agent}", _task_inputs(task)) as step:
+    with _http_lease(env.deps), env.step_logger.timed("guard", f"specialist:{agent}", _task_inputs(task)) as step:
         result = _run(env, task, call, extract, child, memory)
         result = _with_usage(env, result, memory.records)
         step.set_output({"status": result.status, "ledger_ids": result.ledger_ids, "steps": result.steps,

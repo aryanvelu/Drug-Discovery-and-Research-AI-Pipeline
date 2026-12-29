@@ -45,6 +45,7 @@ from pathlib import Path
 from typing import Any
 
 from bioagents.config import Settings, load_settings
+from bioagents.http.pool import HttpClientPool
 
 logger = logging.getLogger(__name__)
 
@@ -58,11 +59,18 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class Deps:
-    """Everything an agent might need, built once and shared by the subcommands that use it."""
+    """Everything an agent might need, built once and shared by the subcommands that use it.
+
+    `http` is the process's HTTP client pool (ticket T8). When it is set, the `_*_http` helpers below
+    build each source's client once and every subcommand and every agent-19 specialist shares it;
+    when it is None they build a fresh client per call, which is what every caller did before the
+    pool existed. `main` sets it for the length of one command.
+    """
 
     settings: Settings
     cache_dir: Path
     work_dir: Path
+    http: HttpClientPool | None = None
 
 
 def _build_logger(run_id: str, log_file: str | None, conn_factory: Callable[[], Any] | None = None) -> tuple[Any, Any]:
@@ -113,23 +121,39 @@ def _http_cache(deps: Deps, name: str) -> Any:
     return HttpCache(path)
 
 
+def _shared(deps: Deps, name: str, factory: Callable[[], Any]) -> Any:
+    """The pool's client for `name`, or a fresh one from `factory` when this `Deps` has no pool.
+
+    Ticket T8: one client (one connection pool) per source per process instead of one per command and
+    per specialist. `factory` is the construction that was there before, unchanged, so a pooled client
+    and a fresh one are built identically -- the pool only decides how many exist and who closes them.
+    """
+    pool = deps.http
+    return factory() if pool is None else pool.get(name, factory)
+
+
 def _identity_http(deps: Deps) -> Any:
     """The client that may reach HGNC and UniProt. A bare `GenomicsHTTPClient` may not: its host
     allow-list does not include UniProt, which surfaces only as "UniProt could not be read" and leaves
     a gene/protein pair unchecked rather than failing loudly."""
     from bioagents.genomics.ids import identity_http_client
 
-    return identity_http_client(settings=deps.settings, cache=_http_cache(deps, "identity"))
+    return _shared(deps, "identity",
+                   lambda: identity_http_client(settings=deps.settings, cache=_http_cache(deps, "identity")))
 
 
 def _genomics_http(deps: Deps, name: str = "genomics") -> Any:
     from bioagents.genomics.cache import GenomicsHTTPClient
 
-    return GenomicsHTTPClient(
-        cache=_http_cache(deps, name),
-        contact_email=deps.settings.ncbi_email,
-        ncbi_api_key=deps.settings.ncbi_api_key,
-    )
+    def build() -> Any:
+        return GenomicsHTTPClient(
+            cache=_http_cache(deps, name),
+            contact_email=deps.settings.ncbi_email,
+            ncbi_api_key=deps.settings.ncbi_api_key,
+        )
+
+    # Keyed by the cache subdirectory, because that is the only thing that differs between two of these.
+    return _shared(deps, f"genomics:{name}", build)
 
 
 def _structure_http(deps: Deps) -> Any:
@@ -144,9 +168,81 @@ def _structure_http(deps: Deps) -> Any:
     from bioagents.structure.cache import ResponseCache
     from bioagents.structure.sources import StructureHttp
 
-    path = deps.cache_dir / "structure"
-    path.mkdir(parents=True, exist_ok=True)
-    return StructureHttp(deps.settings.ncbi_email, cache=ResponseCache(path))
+    def build() -> Any:
+        path = deps.cache_dir / "structure"
+        path.mkdir(parents=True, exist_ok=True)
+        return StructureHttp(deps.settings.ncbi_email, cache=ResponseCache(path))
+
+    return _shared(deps, "structure", build)
+
+
+# The remaining sources, one helper each so that the CLI's subcommands and agent 19's specialist
+# adapters build the same client from the same place -- and, with a pool, share one of them. Each body
+# is the construction the subcommand did inline before ticket T8, moved and not otherwise changed.
+
+
+def _chembl_http(deps: Deps) -> Any:
+    """ChEMBL + PubChem (agents 10, 11, 12)."""
+    from bioagents.compounds.chembl import compounds_http_client
+
+    return _shared(deps, "chembl",
+                   lambda: compounds_http_client(deps.settings, cache=_http_cache(deps, "chembl")))
+
+
+def _opentargets_http(deps: Deps) -> Any:
+    """Open Targets (agent 12)."""
+    from bioagents.targets.opentargets import opentargets_http_client
+
+    return _shared(deps, "opentargets", lambda: opentargets_http_client(cache=_http_cache(deps, "opentargets")))
+
+
+def _string_http(deps: Deps) -> Any:
+    """STRING, pinned to the version-12-5 host (agent 13)."""
+    from bioagents.pathways.string_db import string_http_client
+
+    return _shared(deps, "string", lambda: string_http_client(cache=_http_cache(deps, "string")))
+
+
+def _reactome_http(deps: Deps) -> Any:
+    """Reactome's analysis service (agent 13): not interchangeable with the content-service client."""
+    from bioagents.pathways.enrich import reactome_analysis_client
+
+    return _shared(deps, "reactome_analysis", lambda: reactome_analysis_client(cache=_http_cache(deps, "reactome")))
+
+
+def _ctgov_http(deps: Deps) -> Any:
+    """ClinicalTrials.gov only, spaced one request a second (agent 14)."""
+    from bioagents.trials.ctgov import ctgov_http_client
+
+    return _shared(deps, "ctgov", lambda: ctgov_http_client(cache=_http_cache(deps, "ctgov")))
+
+
+def _variant_http(deps: Deps) -> Any:
+    """Agent 7's normalisers, ClinVar, Ensembl and dbSNP (gnomAD has its own client)."""
+    from bioagents.variants.normalise import variant_http_client
+
+    return _shared(deps, "variants", lambda: variant_http_client(deps.settings, _http_cache(deps, "variants")))
+
+
+def _gnomad_http(deps: Deps) -> Any:
+    """gnomAD, spaced by `Settings.gnomad_min_interval_s` (agent 7)."""
+    from bioagents.variants.gnomad import gnomad_http_client
+
+    return _shared(deps, "gnomad", lambda: gnomad_http_client(deps.settings, _http_cache(deps, "gnomad")))
+
+
+def _transcripts_http(deps: Deps) -> Any:
+    """Ensembl REST, NCBI FTP and GTEx (agent 8); its cache is release-keyed, so it stays apart."""
+    from bioagents.transcripts.ensembl import make_transcripts_client
+
+    return _shared(deps, "transcripts", lambda: make_transcripts_client(deps.cache_dir / "transcripts_http"))
+
+
+def _cellxgene_http(deps: Deps) -> Any:
+    """The CELLxGENE curation API (agent 9)."""
+    from bioagents.singlecell.catalogue import make_cellxgene_client
+
+    return _shared(deps, "cellxgene", lambda: make_cellxgene_client(deps.cache_dir / "cellxgene"))
 
 
 def _session() -> Any:
@@ -914,8 +1010,6 @@ def cmd_ask(args: argparse.Namespace, deps: Deps) -> int:
 def cmd_variant(args: argparse.Namespace, deps: Deps) -> int:
     """Agent 7: a variant's evidence summary. ClinVar's own classification is quoted, never ours."""
     from bioagents.agents.variant_interpreter import interpret_variant
-    from bioagents.variants.gnomad import gnomad_http_client
-    from bioagents.variants.normalise import variant_http_client
 
     conn_factory, embedder = _conn_factory(deps.settings), _embedder(deps.settings)
     _, code = _run_recorded(
@@ -927,8 +1021,8 @@ def cmd_variant(args: argparse.Namespace, deps: Deps) -> int:
             # Agent 7's own clients, as orchestrator/adapters.py builds them: the variant client reaches the
             # normalisers, ClinVar, Ensembl and dbSNP, and gnomAD's client is spaced by
             # Settings.gnomad_min_interval_s, which the variant tools check before they are built.
-            variant_http_client(deps.settings, _http_cache(deps, "variants")),
-            gnomad_http_client(deps.settings, _http_cache(deps, "gnomad")),
+            _variant_http(deps),
+            _gnomad_http(deps),
             args.query,
             settings=deps.settings,
             session=_session(),
@@ -942,7 +1036,6 @@ def cmd_variant(args: argparse.Namespace, deps: Deps) -> int:
 def cmd_transcripts(args: argparse.Namespace, deps: Deps) -> int:
     """Agent 8: UTRs, isoforms, codon usage, RNA folding, tissue isoform usage."""
     from bioagents.agents.transcript_analyst import analyse_transcripts
-    from bioagents.transcripts.ensembl import make_transcripts_client
 
     conn_factory, embedder = _conn_factory(deps.settings), _embedder(deps.settings)
     _, code = _run_recorded(
@@ -953,7 +1046,7 @@ def cmd_transcripts(args: argparse.Namespace, deps: Deps) -> int:
             embedder,
             # Agent 8's transcripts client (Ensembl REST, NCBI FTP, GTEx); the generic genomics client cannot
             # reach Ensembl. Its cache is kept apart from the agent's own background directory.
-            make_transcripts_client(deps.cache_dir / "transcripts_http"),
+            _transcripts_http(deps),
             _identity_http(deps),
             args.question,
             gene=args.gene,  # keyword-only in analyse_transcripts; positional raised TypeError
@@ -970,7 +1063,6 @@ def cmd_transcripts(args: argparse.Namespace, deps: Deps) -> int:
 def cmd_singlecell(args: argparse.Namespace, deps: Deps) -> int:
     """Agent 9: per-cell-type expression and composition, using the dataset authors' own labels."""
     from bioagents.agents.singlecell_analyst import analyse_single_cell
-    from bioagents.singlecell.catalogue import make_cellxgene_client
 
     conn_factory, embedder = _conn_factory(deps.settings), _embedder(deps.settings)
     _, code = _run_recorded(
@@ -981,7 +1073,7 @@ def cmd_singlecell(args: argparse.Namespace, deps: Deps) -> int:
             embedder,
             _genomics_http(deps),  # HGNC and GTEx
             # The CELLxGENE curation API, which the generic genomics client's host list lacks.
-            make_cellxgene_client(deps.cache_dir / "cellxgene"),
+            _cellxgene_http(deps),
             args.query,
             settings=deps.settings,
             session=_session(),
@@ -1086,7 +1178,6 @@ def cmd_structure(args: argparse.Namespace, deps: Deps) -> int:
 def cmd_dock(args: argparse.Namespace, deps: Deps) -> int:
     """Agent 10: dock a compound library into a box on a real structure, with a redock control."""
     from bioagents.agents.docking_agent import run_docking_screen
-    from bioagents.compounds.chembl import compounds_http_client
 
     if deps.settings.vina_binary is None:
         print("VINA_BINARY is not set in .env; every docking tool will refuse.", file=sys.stderr)
@@ -1102,7 +1193,7 @@ def cmd_dock(args: argparse.Namespace, deps: Deps) -> int:
             conn_factory,
             embedder,
             _structure_http(deps),
-            compounds_http_client(deps.settings, cache=_http_cache(deps, "chembl")),
+            _chembl_http(deps),
             args.query,
             settings=deps.settings,
             session=_session(),
@@ -1120,7 +1211,6 @@ def cmd_dock(args: argparse.Namespace, deps: Deps) -> int:
 def cmd_compound(args: argparse.Namespace, deps: Deps) -> int:
     """Agent 11: ChEMBL bioactivity, property rules, CNS/brain-penetration heuristics."""
     from bioagents.agents.medchem import analyse_compound
-    from bioagents.compounds.chembl import compounds_http_client
 
     conn_factory, embedder = _conn_factory(deps.settings), _embedder(deps.settings)
     _, code = _run_recorded(
@@ -1131,7 +1221,7 @@ def cmd_compound(args: argparse.Namespace, deps: Deps) -> int:
             _llm(deps.settings),
             conn_factory,
             embedder,
-            compounds_http_client(deps.settings, cache=_http_cache(deps, "chembl")),
+            _chembl_http(deps),
             args.request,
             settings=deps.settings,
             session=_session(),
@@ -1147,8 +1237,6 @@ def cmd_compound(args: argparse.Namespace, deps: Deps) -> int:
 def cmd_targets(args: argparse.Namespace, deps: Deps) -> int:
     """Agent 12: Open Targets evidence ranking, every association with its datatype breakdown."""
     from bioagents.agents.target_prioritiser import prioritise_targets
-    from bioagents.compounds.chembl import compounds_http_client
-    from bioagents.targets.opentargets import opentargets_http_client
 
     conn_factory, embedder = _conn_factory(deps.settings), _embedder(deps.settings)
     _, code = _run_recorded(
@@ -1157,13 +1245,13 @@ def cmd_targets(args: argparse.Namespace, deps: Deps) -> int:
             _llm(deps.settings),
             conn_factory,
             embedder,
-            opentargets_http_client(cache=_http_cache(deps, "opentargets")),
+            _opentargets_http(deps),
             _identity_http(deps),
             args.query,
             settings=deps.settings,
             session=_session(),
             logger=step_logger,
-            chembl_http=compounds_http_client(deps.settings, cache=_http_cache(deps, "chembl")),
+            chembl_http=_chembl_http(deps),
         ),
     )
     return code
@@ -1179,8 +1267,6 @@ def cmd_pathways(args: argparse.Namespace, deps: Deps) -> int:
     for another's.
     """
     from bioagents.agents.pathway_analyst import analyse_pathways
-    from bioagents.pathways.enrich import reactome_analysis_client
-    from bioagents.pathways.string_db import string_http_client
 
     conn_factory, embedder = _conn_factory(deps.settings), _embedder(deps.settings)
     _, code = _run_recorded(
@@ -1189,8 +1275,8 @@ def cmd_pathways(args: argparse.Namespace, deps: Deps) -> int:
             _llm(deps.settings),
             conn_factory,
             embedder,
-            reactome_analysis_client(cache=_http_cache(deps, "reactome")),
-            string_http_client(cache=_http_cache(deps, "string")),
+            _reactome_http(deps),
+            _string_http(deps),
             _identity_http(deps),
             args.query,
             settings=deps.settings,
@@ -1214,7 +1300,6 @@ def cmd_trials(args: argparse.Namespace, deps: Deps) -> int:
     is a recorded run with nothing to curate.
     """
     from bioagents.agents.trials_analyst import analyse_trials
-    from bioagents.trials.ctgov import ctgov_http_client
 
     conn_factory, embedder = _conn_factory(deps.settings), _embedder(deps.settings)
     _, code = _run_recorded(
@@ -1223,7 +1308,7 @@ def cmd_trials(args: argparse.Namespace, deps: Deps) -> int:
             _llm(deps.settings),
             conn_factory,
             embedder,
-            ctgov_http_client(cache=_http_cache(deps, "ctgov")),
+            _ctgov_http(deps),
             args.question,
             settings=deps.settings,
             session=_session(),
@@ -1449,7 +1534,7 @@ def cmd_tools(args: argparse.Namespace, deps: Deps) -> int:
     if args.pathways:
         from bioagents.pathways import reactome_http_client, reactome_version, uniprot_pathways
 
-        rhttp = reactome_http_client(cache=_http_cache(deps, "reactome"))
+        rhttp = _shared(deps, "reactome_content", lambda: reactome_http_client(cache=_http_cache(deps, "reactome")))
         print(f"\n  Reactome release {reactome_version(rhttp)}")
         if identity.uniprot_ids:
             lookup = uniprot_pathways(rhttp, identity.uniprot_ids[0])
@@ -1464,9 +1549,9 @@ def cmd_tools(args: argparse.Namespace, deps: Deps) -> int:
                 print(f"      {row.st_id}  {row.display_name}{suffix}")
 
     if args.trials:
-        from bioagents.trials import ct_data_version, ctgov_http_client, search_studies
+        from bioagents.trials import ct_data_version, search_studies
 
-        thttp = ctgov_http_client(cache=_http_cache(deps, "ctgov"))
+        thttp = _ctgov_http(deps)
         version = ct_data_version(thttp)
         print(f"\n  ClinicalTrials.gov API {version.api_version}, snapshot {version.data_timestamp}")
         if args.condition:
@@ -1476,9 +1561,9 @@ def cmd_tools(args: argparse.Namespace, deps: Deps) -> int:
                 print(f"      {study.nct_id}  {study.overall_status}  phases={list(study.declared_phases)}")
 
     if args.associations:
-        from bioagents.targets.opentargets import opentargets_http_client, target_profile
+        from bioagents.targets.opentargets import target_profile
 
-        ohttp = opentargets_http_client(cache=_http_cache(deps, "opentargets"))
+        ohttp = _opentargets_http(deps)
         profile = target_profile(ohttp, identity.ensembl_id, max_associations=args.limit)
         if profile is None:
             print("\n  Open Targets does not list this target")
@@ -1761,15 +1846,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not env_file.is_file():
         print(f"note: no .env at {env_file}; reading environment variables only.", file=sys.stderr)
     settings = load_settings(env_file)
-    deps = Deps(
-        settings=settings,
-        cache_dir=Path(args.cache_dir) if args.cache_dir else root / ".cache",
-        work_dir=Path(args.work_dir) if args.work_dir else root / ".work",
-    )
-    deps.cache_dir.mkdir(parents=True, exist_ok=True)
-    deps.work_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        return int(args.func(args, deps))
-    except KeyboardInterrupt:
-        print("\ninterrupted", file=sys.stderr)
-        return 130
+    # One HTTP client per source for the whole command (ticket T8): the subcommand and, for `report`,
+    # every specialist it runs share them, and the `with` closes every connection pool exactly once --
+    # on a clean return, on an exception and on Ctrl-C alike.
+    with HttpClientPool() as http:
+        deps = Deps(
+            settings=settings,
+            cache_dir=Path(args.cache_dir) if args.cache_dir else root / ".cache",
+            work_dir=Path(args.work_dir) if args.work_dir else root / ".work",
+            http=http,
+        )
+        deps.cache_dir.mkdir(parents=True, exist_ok=True)
+        deps.work_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            return int(args.func(args, deps))
+        except KeyboardInterrupt:
+            print("\ninterrupted", file=sys.stderr)
+            return 130
