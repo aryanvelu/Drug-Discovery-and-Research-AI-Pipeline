@@ -589,3 +589,47 @@ So every agent runs at its model's default effort, which for all three pinned mo
 measured this project's quality against it. Making the lever reachable from config is safe; choosing
 a value without measuring is how output quality degrades quietly. The default stays `None` — send no
 `output_config` — so reaching the lever changes no request until someone measures.
+
+## 13. T17 — four findings on the only internet-facing code, and one blocker
+
+| # | Before | After |
+|---|---|---|
+| 5 | a `RuntimeError` carrying `postgresql://bioagents:<password>@…` and a key fragment reached the uvicorn log as a raw traceback | neither string appears in the log; one line plus a reference id that correlates log and response |
+| 8 | caller B read caller A's run: **200 with the full record**; a made-up id: 404 | both 404, **same status and same body** |
+| 9 | `GET /v1/agents` five times with the bucket at 3: `[200,200,200,200,200]` | `[200,200,200,429,429]` with `Retry-After: 20`; `/health` still `[200×10]` on an empty bucket |
+| 10 | a 1,012-character nginx error page echoed into `detail` verbatim | the API's own sentence, capped to one line |
+
+Three details worth keeping:
+
+- **Finding 5's comment was not merely stale, it was unachievable as written.** Starlette calls the
+  500 handler and *then re-raises by design*, so no amount of care inside the handler keeps the
+  traceback out of uvicorn's log. It took a middleware that answers the 500 itself. A comment
+  asserting a security property that the framework makes impossible is worse than no comment.
+- **Finding 8 had to match the body, not just the status.** Returning 404 for "not yours" but a
+  different body would still tell an attacker which run ids exist. Scoping went into the `WHERE`
+  clause, so another caller's run is *no row*, and no unscoped record can be built from it.
+- **Finding 10's "600 characters" was in the wrong file.** That cap is `web/lib/server-api.ts:76`,
+  the UI proxy. The Python API's echo was worse — uncapped `str(exc)`. Both are now understood: with
+  the API guaranteed to answer a structured error, the UI's fallback only fires when something
+  *between* the UI and us answers, which is exactly when it should not be shown.
+
+### Landing blocker: the security control is not verified against Postgres
+
+Finding 8's fix **is** SQL — `WHERE id = %s::uuid AND config->>'api_caller' = %s`, plus a
+`config = config || %s` tag — and it ran only against an in-Python cursor stand-in, because a
+worktree has no `.env` and the DB tests skip there. Checked by hand instead:
+`runs.config` is `JSONB` (migration `0001_init.sql:44`), so `->>` and `||` are both valid, and `id`
+is the primary key, so the added predicate filters one row and needs no index.
+
+That removes the likeliest failure mode but is **not** the same as running it. Before this is
+deployed, `RUN_DB_TESTS=1` in the main checkout must cover: a run tagged for caller A is invisible
+to caller B, and a row with no `api_caller` is invisible to everyone. **Do not treat finding 8 as
+closed until that passes** — an access control that has never touched its database is a claim, not a
+control.
+
+### Behaviour change the owner should decide on
+
+A run started from the **CLI** carries no `api_caller`, so it is now 404 at `/v1/runs/{id}` for every
+key. That follows directly from "a row with no recorded caller belongs to nobody", which is the
+fail-closed reading — but it means the UI cannot open a permalink for a CLI-started run. Owner's
+call: leave it closed, or let the API read untagged runs (which re-opens them to every key).
