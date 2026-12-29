@@ -187,9 +187,17 @@ That is **3.9×** on the tool-execution portion of a turn, and the step log came
 | `tests/agents/test_wave9_review_fixes.py` | 2 | same agent-17 ordering semantics |
 | `tests/agent/test_wall_clock.py` | 2 | these pin the *sequential* skip boundary, which legitimately differs under concurrency |
 
-Every other agent's tests pass with concurrency on. Code reading agrees with the experiment: of the
-14 agents that hold a "has a search happened" `Event`, only `experiment_designer.py:224` reads it
-*during* a call; the rest read it after the loop, where ordering cannot matter.
+> ### CORRECTION (2026-12-29, same day): the paragraph that stood here was WRONG
+>
+> It read: *"Every other agent's tests pass with concurrency on. Code reading agrees with the
+> experiment: of the 14 agents that hold a 'has a search happened' Event, only
+> `experiment_designer.py:224` reads it during a call; the rest read it after the loop, where
+> ordering cannot matter."*
+>
+> **Both halves of that are false, and the experiment never supported it.** See §6. The
+> conclusion was drawn from a clean test result that could not have detected the problem.
+> It is kept here, struck through, because deleting a wrong claim hides the mistake that
+> produced it.
 
 The builder was asked for a default of 4, measured that it broke those tests, and **refused to
 weaken agent 17's guard to make its own ticket pass** — the correct call, and the behaviour
@@ -198,3 +206,131 @@ weaken agent 17's guard to make its own ticket pass** — the correct call, and 
 **Not yet claimed: the end-to-end effect on a real run.** The 3.9× is the tool-execution portion
 only. How much of a real agent run it recovers depends on how often a turn contains more than one
 tool call, which needs live runs to measure (§4). No end-to-end number is asserted until then.
+
+---
+
+## 6. The most important finding: a green test run that proved nothing
+
+This section exists because §5's T2 entry originally recorded a **false** safety conclusion, and the
+way it was reached is a trap worth more than any speed-up in this document.
+
+### What was claimed, and why it looked solid
+
+Setting `max_parallel_tools` to 4 globally failed **exactly 10 tests, in only 3 files**, all of them
+agent 17's or the loop's own wall-clock tests. Every other agent's suite stayed green. A separate
+reading of the code appeared to agree: of the 14 agents holding a "has a search happened" `Event`,
+only `experiment_designer.py:224` seemed to read it *during* a tool call. Two independent lines of
+evidence, both pointing the same way. The conclusion drawn was that only agent 17 is order-dependent
+and the other eleven could safely opt in.
+
+### Why it was wrong
+
+`src/bioagents/agent/loop.py:185`:
+
+```python
+if max_parallel <= 1 or len(calls) <= 1:
+    return _run_tools_serially(...)
+```
+
+**A turn with one tool call never takes the concurrent path.** So a test suite that never scripts a
+turn with two or more tool calls never executes the parallel code, whatever the setting. Counting
+scripted multi-call turns per suite (by instrumenting `FakeLLMClient.complete`):
+
+| Agent | Scripted responses | Multi-call turns | Max calls in a turn |
+|---|---|---|---|
+| 2 literature_qa | 501 | 3 | 2 |
+| 5 genomic_analyst | 693 | 8 | 2 |
+| **6 structure_validator** | 230 | **0** | 1 |
+| **7 variant_interpreter** | 219 | **0** | 1 |
+| **8 transcript_analyst** | 195 | **0** | 1 |
+| **9 singlecell_analyst** | 200 | **0** | 1 |
+| 10 docking_agent | 398 | 2 | 2 |
+| 11 medchem | 228 | 54 | 3 |
+| 12 target_prioritiser | 234 | 6 | 2 |
+| **13 pathway_analyst** | 647 | **0** | 1 |
+| 14 trials_analyst | 1035 | 9 | 2 |
+| 17 experiment_designer | 518 | **118** | 4 |
+
+Five agents' suites (6, 7, 8, 9, 13) contain **no multi-call turn at all**: their green result
+carried exactly zero information. The six that do have multi-call turns simply never pair a search
+with the guard-reading submit call. Agent 17 is not structurally different from the rest — it is
+the only agent whose tests *deliberately* script that pairing (`test_experiment_designer.py:429`,
+with its accepted twin at `:438`).
+
+So "only 10 tests fail" measured **test coverage of multi-call turns**, not safety.
+
+### What is actually true
+
+**All eleven agents** read mutable state populated by a different tool *in the same turn*, inside
+their `submit_*` guard. Verified by running the production guards, not by reading them:
+
+| Agent | Wired at | Read during the guard |
+|---|---|---|
+| 2 | `literature_qa.py:206` `search_ran=searched.is_set` | `:100 if not search_ran()` |
+| 5 | `:1462` | `:1118`, `:1124` `searched.is_set()` |
+| 6 | `:1786` | `:1367 if not searched.is_set()` |
+| 7 | `:449` | `:241` `state.outcomes()`, `:246` `evidence_for()`, `:263` `state.labels()` |
+| 8 | `:911` | `:672`, `:678` |
+| 9 | `:1020-1022` | `:668`, `:678` (via `self.searched` at `:877`) |
+| 10 | `:1233` | `:726 if not searched()` plus `state.records()/outcomes()` |
+| 11 | `:1248` | `:641 if not search_ran()` plus `state.refusals()` |
+| 12 | `:737` | `:360 if not search_ran()` |
+| 13 | `:1077` | `:697 if not search_ran()` |
+| 14 | `:1106` | `:888 if not searched()` **and** `:884 outputs.searched_conditions()` |
+
+Agent 7 holds no `searched` Event but is not exempt: its guard reads `_RunState`, filled by the
+`_observed` wrapper on every variant tool. On top of that, every one of these guards reads the
+shared `RetrievalSession` to run the citation guard.
+
+### Two reproductions, run against the real code
+
+**Agent 2 — fails closed.** One turn asking for `vector_search` then `submit_answer`:
+
+```
+max_parallel_tools=1: stored_submissions=1 -> accepted: true
+max_parallel_tools=4: stored_submissions=0 -> accepted: false,
+  failures: ["not_found needs a completed vector_search first; none has been run"]
+```
+
+**Agent 5 — fails OPEN. This is the serious one.** With one earlier failed search recorded, a turn
+of `vector_search` (which succeeds) plus `submit_report(status=not_found,
+literature_status="unavailable")`:
+
+```
+max_parallel_tools=1: accepted_submissions=0 -> failures: ["literature_status \"unavailable\" but a
+  vector_search completed in this run: use \"searched\""]
+max_parallel_tools=4: accepted_submissions=1 -> accepted: true
+```
+
+Concurrency lets agent 5 file a report stating the literature was unavailable **when a
+`vector_search` completed successfully in that same run**. That is a rule-5 evidence guard being
+*weakened by a race*, not a wasted step. Agents 8 (`transcript_analyst.py:672`) and 9
+(`singlecell_analyst.py:668`) have the identical `unavailable` branch and the same exposure. Agent
+14 is arguably worse: the disease-name *exemption* from its wording guard (contract 18.21/18.37,
+the "Heart Failure" case) is keyed on same-turn search state, so a race can withdraw a legitimate
+exemption and **refuse correct output** — the failure mode `CLAUDE.md` records as having misfired a
+dozen times.
+
+### Consequence
+
+**No agent is opted in. `max_parallel_tools` stays at its default of 1 everywhere**, so the feature
+is inert until the guard-ordering problem is solved properly. The 3.9× is real but currently
+unreachable. Two candidate designs, neither attempted:
+
+1. **Exclude the `submit_*` tool from the fan-out** — run the turn's other calls concurrently, then
+   the submit alone, after they finish. That makes every guard read order-independent, and the
+   remaining calls are the slow API-bound ones concurrency is actually for. Needs a change to
+   `loop.py`.
+2. **Snapshot the run state once per turn, before any call starts,** and have guards read the
+   snapshot.
+
+Either way, **the eleven suites need same-turn search+submit cases added first**, because five of
+them currently cannot observe this class of bug at all.
+
+### The lesson
+
+A passing test suite is evidence only about what it exercises. Before trusting a green run as proof
+that a change is safe, **check that the changed code path actually ran.** Here, a one-line guard
+clause (`len(calls) <= 1`) silently excused five whole agents from the experiment, and two
+independent-looking lines of evidence agreed with each other because the second was a misreading
+of the same code the first failed to exercise.

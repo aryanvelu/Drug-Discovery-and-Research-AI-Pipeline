@@ -2016,10 +2016,35 @@ logging stays on the calling thread so step indices remain deterministic. Measur
 fails exactly 10 tests: agent 17 reads `searched.is_set()` **when a tool call starts**
 (`experiment_designer.py:224`, contract 19.4), so a search racing it in the same turn no longer
 counts, and two tests pin the sequential skip boundary. Agent 17 must therefore stay at 1.
-Concurrency is opted into per agent. Of the 14 agents holding a "has a search happened" event, only
-agent 17 reads it during a call; the rest read it after the loop, where order cannot matter. That
-is the test for whether a future agent may opt in: **does any guard read state that a different
-tool in the same turn populates?**
+**Corrected the same day: no agent may currently opt in, and none does.** The claim first written
+here -- that only agent 17 reads that event during a call -- was false. **All eleven specialist
+agents read state populated by a different tool in the same turn, inside their `submit_*` guard**,
+and agent 7 does so through `_RunState` without holding a `searched` event at all. Every one of
+those guards also reads the shared `RetrievalSession`.
+
+The experiment that appeared to clear them proved nothing: `loop.py:185` falls back to the serial
+path when a turn holds one call, and the suites of agents 6, 7, 8, 9 and 13 **never script a
+multi-call turn**, so the concurrent code never ran in them. Agent 17 is not structurally
+different -- it is the only agent whose tests deliberately script a search paired with the
+guard-reading submit call.
+
+Two failures reproduced against the real guards: agent 2 **fails closed** (a legitimate
+`submit_answer` is refused because the same-turn search has not yet marked itself), and agent 5
+**fails open** -- it can file a report saying the literature was unavailable when a `vector_search`
+completed successfully in that same run, which is a rule-5 evidence guard weakened by a race.
+Agents 8 and 9 share that branch shape; agent 14 can lose a legitimate wording-guard exemption
+(contract 18.21/18.37) and refuse correct output.
+
+So `max_parallel_tools` stays at **1 everywhere** and the feature is inert. Before any agent opts
+in, one of two designs must land: exclude the `submit_*` tool from the fan-out and run it alone
+after the turn's other calls complete, or snapshot the run state once per turn and have guards read
+the snapshot. **Either way the eleven suites need same-turn search+submit cases first**, since five
+of them cannot currently observe this class of bug.
+
+The standing test for whether an agent may ever opt in: **does any guard read state that a
+different tool in the same turn populates?** And the standing test for whether a green suite is
+evidence at all: **did the changed code path actually run?** Full write-up in
+`docs/BENCHMARKS.md` section 6.
 
 ### 20.4 Not yet in this contract
 
