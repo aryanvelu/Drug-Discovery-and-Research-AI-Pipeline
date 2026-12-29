@@ -1873,7 +1873,7 @@ Owner, verbatim, 2026-11-07, choosing from the combined list of cost options (sm
 - **Price:** `claude-sonnet-5-5` = $2 / $10 per M tokens in `model_prices_usd_per_mtok`, from Anthropic's model documentation, checked 2026-11-07, and now recorded in CLAUDE.md's model routing. Cache reads $0.20 = 0.1x, so 19.10's multipliers are exact for it. Without the price the budget would fail closed on the first call.
 - **Sonnet 5.5 API rules:** the same 5.x rules as the other models (no sampling parameters, no forced `tool_choice`, assistant content replayed verbatim); we never send `thinking`, so its `{type: "disabled"}` 400 cannot arise. Thinking blocks are tied to the model, and each loop uses one model throughout.
 - **`MAX_REPORT_SENTENCES = 15`** caps the draft (`submit_draft`'s schema and shape check, the writer's prompt) and the sentences code keeps (`guard_sentences`, including the listing written on a budget stop and on the agent-2 route). `MAX_REVIEW_STATEMENTS = 25` stays as agent 18's own limit; a module assert keeps 15 <= 25. `MAX_SUMMARY_SENTENCES = 6` is unchanged and counts within the 15.
-- **Effort:** the plan and draft loops send no `effort`, so Sonnet 5.5 runs at its API default `high`. Not changed without the owner; the live run checks that draft-call output stays well under the 16,000 `max_tokens`, since a draft cut off at `max_tokens` ends as `error` ("no accepted draft"), not `budget_stopped`.
+- **Effort:** the plan and draft loops send no `effort` unless `REPORT_EFFORT` is set (20.5), so the model runs at its own API default. **This default changed under us:** Sonnet 5.5 defaults to `high`, but Sonnet 5.6 -- the model the owner approved on 2026-12-29 -- defaults to `medium`. The upgrade was priced identically and read as a like-for-like swap, so nobody noticed it moved the planner and writer down one effort level. Whoever measures effort takes the default from the live API reference, never from this line. Not changed without the owner; the live run checks that draft-call output stays well under the 16,000 `max_tokens`, since a draft cut off at `max_tokens` ends as `error` ("no accepted draft"), not `budget_stopped`.
 - **What could break:** a weaker writer may drop more sentences to the citation guard (they are removed, never kept unverified); a report with many specialists now has fewer sentences per topic.
 - **Live run 5 (`bb35d8d9`, same question): the writer is cheap, the Opus review is not.** Sonnet planner + writer $0.17 over 6 calls (outputs 722-4,994 tokens, all well under `max_tokens`; cache reads on every later call), Haiku specialists $0.05, agent 18 on Opus $0.45 over 3 calls (its third call wrote 50,737 new tokens of tool results, $0.30). Stopped at $0.67 with the fourth Opus critique call projected at $0.65 (66k input at 1.25x plus 16,000 `max_tokens` at $20/M). The owner then chose 19.12.
 
@@ -1881,7 +1881,7 @@ Owner, verbatim, 2026-11-07, choosing from the combined list of cost options (sm
 Owner, verbatim, 2026-11-07, choosing from: critic on Sonnet / cap $1.25 / leave it: "Put the crtici on Sonnet".
 
 - **`Settings.critic_model = "claude-sonnet-5-5"`** (env `CRITIC_MODEL`) runs agent 18's loop (`hypothesis_critic.critique`), **everywhere it runs**: standalone and as the review inside agent 19's reports. Read as the critic itself rather than only its in-report use, since the owner said "the critic"; set `CRITIC_MODEL=claude-opus-5-5` to restore Opus. `reasoning_model` (Opus) is now used only by agent 5's statistics-method choice.
-- Same Sonnet 5.5 notes as 19.11 (price, no `thinking` sent, default effort `high`). Agent 18's own code verdicts (retraction or failing citation blocks) do not depend on the model.
+- Same Sonnet notes as 19.11 (price, no `thinking` sent, and the same silent effort change from `high` to `medium` when the critic moved from Sonnet 5.5 to 5.6). Agent 18's own code verdicts (retraction or failing citation blocks) do not depend on the model.
 - **Live run 6 (`ecc3249c`, same question, everything at 2bb77f6): the first finalised, reviewed report. Status `ok`, $0.39, 28 model calls, 4 specialists.** Sonnet (planner, writer, agent 18) $0.36 over 10 calls, max output 4,490 tokens; Haiku specialists $0.03. Agent 18 returned `pass_with_issues` and was not a rubber stamp: it flagged the summary's registry sentence as a **major** citation issue (the statement reached it without a citation, see below), and its first `submit_critique` was refused by code for citing database-tier chunks as literature, then fixed. Code removed 4 unsupported sentences before the review.
 - **Two gaps the run exposed, not fixed here:** (1) a ledger entry backed by a tool record (`tool:ct_stop_reasons:...`, database tier) reaches agent 18 with no citation, because `review_statements` maps only chunk-backed entries to quotes, so a correctly sourced registry sentence is flagged "cites no record"; (2) the report markdown does not render agent 18's items, only the verdict, so a reader sees "pass_with_issues" without the issues.
 
@@ -2067,3 +2067,32 @@ harness (`src/bioagents/bench/`) and the deployment configuration are being buil
 will be specified here once their shape is settled and reviewed. Migration `0008_run_cost.sql` adds
 NULLable `cost_usd` and token columns to `runs` so a hosted API can do per-caller cost accounting;
 nothing writes them yet.
+
+### 20.5 Effort is settable per routing role, and set nowhere (T18, 2026-12-29)
+
+`output_config.effort` was plumbed from `LoopConfig` through `LLMRequest` to the client and **no agent
+set it**, so every call ran at its model's own default. Four settings now mirror the four model
+settings — `agent_effort` / `reasoning_effort` / `report_effort` / `critic_effort`, with
+`AGENT_EFFORT` / `REASONING_EFFORT` / `REPORT_EFFORT` / `CRITIC_EFFORT` as overrides.
+
+**Every default is `None`, meaning no `output_config` is sent at all.** Verified by diffing the exact
+`messages.create` parameters before and after the change: identical, with zero occurrences of
+`output_config`. The lever is reachable; nothing moves until someone measures.
+
+Which agents each role moves, since there is no per-agent setting:
+
+| Role | Env var | Agents |
+|---|---|---|
+| `agent_model` | `AGENT_EFFORT` | agents 1, 2, 4, 5 (loop), 6, 7, 8, 9, 10, 11, 12, 13, 14, 17, and agent 19's routing call — most of a report's call volume |
+| `reasoning_model` | `REASONING_EFFORT` | agent 5's statistics-method choice only (one Opus call per run) |
+| `report_model` | `REPORT_EFFORT` | agent 19's planning and drafting loops |
+| `critic_model` | `CRITIC_EFFORT` | agent 18, standalone and as the review inside a report |
+
+**No value is recommended.** Effort trades output quality against spend, and this project's quality
+has never been measured against it. An invalid level is refused at `Settings` construction, naming
+the variable and the five valid levels, rather than reaching the API.
+
+Known gap: agent 3's claim call in `agents/citation.py` uses `agent_model` and is **not** wired, so
+`AGENT_EFFORT` covers every `agent_model` call but that one. It was left out because this wave may
+not change citation or verification code for any reason. Closing it is one argument, for whoever
+owns agent 3.
