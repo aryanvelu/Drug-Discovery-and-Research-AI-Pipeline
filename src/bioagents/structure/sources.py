@@ -23,6 +23,11 @@ Endpoints, field names and traps come from `research/01-structure-and-variants.m
   service, not rate limited) [V].
 
 Source priority is experimental PDB first, then AlphaFold DB (contract section 14).
+
+The polite spacing between requests is not implemented here: the interval for a host is enforced against
+the process-wide clock of `bioagents.genomics.throttle`, the project's only implementation of request
+spacing. The rate a host sees is per IP, not per client object, so a per-instance clock would give every
+newly constructed client a free, unspaced request to UniProt, PDBe, AFDB or RCSB.
 """
 from __future__ import annotations
 
@@ -31,7 +36,6 @@ import logging
 import os
 import random
 import re
-import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -42,6 +46,7 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import BaseModel
 
+from bioagents.genomics.throttle import HostThrottle, throttle_for_clock
 from bioagents.llm.errors import (
     LLMAuthError,
     LLMBadRequestError,
@@ -190,6 +195,7 @@ class StructureHttp:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         rng: Callable[[], float] = random.random,
+        throttle: HostThrottle | None = None,
     ) -> None:
         contact = (contact_email or "").strip()
         if not contact or "@" not in contact or any(ch.isspace() for ch in contact):
@@ -207,10 +213,11 @@ class StructureHttp:
         self._cache = cache
         self._retry = retry
         self._sleep = sleep
-        self._clock = clock
+        self._clock = clock  # kept for subclasses; the spacing clock itself lives on the throttle
         self._rng = rng
-        self._lock = threading.Lock()  # tools run in worker threads; keep the spacing global
-        self._last_request_at: dict[str, float] = {}
+        # The clock for each host is process-wide, not per client: the rate a host sees is per IP, so a
+        # second client must not start with a free, unspaced request to it (throttle.py).
+        self._throttle = throttle if throttle is not None else throttle_for_clock(clock)
         self._http = client or httpx.Client(
             transport=transport,
             timeout=timeout_s,
@@ -322,16 +329,12 @@ class StructureHttp:
             raise LLMBadRequestError(f"{host} rejected the request (HTTP {status})")
 
     def _wait_for_slot(self, host: str) -> None:
-        """Sleep so that consecutive requests to one host are at least `min_interval_s` apart."""
-        with self._lock:
-            now = self._clock()
-            last = self._last_request_at.get(host)
-            if last is not None:
-                remaining = last + self.min_interval_s - now
-                if remaining > 0:
-                    self._sleep(remaining)
-                    now += remaining  # the slot is exactly last + interval; do not re-read the clock
-            self._last_request_at[host] = now
+        """Sleep so that consecutive requests to one host are at least `min_interval_s` apart.
+
+        The interval is this client's (unchanged); the clock it is measured against is shared with every
+        other client in the process, so a second client cannot hand itself a free request to the host.
+        """
+        self._throttle.wait_for_slot(host, self.min_interval_s, self._sleep)
 
     def download(self, url: str, destination: Path) -> int:
         """Stream a file to `destination` (atomically, size-capped, retried) and return the bytes written."""
