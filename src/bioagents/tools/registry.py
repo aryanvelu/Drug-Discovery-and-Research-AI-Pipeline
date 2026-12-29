@@ -282,6 +282,12 @@ class ToolRegistry:
         self._tools: dict[str, Tool] = {}
         self._schemas: dict[str, dict[str, Any]] = {}  # advertised (strict) schema per tool
         self._clock = clock
+        # execute() may be called from several threads at once (the loop can fan a turn's tool calls out over
+        # a thread pool; see LoopConfig.max_parallel_tools). It only reads _tools and _schemas, which are
+        # written during registration, so the one piece of shared state left is the clock: this serializes the
+        # two reads that time a call, since an injected test clock need not be thread-safe. Registration
+        # itself is not concurrent -- register all tools before the loop starts.
+        self._clock_lock = threading.Lock()
 
     def register(self, tool: Tool) -> None:
         """Add a tool after checking its name, description, timeout and argument model."""
@@ -427,7 +433,8 @@ class ToolRegistry:
 
     def _safe_clock(self) -> float:
         try:
-            return float(self._clock())
+            with self._clock_lock:
+                return float(self._clock())
         except Exception:
             return 0.0
 
@@ -464,6 +471,9 @@ class ToolRegistry:
         # A plain daemon thread, not a ThreadPoolExecutor: an executor joins its workers on exit, so a
         # stuck tool would block the caller (and interpreter shutdown). A timed-out thread cannot be
         # killed in Python; it is abandoned and keeps running in the background until fn returns.
+        # This holds when execute() is itself called from a pool worker: the abandoned thread is this
+        # watchdog's, not the pool's, so the worker is released after at most timeout_s and the pool's
+        # own shutdown join stays bounded by the slowest tool's timeout.
         thread = threading.Thread(target=work, name=f"tool-{label}", daemon=True)
         thread.start()
         thread.join(tool.timeout_s)

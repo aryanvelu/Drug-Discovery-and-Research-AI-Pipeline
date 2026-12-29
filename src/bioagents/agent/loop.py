@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -44,6 +46,15 @@ class LoopConfig(BaseModel):
     effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
     llm_timeout_s: float = Field(default=120.0, gt=0)
     max_wall_s: float = Field(default=900.0, gt=0)
+    # How many tool calls of ONE turn may run at the same time. 1 (the default) is the strictly sequential
+    # path this loop has always taken, and stays the default because some agents define guards on call order
+    # WITHIN a turn, which concurrency necessarily breaks: agent 17 reads `after_search` when a call starts,
+    # so a calculation the model listed after a search in the same turn only counts as "after" while calls run
+    # one at a time (contract 19.4), and it hands out result ids ("r1", "r2", ...) at call start, so the id a
+    # given result carries would depend on which worker started first. Raising this is therefore a per-agent
+    # decision, not a global one. Keep it small even then: most tools wait on rate-limited public APIs, so
+    # extra workers would only queue up against the per-host throttle.
+    max_parallel_tools: int = Field(default=1, ge=1)
 
 
 class AgentResult(BaseModel):
@@ -120,6 +131,37 @@ def _execute_tool(registry: ToolRegistry, call: ToolCall, ctx: ToolContext) -> T
         )
 
 
+SKIPPED_CONTENT = "skipped: time limit"
+
+
+def _skipped_block(call: ToolCall) -> dict[str, Any]:
+    """The tool_result that answers a call the wall clock left no time for."""
+    return {"type": "tool_result", "tool_use_id": call.id, "content": SKIPPED_CONTENT, "is_error": True}
+
+
+def _result_block(call: ToolCall, result: ToolResult) -> dict[str, Any]:
+    """The tool_result for one finished call, keyed by the id the model sent."""
+    return {
+        "type": "tool_result",
+        "tool_use_id": call.id,
+        "content": result.content,
+        "is_error": not result.ok,
+    }
+
+
+def _log_tool_step(logger: StepLogger | None, call: ToolCall, result: ToolResult) -> None:
+    """Record one finished tool call (rule 6); a skipped call is not logged, as it never ran."""
+    _safe_log(
+        logger,
+        kind="tool",
+        name=call.name,
+        inputs=call.input,
+        output=result.content,
+        error=result.error_kind,
+        duration_ms=result.duration_ms,
+    )
+
+
 def _run_tools(
     registry: ToolRegistry,
     calls: list[ToolCall],
@@ -128,40 +170,92 @@ def _run_tools(
     clock: Callable[[], float],
     start: float,
     max_wall_s: float,
+    max_parallel: int = 1,
 ) -> tuple[Message, bool]:
-    """Execute calls in order and return ONE user message holding a tool_result per call, plus a timed-out flag.
+    """Execute calls and return ONE user message holding a tool_result per call, plus a timed-out flag.
 
-    Elapsed time (clock() - start) is checked against max_wall_s before each call. Once it has passed, this and every remaining
-    call are answered with an is_error "skipped: time limit" result so the transcript stays valid for the API.
+    There is exactly one tool_result per call, in the order of `calls` -- never the order they finished in --
+    with the id, content and is_error the call produced, whether they ran one at a time or together.
+
+    Elapsed time (clock() - start) is checked against max_wall_s before a call starts. Once it has passed, that
+    call and every call that has not started yet are answered with an is_error "skipped: time limit" result so
+    the transcript stays valid for the API. With max_parallel > 1 the calls already running are allowed to
+    finish or hit their own timeout; only calls still waiting for a worker are skipped.
     """
+    if max_parallel <= 1 or len(calls) <= 1:
+        return _run_tools_serially(registry, calls, ctx, logger, clock, start, max_wall_s)
+    return _run_tools_in_parallel(registry, calls, ctx, logger, clock, start, max_wall_s, max_parallel)
+
+
+def _run_tools_serially(
+    registry: ToolRegistry,
+    calls: list[ToolCall],
+    ctx: ToolContext,
+    logger: StepLogger | None,
+    clock: Callable[[], float],
+    start: float,
+    max_wall_s: float,
+) -> tuple[Message, bool]:
+    """One call after another: the original path, kept as the default (see LoopConfig.max_parallel_tools)."""
     blocks: list[dict[str, Any]] = []
     timed_out = False
     for call in calls:
         if not timed_out and clock() - start > max_wall_s:
             timed_out = True
         if timed_out:
-            blocks.append(
-                {"type": "tool_result", "tool_use_id": call.id, "content": "skipped: time limit", "is_error": True}
-            )
+            blocks.append(_skipped_block(call))
             continue
         result = _execute_tool(registry, call, ctx)
-        _safe_log(
-            logger,
-            kind="tool",
-            name=call.name,
-            inputs=call.input,
-            output=result.content,
-            error=result.error_kind,
-            duration_ms=result.duration_ms,
-        )
-        blocks.append(
-            {
-                "type": "tool_result",
-                "tool_use_id": call.id,
-                "content": result.content,
-                "is_error": not result.ok,
-            }
-        )
+        _log_tool_step(logger, call, result)
+        blocks.append(_result_block(call, result))
+    return Message(role="user", content=blocks), timed_out
+
+
+def _run_tools_in_parallel(
+    registry: ToolRegistry,
+    calls: list[ToolCall],
+    ctx: ToolContext,
+    logger: StepLogger | None,
+    clock: Callable[[], float],
+    start: float,
+    max_wall_s: float,
+    max_parallel: int,
+) -> tuple[Message, bool]:
+    """Run the turn's calls on a bounded thread pool, then answer them in the order the model sent them.
+
+    The pool only fans the calls out: each worker still goes through `registry.execute`, which runs the tool
+    body on its own daemon thread and joins it for `tool.timeout_s`. Nesting that is deliberate -- the
+    watchdog is what enforces the per-tool timeout, and a tool that outlives it is abandoned there, outside
+    this pool, so a stuck tool cannot hold a worker (or the pool's shutdown join) past its own timeout.
+
+    Nothing the model sees depends on which worker finished first: results are collected by index, logged in
+    call order once they are all in, and turned into blocks in call order.
+    """
+    clock_lock = threading.Lock()  # an injected clock need not be thread-safe; reads here are serialized
+
+    def past_deadline() -> bool:
+        with clock_lock:
+            return clock() - start > max_wall_s
+
+    def work(call: ToolCall) -> ToolResult | None:
+        # Checked inside the worker, not at submit time: a call still queued when the wall clock runs out has
+        # not started, so it is skipped, while calls already running are left to finish.
+        if past_deadline():
+            return None
+        return _execute_tool(registry, call, ctx)
+
+    with ThreadPoolExecutor(max_workers=min(max_parallel, len(calls)), thread_name_prefix="tools") as pool:
+        futures: list[Future[ToolResult | None]] = [pool.submit(work, call) for call in calls]
+        results = [future.result() for future in futures]  # in call order; waits for every worker
+
+    timed_out = any(result is None for result in results)
+    blocks: list[dict[str, Any]] = []
+    for call, result in zip(calls, results, strict=True):
+        if result is None:
+            blocks.append(_skipped_block(call))
+            continue
+        _log_tool_step(logger, call, result)  # from this thread only, in call order: step indices stay stable
+        blocks.append(_result_block(call, result))
     return Message(role="user", content=blocks), timed_out
 
 
@@ -328,7 +422,8 @@ def _step(
             error = "stop_reason 'tool_use' but the response has no tool calls"
             return _StepOutcome(_finish("error", text, error, messages, usage, steps), text)
         tool_message, timed_out = _run_tools(
-            registry, response.tool_calls, ctx, logger, clock, start, config.max_wall_s
+            registry, response.tool_calls, ctx, logger, clock, start, config.max_wall_s,
+            config.max_parallel_tools,
         )
         messages.append(tool_message)
         if timed_out:
