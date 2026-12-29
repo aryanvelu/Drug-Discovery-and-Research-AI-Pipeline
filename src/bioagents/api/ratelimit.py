@@ -2,8 +2,11 @@
 
 Two independent limits, because requests are cheap and runs are not:
 
-1. **Requests per minute** -- a token bucket per caller. It stops a loop or a stuck UI from hammering the
-   API, and it is the limit a normal caller notices.
+1. **Requests per minute** -- a token bucket per caller, spent by *every* authenticated endpoint: the
+   listings as well as the runs (`app._meter`), because an endpoint nobody charges for is an endpoint an
+   authenticated caller can hammer. It stops a loop or a stuck UI from doing that, and it is the limit a
+   normal caller notices. `/health` is the one exception, and it is unauthenticated: a liveness probe has
+   no key, so it has no bucket, and it must answer while every bucket is empty.
 2. **Concurrent runs per caller** -- the limit that actually protects the budget. One agent run takes
    minutes and costs cents to dollars (a reviewed report is $0.30-0.44); ten at once is ten times the
    spend, whatever the request rate was. A caller holds a slot from the moment a run starts until the

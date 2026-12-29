@@ -384,6 +384,8 @@ class AgentRunner:
             if postgres is not None:
                 postgres.close()
         run_id = getattr(result, "run_id", None)
+        if run_id is not None:
+            self._tag_run_caller(str(run_id), caller)
         if run_id is not None and on_run_id is not None:
             on_run_id(str(run_id))
         _log.info("ask run %s finished for caller %s with status %s", run_id, caller,
@@ -443,8 +445,13 @@ class AgentRunner:
     def _create_run_row(self, agent: str, inputs: dict[str, Any], caller: str) -> str | None:
         """Create the `runs` row and return its id, or None when the database cannot record it.
 
+        The row's `config` carries `api_caller`, the name of the key that asked for the run. That is the
+        record `/v1/runs/{run_id}` scopes on, so a run is only ever readable by the caller that started
+        it (see `app.read_run` and `_tag_run_caller`).
+
         A run that cannot be recorded still runs (the agent decides for itself whether it needs the
-        database), exactly as the CLI does. Only the exception's type is logged: a driver message can
+        database), exactly as the CLI does -- it is then not readable over the API, because a run with
+        no recorded caller belongs to nobody. Only the exception's type is logged: a driver message can
         carry the DSN, and so the Postgres password.
         """
         from bioagents.steplog import create_run
@@ -460,6 +467,34 @@ class AgentRunner:
             _log.warning("the %s run could not be recorded (%s); its steps are not stored and nothing is "
                          "curated", agent, type(exc).__name__)
             return None
+
+    def _tag_run_caller(self, run_id: str, caller: str) -> None:
+        """Record on an existing `runs` row which API key started it, for `/v1/runs/{run_id}`'s scoping.
+
+        `GET /v1/runs/{run_id}` shows a run only to the key named in `config.api_caller`, and for every
+        agent but 1-4 that name is written when `_create_run_row` creates the row. Agents 1-4 create
+        their own row inside the pipeline (contract 12.6), which knows nothing about API callers, so the
+        name is merged into that row's config here instead -- once, after the pipeline has finished with
+        it. The caller name is a label from the key store (letters, digits, `.`, `_`, `-`), never a key.
+
+        A tag that cannot be written leaves the run unreadable over the API rather than readable by
+        everyone, which is the direction to fail in. It is reported by exception type: a driver message
+        can carry the DSN, and so the Postgres password.
+        """
+        from psycopg.types.json import Jsonb
+
+        try:
+            conn = self._conn_factory()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE runs SET config = config || %s WHERE id = %s::uuid",
+                                (Jsonb({"entry": "api", "api_caller": caller}), run_id))
+                conn.commit()
+            finally:
+                _close_quietly(conn)
+        except Exception as exc:  # noqa: BLE001 - the run itself is done; only its readability is at stake
+            _log.warning("could not record the API caller on run %s (%s); it will not be readable at "
+                         "/v1/runs/%s", run_id, type(exc).__name__, run_id)
 
     def _finish_run_row(self, run_id: str, status: str, output: dict[str, Any]) -> None:
         """Finish the `runs` row on a fresh connection; a failure is logged by type, never raised over the result."""
