@@ -18,7 +18,7 @@ Source of truth for file paths, names, signatures, errors and the DB schema. Bui
 | Role | Default | Where |
 |---|---|---|
 | Agent loops, bulk steps | `claude-haiku-5-5` | `Settings.agent_model` |
-| Hard reasoning | `claude-opus-5-5` | `Settings.reasoning_model` |
+| Hard reasoning | `claude-opus-5-6` | `Settings.reasoning_model` |
 | Embeddings | **BAAI/bge-large-en-v1.5 locally, 1024 dims, since 18.12** (was OpenAI `text-embedding-3-large` at 1536) | `Settings.embedder` selects `local` or `openai`, behind the `Embedder` interface |
 
 ## 3. Layout and ownership
@@ -186,7 +186,7 @@ class StepLogger:
 
 Reference (authoritative over memory): `/private/tmp/claude-501/bundled-skills/2.1.301/aa6803245adde85f708b411c645c0a6a/claude-api/` -> `python/claude-api/README.md`, `python/claude-api/tool-use.md`, `shared/tool-use-concepts.md`, `shared/error-codes.md`. If that folder is missing, use https://github.com/anthropics/anthropic-sdk-python and https://docs.claude.com. SDK is `anthropic==1.17.0` (1.x; 2.x exists but is not what these docs cover).
 
-- Models: `claude-haiku-5-5` (loops), `claude-opus-5-5` (hard reasoning). Never add date suffixes.
+- Models: `claude-haiku-5-5` (loops), `claude-opus-5-6` (hard reasoning). Never add date suffixes.
 - Haiku 5.5 and Opus 5.5: no `temperature`/`top_p`/`top_k` (400), no prefill (400), no `thinking: disabled`/`budget_tokens` (400); thinking stays at its default. Forced `tool_choice` `any`/`tool` is a 400 on Opus 5.5: use auto + `strict: true`.
 - In a tool loop, append `response.assistant_content` back unchanged (thinking blocks included) and return all `tool_result` blocks for one assistant turn in ONE user message.
 - Always read `stop_reason` before `content`; `"refusal"` is a normal 200 response.
@@ -1958,3 +1958,73 @@ Owner, 2026-12-16: "push the test fix so the check turns green, make sure the gi
 - **README** rewritten for an outside reader: the biological problem, what each command answers and from which sources, install, sample commands, input and output, measured cost and speed, tests.
 - **Second CI run (8dd0822) failed on two more tests, both fixed.** (1) The same float test had a fourth exact compare (`plan.sensitivity`), hidden before because pytest stops a test at its first failing assert; now `approx` too. (2) `test_vector_search_does_not_change_session_settings_for_later_statements` hard-coded pgvector 0.8's default `off` for `hnsw.iterative_scan`; CI pulls the latest `pgvector/pgvector:pg16` image, which is **pgvector 1.0.0, whose default is `strict_order`** (verified on the image, 2026-12-16; the local container is 0.8.7). App behaviour is unchanged, since `vector_search` sets `relaxed_order` itself for its transaction. The test now compares with the value before the call, and **commits instead of rolling back**: Postgres undoes any `set_config` on rollback, so the old test passed even with `is_local = false` (mutation-checked: it now fails with that mutation and passes without it).
 - **2026-12-17: CI's disk filled during install.** On Linux the default `torch` wheel depends on several GB of NVIDIA CUDA libraries (`nvidia-*`, `triton`, `cuda-toolkit`); together with the rest of the stack that exhausted a runner's disk (`OSError: [Errno 28] No space left on device`), although the same `requirements.txt` had passed an hour earlier on another runner. CI now installs torch first from PyTorch's CPU-only index (`2.15.0+cpu`, which satisfies the `torch==2.15.0` pin, since PEP 440 ignores local version labels) and prints the installed version. The README tells Linux users to do the same. macOS wheels carry no CUDA, so the laptop setup is unchanged. Also noted: Docker Hub refused the CI image pull with HTTP 429 for about 40 minutes on 2026-12-16 (anonymous pulls are rate-limited per runner IP); it cleared without any change.
+
+## 20. Wave 10: measured optimisation, a hosted API, and charts (owner 2026-12-29)
+
+Scope decided by the owner on 2026-12-29. **Three standing constraints for this wave:** the
+retrieval, citation-guard and verification code may not change behaviour; the full existing suite
+must be green at every merge; and every optimisation claim must carry a measured before/after
+number. Measurements live in `docs/BENCHMARKS.md`, including hypotheses that measurement
+**disproved** so they are not re-investigated.
+
+### 20.1 Profile first (what was measured, and what was ruled out)
+
+Three plausible optimisations were tested and rejected before any code changed: prompt caching is
+correctly configured (top-level `cache_control` is the API's documented *automatic* form, confirmed
+against the current Claude API documentation, not from memory); the per-host rate limiter does not
+serialise distinct hosts (measured flat at 0.345 s for 2, 4 and 7 hosts, because each host's
+interval is timed from its own last request and the waits overlap); and external responses are
+already cached on disk with no expiry. CLI start-up is 59 ms and is not worth optimising.
+
+### 20.2 Model routing moved to the current generation, and Haiku's price is tiered
+
+`reasoning_model` is `claude-opus-5-6` and `report_model` / `critic_model` are `claude-sonnet-5-6`
+(owner 2026-12-29). Prices are **identical** to the 5-5 IDs, so this is quality at no cost. The
+5-5 entries stay in `model_prices_usd_per_mtok` so the env overrides can pin them without the
+budget failing closed. `agent_model` stays `claude-haiku-5-5`, which is already current. This
+supersedes the IDs named in 19.11 and 19.12; those sections stay as the record of the original
+decision.
+
+**A price may now be tiered.** `model_prices_usd_per_mtok` accepts either `(input, output)` or
+`(input, output, threshold_tokens, input_above, output_above)`. The first two items are the base
+rates in both shapes, so existing code that indexes `price[0]` / `price[1]` keeps working.
+Claude Haiku 5.5 is $0.10 / $0.50 per MTok **only up to a 100K-token prompt, and $0.50 / $2.50
+above it**; it was priced as flat $0.10 / $0.50. The tier is chosen by
+`input_tokens + cache_read_tokens + cache_write_tokens`, because the API reports `input_tokens` as
+the uncached remainder only, so a long prompt served from cache arrives as a small `input_tokens`
+beside large cache counts and only the sum is the prompt that is billed.
+
+**Consequence the owner must weigh:** agent 19 enforces its hard `$1.00` cap from these numbers, so
+a long Haiku prompt could previously overrun the cap *while reporting that it was respected*.
+Corrected, the cap bites up to five times earlier, and two tests now show a report stopping before
+its review. This does not make reports more expensive — it makes the existing cost visible, and it
+sharpens the open question already recorded in CLAUDE.md about whether a full reviewed report fits
+inside $1. **Still outstanding:** `Budget.projected_cost` in `agents/orchestrator.py` projects at
+the base tier, so a single very long Haiku call can still be admitted on an under-projection.
+Measured spend is correct; the pre-call projection is not.
+
+### 20.3 A turn's tool calls may run concurrently (`LoopConfig.max_parallel_tools`)
+
+Independent `tool_use` blocks from one turn may run on a bounded thread pool, with results
+assembled **by input index** so the model sees the order it asked for, and still returned as one
+user message. Per-tool timeouts, the abandoned-thread semantics of `tools/registry.py`, the
+`"skipped: time limit"` wall-clock behaviour and the step-log format are all unchanged; step
+logging stays on the calling thread so step indices remain deterministic. Measured 1.02 s -> 0.26 s
+(3.9x) for four 0.25 s tools.
+
+**The default is 1** — today's exact behaviour — and it stays 1, because a global default of 4
+fails exactly 10 tests: agent 17 reads `searched.is_set()` **when a tool call starts**
+(`experiment_designer.py:224`, contract 19.4), so a search racing it in the same turn no longer
+counts, and two tests pin the sequential skip boundary. Agent 17 must therefore stay at 1.
+Concurrency is opted into per agent. Of the 14 agents holding a "has a search happened" event, only
+agent 17 reads it during a call; the rest read it after the loop, where order cannot matter. That
+is the test for whether a future agent may opt in: **does any guard read state that a different
+tool in the same turn populates?**
+
+### 20.4 Not yet in this contract
+
+The hosted HTTP API (`src/bioagents/api/`), the chart layer (`src/bioagents/viz/`), the measurement
+harness (`src/bioagents/bench/`) and the deployment configuration are being built in this wave and
+will be specified here once their shape is settled and reviewed. Migration `0008_run_cost.sql` adds
+NULLable `cost_usd` and token columns to `runs` so a hosted API can do per-caller cost accounting;
+nothing writes them yet.
