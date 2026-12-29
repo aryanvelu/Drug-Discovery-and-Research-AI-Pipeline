@@ -38,10 +38,10 @@ import os
 import time
 import traceback
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any, Final
 
@@ -66,6 +66,7 @@ from bioagents.api.schemas import (
     StrictModel,
 )
 from bioagents.config import Settings, load_settings
+from bioagents.http.pool import HttpClientPool
 
 _log = logging.getLogger(__name__)
 
@@ -89,6 +90,20 @@ _ALLOWED_CORS_HEADERS: Final = ("authorization", "content-type")
 
 class ApiConfigError(RuntimeError):
     """The app cannot be built safely from this configuration."""
+
+
+@contextmanager
+def _runner_http(runner: Runner, pool: HttpClientPool) -> Iterator[None]:
+    """Let an `AgentRunner` serve every run from `pool`'s shared HTTP clients for this block.
+
+    A runner a test passed in does its own wiring and is left alone: the `Runner` protocol is only `run`
+    and `unavailable_reason`, and a fake has no HTTP clients to share.
+    """
+    if not isinstance(runner, AgentRunner):
+        yield
+        return
+    with runner.use_http_pool(pool):
+        yield
 
 
 # ----------------------------------------------------------------------------- problems, never leaks
@@ -419,16 +434,28 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> Any:
-        """Open the run thread pool for the app's lifetime and shut it down afterwards."""
-        pool = ThreadPoolExecutor(max_workers=threads, thread_name_prefix="bioagents-run")
-        app.state.run_executor = pool
-        _log.info("API ready in %s mode: %d key(s), %d req/min, %d concurrent run(s) per key, %d run thread(s)",
-                  mode, len(store), rate_limits.requests_per_minute, rate_limits.max_concurrent_runs, threads)
-        try:
-            yield
-        finally:
-            # wait=False: a run that is still going keeps its thread; the process exits when it ends.
-            pool.shutdown(wait=False)
+        """Open the run thread pool and the process's HTTP client pool for the app's lifetime.
+
+        The HTTP pool is this process's one set of per-source clients (ticket T8): without it every request
+        built its own client for every source it touched and closed none of them, which in a server that
+        runs for weeks leaks `httpx` connection pools and -- because each client keeps its own per-host
+        clock -- hands every request a free, unspaced call to every host (`docs/BENCHMARKS.md` section 7).
+        The lifespan owns it: each run holds a lease, so closing here waits for the runs still in flight.
+        """
+        executor = ThreadPoolExecutor(max_workers=threads, thread_name_prefix="bioagents-run")
+        app.state.run_executor = executor
+        with HttpClientPool() as http, _runner_http(agent_runner, http):
+            app.state.http_pool = http
+            _log.info("API ready in %s mode: %d key(s), %d req/min, %d concurrent run(s) per key, "
+                      "%d run thread(s)", mode, len(store), rate_limits.requests_per_minute,
+                      rate_limits.max_concurrent_runs, threads)
+            try:
+                yield
+            finally:
+                # wait=False: a run that is still going keeps its thread; the process exits when it ends.
+                # Its lease also keeps the HTTP clients open until it returns.
+                executor.shutdown(wait=False)
+                app.state.http_pool = None
 
     app = FastAPI(
         title="Drug Discovery and Research AI Pipeline API",
@@ -444,6 +471,7 @@ def create_app(
     app.state.run_timeout_s = timeout_s
     app.state.max_body_bytes = body_cap
     app.state.run_executor = None  # replaced by the lifespan; tests using TestClient get it on enter
+    app.state.http_pool = None     # likewise: the shared HTTP clients live for the lifespan's lifetime
 
     _install_error_handlers(app)
     # Added first so it ends up INSIDE the CORS middleware: a 413 still gets its CORS headers.

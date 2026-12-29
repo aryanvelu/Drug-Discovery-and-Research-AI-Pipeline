@@ -12,6 +12,9 @@ nobody could see, so the only differences here are the ones a server forces:
   per request is not viable. Its calls are serialised behind a lock: the CLI never had two runs in one
   process, and a shared torch model being called from two threads is not a risk worth taking for the
   milliseconds a lock costs.
+* **The HTTP clients are shared for the life of the process, not of a request** (`use_http_pool`), where
+  the CLI shares them for the length of one command. Same clients, same rate limits and caches; the
+  server just keeps them longer, because it is the same process all day.
 * **The run id is published as soon as it exists** (`on_run_id`), so a request that times out can still
   tell the caller which run to poll.
 
@@ -25,13 +28,15 @@ import logging
 import math
 import threading
 import uuid
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, Protocol
 
 from bioagents.api.schemas import REQUEST_MODELS, StrictModel, UsageSummary
 from bioagents.config import ModelPrice, Settings, load_settings
+from bioagents.http.pool import HttpClientPool
 
 _log = logging.getLogger(__name__)
 
@@ -220,6 +225,10 @@ class AgentRunner:
 
         AgentRunner(settings, llm_factory=lambda _s: FakeLLMClient(script),
                     conn_factory=fake_conn_factory, embedder_factory=lambda: FakeEmbedder())
+
+    `http` is the process's `HttpClientPool` (ticket T8), normally opened and closed by the app's lifespan
+    through `use_http_pool`. Without one, every request builds its own client for every source it touches
+    and closes none of them -- see `use_http_pool`.
     """
 
     def __init__(
@@ -232,6 +241,7 @@ class AgentRunner:
         llm_factory: Callable[[Settings], Any] | None = None,
         conn_factory: Callable[[], Any] | None = None,
         embedder_factory: Callable[[], Any] | None = None,
+        http: HttpClientPool | None = None,
         curate: bool = True,
     ) -> None:
         from bioagents.cli import Deps, _conn_factory, _embedder, _llm
@@ -242,6 +252,7 @@ class AgentRunner:
             settings=self._settings,
             cache_dir=Path(cache_dir) if cache_dir else root / ".cache",
             work_dir=Path(work_dir) if work_dir else root / ".work",
+            http=http,
         )
         self._report_dir = Path(report_dir) if report_dir else root / "reports"
         self._llm_factory = llm_factory if llm_factory is not None else _llm
@@ -267,6 +278,37 @@ class AgentRunner:
                 self._embedder = _SharedEmbedder(self._embedder_factory())
             return self._embedder
 
+    @contextmanager
+    def use_http_pool(self, pool: HttpClientPool) -> Iterator[HttpClientPool]:
+        """Serve every run of this block from one shared set of per-source HTTP clients (ticket T8).
+
+        The API is one long-lived process, so without this each request built a fresh client for every
+        source it touched and closed none of them: the `httpx` connection pools accumulated for the life of
+        the server, and -- worse -- each client starts with an empty per-host clock, so every request got a
+        free, unspaced call to every host it used (`docs/BENCHMARKS.md` section 7 measured 24 requests inside
+        one second against a host this project promises about 3/s).
+
+        The pool is installed for the length of the block and taken out again afterwards, so a run that
+        starts after the owner has closed it builds its own clients rather than failing on a closed pool.
+        Who owns the pool's lifetime: whoever opened it, which for the HTTP service is the app's lifespan.
+        """
+        previous = self._deps
+        self._deps = replace(self._deps, http=pool)
+        try:
+            yield pool
+        finally:
+            self._deps = previous
+
+    def _http_lease(self) -> AbstractContextManager[Any]:
+        """Hold the shared HTTP clients open for the length of one run, or nothing when there is no pool.
+
+        Mirrors `orchestrator.adapters._http_lease`: a close while a run is still making requests is
+        deferred until the last lease is released, so one request can never close a client another request
+        is using.
+        """
+        pool = self._deps.http
+        return nullcontext(None) if pool is None else pool.lease()
+
     def _llm(self) -> Any:
         return self._llm_factory(self._settings)
 
@@ -284,10 +326,19 @@ class AgentRunner:
         Raises `AgentUnavailable` when this deployment is not configured for that agent, `RunNotRecorded`
         when agent 19 cannot get the run row its evidence ledger needs, and `KeyError` for an unknown
         agent name (the route's own validation should have caught that first).
+
+        The run holds a lease on the process's HTTP clients from here to its last line, so a shutdown
+        halfway through it closes them when it ends rather than underneath it.
         """
         if agent not in REQUEST_MODELS:
             raise KeyError(agent)
         self._check_available(agent)
+        with self._http_lease():
+            return self._run_checked(agent, payload, caller=caller, on_run_id=on_run_id)
+
+    def _run_checked(self, agent: str, payload: StrictModel, *, caller: str,
+                     on_run_id: Callable[[str], None] | None) -> RunOutcome:
+        """One run of an agent this deployment can serve: run row, step log, curation and usage."""
         inputs = payload.model_dump(mode="json")
 
         if agent == "ask":
