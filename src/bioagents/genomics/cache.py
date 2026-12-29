@@ -12,6 +12,10 @@ Facts taken from `research/02-genomics-mrna-singlecell.md` (verified live on 202
   (https://rest.genenames.org) and MyGene.info (https://mygene.info) document no rate limit, so the same
   polite spacing is used for them (research "Rate limit" column: unknown).
 
+The spacing itself is not kept here: the interval for a host is enforced against the process-wide clock of
+`bioagents.genomics.throttle`, so several clients that can reach one host (nine of these hosts are reachable
+from more than one pooled client) cannot each start with a free, unspaced request to it.
+
 Transient failures (timeouts, connection errors, 429, 5xx) are retried with the shared exponential backoff
 of `bioagents.llm.retry`; the error types come from `bioagents.llm.errors` so the whole project maps
 failures the same way (contract 9.3).
@@ -23,7 +27,6 @@ import json
 import logging
 import random
 import re
-import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
@@ -32,6 +35,7 @@ from urllib.parse import urlencode, urlsplit
 
 import httpx
 
+from bioagents.genomics.throttle import HostThrottle, throttle_for_clock
 from bioagents.llm.errors import (
     LLMAuthError,
     LLMBadRequestError,
@@ -214,6 +218,7 @@ class GenomicsHTTPClient:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         rng: Callable[[], float] = random.random,
+        throttle: HostThrottle | None = None,
     ) -> None:
         if timeout_s <= 0:
             raise ValueError("timeout_s must be > 0")
@@ -231,8 +236,9 @@ class GenomicsHTTPClient:
         self._sleep = sleep
         self._clock = clock
         self._rng = rng
-        self._last_request_at: dict[str, float] = {}
-        self._lock = threading.Lock()  # tools run in worker threads; spacing must hold across them
+        # The clock for each host is process-wide, not per client: the rate limit we promise a host
+        # is per IP, and nine hosts are reachable from more than one pooled client (throttle.py).
+        self._throttle = throttle if throttle is not None else throttle_for_clock(clock)
         self._http = httpx.Client(transport=transport, timeout=timeout_s, headers={"User-Agent": USER_AGENT})
 
     def close(self) -> None:
@@ -411,17 +417,14 @@ class GenomicsHTTPClient:
         return body
 
     def _wait_for_slot(self, host: str) -> None:
-        """Sleep so that consecutive requests to one host are at least the minimum interval apart."""
+        """Sleep so that consecutive requests to one host are at least the minimum interval apart.
+
+        The interval is this client's (unchanged: NCBI's tighter one with a key, the polite default
+        otherwise); the clock it is measured against is shared with every other client in the
+        process, so a second client cannot hand itself a free request to the same host.
+        """
         interval = self.ncbi_min_interval_s if host in NCBI_HOSTS else self.min_interval_s
-        with self._lock:
-            now = self._clock()
-            last = self._last_request_at.get(host)
-            if last is not None:
-                remaining = last + interval - now
-                if remaining > 0:
-                    self._sleep(remaining)
-                    now += remaining  # the slot is exactly last + interval; do not re-read the clock
-            self._last_request_at[host] = now
+        self._throttle.wait_for_slot(host, interval, self._sleep)
 
 
 def sha256_hex(data: bytes) -> str:
