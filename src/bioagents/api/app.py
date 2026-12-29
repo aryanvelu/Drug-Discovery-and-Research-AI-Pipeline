@@ -9,10 +9,15 @@ Endpoints
                                       configured for it, answered by the runner that would refuse the run.
 * `POST /v1/agents/{agent}/run`    -- run one agent. One route per agent, so each has its own validated
                                       body and its own OpenAPI entry; the names are the CLI's subcommands.
-* `GET  /v1/runs/{run_id}`         -- a recorded run read back from `runs` and `run_steps`.
+* `GET  /v1/runs/{run_id}`         -- a run **this key started**, read back from `runs` and `run_steps`.
+                                      A run another key started answers exactly as an id that was never
+                                      issued does, so the status cannot be used to tell real ids apart.
 
-Everything but `/health` needs `Authorization: Bearer <key>` (see `auth.py`), and the run endpoints are
-rate limited per key by request rate and by concurrent runs (see `ratelimit.py`).
+Everything but `/health` needs `Authorization: Bearer <key>` (see `auth.py`), and **every authenticated
+endpoint spends a request token** from the caller's bucket -- the listings as well as the runs, so an
+authenticated caller cannot hammer the cheap endpoints for free. Runs additionally hold one of the
+caller's concurrency slots (see `ratelimit.py`). `/health` is the one unmetered endpoint, deliberately:
+it is the deployment's liveness probe and has to answer while a bucket is empty.
 
 Why the run endpoints are plain `def`
 -------------------------------------
@@ -29,7 +34,18 @@ Deployment notes
 `BIOAGENTS_API_ENV=production` makes a missing `BIOAGENTS_API_KEYS` fatal at start-up. CORS allows only
 the origins named in `BIOAGENTS_CORS_ORIGINS` and never `*`, because these requests carry an
 `Authorization` header. The request body is capped and so is the run time. Errors come back as
-`ProblemDetail` and never carry a DSN, a key, a path or a traceback.
+`ProblemDetail`; every `detail` on this API is a sentence written here, never an exception's message or
+an upstream body, and never a DSN, a key, a path or a traceback.
+
+What lands in the log when a request crashes
+--------------------------------------------
+The exception type, the route and a short reference id, at ERROR. The traceback is logged only when this
+module's logger is at DEBUG, and then redacted (`steplog.redact_default`). `UnhandledErrorMiddleware` is
+what makes that true: Starlette's own 500 handling always re-raises after calling its handler, so without
+it the raw traceback reached uvicorn's error logger -- a driver error carries the DSN and so the Postgres
+password, an HTTP error carries the URL it called with its query string. The one path that still reaches
+Starlette's handler is a failure in a middleware layer *outside* that boundary (CORS, the body cap); its
+reference id appears in the response as well as the log, so the two can be matched up.
 """
 from __future__ import annotations
 
@@ -84,8 +100,16 @@ DEFAULT_MAX_BODY_BYTES: Final = 256 * 1024
 RUN_THREAD_MULTIPLIER: Final = 4
 MAX_STEPS_RETURNED: Final = 200   # `/v1/runs` summarises; the full step log lives in `run_steps`
 
+MAX_DETAIL_CHARS: Final = 500   # a `detail` is one sentence; anything longer is a mistake, so it is cut
+
 _ALLOWED_CORS_METHODS: Final = ("GET", "POST", "OPTIONS")
 _ALLOWED_CORS_HEADERS: Final = ("authorization", "content-type")
+
+# The sentences a caller is given when the runner refuses. Written here, from the runner's exception
+# *type*, so no part of an exception's message -- which could one day carry an upstream error page or a
+# connection string -- is ever echoed into a response body.
+UNAVAILABLE_DETAIL: Final = "this deployment is not configured to run that agent"
+NOT_RECORDED_DETAIL: Final = "the run could not be recorded, so it was not started"
 
 
 class ApiConfigError(RuntimeError):
@@ -109,11 +133,23 @@ def _runner_http(runner: Runner, pool: HttpClientPool) -> Iterator[None]:
 # ----------------------------------------------------------------------------- problems, never leaks
 
 
+def _one_line(detail: str, limit: int = MAX_DETAIL_CHARS) -> str:
+    """One line of at most `limit` characters: the shape a `detail` is allowed to have.
+
+    Every detail on this API is written in this module, so this changes none of them. It is here as a
+    backstop: a future sentence built from something foreign -- an upstream body, a driver message --
+    cannot turn the error body into a page of someone else's bytes.
+    """
+    collapsed = " ".join(detail.split())
+    return collapsed if len(collapsed) <= limit else f"{collapsed[:limit]}..."
+
+
 def _problem(status_code: int, kind: str, title: str, detail: str,
              errors: list[dict[str, Any]] | None = None,
              headers: Mapping[str, str] | None = None) -> JSONResponse:
     """One error response, in the one shape every error on this API uses."""
-    body = ProblemDetail(type=kind, title=title, status=status_code, detail=detail, errors=errors)
+    body = ProblemDetail(type=kind, title=title, status=status_code, detail=_one_line(detail),
+                         errors=errors)
     return JSONResponse(body.model_dump(mode="json"), status_code=status_code,
                         headers=dict(headers) if headers else None)
 
@@ -133,6 +169,29 @@ def _safe_validation_errors(exc: RequestValidationError) -> list[dict[str, Any]]
             "type": str(error.get("type", "value_error")),
         })
     return safe
+
+
+def _log_unhandled(exc: BaseException, method: str, path: str) -> str:
+    """Log a crash as its type, its route and a fresh reference id; return that id for the response.
+
+    The traceback is logged **only** when this module's logger is at DEBUG, and then through
+    `redact_default`, which masks connection-string passwords, bearer tokens and `sk-` keys. Redaction is
+    good but not total (a `?api_key=` in a repr'd URL survives it), which is why a traceback is opt-in
+    rather than the default: an operator who needs one turns DEBUG on for `bioagents.api.app`.
+    """
+    reference = uuid.uuid4().hex[:12]
+    _log.error("unhandled %s serving %s %s (reference %s)", type(exc).__name__, method, path, reference)
+    if _log.isEnabledFor(logging.DEBUG):
+        from bioagents.steplog import redact_default
+
+        formatted = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        _log.debug("reference %s traceback: %s", reference, redact_default(formatted))
+    return reference
+
+
+def _internal_detail(exc: BaseException, reference: str) -> str:
+    """What a caller is told about a crash: the exception's type and the reference id in its log line."""
+    return f"the request failed inside the server ({type(exc).__name__}); reference {reference}"
 
 
 def _install_error_handlers(app: FastAPI) -> None:
@@ -159,15 +218,13 @@ def _install_error_handlers(app: FastAPI) -> None:
                         exc.detail, headers={"Retry-After": str(exc.retry_after_s)})
 
     async def unhandled(request: Request, exc: Exception) -> Response:
-        # The type only, never the message: a driver error can carry the DSN and so the password, and a
-        # traceback names internal paths. The traceback goes to the debug log, redacted, or nowhere.
-        _log.error("unhandled %s serving %s %s", type(exc).__name__, request.method, request.url.path)
-        if _log.isEnabledFor(logging.DEBUG):
-            from bioagents.steplog import redact_default
-
-            _log.debug("traceback: %s", redact_default(traceback.format_exc()))
+        # Reached only by a failure in a middleware layer outside `UnhandledErrorMiddleware` (CORS, the
+        # body cap): everything from the routes is answered and logged there. Starlette calls this and
+        # then re-raises on purpose, so for this path uvicorn does log the raw traceback as well -- the
+        # reference id below is in the response too, so the log line and the answer can be matched up.
+        reference = _log_unhandled(exc, request.method, request.url.path)
         return _problem(status.HTTP_500_INTERNAL_SERVER_ERROR, "internal_error", "Internal error",
-                        f"the request failed inside the server ({type(exc).__name__})")
+                        _internal_detail(exc, reference))
 
     app.add_exception_handler(StarletteHTTPException, http_error)
     app.add_exception_handler(RequestValidationError, validation_error)
@@ -261,6 +318,53 @@ def _declared_length(scope: Any) -> int | None:
     return None
 
 
+class UnhandledErrorMiddleware:
+    """End an unhandled exception here, so no raw traceback leaves this process.
+
+    Starlette's 500 handling calls its handler and then **re-raises by design**, so that the server
+    underneath can log the error -- and what uvicorn logs is `exc_info`: the full, unredacted traceback,
+    in the deployment's log, forwarded to whatever collects it. A traceback carries a DSN (so the
+    Postgres password), a URL with its query string, and our own file paths. This layer sits inside the
+    stack, answers the 500 itself and does not re-raise, which is what makes the module docstring's claim
+    about the log true.
+
+    Plain ASGI rather than `BaseHTTPMiddleware`, which wraps the call in a task group and would change
+    how an exception propagates. Added first in `create_app`, so it is the innermost middleware: its 500
+    still passes back out through the CORS layer and gets its CORS headers.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        """Pass the request through; answer 500 for anything that comes back out as an exception."""
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        started = False
+
+        async def watching_send(message: Any) -> None:
+            nonlocal started
+            if message.get("type") == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, watching_send)
+        except _BodyTooLarge:
+            raise  # not a crash: it belongs to BodySizeLimitMiddleware, which answers 413 for it
+        except Exception as exc:  # noqa: BLE001 - the whole point is that nothing escapes to the server
+            reference = _log_unhandled(exc, scope.get("method", "?"), scope.get("path", "?"))
+            if started:
+                # The client already holds the start of a response; there is nothing left to answer with.
+                # Logged above, and deliberately not re-raised: a traceback must not reach the server log.
+                return
+            response = _problem(status.HTTP_500_INTERNAL_SERVER_ERROR, "internal_error", "Internal error",
+                                _internal_detail(exc, reference))
+            await response(scope, receive, send)
+
+
 # ------------------------------------------------------------------------------- mapping status to HTTP
 
 
@@ -294,9 +398,13 @@ def _envelope_response(outcome: RunOutcome) -> JSONResponse:
 # ------------------------------------------------------------------------------------ reading a run
 
 
+# The caller that started a run is recorded on the run row itself, in `config.api_caller`
+# (`AgentRunner._create_run_row` and `_tag_run_caller`). Matching on it in the WHERE clause -- rather
+# than reading the row and comparing afterwards -- means a run belonging to another key is literally no
+# row at all here, so there is no path on which an unscoped `RunInfo` could be built by mistake.
 _RUN_SQL: Final = (
     "SELECT id::text AS id, agent, model, status, started_at, finished_at, output "
-    "FROM runs WHERE id = %s::uuid"
+    "FROM runs WHERE id = %s::uuid AND config->>'api_caller' = %s"
 )
 _STEPS_SQL: Final = (
     "SELECT step_index, kind, name, duration_ms, error FROM run_steps "
@@ -305,8 +413,12 @@ _STEPS_SQL: Final = (
 _STEP_COUNT_SQL: Final = "SELECT count(*) AS n FROM run_steps WHERE run_id = %s::uuid"
 
 
-def read_run(conn_factory: Callable[[], Any], run_id: str) -> RunInfo | None:
-    """One recorded run with a summary of its steps, or None when there is no such run.
+def read_run(conn_factory: Callable[[], Any], run_id: str, *, caller: str) -> RunInfo | None:
+    """One run that `caller` started, with a summary of its steps, or None when there is no such run.
+
+    Scoped, not just looked up: `caller` is the API key's name, and a row started by a different key --
+    or a row with no caller recorded at all, which cannot be shown to anyone -- is reported as absent.
+    `caller` is keyword-only and required so no call site can read a run unscoped by forgetting it.
 
     Steps are summarised deliberately: their inputs and outputs can be large and hold quoted source text,
     and the point of this endpoint is to let a UI poll a run it started, not to replay the evidence.
@@ -314,7 +426,7 @@ def read_run(conn_factory: Callable[[], Any], run_id: str) -> RunInfo | None:
     conn = conn_factory()
     try:
         with conn.cursor() as cur:
-            cur.execute(_RUN_SQL, (run_id,))
+            cur.execute(_RUN_SQL, (run_id, caller))
             row = cur.fetchone()
             if row is None:
                 return None
@@ -474,7 +586,10 @@ def create_app(
     app.state.http_pool = None     # likewise: the shared HTTP clients live for the lifespan's lifetime
 
     _install_error_handlers(app)
-    # Added first so it ends up INSIDE the CORS middleware: a 413 still gets its CORS headers.
+    # Added first, so it is the innermost of the three and nothing a route raises gets past it to the
+    # server's own logger; its 500 still travels back out through CORS and the body cap.
+    app.add_middleware(UnhandledErrorMiddleware)
+    # Added before CORS so it ends up INSIDE it: a 413 still gets its CORS headers.
     app.add_middleware(BodySizeLimitMiddleware, max_bytes=body_cap)
     app.add_middleware(
         CORSMiddleware,
@@ -513,7 +628,14 @@ def _add_routes(app: FastAPI) -> None:
 
     @app.get("/health", tags=["service"], response_model=None)
     def health() -> Response:
-        """Liveness: this process is up and serving. Checks nothing else and reveals nothing else."""
+        """Liveness: this process is up and serving. Checks nothing else and reveals nothing else.
+
+        The one endpoint that is neither authenticated nor metered, on purpose. It is the deployment's
+        liveness probe: a platform calls it on a schedule with no API key, so it has no bucket to spend
+        from, and if it could be rate limited then a caller who exhausted a bucket would get the machine
+        restarted under every other caller. It answers from constants -- no runner, no database, no
+        configuration -- so an unmetered 200 says only that this process is running.
+        """
         envelope = RunEnvelope(status="ok", result={"service": "bioagents-api"})
         return JSONResponse(envelope.model_dump(mode="json"))
 
@@ -524,7 +646,11 @@ def _add_routes(app: FastAPI) -> None:
         The availability answer comes from the runner itself (`Runner.unavailable_reason`) -- the same
         call `run` refuses on -- so this listing cannot promise a run the run path would reject. An agent
         that cannot run is still listed, marked, and given the reason the run would have raised.
+
+        Metered like every other authenticated endpoint: it builds fourteen JSON schemas per call, and
+        "cheap" is not "free" to a caller in a loop.
         """
+        _meter(request, caller)
         runner: Runner = request.app.state.runner
         agents = []
         for name, model in REQUEST_MODELS.items():
@@ -547,19 +673,31 @@ def _add_routes(app: FastAPI) -> None:
 
     @app.get("/v1/runs/{run_id}", tags=["runs"], response_model=None)
     def get_run(run_id: str, request: Request, caller: CallerName) -> Response:
-        """A recorded run's status, output and step summary, read from `runs` and `run_steps`."""
+        """The status, output and step summary of a run **this key started**.
+
+        A run belongs to the API key that started it. One started by another key answers with the very
+        same 404 as an id that was never issued: a caller who can tell "not yours" from "no such run"
+        can walk a list of ids and learn which ones are real, and a run id is enough to know that some
+        other key asked this deployment about a particular gene.
+
+        Metered before anything else happens (finding 9), so a caller cannot poll for free; the bucket is
+        charged even for a malformed id, which is what probing looks like.
+        """
+        _meter(request, caller)
         try:
             uuid.UUID(run_id)
         except ValueError:
             raise HTTPException(status.HTTP_400_BAD_REQUEST,
                                 detail="a run id is a UUID, as returned by a run endpoint") from None
         try:
-            info = read_run(request.app.state.conn_factory, run_id)
+            info = read_run(request.app.state.conn_factory, run_id, caller=caller)
         except Exception as exc:  # noqa: BLE001 - the type only, so the DSN cannot leak
             _log.warning("could not read run %s: %s", run_id, type(exc).__name__)
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
                                 detail=f"the run store could not be read ({type(exc).__name__})") from None
         if info is None:
+            # One sentence for "no such run" and for "not yours", so the two are indistinguishable.
+            _log.info("caller %s asked for run %s, which is not theirs or does not exist", caller, run_id)
             raise HTTPException(status.HTTP_404_NOT_FOUND, detail="no run with that id is recorded")
         _log.info("caller %s read run %s", caller, run_id)
         envelope = RunEnvelope(status=info.status, result=info.model_dump(mode="json"), run_id=info.run_id)
@@ -596,9 +734,25 @@ def _make_run_endpoint(agent: str, model: type[StrictModel]) -> Callable[..., Re
     return run_agent
 
 
+def _meter(request: Request, caller: str) -> RateLimiter:
+    """Charge this caller one request token and hand back the limiter, or refuse.
+
+    The one place an authenticated request is metered, called by every authenticated endpoint -- so
+    adding an endpoint and forgetting the bucket is a visible omission rather than an invisible one.
+    Raises `RateLimitExceeded` (answered as 429 with a `Retry-After`) when the bucket is empty, and
+    refuses with 503 when the app has no limiter at all: a misassembled app must not serve unmetered.
+    """
+    limiter: RateLimiter | None = getattr(request.app.state, "rate_limiter", None)
+    if limiter is None:
+        _log.error("the app has no rate limiter; refusing rather than serving unmetered requests")
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail="the server is not ready to accept requests")
+    limiter.check_request(caller)
+    return limiter
+
+
 def _execute_run(request: Request, agent: str, payload: StrictModel, caller: str) -> Response:
     """Rate-limit, start the run on its own thread, wait up to the timeout, and answer with the envelope."""
-    limiter: RateLimiter = request.app.state.rate_limiter
     runner: Runner = request.app.state.runner
     executor: ThreadPoolExecutor | None = request.app.state.run_executor
     timeout_s: float = request.app.state.run_timeout_s
@@ -606,7 +760,7 @@ def _execute_run(request: Request, agent: str, payload: StrictModel, caller: str
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
                             detail="the server is not ready to accept runs")
 
-    limiter.check_request(caller)
+    limiter = _meter(request, caller)
     limiter.start_run(caller)
     seen: dict[str, str] = {}
     future: Future[RunOutcome] | None = None
@@ -632,10 +786,16 @@ def _execute_run(request: Request, agent: str, payload: StrictModel, caller: str
             status.HTTP_504_GATEWAY_TIMEOUT,
             detail=f"the run did not finish within {timeout_s:g} seconds and is still going.{where}",
         ) from None
-    except AgentUnavailable as exc:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from None
-    except RunNotRecorded as exc:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from None
+    except AgentUnavailable:
+        # Our own sentence for this deployment, asked of the runner here rather than read off the
+        # exception: the body carries no bytes this API did not write, whatever a future caller of
+        # `AgentUnavailable` puts in its message. It is the same sentence `/v1/agents` listed.
+        _log.info("agent %s is not available to caller %s in this deployment", agent, caller)
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail=runner.unavailable_reason(agent) or UNAVAILABLE_DETAIL) from None
+    except RunNotRecorded:
+        _log.warning("agent %s for caller %s could not be recorded, so it was not started", agent, caller)
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=NOT_RECORDED_DETAIL) from None
     _log.info("agent %s for caller %s finished with status %s (run %s)", agent, caller, outcome.status,
               outcome.run_id)
     return _envelope_response(outcome)
@@ -645,7 +805,11 @@ __all__ = [
     "BodySizeLimitMiddleware",
     "DEFAULT_MAX_BODY_BYTES",
     "DEFAULT_RUN_TIMEOUT_S",
+    "MAX_DETAIL_CHARS",
+    "NOT_RECORDED_DETAIL",
+    "UNAVAILABLE_DETAIL",
     "ApiConfigError",
+    "UnhandledErrorMiddleware",
     "create_app",
     "read_run",
 ]
