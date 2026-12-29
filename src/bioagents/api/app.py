@@ -3,8 +3,10 @@
 Endpoints
 ---------
 * `GET  /health`                   -- liveness only. No auth, no database, nothing configuration-shaped.
-* `GET  /v1/agents`                -- the available agents, each with its JSON input schema, so a UI can
-                                      build its own forms from the API rather than from a copied list.
+* `GET  /v1/agents`                -- every agent, each with its JSON input schema, so a UI can build its
+                                      own forms from the API rather than from a copied list, and with
+                                      `available` / `unavailable_reason`: whether this deployment is
+                                      configured for it, answered by the runner that would refuse the run.
 * `POST /v1/agents/{agent}/run`    -- run one agent. One route per agent, so each has its own validated
                                       body and its own OpenAPI entry; the names are the CLI's subcommands.
 * `GET  /v1/runs/{run_id}`         -- a recorded run read back from `runs` and `run_steps`.
@@ -488,18 +490,30 @@ def _add_routes(app: FastAPI) -> None:
         return JSONResponse(envelope.model_dump(mode="json"))
 
     @app.get("/v1/agents", tags=["agents"], response_model=None)
-    def list_agents(caller: CallerName) -> Response:
-        """Every agent this API can run, with its one-line description and its JSON input schema."""
-        agents = [
-            AgentInfo(
-                name=name,
-                description=AGENT_DESCRIPTIONS[name],
-                path=f"/v1/agents/{name}/run",
-                input_schema=model.model_json_schema(),
-            ).model_dump(mode="json")
-            for name, model in REQUEST_MODELS.items()
-        ]
-        _log.info("caller %s listed %d agents", caller, len(agents))
+    def list_agents(request: Request, caller: CallerName) -> Response:
+        """Every agent, with its description, its JSON input schema, and whether it can run here.
+
+        The availability answer comes from the runner itself (`Runner.unavailable_reason`) -- the same
+        call `run` refuses on -- so this listing cannot promise a run the run path would reject. An agent
+        that cannot run is still listed, marked, and given the reason the run would have raised.
+        """
+        runner: Runner = request.app.state.runner
+        agents = []
+        for name, model in REQUEST_MODELS.items():
+            reason = runner.unavailable_reason(name)
+            agents.append(
+                AgentInfo(
+                    name=name,
+                    description=AGENT_DESCRIPTIONS[name],
+                    path=f"/v1/agents/{name}/run",
+                    input_schema=model.model_json_schema(),
+                    available=reason is None,
+                    unavailable_reason=reason,
+                ).model_dump(mode="json")
+            )
+        blocked = [entry["name"] for entry in agents if not entry["available"]]
+        _log.info("caller %s listed %d agents; %d cannot run here%s", caller, len(agents), len(blocked),
+                  f" ({', '.join(blocked)})" if blocked else "")
         envelope = RunEnvelope(status="ok", result={"agents": agents})
         return JSONResponse(envelope.model_dump(mode="json"))
 

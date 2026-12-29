@@ -336,12 +336,29 @@ class ProblemDetail(BaseModel):
 
 
 class AgentInfo(BaseModel):
-    """One agent as `/v1/agents` describes it, so a UI can build its own form."""
+    """One agent as `/v1/agents` describes it, so a UI can build its own form.
+
+    `available` and `unavailable_reason` are **additive**: a client written before they existed reads the
+    same `name`, `description`, `path` and `input_schema` it always did, and their defaults say
+    "runnable" so a caller that ignores them behaves exactly as it did before. They answer the question a
+    form cannot: whether this particular deployment is configured for this agent at all. Every agent is
+    listed either way -- a capability that exists but is not configured here is a different thing from an
+    agent that does not exist, and a researcher needs to be able to tell them apart.
+    """
 
     name: str
     description: str
     path: str
     input_schema: dict[str, Any]
+    available: bool = Field(
+        default=True, description="False when this deployment cannot run the agent at all; a run would "
+                                  "be refused before it started."
+    )
+    unavailable_reason: str | None = Field(
+        default=None,
+        description="Why it cannot run here, in a sentence: the missing capability and the environment "
+                    "variable that supplies it. Never a path, a hostname or any configured value.",
+    )
 
 
 class RunStepInfo(BaseModel):

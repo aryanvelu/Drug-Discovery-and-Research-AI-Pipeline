@@ -4,7 +4,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { fetchAgents, runAgent } from "@/lib/client-api";
 import { buildBody, fieldsFor, type FormField } from "@/lib/schema";
-import { isAgentDescriptor, isArray, isRecord, type AgentDescriptor, type ApiEnvelope, type UiError } from "@/lib/types";
+import {
+  agentAvailability,
+  isAgentDescriptor,
+  isArray,
+  isRecord,
+  type AgentDescriptor,
+  type ApiEnvelope,
+  type UiError,
+} from "@/lib/types";
 import { AgentForm } from "./AgentForm";
 import { ErrorPanel } from "./ErrorPanel";
 import { ResultView } from "./ResultView";
@@ -15,6 +23,11 @@ import { RunProgress } from "./RunProgress";
  *
  * The agent list and every form field come from `GET /v1/agents` at runtime. There is no hardcoded
  * list of agents anywhere in this app, so a new agent on the API shows up here with no UI change.
+ *
+ * An agent this deployment cannot run (no NCBI contact address, no docking binary) is listed like any
+ * other but marked unrunnable, with its form and its run button disabled and the service's own reason
+ * shown. It is never hidden: "this capability exists and is not configured here" is a different fact
+ * from "there is no such agent", and only the first one is worth asking an administrator about.
  */
 
 type Phase =
@@ -70,6 +83,13 @@ export function AgentRunner({ initialAgent }: { initialAgent?: string }) {
 
   const fields: FormField[] = useMemo(() => (agent ? fieldsFor(agent) : []), [agent]);
 
+  // Absent on an API that predates the field, which `agentAvailability` reads as runnable.
+  const availability = useMemo(
+    () => (agent ? agentAvailability(agent) : { available: true, reason: "" }),
+    [agent],
+  );
+  const blocked = !availability.available;
+
   // A new agent means a new form: start from the schema's defaults, not the last agent's answers.
   useEffect(() => {
     const next: Record<string, string> = {};
@@ -90,7 +110,9 @@ export function AgentRunner({ initialAgent }: { initialAgent?: string }) {
 
   async function submit(event: React.FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (!agent || phase.state === "running") return;
+    // `blocked` is checked here as well as on the button: a form can also be submitted by pressing
+    // Enter in a field, and the API would only refuse this with a 503 after the round trip.
+    if (!agent || phase.state === "running" || blocked) return;
 
     const built = buildBody(fields, values);
     if (Object.keys(built.errors).length > 0) {
@@ -149,38 +171,59 @@ export function AgentRunner({ initialAgent }: { initialAgent?: string }) {
                 value={selected}
                 disabled={phase.state === "running"}
                 onChange={(event) => setSelected(event.target.value)}
-                aria-describedby="agent-description"
+                aria-describedby={blocked ? "agent-description agent-unavailable" : "agent-description"}
               >
                 {agents.map((candidate) => (
                   <option key={candidate.name} value={candidate.name}>
-                    {candidate.name}
+                    {/* The marker is in the text, not only in a colour: the list is a native <select>,
+                        and a researcher reading it with a screen reader hears "not available here". */}
+                    {agentAvailability(candidate).available
+                      ? candidate.name
+                      : `${candidate.name} — not available here`}
                   </option>
                 ))}
               </select>
               <p id="agent-description" className="m-0 mt-1 text-sm text-[color:var(--muted)]">
                 {agent?.description || "This agent published no description."}
               </p>
+              {blocked ? (
+                <p
+                  id="agent-unavailable"
+                  role="status"
+                  className="m-0 mt-2 rounded border border-amber-700 bg-amber-50 px-2 py-1.5 text-sm text-amber-950"
+                >
+                  <strong className="font-semibold">Not available in this deployment.</strong>{" "}
+                  {availability.reason} Nothing you enter below can be run until an administrator
+                  configures it; the agent itself is part of the fleet and works where it is configured.
+                </p>
+              ) : null}
             </div>
 
             <AgentForm
               fields={fields}
               values={values}
               errors={errors}
-              disabled={phase.state === "running"}
+              disabled={phase.state === "running" || blocked}
               onChange={setValue}
             />
 
             <div className="flex flex-wrap items-center gap-3">
               <button
                 type="submit"
-                disabled={phase.state === "running" || !agent}
+                disabled={phase.state === "running" || !agent || blocked}
+                aria-describedby={blocked ? "agent-unavailable" : undefined}
                 className="rounded bg-slate-900 px-4 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-400"
               >
-                {phase.state === "running" ? "Running…" : `Run ${agent?.name ?? "agent"}`}
+                {phase.state === "running"
+                  ? "Running…"
+                  : blocked
+                    ? `${agent?.name ?? "This agent"} cannot run here`
+                    : `Run ${agent?.name ?? "agent"}`}
               </button>
               <span className="text-sm text-[color:var(--muted)]">
-                A run takes 30 seconds to 4 minutes and costs real money. The cost is shown with the
-                result.
+                {blocked
+                  ? "Pick another agent, or ask whoever runs this deployment to configure this one."
+                  : "A run takes 30 seconds to 4 minutes and costs real money. The cost is shown with the result."}
               </span>
             </div>
           </form>
