@@ -334,3 +334,66 @@ that a change is safe, **check that the changed code path actually ran.** Here, 
 clause (`len(calls) <= 1`) silently excused five whole agents from the experiment, and two
 independent-looking lines of evidence agreed with each other because the second was a misreading
 of the same code the first failed to exercise.
+
+---
+
+## 7. T8: shared HTTP connection pools (measured)
+
+Finding F3 said the HTTP clients are rebuilt per command and per specialist task and never closed.
+Both halves were true, and the second was understated.
+
+**Latency, measured.** 8 sequential specialists, one request each to `rest.genenames.org`, caching
+off, 0.5 s between specialists so the per-host interval does not fire in either arm — so the only
+variable is TCP+TLS setup against connection reuse. Machine: darwin 25.5.0, Apple Silicon,
+Python 3.14. Figure is time spent inside the 8 requests.
+
+| | runs (total in-request ms) | median | per request |
+|---|---|---|---|
+| before (a client per specialist) | 3096, 3508, 2283, 3396, 2296, 2626, 2160 | **2626 ms** | 212-240 ms |
+| after (one pooled client) | 1480, 2061, 1831, 1891, 1819 | **1831 ms** | 169-190 ms |
+
+**≈0.8 s over 8 requests, ≈40 ms per request** — one TCP+TLS handshake (`curl` measures connect
+56 ms, TLS 80 ms cumulative on a cold path). This is **real but modest**, and no end-to-end report
+speed-up is claimed: a report's wall clock is dominated by model calls, so 40 ms per avoided
+handshake is small. Claiming otherwise would need live runs.
+
+**The structural number is the bigger one.** Counted with the real helpers against real objects:
+
+```
+before: 25 client lookups across 8 specialists -> 25 httpx connection pools, 0 closed
+after:  25 client lookups across 8 specialists -> 11 pools, and 0 still open when the command ends
+```
+
+So the leak is 25 sockets' worth of pools per report, now none. F3's "8+ pools" estimate was low.
+
+### The finding that matters more than the speed-up: we exceed published rate limits
+
+`genomics/cache.py:234` declares `self._last_request_at` as an **instance** attribute. Spacing is
+therefore correct within one client, but **every newly constructed client starts with an empty clock
+and gets a free, unspaced request to every host.** Measured on the pre-T8 code, 8 separate clients
+on 8 threads, 3 requests each:
+
+```
+before: 24 requests, smallest gap seen 0.000 s, busiest second 24 requests, wall 0.69 s
+after:  24 requests through one pooled client, smallest gap 0.336 s against a 0.34 s interval
+```
+
+24 requests inside one second against a host intended to see about 3/s. `CLAUDE.md` promises
+"10 req/s with the key, 3 req/s without". We were not keeping that promise, and the cost of being
+wrong is the owner's NCBI key being blocked.
+
+Pooling cuts the multiple from ~25x to ~3x but **does not fix it**: nine hosts are reachable from
+more than one pooled client (`eutils.ncbi.nlm.nih.gov` from genomics, identity and variants, and so
+on), so with an NCBI key the worst case is 3 x 9/s ≈ 27/s against a documented 10/s. The real fix is
+a process-wide, host-keyed throttle, and per 18.19/18.27/18.34 it must live in **one** place rather
+than being copied into the six client classes. Ticket T11.
+
+**Not done here:** `api/runner.py` builds its own `Deps` and still creates a client per request. The
+fix is to open one pool in the app lifespan and pass it in; the pool is already thread-safe.
+
+### Note on `cache_hit_ratio`
+
+`RunProfile.cache_hit_ratio` is `reads / (reads + uncached input)` — cache **writes** are excluded
+from the denominator by design. A first call that writes a 10,000-token prefix and a second that
+reads it reports ≈0.99, not ≈0.50. Self-consistent and documented, but do not compare the figure
+across runs with different write volumes.
