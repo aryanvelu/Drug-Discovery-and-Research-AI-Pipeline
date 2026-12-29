@@ -1234,7 +1234,7 @@ def run_docking_screen(
     )
 
     config = LoopConfig(
-        model=settings.agent_model, system=SYSTEM_PROMPT, max_steps=_MAX_STEPS,
+        model=settings.agent_model, system=SYSTEM_PROMPT, max_steps=_MAX_STEPS, effort=settings.agent_effort,
         llm_timeout_s=settings.llm_timeout_s, max_wall_s=_MAX_WALL_S,
     )
     ctx = ToolContext(run_id=run_id, settings=settings)

@@ -739,7 +739,8 @@ def prioritise_targets(
     )
 
     config = LoopConfig(
-        model=settings.agent_model, system=SYSTEM_PROMPT, max_steps=_MAX_STEPS, llm_timeout_s=settings.llm_timeout_s
+        model=settings.agent_model, system=SYSTEM_PROMPT, max_steps=_MAX_STEPS,
+        effort=settings.agent_effort, llm_timeout_s=settings.llm_timeout_s,
     )
     ctx = ToolContext(run_id=run_id, settings=settings)
     result = run_agent(llm, registry, f"Prioritisation request: {query.strip()}", config, ctx, logger=run_logger)

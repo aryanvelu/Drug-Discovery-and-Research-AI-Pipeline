@@ -6,9 +6,9 @@ from pathlib import Path
 from urllib.parse import quote
 
 from dotenv import dotenv_values
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr, ValidationInfo, field_validator
 
 # Wave 7 (owner approved 2026-11-05): embeddings moved from OpenAI text-embedding-3-large (shortened to
 # 1536) to the local BAAI/bge-large-en-v1.5, which is 1024-dimensional. Must match vector(1024) in the
@@ -26,6 +26,20 @@ DEFAULT_RETRIEVAL_MIN_SCORE = 0.68  # measured 2026-11-07 for BAAI/bge-large-en-
 # The first two items are the base rates in both shapes, so code that reads price[0] / price[1] (the
 # orchestrator's projected_cost) keeps working unchanged.
 ModelPrice = tuple[float, float] | tuple[float, float, int, float, float]
+
+# `output_config.effort` on the Messages API: the five documented levels (Anthropic's API reference checked
+# 2026-12-29, `claude-api/python/claude-api/README.md` -> Extended Thinking). It is NOT a thinking config:
+# CLAUDE.md's rule against `thinking: disabled` / `budget_tokens` is untouched by setting effort.
+EffortLevel = Literal["low", "medium", "high", "xhigh", "max"]
+EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+# Each routing role's effort setting and the environment variable that pins it, so the error message can name
+# the variable an operator has to fix. One mapping feeds both the validator and load_settings' override list.
+EFFORT_ENV_VARS: dict[str, str] = {
+    "agent_effort": "AGENT_EFFORT",
+    "reasoning_effort": "REASONING_EFFORT",
+    "report_effort": "REPORT_EFFORT",
+    "critic_effort": "CRITIC_EFFORT",
+}
 
 
 class Settings(BaseModel):
@@ -51,6 +65,19 @@ class Settings(BaseModel):
     # Agent 18, the hypothesis critic, everywhere it runs (standalone and inside reports): contract 19.12, owner
     # 2026-11-07: "Put the crtici on Sonnet".
     critic_model: str = "claude-sonnet-5-6"
+
+    # Reasoning effort per routing role (env AGENT_EFFORT / REASONING_EFFORT / REPORT_EFFORT / CRITIC_EFFORT).
+    # `None` means "send no `output_config`", so the model runs at its own default effort and the request is
+    # byte-for-byte what it was before this setting existed. None is the default on purpose: nobody has measured
+    # this project's output quality against effort, so the lever is reachable but unmoved. A level set here goes
+    # to `LoopConfig.effort` / `LLMRequest.effort` for that role's calls only, and is never read in agent logic.
+    # Effort is part of a cached prefix: changing one mid-run would make the next call a cache write, which is
+    # why these are read once when a run's config is built, not per call.
+    agent_effort: EffortLevel | None = None      # loops and bulk steps (agent_model)
+    reasoning_effort: EffortLevel | None = None  # agent 5's statistics-method choice (reasoning_model)
+    report_effort: EffortLevel | None = None     # agent 19's planner and writer (report_model)
+    critic_effort: EffortLevel | None = None     # agent 18, standalone and inside reports (critic_model)
+
     embedder: Literal["local", "openai"] = "local"  # 'local' = BAAI/bge-large-en-v1.5 on this machine
     embedding_model: str = "text-embedding-3-large"  # only used when embedder == 'openai'
     # gt=0 because without it EMBEDDING_DIM=0 or -1024 loaded happily and only failed much later, at an
@@ -173,6 +200,23 @@ class Settings(BaseModel):
     # `clinical` is the Open Targets 26.09 datatype id for drugs and clinical candidates (there is no
     # `known_drug` datatype). Its weight of 0 keeps its score visible on every row, labelled unweighted.
 
+    @field_validator(*EFFORT_ENV_VARS, mode="before")
+    @classmethod
+    def _check_effort(cls, value: Any, info: ValidationInfo) -> Any:
+        """Refuse an effort level the API does not document, naming the variable to fix and the valid levels."""
+        if value is None:
+            return None
+        text = value.strip() if isinstance(value, str) else value
+        if text == "":  # an env var set to nothing means "unset", as it does for every other setting here
+            return None
+        if text not in EFFORT_LEVELS:
+            env = EFFORT_ENV_VARS.get(info.field_name or "", info.field_name or "effort")
+            raise ValueError(
+                f"{env}={value!r} is not a valid effort level; set it to one of "
+                f"{', '.join(EFFORT_LEVELS)} (lower case), or leave it unset to use the model's own default"
+            )
+        return text
+
     def dsn(self) -> str:
         """Connection string including the password (never log this)."""
         url = self.database_url
@@ -205,6 +249,9 @@ def load_settings(env_file: str | os.PathLike[str] | None = ".env", environ: dic
         ("reasoning_model", "REASONING_MODEL"),
         ("report_model", "REPORT_MODEL"),
         ("critic_model", "CRITIC_MODEL"),
+        # Per-role effort; unset (the default) sends no output_config at all. Listed from EFFORT_ENV_VARS so a
+        # role cannot gain a setting without its override.
+        *EFFORT_ENV_VARS.items(),
         ("embedder", "EMBEDDER"),             # 'local' or 'openai'
         ("embedding_dim", "EMBEDDING_DIM"),   # must match the chunks.embedding column
         ("min_literature_documents", "MIN_LITERATURE_DOCUMENTS"),  # ingest threshold for `ask --ingest`

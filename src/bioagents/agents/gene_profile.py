@@ -1607,7 +1607,7 @@ def run_narrative(
     registry.register(make_get_profile_section_tool(profile))
     registry.register(make_submit_report_tool(profile, session, conn_factory, sink))
     config = LoopConfig(model=settings.agent_model, system=NARRATIVE_PROMPT, max_steps=NARRATIVE_MAX_STEPS,
-                        llm_timeout_s=settings.llm_timeout_s)
+                        effort=settings.agent_effort, llm_timeout_s=settings.llm_timeout_s)
     ctx = ToolContext(run_id=logger.run_id, settings=settings)
     try:
         result: AgentResult = run_agent(llm, registry, _narrative_task(profile), config, ctx, logger=logger)

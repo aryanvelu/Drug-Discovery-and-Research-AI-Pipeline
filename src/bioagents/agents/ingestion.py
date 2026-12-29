@@ -345,7 +345,8 @@ def run_ingestion_agent(
     for tool in tools:
         registry.register(tool)
     config = LoopConfig(
-        model=settings.agent_model, system=SYSTEM_PROMPT, max_steps=MAX_STEPS, llm_timeout_s=settings.llm_timeout_s
+        model=settings.agent_model, system=SYSTEM_PROMPT, max_steps=MAX_STEPS,
+        effort=settings.agent_effort, llm_timeout_s=settings.llm_timeout_s,
     )
     run_id = logger.run_id if logger is not None else str(uuid.uuid4())
     ctx = ToolContext(run_id=run_id, settings=settings)

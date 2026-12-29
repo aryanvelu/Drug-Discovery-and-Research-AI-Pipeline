@@ -431,7 +431,8 @@ def route_question(question: str, *, llm: Any, settings: Settings, log: StepLogg
         return decided, "code: the question names another specialist's domain or asks several things"
     request = LLMRequest(model=settings.agent_model, system=ROUTE_SYSTEM,
                          messages=[Message(role="user", content=json.dumps({"question": question}))],
-                         tools=[_route_tool_spec()], max_tokens=_ROUTE_MAX_TOKENS, timeout_s=settings.llm_timeout_s)
+                         tools=[_route_tool_spec()], max_tokens=_ROUTE_MAX_TOKENS,
+                         effort=settings.agent_effort, timeout_s=settings.llm_timeout_s)
     try:
         response = llm.complete(request)
     except BudgetExceeded:
@@ -1286,7 +1287,7 @@ def _plan(run: _Run) -> tuple[list[PlannedTask] | None, str]:
                    "max_specialist_calls": run.settings.report_max_specialist_calls},
     })
     config = LoopConfig(model=run.settings.report_model, system=PLAN_SYSTEM, max_steps=PLAN_MAX_STEPS,
-                        llm_timeout_s=run.settings.llm_timeout_s)
+                        effort=run.settings.report_effort, llm_timeout_s=run.settings.llm_timeout_s)
     result = run_agent(run.llm, registry, json.dumps(payload, ensure_ascii=False), config,
                        ToolContext(run_id=run.run_id, settings=run.settings), logger=run.log)
     if sink:
@@ -1308,7 +1309,7 @@ def _draft(run: _Run, entries: dict[int, LedgerEntry], topics: Sequence[str]) ->
               "quote": e.quote} for e in entries.values()]
     payload = round_for_display({"question": run.question, "topics": list(dict.fromkeys(topics)), "entries": shown})
     config = LoopConfig(model=run.settings.report_model, system=DRAFT_SYSTEM, max_steps=DRAFT_MAX_STEPS,
-                        llm_timeout_s=run.settings.llm_timeout_s)
+                        effort=run.settings.report_effort, llm_timeout_s=run.settings.llm_timeout_s)
     result = run_agent(run.llm, registry, json.dumps(payload, ensure_ascii=False), config,
                        ToolContext(run_id=run.run_id, settings=run.settings), logger=run.log)
     if sink:

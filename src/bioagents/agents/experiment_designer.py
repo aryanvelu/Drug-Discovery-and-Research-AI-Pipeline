@@ -1056,7 +1056,7 @@ def design_experiment(
     registry = _registry(conn_factory, embedder, session, settings, outputs, searched, sink, question.strip(),
                          run_logger, monotonic, now)
     config = LoopConfig(model=settings.agent_model, system=SYSTEM_PROMPT, max_steps=MAX_STEPS,
-                        llm_timeout_s=settings.llm_timeout_s)
+                        effort=settings.agent_effort, llm_timeout_s=settings.llm_timeout_s)
     ctx = ToolContext(run_id=run_logger.run_id, settings=settings)
     task = f"Hypothesis: {question.strip()}"
     if gene:

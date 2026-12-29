@@ -1249,7 +1249,8 @@ def analyse_compound(
     )
 
     config = LoopConfig(
-        model=settings.agent_model, system=SYSTEM_PROMPT, max_steps=MAX_STEPS, llm_timeout_s=settings.llm_timeout_s
+        model=settings.agent_model, system=SYSTEM_PROMPT, max_steps=MAX_STEPS,
+        effort=settings.agent_effort, llm_timeout_s=settings.llm_timeout_s,
     )
     ctx = ToolContext(run_id=run_id, settings=settings)
     task = f"Request: {request.strip()}"
