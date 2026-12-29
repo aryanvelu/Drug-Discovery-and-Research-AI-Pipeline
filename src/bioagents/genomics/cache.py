@@ -234,7 +234,7 @@ class GenomicsHTTPClient:
         self.min_interval_s = min_interval_s
         self.ncbi_min_interval_s = MIN_INTERVAL_WITH_NCBI_KEY_S if self._ncbi_api_key else DEFAULT_MIN_INTERVAL_S
         self._sleep = sleep
-        self._clock = clock
+        self._clock = clock  # kept for subclasses; the spacing clock itself lives on the throttle
         self._rng = rng
         # The clock for each host is process-wide, not per client: the rate limit we promise a host
         # is per IP, and nine hosts are reachable from more than one pooled client (throttle.py).
