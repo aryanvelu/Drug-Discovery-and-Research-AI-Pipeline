@@ -432,7 +432,21 @@ Rules: `max_results` validated `1..10` (owner's cap), `min_year` validated `>= 2
 
 ## 11. Out of scope for now
 
-Streaming responses, async code, API endpoints, UI (owner on 2026-10-30: UI later, agents first), Claude built-in citations, prompt caching. Do not add them.
+**Superseded in part on 2026-12-29 -- read this before treating anything below as a ban.** The owner
+asked for a deployed product on that date: a hosted HTTP API, a researcher-facing UI, and charts of
+what the agents compute. **API endpoints and the UI are therefore now in scope** and are being built
+(`src/bioagents/api/`, `src/bioagents/viz/`, `web/`); see section 20. **Prompt caching has been in
+use since wave 9** (19.10) -- the line below predates it. The rest of the list stands:
+
+- **Streaming responses:** still out of scope.
+- **Async code:** still out of scope *for the agents*. The agents, their tools and the API's runner
+  are fully synchronous; FastAPI runs each run endpoint in its threadpool and a bounded pool gives
+  each run a timeout. Only ASGI middleware and exception handlers are `async def`, which ASGI
+  requires. Do not make an agent, a tool or a data layer async.
+- **Claude built-in citations:** still out of scope. Our own verification stays either way.
+
+Original line, kept for the record: *"Streaming responses, async code, API endpoints, UI (owner on
+2026-10-30: UI later, agents first), Claude built-in citations, prompt caching. Do not add them."*
 
 ## 12. Wave 3: literature pipeline and gene dossier
 
