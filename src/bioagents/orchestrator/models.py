@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from bioagents.agents.claims import Citation, RecordCitation
+from bioagents.config import ModelPrice
 
 LedgerKind = Literal["chunk_ref", "computation", "metadata", "critique"]
 EvidenceTier = Literal["literature", "database", "computational_prediction"]
@@ -36,6 +37,9 @@ SpecialistName = Literal[
 # documentation (checked 2026-11-07). Reads: 0.1x on claude-haiku-5-5 and claude-sonnet-5-5, 0.05x on claude-opus-5-5, 0.025x on
 # claude-fable-5-1, so 0.1 is exact or an upper bound for every priced model. 5-minute writes: 1.25x on all of
 # them. The client sends only 5-minute writes (no 1-hour TTL, which bills writes at 2x).
+# Claude Opus 5.6 and Claude Sonnet 5.6 read at the same $0.20 and $0.10 per MTok as the 5-5 pair (model docs
+# checked 2026-12-29), so 0.1 stays an upper bound for them too. On a tiered price the multipliers apply to
+# whichever tier the prompt size selects, which keeps a long Haiku prompt from being priced at the short rate.
 CACHE_READ_INPUT_MULTIPLIER = 0.1
 CACHE_WRITE_INPUT_MULTIPLIER = 1.25
 
@@ -139,12 +143,41 @@ class LedgerEntry(BaseModel):
     created_at: datetime
 
 
-def call_cost_usd(model: str, usage: Mapping[str, int], prices: Mapping[str, tuple[float, float]]) -> float | None:
-    """Estimated USD for one model's token usage at `prices` (USD per million tokens); None if the model has no price."""
+def _rates_for_prompt(price: Sequence[float], prompt_tokens: int) -> tuple[float, float] | None:
+    """The (input, output) USD-per-million rates a prompt of this size pays; None if `price` has no known shape.
+
+    A flat `(input, output)` price pays the same rates at any prompt size. A tiered
+    `(input, output, threshold_tokens, input_above, output_above)` price pays the upper pair once the prompt
+    passes `threshold_tokens` (Claude Haiku 5.5: 100K tokens).
+    """
+    if len(price) == 2:
+        return float(price[0]), float(price[1])
+    if len(price) == 5:
+        if prompt_tokens > price[2]:
+            return float(price[3]), float(price[4])
+        return float(price[0]), float(price[1])
+    return None  # an unreadable price is no price: the caller fails closed
+
+
+def call_cost_usd(model: str, usage: Mapping[str, int], prices: Mapping[str, ModelPrice]) -> float | None:
+    """Estimated USD for one model's token usage at `prices` (USD per million tokens); None if the model has no price.
+
+    A model may carry a tiered price, in which case the tier is chosen by the size of this call's prompt.
+    """
     price = prices.get(model)
     if price is None:
         return None
-    input_price, output_price = price
+    # The tier is chosen by the whole prompt the API saw, `input_tokens + cache_read_tokens +
+    # cache_write_tokens`: the API reports `input_tokens` as the uncached remainder only, so a 150K-token
+    # prompt served mostly from cache arrives as a small `input_tokens` beside large cache counts. Pricing
+    # that as a short prompt would undercount a call Anthropic bills at the long-prompt rates.
+    prompt_tokens = (usage.get("input_tokens", 0)
+                     + usage.get("cache_read_tokens", 0)
+                     + usage.get("cache_write_tokens", 0))
+    rates = _rates_for_prompt(price, prompt_tokens)
+    if rates is None:
+        return None
+    input_price, output_price = rates
     tokens_in = (usage.get("input_tokens", 0)
                  + CACHE_READ_INPUT_MULTIPLIER * usage.get("cache_read_tokens", 0)
                  + CACHE_WRITE_INPUT_MULTIPLIER * usage.get("cache_write_tokens", 0))
@@ -153,7 +186,7 @@ def call_cost_usd(model: str, usage: Mapping[str, int], prices: Mapping[str, tup
 
 
 def estimate_cost(usage_by_model: Mapping[str, Mapping[str, int]],
-                  prices: Mapping[str, tuple[float, float]]) -> float | None:
+                  prices: Mapping[str, ModelPrice]) -> float | None:
     """Estimated USD over every model's usage; None (unknown) when any model that was used has no price."""
     total = 0.0
     for model, usage in usage_by_model.items():

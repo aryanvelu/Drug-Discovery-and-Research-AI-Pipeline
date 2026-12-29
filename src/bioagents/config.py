@@ -17,6 +17,16 @@ EMBEDDING_DIM = 1024
 MIN_PUB_YEAR = 2020   # literature scope: 2020-01-01 onwards
 DEFAULT_RETRIEVAL_MIN_SCORE = 0.68  # measured 2026-11-07 for BAAI/bge-large-en-v1.5; see Settings.retrieval_min_score
 
+# One model's price in USD per million tokens, in either of two shapes:
+#   (input, output)                                              - one rate whatever the prompt size;
+#   (input, output, threshold_tokens, input_above, output_above) - the upper pair applies once the prompt
+#   passes `threshold_tokens`, which is how Anthropic prices Claude Haiku 5.5 (model docs checked
+#   2026-12-29: $0.10 / $0.50 per MTok for prompts of 100K tokens or fewer, $0.50 / $2.50 above that).
+# `orchestrator.models.call_cost_usd` reads both shapes and picks the tier from the call's whole prompt.
+# The first two items are the base rates in both shapes, so code that reads price[0] / price[1] (the
+# orchestrator's projected_cost) keeps working unchanged.
+ModelPrice = tuple[float, float] | tuple[float, float, int, float, float]
+
 
 class Settings(BaseModel):
     """Everything configurable. Models are named here, never inside agent logic."""
@@ -29,13 +39,18 @@ class Settings(BaseModel):
     database_url: str = "postgresql://postgres@127.0.0.1:5432/bioagents"
     postgres_password: SecretStr | None = Field(default=None, repr=False)
 
+    # Owner approved the generation upgrade on 2026-12-29: Claude Opus 5.6 and Claude Sonnet 5.6 are the
+    # current generation at identical prices ($4 / $20 and $2 / $10 per MTok; Anthropic's model table checked
+    # 2026-12-29). Claude Haiku 5.5 is still the current Haiku, so `agent_model` does not move. To pin the
+    # previous ids without a code change, set REASONING_MODEL / REPORT_MODEL / CRITIC_MODEL in the
+    # environment; the 5-5 prices stay in `model_prices_usd_per_mtok` so a pinned id still prices correctly.
     agent_model: str = "claude-haiku-5-5"       # loops and bulk steps
-    reasoning_model: str = "claude-opus-5-5"    # hard reasoning only
+    reasoning_model: str = "claude-opus-5-6"    # hard reasoning only
     # Agent 19's planner and writer (contract 19.11, owner 2026-11-07: "Change it to sonnet").
-    report_model: str = "claude-sonnet-5-5"
+    report_model: str = "claude-sonnet-5-6"
     # Agent 18, the hypothesis critic, everywhere it runs (standalone and inside reports): contract 19.12, owner
     # 2026-11-07: "Put the crtici on Sonnet".
-    critic_model: str = "claude-sonnet-5-5"
+    critic_model: str = "claude-sonnet-5-6"
     embedder: Literal["local", "openai"] = "local"  # 'local' = BAAI/bge-large-en-v1.5 on this machine
     embedding_model: str = "text-embedding-3-large"  # only used when embedder == 'openai'
     # gt=0 because without it EMBEDDING_DIM=0 or -1024 loaded happily and only failed much later, at an
@@ -76,16 +91,25 @@ class Settings(BaseModel):
     # specialist does not start once the steps used, plus the most any specialist of this report has used, would
     # pass report_max_steps minus this (set from run 0a93da76, which hit 40 steps before drafting started).
     report_review_reserve_steps: int = Field(default=12, ge=0)
-    # USD per million tokens, (input, output), keyed by model id. FROM CLAUDE.md, CHECK AGAINST CURRENT PRICING
-    # before relying on a dollar figure. A model id missing here makes the cost unknown, and agent 19 treats an
-    # unknown cost as the budget exceeded (fail closed). Cache tokens are priced in code from Anthropic's caching
-    # docs (orchestrator.models: reads 0.1x the input price, 5-minute writes 1.25x; contract 19.10).
-    model_prices_usd_per_mtok: dict[str, tuple[float, float]] = Field(
+    # USD per million tokens, keyed by model id; each value is a `ModelPrice` (flat pair, or tiered by prompt
+    # size). FROM CLAUDE.md AND ANTHROPIC'S MODEL DOCS, CHECK AGAINST CURRENT PRICING before relying on a dollar
+    # figure. A model id missing here makes the cost unknown, and agent 19 treats an unknown cost as the budget
+    # exceeded (fail closed), so the superseded 5-5 ids stay listed: pinning one through REASONING_MODEL /
+    # REPORT_MODEL / CRITIC_MODEL must still price, not fail the run. Cache tokens are priced in code from
+    # Anthropic's caching docs (orchestrator.models: reads 0.1x the input price, 5-minute writes 1.25x;
+    # contract 19.10) against whichever tier the call's prompt size selects.
+    model_prices_usd_per_mtok: dict[str, ModelPrice] = Field(
         default_factory=lambda: {
-            "claude-haiku-5-5": (0.10, 0.50),
+            # Tiered (model docs checked 2026-12-29): $0.10 / $0.50 for a prompt of 100,000 tokens or fewer,
+            # $0.50 / $2.50 above it. A flat pair here under-priced long-prompt loop calls fivefold.
+            "claude-haiku-5-5": (0.10, 0.50, 100_000, 0.50, 2.50),
             # From Anthropic's model docs (checked 2026-11-07), also recorded in CLAUDE.md's model routing: $2 / $10.
             "claude-sonnet-5-5": (2.0, 10.0),
+            # Claude Sonnet 5.6 and Claude Opus 5.6: the current generation at the same prices as the 5-5 pair
+            # (model docs checked 2026-12-29). Owner approved the upgrade 2026-12-29.
+            "claude-sonnet-5-6": (2.0, 10.0),
             "claude-opus-5-5": (4.0, 20.0),
+            "claude-opus-5-6": (4.0, 20.0),
             "claude-fable-5-1": (10.0, 50.0),
         }
     )
