@@ -66,7 +66,10 @@ class LLMCallRecord(BaseModel):
     cache_write_tokens: int = Field(default=0, ge=0)
     duration_ms: float = Field(default=0.0, ge=0.0)
     stop_reason: str = ""
-    cost_usd: float | None = None
+    # ge=0 for the same reason every token count has it: a spend must never be able to read as a
+    # refund and quietly cancel out a real cost in total_cost_usd. None still means "unknown", which
+    # is not the same as zero and must never be read as free.
+    cost_usd: float | None = Field(default=None, ge=0)
 
 
 class HTTPRecord(BaseModel):

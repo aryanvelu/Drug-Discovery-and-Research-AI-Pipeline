@@ -44,6 +44,9 @@ from .record import DBRecord, HTTPRecord, LLMCallRecord, PhaseTiming, RunProfile
 
 logger = logging.getLogger(__name__)
 
+# Stands in for a phase name that PhaseTiming would reject, so phase() never raises from its finally.
+_UNNAMED_PHASE = "unnamed"
+
 # USD per million tokens, (input, output), as in `Settings.model_prices_usd_per_mtok`.
 Prices = Mapping[str, tuple[float, float]]
 
@@ -88,7 +91,15 @@ class Profiler:
         stop_reason: str = "",
         cost_usd: float | None = None,
     ) -> LLMCallRecord:
-        """Record one model call and return the stored record."""
+        """Record one model call and return the stored record.
+
+        A negative cost is clamped to 0.0 here, not rejected: LLMCallRecord.cost_usd is ge=0, and
+        letting that validation raise would mean the profiler could break the run it is measuring.
+        None is passed through untouched -- unknown is not zero.
+        """
+        if cost_usd is not None and cost_usd < 0:
+            logger.warning("profiler given a negative cost (%.6f) for %s; recording 0.0", cost_usd, model)
+            cost_usd = 0.0
         record = LLMCallRecord(
             model=model,
             input_tokens=max(0, input_tokens),
@@ -138,7 +149,17 @@ class Profiler:
         Re-entering the same name adds to the same total, from any thread, and a block that raises is
         still timed: the phase total is "time spent trying", which is what a before/after comparison
         needs. Nesting two phases is allowed and means the inner time is counted under both names.
+
+        An unusable name is replaced here, at entry, rather than raising. `_add_phase` runs in this
+        method's `finally`, where PhaseTiming's own min_length=1 validation would surface as a
+        ValidationError at block exit -- out of a block that may well have succeeded, and *replacing*
+        the exception of one that failed, leaving the real failure only as __context__. A profiler
+        exists to watch a run, so it must not be able to break or misreport the run it is watching;
+        every other recorder here clamps its input for the same reason.
         """
+        if not name or not name.strip():
+            logger.warning("profiler phase given an empty name; recording it as %r", _UNNAMED_PHASE)
+            name = _UNNAMED_PHASE
         started = self._clock()
         try:
             yield
