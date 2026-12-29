@@ -219,6 +219,36 @@ fly logs                                  # watch the boot line: "API ready in p
 3. Replace the `BIOAGENTS_CORS_ORIGINS` placeholder with the Vercel origin.
 4. Apply. The first build is slow (a large image); `preDeployCommand` runs the migrations.
 
+> ## STOP — do not make the UI public until you have read this
+>
+> **The UI is an unauthenticated proxy to a paid endpoint.** The browser is never authenticated:
+> `web/app/api/agents/[agent]/run/route.ts` accepts a JSON body from *any* visitor and attaches the
+> owner's API key to it server-side. Keeping the key out of the browser stops the key being stolen;
+> it does **not** stop a stranger spending it.
+>
+> If the Vercel URL is shared, guessed or indexed, anyone who finds it can POST
+> `/api/agents/report/run` in a loop. At roughly **$0.44 a reviewed report**, two concurrently,
+> that bill grows until someone notices. The Python limiter buckets per *key name*, and the whole
+> UI is one key, so `BIOAGENTS_RATE_PER_MINUTE=20` and `BIOAGENTS_MAX_CONCURRENT_RUNS=2` are shared
+> by the entire internet rather than applied per person. **Nothing in this repo imposes a
+> cumulative spend ceiling**: agent 19's `$1.00` cap is per report, and the other 13 agents have no
+> dollar cap at all.
+>
+> **Before the UI is reachable by anyone but you, do both:**
+>
+> 1. **Put access control in front of it.** The simplest is Vercel Deployment Protection
+>    (Settings -> Deployment Protection -> Vercel Authentication, or Password Protection), which
+>    needs no code. Otherwise add a shared secret the UI asks for and the route handler checks
+>    before it calls the API, or put the whole thing behind SSO. A per-researcher key, checked in
+>    the route handler and mapped to its own API key, is the version that makes the per-caller rate
+>    limits mean something again.
+> 2. **Set a spend ceiling you can enforce.** Anthropic's Console has usage limits and billing
+>    alerts, per API key. Set one for the key this deployment uses. That is the only control here
+>    that fails closed.
+>
+> This is not hypothetical and not a style preference: a public URL plus a funded key is a stranger
+> spending the owner's money. Treat it as a release blocker.
+
 **Then the UI:** set the API's base URL and one of the issued API keys in the Vercel project's
 environment, and make sure the origin Vercel serves from is exactly what `BIOAGENTS_CORS_ORIGINS` names
 (scheme included, no trailing slash). A Vercel *preview* deployment has a different origin and will be

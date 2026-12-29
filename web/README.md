@@ -37,6 +37,12 @@ This repository's root is a Python project, so the Vercel project's **Root Direc
 The Python service is deployed separately (Fly.io / Render) and only needs to accept requests from
 this app's server, not from browsers — all traffic to it originates server-side.
 
+**That is a statement about where the key lives, not a security control.** The browser is never
+authenticated, so this app's own `/api/*` routes are an open proxy to a paid endpoint: anyone who can
+reach the deployment can spend the owner's API budget. See the release blocker in
+`docs/DEPLOY.md` section 6 — put access control in front of the UI and set a spend ceiling on the
+key before it is reachable by anyone but you.
+
 ## How the key stays out of the browser
 
 The browser never calls the Python service. It calls this app's own route handlers, which run on
