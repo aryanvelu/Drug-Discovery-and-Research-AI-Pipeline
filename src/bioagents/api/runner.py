@@ -1,0 +1,654 @@
+"""The bridge from one HTTP request to one agent call: wiring, a run row, a step log and a usage total.
+
+This is the API's equivalent of what `bioagents.cli` does for the terminal, and it deliberately reuses the
+CLI's wiring rather than growing a second copy of it: the same connection factory, the same embedder
+choice, the same per-source HTTP clients with their rate limits and caches, the same retrying Claude
+client. An agent that behaves differently over HTTP than it does on the command line would be a bug
+nobody could see, so the only differences here are the ones a server forces:
+
+* **Nothing is printed.** Results come back as a `RunOutcome`; problems come back as exceptions the
+  endpoint turns into a `ProblemDetail`.
+* **The embedder is built once and shared**, because reloading BAAI/bge-large-en-v1.5 (about 1.3 GB)
+  per request is not viable. Its calls are serialised behind a lock: the CLI never had two runs in one
+  process, and a shared torch model being called from two threads is not a risk worth taking for the
+  milliseconds a lock costs.
+* **The run id is published as soon as it exists** (`on_run_id`), so a request that times out can still
+  tell the caller which run to poll.
+
+What it does NOT do: it never changes what an agent decides. Every guard, refusal, citation check and
+budget cap lives in the agent and its tools (contract rules 4, 5 and 6 are enforced there, and this layer
+cannot reach past them).
+"""
+from __future__ import annotations
+
+import logging
+import threading
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+from bioagents.api.schemas import REQUEST_MODELS, StrictModel, UsageSummary
+from bioagents.config import Settings, load_settings
+
+_log = logging.getLogger(__name__)
+
+# Methods whose calls are serialised on the shared embedder (see `_SharedEmbedder`).
+_EMBED_METHODS = frozenset({"embed", "embed_query", "embed_documents"})
+
+
+class AgentUnavailable(RuntimeError):
+    """This deployment cannot run that agent: a required setting (NCBI contact, Vina binary) is missing."""
+
+
+class RunNotRecorded(RuntimeError):
+    """The run needs a `runs` row and the database could not give it one (agent 19 only)."""
+
+
+@dataclass(frozen=True)
+class RunOutcome:
+    """One finished agent run as the API reports it."""
+
+    agent: str
+    status: str
+    result: dict[str, Any] | None
+    usage: UsageSummary
+    run_id: str | None
+
+
+class Runner(Protocol):
+    """What `app.py` needs from a runner, so a test can hand `create_app` a fake one."""
+
+    def run(self, agent: str, payload: StrictModel, *, caller: str,
+            on_run_id: Callable[[str], None] | None = None) -> RunOutcome:
+        """Run one agent for one request and return its outcome."""
+        ...
+
+
+class _SharedEmbedder:
+    """One embedder shared by every run in this process, with its embedding calls serialised.
+
+    Everything else (`dim`, `max_tokens`, the tokenizer) is forwarded untouched, and an attribute the
+    wrapped embedder does not have still raises `AttributeError`, so `hasattr(embedder, "embed_query")`
+    keeps telling the truth -- retrieval branches on exactly that (contract: `QueryEmbedder`).
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self._lock = threading.Lock()
+
+    def __getattr__(self, name: str) -> Any:
+        target = getattr(self._inner, name)  # AttributeError propagates on purpose
+        if name in _EMBED_METHODS and callable(target):
+            def locked(*args: Any, **kwargs: Any) -> Any:
+                with self._lock:
+                    return target(*args, **kwargs)
+            return locked
+        return target
+
+
+def usage_from_steps(records: Sequence[Any], prices: Mapping[str, tuple[float, float]]) -> UsageSummary:
+    """Sum the token usage the run's `llm` steps recorded, and estimate what it cost.
+
+    The step log is the one place every agent reports its model calls the same way (the loop writes
+    `meta["usage"]` and `meta["model"]` for each), so this works for all fourteen without any of them
+    needing a usage field on its report.
+    """
+    from bioagents.orchestrator.models import estimate_cost
+
+    by_model: dict[str, dict[str, int]] = {}
+    calls = 0
+    for record in records:
+        if getattr(record, "kind", None) != "llm":
+            continue
+        meta = getattr(record, "meta", None) or {}
+        usage = meta.get("usage")
+        if not isinstance(usage, Mapping):
+            continue
+        model = str(meta.get("model") or getattr(record, "name", "") or "unknown")
+        bucket = by_model.setdefault(model, {})
+        for key in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"):
+            value = usage.get(key, 0)
+            bucket[key] = bucket.get(key, 0) + (int(value) if isinstance(value, (int, float)) else 0)
+        calls += 1
+    totals = UsageSummary(
+        model_calls=calls,
+        input_tokens=sum(b.get("input_tokens", 0) for b in by_model.values()),
+        output_tokens=sum(b.get("output_tokens", 0) for b in by_model.values()),
+        cache_read_tokens=sum(b.get("cache_read_tokens", 0) for b in by_model.values()),
+        cache_write_tokens=sum(b.get("cache_write_tokens", 0) for b in by_model.values()),
+        by_model=by_model,
+    )
+    if by_model:
+        # None when a model that was used has no price on file: an unknown cost is never shown as zero.
+        totals.estimated_usd = estimate_cost(by_model, prices)
+    return totals
+
+
+class AgentRunner:
+    """Runs one agent per request with the CLI's wiring, records the run, and reports what it spent.
+
+    Every dependency is injectable so a test can build the whole API with a fake model and no network:
+
+        AgentRunner(settings, llm_factory=lambda _s: FakeLLMClient(script),
+                    conn_factory=fake_conn_factory, embedder_factory=lambda: FakeEmbedder())
+    """
+
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        *,
+        cache_dir: Path | None = None,
+        work_dir: Path | None = None,
+        report_dir: Path | None = None,
+        llm_factory: Callable[[Settings], Any] | None = None,
+        conn_factory: Callable[[], Any] | None = None,
+        embedder_factory: Callable[[], Any] | None = None,
+        curate: bool = True,
+    ) -> None:
+        from bioagents.cli import Deps, _conn_factory, _embedder, _llm
+
+        self._settings = settings if settings is not None else load_settings()
+        root = Path(__file__).resolve().parents[3]
+        self._deps = Deps(
+            settings=self._settings,
+            cache_dir=Path(cache_dir) if cache_dir else root / ".cache",
+            work_dir=Path(work_dir) if work_dir else root / ".work",
+        )
+        self._report_dir = Path(report_dir) if report_dir else root / "reports"
+        self._llm_factory = llm_factory if llm_factory is not None else _llm
+        self._conn_factory = conn_factory if conn_factory is not None else _conn_factory(self._settings)
+        self._embedder_factory = embedder_factory if embedder_factory is not None else (
+            lambda: _embedder(self._settings)
+        )
+        self._curate = curate
+        self._embedder: Any | None = None
+        self._embedder_lock = threading.Lock()
+
+    # ----------------------------------------------------------------- shared, lazily built dependencies
+
+    @property
+    def settings(self) -> Settings:
+        """The settings every run is wired from."""
+        return self._settings
+
+    def embedder(self) -> Any:
+        """The process-wide embedder, built on first use (loading the local model takes seconds)."""
+        with self._embedder_lock:
+            if self._embedder is None:
+                self._embedder = _SharedEmbedder(self._embedder_factory())
+            return self._embedder
+
+    def _llm(self) -> Any:
+        return self._llm_factory(self._settings)
+
+    def _session(self) -> Any:
+        from bioagents.retrieval.session import RetrievalSession
+
+        return RetrievalSession()
+
+    # --------------------------------------------------------------------------- the run, start to finish
+
+    def run(self, agent: str, payload: StrictModel, *, caller: str,
+            on_run_id: Callable[[str], None] | None = None) -> RunOutcome:
+        """Run one agent and return its outcome: status, payload, usage and run id.
+
+        Raises `AgentUnavailable` when this deployment is not configured for that agent, `RunNotRecorded`
+        when agent 19 cannot get the run row its evidence ledger needs, and `KeyError` for an unknown
+        agent name (the route's own validation should have caught that first).
+        """
+        if agent not in REQUEST_MODELS:
+            raise KeyError(agent)
+        self._check_available(agent)
+        inputs = payload.model_dump(mode="json")
+
+        if agent == "ask":
+            # Agents 1-4 create and finish their own run row and curate inside the pipeline (contract 12.6),
+            # so this layer only supplies the logger and reads the run id back off the result.
+            return self._run_ask(payload, caller=caller, on_run_id=on_run_id)
+
+        run_id = self._create_run_row(agent, inputs, caller)
+        if run_id is None and agent == "report":
+            # Agent 19's ledger entries reference this row; without it an empty report would read as
+            # "nothing found" (the CLI stops here too, with `require_run`).
+            raise RunNotRecorded("the run could not be recorded, so no report was started")
+        if run_id is not None and on_run_id is not None:
+            on_run_id(run_id)
+
+        step_logger, memory, postgres = self._build_logger(run_id)
+        status = "error"
+        output: dict[str, Any] = {"status": "error", "message": "the agent did not return a report"}
+        try:
+            result = _HANDLERS[agent](self, payload, step_logger)
+            final_status = self._final_status(result)
+            status = final_status
+            output = {
+                "status": getattr(result, "status", None),
+                "findings": len(getattr(result, "findings", None) or []),
+                "api_caller": caller,
+            }
+            # "error" while curation runs, as the CLI does: a crash from here on can leave some findings
+            # committed and others not, and the run row should say so rather than claim a clean finish.
+            status = "error"
+            output["curation"] = "interrupted"
+            try:
+                curation = self._curate_findings(agent, payload, result, run_id, step_logger, final_status)
+            except Exception as exc:  # noqa: BLE001 - the write-back must never swallow the agent's answer
+                _log.warning("curation failed for %s: %s", agent, type(exc).__name__)
+                curation = "failed"
+            if curation is None:
+                output.pop("curation")
+            else:
+                output["curation"] = curation
+            status = final_status
+            return RunOutcome(
+                agent=agent,
+                status=str(getattr(result, "status", "error")),
+                result=_payload_of(result),
+                usage=usage_from_steps(memory.records, self._settings.model_prices_usd_per_mtok),
+                run_id=run_id,
+            )
+        finally:
+            if postgres is not None:
+                postgres.close()
+            if run_id is not None:
+                self._finish_run_row(run_id, status, output)
+
+    def _run_ask(self, payload: StrictModel, *, caller: str,
+                 on_run_id: Callable[[str], None] | None) -> RunOutcome:
+        """Agents 1-4 through the pipeline, which owns its own run row and curation."""
+        from bioagents.literature.ncbi import NCBIClient
+
+        email = self._settings.ncbi_email
+        if not email:  # `_check_available` has already said so; never let an empty contact reach NCBI
+            raise AgentUnavailable("agents 1-4 need a contact address for NCBI (NCBI_EMAIL)")
+        # A placeholder id carrying the Postgres sink: the pipeline re-points the logger at the run row it
+        # creates, and keeps the sinks, so the steps land on that row (as `cli.cmd_ask` does).
+        step_logger, memory, postgres = self._build_logger(None, to_postgres=True)
+        try:
+            result = self._ask_pipeline(payload, step_logger, NCBIClient(email))
+        finally:
+            if postgres is not None:
+                postgres.close()
+        run_id = getattr(result, "run_id", None)
+        if run_id is not None and on_run_id is not None:
+            on_run_id(str(run_id))
+        _log.info("ask run %s finished for caller %s with status %s", run_id, caller,
+                  getattr(result, "status", None))
+        return RunOutcome(
+            agent="ask",
+            status=str(getattr(result, "status", "error")),
+            result=_payload_of(result),
+            usage=usage_from_steps(memory.records, self._settings.model_prices_usd_per_mtok),
+            run_id=str(run_id) if run_id is not None else None,
+        )
+
+    def _ask_pipeline(self, payload: Any, step_logger: Any, ncbi: Any) -> Any:
+        from bioagents.agents.pipeline import ask
+
+        return ask(
+            self._llm(), self._conn_factory, ncbi, self.embedder(), payload.question,
+            settings=self._settings, gene=payload.gene, ingest_if_thin=payload.ingest, logger=step_logger,
+        )
+
+    # ------------------------------------------------------------------------------- availability checks
+
+    def _check_available(self, agent: str) -> None:
+        """Refuse before any run row or model call when this deployment cannot run the agent at all."""
+        if agent == "ask" and not self._settings.ncbi_email:
+            raise AgentUnavailable(
+                "agents 1-4 need a contact address for NCBI (NCBI_EMAIL) and this deployment has none"
+            )
+        if agent == "dock" and self._settings.vina_binary is None:
+            raise AgentUnavailable(
+                "agent 10 needs the AutoDock Vina binary (VINA_BINARY) and this deployment has none"
+            )
+
+    # ---------------------------------------------------------------------------- run rows and step logs
+
+    def _build_logger(self, run_id: str | None, *, to_postgres: bool | None = None) -> tuple[Any, Any, Any]:
+        """A StepLogger writing to memory (for the usage total) and to Postgres when the run has a row.
+
+        Mirrors `cli._build_logger`, minus the `--log-file` sink: a server has no per-run file to write to,
+        and its steps belong in `run_steps` where `/v1/runs/{run_id}` can read them back. `to_postgres`
+        overrides the default for agents 1-4, whose logger carries the sink under a placeholder id until
+        the pipeline re-points it at the run row it creates itself.
+        """
+        from bioagents.steplog import MemorySink, PostgresSink, StepLogger
+
+        if to_postgres is None:
+            to_postgres = run_id is not None
+        memory = MemorySink()
+        sinks: list[Any] = [memory]
+        postgres = PostgresSink(self._conn_factory) if to_postgres else None
+        if postgres is not None:
+            sinks.append(postgres)
+        return StepLogger(run_id=run_id or str(uuid.uuid4()), sinks=sinks), memory, postgres
+
+    def _create_run_row(self, agent: str, inputs: dict[str, Any], caller: str) -> str | None:
+        """Create the `runs` row and return its id, or None when the database cannot record it.
+
+        A run that cannot be recorded still runs (the agent decides for itself whether it needs the
+        database), exactly as the CLI does. Only the exception's type is logged: a driver message can
+        carry the DSN, and so the Postgres password.
+        """
+        from bioagents.steplog import create_run
+
+        try:
+            conn = self._conn_factory()
+            try:
+                return create_run(conn, agent, self._settings.agent_model,
+                                  {"entry": "api", "api_caller": caller}, inputs)
+            finally:
+                _close_quietly(conn)
+        except Exception as exc:  # noqa: BLE001 - reported by type; the run goes on unrecorded
+            _log.warning("the %s run could not be recorded (%s); its steps are not stored and nothing is "
+                         "curated", agent, type(exc).__name__)
+            return None
+
+    def _finish_run_row(self, run_id: str, status: str, output: dict[str, Any]) -> None:
+        """Finish the `runs` row on a fresh connection; a failure is logged by type, never raised over the result."""
+        from bioagents.steplog import finish_run
+
+        try:
+            conn = self._conn_factory()
+            try:
+                finish_run(conn, run_id, status, output)  # type: ignore[arg-type]
+            finally:
+                _close_quietly(conn)
+        except Exception as exc:  # noqa: BLE001 - the agent's result is already in hand; do not lose it
+            _log.warning("could not finish run %s: %s", run_id, type(exc).__name__)
+
+    def _final_status(self, result: Any) -> str:
+        """The `runs` row's final status, decided by the CLI's own classification (one source of truth)."""
+        from bioagents.cli import _final_run_status
+
+        return _final_run_status(result)
+
+    # ------------------------------------------------------------------------------------- curation
+
+    def _curate_findings(self, agent: str, payload: Any, result: Any, run_id: str | None, step_logger: Any,
+                         final_status: str) -> Any:
+        """Hand the report's findings to agent 4 under the same gates the CLI applies, and return the summary.
+
+        Nothing is curated unless the run ended `ok` and has a run row, and for agents 6 and 10 unless HGNC
+        and UniProt agree that each measured protein belongs to the gene the finding is filed under. A
+        curation failure is reported in the run row, never raised over the agent's result.
+        """
+        from bioagents.cli import check_gene_protein_pairs, curate_findings
+
+        findings = getattr(result, "findings", None)
+        if not findings:
+            return None  # agents 1, 14, 17-19 emit none by design, and an empty list has nothing to file
+        if not self._curate:
+            return "skipped (curation off)"
+        if final_status != "ok":
+            step_logger.log("guard", "curate", {"findings": len(findings)},
+                            output={"outcome": "skipped", "reason": f"the run ended {final_status}, not ok"})
+            return f"skipped (status {final_status})"
+        if run_id is None:
+            return "skipped (no run row)"
+
+        identity_http = self._identity_http  # a factory: the HGNC/UniProt client is built only if needed
+        protein_of = _PROTEIN_OF.get(agent)
+        pair_dropped = 0
+        if protein_of is not None:
+            checked = check_gene_protein_pairs(findings, protein_of(payload), identity_http, step_logger)
+            if isinstance(checked, str):
+                _log.warning("curation skipped for %s: %s", agent, checked)
+                return "skipped (gene/protein pair unchecked)"
+            findings, dropped = checked
+            pair_dropped = len(dropped)
+            if not findings:
+                return "skipped (no finding passed the gene/protein pair check)"
+        curation = curate_findings(self._conn_factory, self.embedder(), findings, step_logger,
+                                   identity_http=identity_http)
+        if curation is None:
+            return "failed"
+        summary: dict[str, Any] = {
+            "accepted": len(curation.accepted),
+            "rejected": [reason for _, reason in curation.rejected],
+            "edges": curation.edges,
+            "chunks": curation.chunks,
+        }
+        if protein_of is not None:
+            summary["pair_dropped"] = pair_dropped
+        return summary
+
+    def _identity_http(self) -> Any:
+        from bioagents.cli import _identity_http
+
+        return _identity_http(self._deps)
+
+    # ---------------------------------------------------------------------------- per-agent HTTP clients
+    #
+    # One method per agent, each wiring exactly what `bioagents.cli`'s matching subcommand wires. The
+    # clients are not interchangeable: each carries its own host allow-list, rate limit and cache, and
+    # handing an agent the wrong one surfaces as "the source could not be read" rather than as a mistake.
+
+    def _cache(self, name: str) -> Any:
+        from bioagents.cli import _http_cache
+
+        return _http_cache(self._deps, name)
+
+    def _genomics_http(self, name: str = "genomics") -> Any:
+        from bioagents.cli import _genomics_http
+
+        return _genomics_http(self._deps, name)
+
+    def _structure_http(self) -> Any:
+        from bioagents.cli import _structure_http
+
+        return _structure_http(self._deps)
+
+    def _agent_variant(self, payload: Any, step_logger: Any) -> Any:
+        from bioagents.agents.variant_interpreter import interpret_variant
+        from bioagents.variants.gnomad import gnomad_http_client
+        from bioagents.variants.normalise import variant_http_client
+
+        return interpret_variant(
+            self._llm(), self._conn_factory, self.embedder(),
+            variant_http_client(self._settings, self._cache("variants")),
+            gnomad_http_client(self._settings, self._cache("gnomad")),
+            payload.query, settings=self._settings, session=self._session(), logger=step_logger,
+            structure_http=self._structure_http(),
+        )
+
+    def _agent_transcripts(self, payload: Any, step_logger: Any) -> Any:
+        from bioagents.agents.transcript_analyst import analyse_transcripts
+        from bioagents.transcripts.ensembl import make_transcripts_client
+
+        return analyse_transcripts(
+            self._llm(), self._conn_factory, self.embedder(),
+            make_transcripts_client(self._deps.cache_dir / "transcripts_http"),
+            self._identity_http(), payload.question, gene=payload.gene, settings=self._settings,
+            session=self._session(), cache_dir=self._deps.cache_dir / "transcripts",
+            structure_http=self._structure_http(), logger=step_logger,
+        )
+
+    def _agent_singlecell(self, payload: Any, step_logger: Any) -> Any:
+        from bioagents.agents.singlecell_analyst import analyse_single_cell
+        from bioagents.singlecell.catalogue import make_cellxgene_client
+
+        return analyse_single_cell(
+            self._llm(), self._conn_factory, self.embedder(), self._genomics_http(),
+            make_cellxgene_client(self._deps.cache_dir / "cellxgene"), payload.query,
+            settings=self._settings, session=self._session(),
+            cache_dir=self._deps.cache_dir / "singlecell", logger=step_logger,
+        )
+
+    def _agent_genomics(self, payload: Any, step_logger: Any) -> Any:
+        from bioagents.agents.genomic_analyst import analyse_genomics
+
+        def confirm(proposal: Any) -> str | None:
+            """The human confirmation step (contract 13.1): without a name, no statistics run."""
+            if not payload.confirm_as:
+                return None
+            _log.info("group split %s confirmed as %r over the API",
+                      getattr(proposal, "proposal_id", "?"), payload.confirm_as)
+            return str(payload.confirm_as)
+
+        return analyse_genomics(
+            self._llm(), self._conn_factory, self.embedder(), self._genomics_http(), payload.question,
+            gene=payload.gene, settings=self._settings, session=self._session(),
+            cache_dir=self._deps.cache_dir / "genomics", confirm=confirm, logger=step_logger,
+        )
+
+    def _agent_structure(self, payload: Any, step_logger: Any) -> Any:
+        from bioagents.agents.structure_validator import validate_structural_claim
+
+        return validate_structural_claim(
+            self._llm(), self._conn_factory, self.embedder(), self._structure_http(), payload.question,
+            settings=self._settings, session=self._session(),
+            cache_dir=self._deps.cache_dir / "structure", sites=tuple(payload.sites),
+            hgnc_id=payload.hgnc_id, logger=step_logger,
+        )
+
+    def _agent_dock(self, payload: Any, step_logger: Any) -> Any:
+        from bioagents.agents.docking_agent import run_docking_screen
+        from bioagents.compounds.chembl import compounds_http_client
+
+        return run_docking_screen(
+            self._llm(), self._conn_factory, self.embedder(), self._structure_http(),
+            compounds_http_client(self._settings, cache=self._cache("chembl")), payload.query,
+            settings=self._settings, session=self._session(), work_dir=self._deps.work_dir / "docking",
+            library=tuple(payload.smiles), hgnc_id=payload.hgnc_id, uniprot_id=payload.uniprot_id,
+            logger=step_logger,
+        )
+
+    def _agent_compound(self, payload: Any, step_logger: Any) -> Any:
+        from bioagents.agents.medchem import analyse_compound
+        from bioagents.compounds.chembl import compounds_http_client
+
+        return analyse_compound(
+            self._llm(), self._conn_factory, self.embedder(),
+            compounds_http_client(self._settings, cache=self._cache("chembl")), payload.request,
+            settings=self._settings, session=self._session(), gene_hgnc_id=payload.hgnc_id,
+            gene_uniprot_id=payload.uniprot_id, identity_http=self._identity_http(), logger=step_logger,
+        )
+
+    def _agent_targets(self, payload: Any, step_logger: Any) -> Any:
+        from bioagents.agents.target_prioritiser import prioritise_targets
+        from bioagents.compounds.chembl import compounds_http_client
+        from bioagents.targets.opentargets import opentargets_http_client
+
+        return prioritise_targets(
+            self._llm(), self._conn_factory, self.embedder(),
+            opentargets_http_client(cache=self._cache("opentargets")), self._identity_http(), payload.query,
+            settings=self._settings, session=self._session(), logger=step_logger,
+            chembl_http=compounds_http_client(self._settings, cache=self._cache("chembl")),
+        )
+
+    def _agent_pathways(self, payload: Any, step_logger: Any) -> Any:
+        from bioagents.agents.pathway_analyst import analyse_pathways
+        from bioagents.pathways.enrich import reactome_analysis_client
+        from bioagents.pathways.string_db import string_http_client
+
+        return analyse_pathways(
+            self._llm(), self._conn_factory, self.embedder(),
+            reactome_analysis_client(cache=self._cache("reactome")),
+            string_http_client(cache=self._cache("string")), self._identity_http(), payload.query,
+            settings=self._settings, session=self._session(), logger=step_logger,
+        )
+
+    def _agent_trials(self, payload: Any, step_logger: Any) -> Any:
+        from bioagents.agents.trials_analyst import analyse_trials
+        from bioagents.trials.ctgov import ctgov_http_client
+
+        return analyse_trials(
+            self._llm(), self._conn_factory, self.embedder(),
+            ctgov_http_client(cache=self._cache("ctgov")), payload.question,
+            settings=self._settings, session=self._session(), logger=step_logger,
+        )
+
+    def _agent_design(self, payload: Any, step_logger: Any) -> Any:
+        from bioagents.agents.experiment_designer import design_experiment
+
+        return design_experiment(
+            self._llm(), self._conn_factory, self.embedder(), payload.question, gene=payload.gene,
+            settings=self._settings, session=self._session(), logger=step_logger,
+        )
+
+    def _agent_critique(self, payload: Any, step_logger: Any) -> Any:
+        from bioagents.agents.hypothesis_critic import critique
+
+        return critique(
+            self._llm(), self._conn_factory, self.embedder(), payload.claim, settings=self._settings,
+            session=self._session(), logger=step_logger,
+            critic_http=None,  # agent 18 builds its Crossref + Europe PMC client from settings
+        )
+
+    def _agent_report(self, payload: Any, step_logger: Any) -> Any:
+        from bioagents.agents.orchestrator import write_report
+        from bioagents.orchestrator.adapters import make_env
+
+        env = make_env(self._deps, step_logger, llm=self._llm(), conn_factory=self._conn_factory,
+                       embedder=self.embedder())
+        return write_report(payload.question, env=env, settings=self._settings, logger=step_logger,
+                            out_dir=self._report_dir)
+
+
+def _close_quietly(conn: Any) -> None:
+    """Close a connection; failing to close must not undo work that already committed."""
+    try:
+        conn.close()
+    except Exception as exc:  # noqa: BLE001 - the type only, so the DSN cannot leak
+        _log.warning("closing a database connection failed: %s", type(exc).__name__)
+
+
+def _payload_of(result: Any) -> dict[str, Any] | None:
+    """The agent's report as JSON-ready dicts: exactly what `--json` prints, with nothing added or renamed."""
+    if result is None:
+        return None
+    dump = result.model_dump(mode="json") if hasattr(result, "model_dump") else result
+    return dump if isinstance(dump, dict) else {"value": dump}
+
+
+def _structure_protein(_payload: Any) -> Callable[[Any], str | None]:
+    """Agent 6: the accession each verdict actually measured, read off the finding's own payload."""
+    from bioagents.cli import structure_finding_protein
+
+    return structure_finding_protein
+
+
+def _dock_protein(payload: Any) -> Callable[[Any], str | None]:
+    """Agent 10: every score is filed for the protein the request named, as the CLI does."""
+    accession = getattr(payload, "uniprot_id", None)
+    return lambda _finding: accession
+
+
+# Agents whose findings name a protein as well as a gene: their (HGNC id, accession) pair is verified
+# with HGNC and UniProt before anything is curated (contract 16.14, and the CLI's own `protein_of`).
+_PROTEIN_OF: dict[str, Callable[[Any], Callable[[Any], str | None]]] = {
+    "structure": _structure_protein,
+    "dock": _dock_protein,
+}
+
+_HANDLERS: dict[str, Callable[[AgentRunner, Any, Any], Any]] = {
+    "variant": AgentRunner._agent_variant,
+    "transcripts": AgentRunner._agent_transcripts,
+    "singlecell": AgentRunner._agent_singlecell,
+    "genomics": AgentRunner._agent_genomics,
+    "structure": AgentRunner._agent_structure,
+    "dock": AgentRunner._agent_dock,
+    "compound": AgentRunner._agent_compound,
+    "targets": AgentRunner._agent_targets,
+    "pathways": AgentRunner._agent_pathways,
+    "trials": AgentRunner._agent_trials,
+    "design": AgentRunner._agent_design,
+    "critique": AgentRunner._agent_critique,
+    "report": AgentRunner._agent_report,
+}
+# `ask` is handled separately (the pipeline owns its run row), so the two together must cover every agent.
+assert set(_HANDLERS) | {"ask"} == set(REQUEST_MODELS), "every agent needs a handler here"
+
+
+__all__ = [
+    "AgentRunner",
+    "AgentUnavailable",
+    "RunNotRecorded",
+    "RunOutcome",
+    "Runner",
+    "usage_from_steps",
+]
