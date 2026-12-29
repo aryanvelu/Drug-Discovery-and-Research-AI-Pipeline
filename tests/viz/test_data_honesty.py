@@ -64,29 +64,15 @@ from tests.viz.samples import (
     target_ranking,
 )
 
-#: Builders known to break rule 1 today. Kept as a set so the enumerated test still covers them and
-#: fails loudly (strict xfail) the day the defect is fixed, instead of silently skipping them.
-KNOWN_EXCLUDED_AND_PLOTTED = {"target_evidence_spec"}
-DEFECT_692 = (
-    "DEFECT src/bioagents/viz/data.py:692-711 (target_evidence_spec): a component with "
-    "`present: false` is appended to `excluded` and then, with no `continue`, also appended to its "
-    "series at `value=weighted`, so one row is both excluded and plotted. The renderer's footer then "
-    "says 'N row(s) excluded and not plotted' about a row it just drew. Correct behaviour: a row that "
-    "is excluded contributes no point (the stacked drawer already treats a missing label as 0.0), or "
-    "it is plotted and not listed as excluded -- never both."
-)
-
-
 def _builder_params() -> list[Any]:
-    return [
-        pytest.param(
-            name,
-            id=name,
-            marks=[pytest.mark.xfail(strict=True, reason=DEFECT_692)]
-            if name in KNOWN_EXCLUDED_AND_PLOTTED else [],
-        )
-        for name in sorted(BUILDERS)
-    ]
+    """Every builder, with no exemptions.
+
+    `target_evidence_spec` was exempted here as a strict xfail while it both excluded and plotted a
+    row; T16 fixed that and the xfail started failing, which is what a strict xfail is for. The
+    exemption mechanism is deleted rather than emptied, so adding a builder back to it takes a
+    deliberate edit that a reviewer can see.
+    """
+    return [pytest.param(name, id=name) for name in sorted(BUILDERS)]
 
 
 # ------------------------------------------------------------------------- the enumeration itself
@@ -150,12 +136,13 @@ def test_every_excluded_row_says_why_it_was_excluded(name: str) -> None:
         assert point.reason.strip(), f"{name} excluded {point.label!r} with no reason"
 
 
-@pytest.mark.xfail(strict=True, reason=DEFECT_692)
 def test_a_component_with_no_evidence_is_excluded_or_plotted_but_not_both() -> None:
     """Agent 12 reports a datatype Open Targets lists no evidence for as `present: false`.
 
-    The builder excludes that row ("Open Targets lists no evidence of these datatypes") **and** keeps
-    a point for it in that datatype's series, so the same row is counted in both places.
+    The builder used to exclude that row ("Open Targets lists no evidence of these datatypes") **and**
+    keep a point for it in that datatype's series, so the renderer drew a bar while its own footer
+    said "N row(s) excluded and not plotted" about it. Keep this: a chart that misdescribes itself is
+    worse than one that omits a row, because the reader has no way to tell.
     """
     spec = SAMPLES["target_evidence_spec"].spec("target_evidence_spec")
     assert spec.excluded, "the sample should produce at least one excluded component"
