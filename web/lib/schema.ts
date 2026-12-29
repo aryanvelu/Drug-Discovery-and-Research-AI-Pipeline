@@ -24,6 +24,9 @@ export interface FormField {
   min?: number;
   max?: number;
   maxLength?: number;
+  minLength?: number;
+  /** The schema's `pattern`, so a malformed id is caught here and not by a 422 a round trip later. */
+  pattern?: string;
   /** For `list`: what one entry is, so the hint can say "one SMILES per line". */
   itemLabel: string;
 }
@@ -33,6 +36,27 @@ function humanise(name: string): string {
   const spaced = name.replace(/[_-]+/g, " ").trim();
   if (spaced.length === 0) return name;
   return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+}
+
+/**
+ * Flatten pydantic's optional shape so a field's own constraints are visible.
+ *
+ * An optional field (`gene: str | None`) arrives as `{anyOf: [{type: "string", pattern: ...},
+ * {type: "null"}], title, description, default}` — with no `type` and no `pattern` at the top
+ * level. Read naively, such a field still renders (no `type` falls through to a text box), but its
+ * `pattern`, `minLength` and `maxLength` are silently dropped, so the browser accepts input the API
+ * will reject with a 422 a round trip later. Measured against the live API: 8 of 27 properties
+ * across 6 of the 14 agents are this shape, `ask`'s `gene` among them.
+ *
+ * The parent's own keys win, because `title`, `description` and `default` sit at the parent level
+ * and are the authored ones. Only a single non-null branch is merged: a true union of two real
+ * types (`str | int`) is left alone for `fieldKind` to fall back on, since a form cannot express it.
+ */
+function resolveOptional(property: SchemaProperty): SchemaProperty {
+  if (!Array.isArray(property.anyOf)) return property;
+  const real = property.anyOf.filter((branch) => isRecord(branch) && branch.type !== "null");
+  if (real.length !== 1) return property;
+  return { ...real[0], ...property };
 }
 
 function typeNames(property: SchemaProperty): string[] {
@@ -110,7 +134,7 @@ export function fieldsFor(agent: AgentDescriptor): FormField[] {
   );
 
   return Object.entries(properties).map(([name, property]) => {
-    const prop: SchemaProperty = isRecord(property) ? property : {};
+    const prop: SchemaProperty = resolveOptional(isRecord(property) ? property : {});
     const kind = fieldKind(name, prop);
     const field: FormField = {
       name,
@@ -125,6 +149,8 @@ export function fieldsFor(agent: AgentDescriptor): FormField[] {
     if (typeof prop.minimum === "number") field.min = prop.minimum;
     if (typeof prop.maximum === "number") field.max = prop.maximum;
     if (typeof prop.maxLength === "number") field.maxLength = prop.maxLength;
+    if (typeof prop.minLength === "number") field.minLength = prop.minLength;
+    if (typeof prop.pattern === "string" && prop.pattern.length > 0) field.pattern = prop.pattern;
     return field;
   });
 }
@@ -225,6 +251,26 @@ export function buildBody(fields: readonly FormField[], values: Record<string, s
     if (field.maxLength !== undefined && raw.length > field.maxLength) {
       errors[field.name] = `At most ${field.maxLength} characters (this is ${raw.length}).`;
       continue;
+    }
+    if (field.minLength !== undefined && raw.length < field.minLength) {
+      errors[field.name] = `At least ${field.minLength} characters (this is ${raw.length}).`;
+      continue;
+    }
+    if (field.pattern !== undefined) {
+      // A bad pattern from the API must never block a form: if it will not compile, skip the check
+      // and let the API be the judge, rather than refusing input the API would have accepted.
+      let allowed = true;
+      try {
+        allowed = new RegExp(field.pattern).test(raw);
+      } catch {
+        allowed = true;
+      }
+      if (!allowed) {
+        errors[field.name] =
+          `This does not look like a valid ${field.label.toLowerCase()}. ` +
+          `It must match ${field.pattern}.`;
+        continue;
+      }
     }
     body[field.name] = raw;
   }

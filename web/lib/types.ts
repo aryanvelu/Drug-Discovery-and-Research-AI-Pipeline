@@ -92,6 +92,12 @@ export interface SchemaProperty {
   enum?: readonly (string | number)[];
   default?: unknown;
   items?: SchemaProperty;
+  /**
+   * Pydantic renders an optional field (`str | None`) as `anyOf: [{type: "string", ...}, {type:
+   * "null"}]` with no `type` of its own, so the constraints live one level down. See
+   * `resolveOptional` in `schema.ts`.
+   */
+  anyOf?: readonly SchemaProperty[];
   minimum?: number;
   maximum?: number;
   minLength?: number;
