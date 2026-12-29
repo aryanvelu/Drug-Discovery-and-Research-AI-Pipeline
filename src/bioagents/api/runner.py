@@ -25,7 +25,6 @@ cannot reach past them).
 from __future__ import annotations
 
 import logging
-import math
 import threading
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -173,49 +172,24 @@ def usage_from_steps(records: Sequence[Any], prices: Mapping[str, ModelPrice]) -
     `meta["usage"]` and `meta["model"]` for each), so this works for all fourteen without any of them
     needing a usage field on its report.
 
-    Each step is priced on its own tokens and the per-call costs are added with `math.fsum` (the exact sum,
-    rounded once, so a long run does not drift). Pricing the summed totals instead would read a tiered price
-    at the wrong tier -- fifteen 10K-token Haiku calls summed to 150K bill at the above-100K rates and
-    overstate the run 5x (ticket T12, defect A).
+    Each step is priced on its own tokens and the per-call costs are added with `math.fsum`, by
+    `orchestrator.models.step_usage` -- the one implementation of that rule, shared with the specialist
+    adapters so it cannot be right here and wrong there (ticket T15). `estimated_usd` is None, never zero,
+    when a model that was used has no price on file.
     """
-    from bioagents.orchestrator.models import call_cost_usd
+    from bioagents.orchestrator.models import step_usage
 
-    by_model: dict[str, dict[str, int]] = {}
-    costs: list[float] = []
-    unpriced_call = False
-    calls = 0
-    for record in records:
-        if getattr(record, "kind", None) != "llm":
-            continue
-        meta = getattr(record, "meta", None) or {}
-        usage = meta.get("usage")
-        if not isinstance(usage, Mapping):
-            continue
-        model = str(meta.get("model") or getattr(record, "name", "") or "unknown")
-        bucket = by_model.setdefault(model, {})
-        call_usage: dict[str, int] = {}
-        for key in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"):
-            value = usage.get(key, 0)
-            call_usage[key] = int(value) if isinstance(value, (int, float)) else 0
-            bucket[key] = bucket.get(key, 0) + call_usage[key]
-        cost = call_cost_usd(model, call_usage, prices)
-        if cost is None:
-            unpriced_call = True  # one unpriced model makes the run's cost unknown, never zero
-        else:
-            costs.append(cost)
-        calls += 1
-    totals = UsageSummary(
-        model_calls=calls,
+    counted = step_usage(records, prices)
+    by_model = counted.by_model
+    return UsageSummary(
+        model_calls=counted.model_calls,
         input_tokens=sum(b.get("input_tokens", 0) for b in by_model.values()),
         output_tokens=sum(b.get("output_tokens", 0) for b in by_model.values()),
         cache_read_tokens=sum(b.get("cache_read_tokens", 0) for b in by_model.values()),
         cache_write_tokens=sum(b.get("cache_write_tokens", 0) for b in by_model.values()),
         by_model=by_model,
+        estimated_usd=counted.cost_usd,
     )
-    if by_model:
-        # None when a model that was used has no price on file: an unknown cost is never shown as zero.
-        totals.estimated_usd = None if unpriced_call else math.fsum(costs)
-    return totals
 
 
 class AgentRunner:
