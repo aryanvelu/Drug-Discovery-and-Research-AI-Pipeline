@@ -153,4 +153,48 @@ model time.
 
 Filled in as each ticket lands. A change with no measurement recorded here has not earned a claim.
 
-_(pending — Wave 1 in progress)_
+### T1 — benchmark harness (merged `96353a4`)
+
+Adds `src/bioagents/bench/`: a `Profiler`, a `ProfilingLLMClient` that wraps any client implementing
+the `LLMClient` protocol and returns its response **unchanged**, an `httpx` profiling transport, and
+a `compare()` / `format_table()` pair for before/after tables. It observes from the outside and
+edits none of the modules it measures.
+
+No performance claim — this is the instrument, not a change. Suite after merge: 15,451 passed,
+427 skipped, 2 xfailed (identical to baseline).
+
+### T2 — concurrent tool calls within a turn (merged, `max_parallel_tools`)
+
+Addresses F1. A turn's independent tool calls can now run on a bounded thread pool, with results
+still assembled **by input index**, so the model sees exactly the order it asked for.
+
+Measured, with four tools of 0.25 s each (`run_agent` end to end, fake model):
+
+| `max_parallel_tools` | Wall clock |
+|---|---|
+| 1 (today's behaviour) | 1.02 s |
+| 4 | **0.26 s** |
+
+That is **3.9×** on the tool-execution portion of a turn, and the step log came out identical
+(same indices 0-5, same names, same inputs) at both settings.
+
+**The default is deliberately left at 1, so nothing changes until an agent opts in.** Setting it to
+4 globally fails exactly 10 tests, which were then located precisely:
+
+| File | Failures | Why |
+|---|---|---|
+| `tests/agents/test_experiment_designer.py` | 6 | agent 17 reads `searched.is_set()` **when a tool call starts** (`experiment_designer.py:224`), so a search racing it in the same turn no longer counts — contract 19.4 |
+| `tests/agents/test_wave9_review_fixes.py` | 2 | same agent-17 ordering semantics |
+| `tests/agent/test_wall_clock.py` | 2 | these pin the *sequential* skip boundary, which legitimately differs under concurrency |
+
+Every other agent's tests pass with concurrency on. Code reading agrees with the experiment: of the
+14 agents that hold a "has a search happened" `Event`, only `experiment_designer.py:224` reads it
+*during* a call; the rest read it after the loop, where ordering cannot matter.
+
+The builder was asked for a default of 4, measured that it broke those tests, and **refused to
+weaken agent 17's guard to make its own ticket pass** — the correct call, and the behaviour
+`CLAUDE.md` asks for.
+
+**Not yet claimed: the end-to-end effect on a real run.** The 3.9× is the tool-execution portion
+only. How much of a real agent run it recovers depends on how often a turn contains more than one
+tool call, which needs live runs to measure (§4). No end-to-end number is asserted until then.
