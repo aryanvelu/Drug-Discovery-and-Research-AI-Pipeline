@@ -463,3 +463,129 @@ never cached, so it always takes a slot. Unchanged.)
   Fixing it means a per-host *minimum interval* table, or taking the longest interval any client
   declares for a host — which changes how long a wait is, so it is an **owner decision**, not a
   refactor.
+
+---
+
+## 9. T12 / T15 — the tiered price was applied to the wrong thing
+
+**This was a defect this wave introduced, not one it found.** While Haiku's price was flat, summing a
+model's token usage and pricing the sum was harmless. Once 20.2 added the 100K-token tier, the same
+code started reading the upper rate for runs that never sent a prompt anywhere near 100K.
+
+Measured, with `claude-haiku-5-5` at $0.10/$0.50 below the threshold and $0.50/$2.50 above it:
+
+| | 15 calls of 10,000 tokens each | what Anthropic bills |
+|---|---|---|
+| before | $0.0938 | $0.0187 |
+| after | $0.0187 | $0.0187 |
+
+**5.0× overstated.** Every call was genuinely base-tier; only their sum crossed the line. This fed
+agent 19's $1 cap and its $0.35 review reserve, so specialists and the agent 18 review could be
+stopped on money that was never spent.
+
+It existed in **three** places. T12 fixed two; T15 replaced the third with one shared helper
+(`orchestrator.models.step_usage`) now called by both the API and the specialist adapter, because
+18.19, 18.27 and 18.34 are three recorded occasions in this project where a duplicated rule was
+fixed in one copy and left wrong in the others.
+
+Two properties verified independently of the subagents' reports:
+
+- An unknown price still makes the whole total `None`, never `0.0`. Agent 19 treats unknown as
+  over-budget, so this is the fail-closed direction and had to survive the refactor.
+- An `llm` step that recorded a model but **no** usage — which is what `agent/loop.py` writes when a
+  call errors — is skipped rather than priced at zero. The two old implementations disagreed here;
+  one shared implementation cannot do both. A specialist whose only model call failed now reports an
+  unknown cost instead of a free one, because reporting a failed run as $0.00 is fail-open.
+
+`math.fsum` is used for the total. One correction to the reasoning in its favour: builtin `sum()`
+has used Neumaier compensation since Python 3.12, so the naive comparison is not as bad as stated —
+but `+=` in a loop is still uncompensated, and `fsum` is exact and order-independent regardless.
+
+### Why the existing suite could not see any of this
+
+`tests/agents/test_orchestrator.py:382-384` says outright that its token counts are chosen so the
+per-call and summed tiers agree. Three agents independently confirmed the suite was blind. The
+regression test now pins N sub-threshold calls summing past the threshold, **with the accepted twin**
+— a single genuinely-above-threshold call must still price at the upper rate, or a "fix" that simply
+ignored tiers would pass.
+
+## 10. T13 — the ingest path was not inside the rate limit it promises
+
+`literature/ncbi.py` talks to the same `eutils.ncbi.nlm.nih.gov` host as the genomics clients, kept
+its own per-instance clock, and has no disk cache. Its comment read "keep the spacing global", which
+it did not achieve across instances.
+
+| | four separately built NCBI clients, four requests |
+|---|---|
+| before | wall 0.001 s, smallest gap 0.0001 s — an effective **4,408 req/s** |
+| after | wall 1.026 s, every gap at the 0.34 s interval |
+
+Against the ~2.9 req/s the project promises NCBI without an API key. `structure/sources.py` was the
+same for UniProt, PDBe, AlphaFold and RCSB.
+
+Verified afterwards, not assumed: `grep -rn "_last_request_at" src/` now matches **only**
+`genomics/throttle.py`, and all three `_wait_for_slot` definitions delegate to it. **No client in
+`src/` keeps its own request clock.**
+
+Cost: a small order-dependence in test *duration* (one real-clock NCBI test may wait an extra
+0.34 s depending on what ran before). An autouse `reset_shared_throttle()` fixture now covers the
+literature, genomics and structure suites. Note the test-writer **could not reproduce** the
+353 → 644 ms figure T13 reported, measuring 0.35 s either way; the fixture is correct regardless, but
+that specific number is unconfirmed and is recorded here as unconfirmed.
+
+## 11. T14 — what the test backfill actually proved
+
+The only internet-facing code in this wave shipped with no tests. 283 were added, each area
+mutation-checked, with the mutation and what caught it written out in
+`tests/test_t14_tests_can_fail.py`.
+
+**The result worth keeping.** Making `ApiKeyStore.caller_for` return on its first match is caught by
+**0 of the 26** other auth tests — the mutation still returns the correct caller name. Only the test
+that *counts* `hmac.compare_digest` calls sees it. That is the constant-time comparison property, and
+without that one test the suite would have recorded a timing side channel as covered. This is §6's
+lesson in miniature: a green run over a property nothing asserts proves nothing.
+
+Mutation scores, as lower bounds over argument-free tests:
+
+| Area | Mutation | Caught by |
+|---|---|---|
+| `api/auth.py` | early exit on first match | **0 of 26** + the one counting test |
+| `api/ratelimit.py` | `>` instead of `>=` on the cap | 6 of 23 |
+| `api/ratelimit.py` | `finish_run` frees every slot at once | 1 of 23 |
+| `api/ratelimit.py` | `start_run` counts nothing | 9 of 23 |
+| `http/pool.py` | check-then-build outside the lock | 3 of 20 |
+| `viz/data.py` | caption drops the evidence tier | 2 of 44 + all 6 enumerated params |
+| `viz/render.py` | the "no data" panel draws nothing | 3 of 11 |
+| `orchestrator/models.py` | an unpriced model counts as $0.00 | both fail-closed pricing tests |
+
+### A secret leak found by writing the test, not by reading the code
+
+`api/auth.py` built its error message as `f"entry {position} ({name!r})"` where `name` came from
+`entry.partition(":")[0]`. For an entry with **no** separator, `partition` returns the whole entry as
+`name` — and the likeliest way to write a separator-less entry is pasting the secret with no name. So
+`AuthConfigError` printed the key into the error, the log, and whatever collects logs, while `parse`'s
+own docstring promised it names "the entry but never its key".
+
+Fixed to report the position alone when no separator was found. Its strict xfail **XPASSed** on the
+fix and was converted to an assertion; the accepted twin — a properly named entry still naming itself
+— is asserted beside it, so the fix cannot over-correct into uselessness.
+
+This is the project's own wording-guard lesson arriving in a new form: the pattern was chosen for one
+sense of "the entry" and matched another.
+
+## 12. F6 confirmed exactly — the effort lever is plumbed and nothing pulls it
+
+Verified by reading the code, not inferred:
+
+- `llm/types.py:44` — `LLMRequest.effort`, the five documented levels
+- `llm/anthropic_client.py:93-94` — sets `output_config: {"effort": ...}` when not None
+- `agent/loop.py:46` — `LoopConfig.effort`, same type
+- `grep -rn "effort=" src/bioagents/agents/ src/bioagents/config.py` → **nothing**
+
+So every agent runs at its model's default effort, which for all three pinned models
+(`claude-opus-5-6`, `claude-sonnet-5-6`, `claude-haiku-5-5`) is `medium`.
+
+**No effort value is recommended here.** Effort trades output quality against spend, and nobody has
+measured this project's quality against it. Making the lever reachable from config is safe; choosing
+a value without measuring is how output quality degrades quietly. The default stays `None` — send no
+`output_config` — so reaching the lever changes no request until someone measures.
