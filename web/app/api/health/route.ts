@@ -1,0 +1,37 @@
+import { apiBaseUrl } from "@/lib/server-api";
+
+export const dynamic = "force-dynamic";
+
+/**
+ * `GET /api/health` -> `GET /health` on the Python service. That endpoint takes no auth and is not
+ * wrapped in the envelope, so it does not go through `callApi`; no key is sent and none is needed.
+ * The answer is reduced to `{reachable, status}` so nothing the service says is echoed verbatim
+ * into the page.
+ */
+export async function GET(): Promise<Response> {
+  const base = apiBaseUrl();
+  if (!base) {
+    return Response.json(
+      { reachable: false, status: 0, message: "NEXT_PUBLIC_API_BASE_URL is not set." },
+      { status: 200 },
+    );
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8_000);
+  try {
+    const response = await fetch(`${base}/health`, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal: controller.signal,
+      cache: "no-store",
+    });
+    return Response.json({ reachable: response.ok, status: response.status }, { status: 200 });
+  } catch {
+    return Response.json(
+      { reachable: false, status: 0, message: "The agent API did not answer." },
+      { status: 200 },
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
