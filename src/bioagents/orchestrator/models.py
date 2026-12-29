@@ -143,19 +143,28 @@ class LedgerEntry(BaseModel):
     created_at: datetime
 
 
-def _rates_for_prompt(price: Sequence[float], prompt_tokens: int) -> tuple[float, float] | None:
+def _rates_for_prompt(price: object, prompt_tokens: int) -> tuple[float, float] | None:
     """The (input, output) USD-per-million rates a prompt of this size pays; None if `price` has no known shape.
 
     A flat `(input, output)` price pays the same rates at any prompt size. A tiered
     `(input, output, threshold_tokens, input_above, output_above)` price pays the upper pair once the prompt
     passes `threshold_tokens` (Claude Haiku 5.5: 100K tokens).
+
+    Anything else -- a bare number, a string, a sequence of another length or one holding something that is
+    not a number -- is treated as no price at all rather than raising: `ProfilingLLMClient` prices a call
+    from inside `complete`, and the profiler must never break the run it is only watching.
     """
-    if len(price) == 2:
-        return float(price[0]), float(price[1])
-    if len(price) == 5:
-        if prompt_tokens > price[2]:
-            return float(price[3]), float(price[4])
-        return float(price[0]), float(price[1])
+    if not isinstance(price, Sequence) or isinstance(price, (str, bytes, bytearray)):
+        return None
+    try:
+        if len(price) == 2:
+            return float(price[0]), float(price[1])
+        if len(price) == 5:
+            if prompt_tokens > float(price[2]):
+                return float(price[3]), float(price[4])
+            return float(price[0]), float(price[1])
+    except (TypeError, ValueError):
+        return None
     return None  # an unreadable price is no price: the caller fails closed
 
 
@@ -187,7 +196,14 @@ def call_cost_usd(model: str, usage: Mapping[str, int], prices: Mapping[str, Mod
 
 def estimate_cost(usage_by_model: Mapping[str, Mapping[str, int]],
                   prices: Mapping[str, ModelPrice]) -> float | None:
-    """Estimated USD over every model's usage; None (unknown) when any model that was used has no price."""
+    """Estimated USD over every model's usage; None (unknown) when any model that was used has no price.
+
+    Each entry is priced as **one** call: on a tiered price the tier is chosen by the prompt size in that
+    entry, so a dict holding the *sum* of several calls of one model is priced as a single long prompt. Where
+    the individual calls are known (`Budget.after_call`, `api.runner.usage_from_steps`), price each call as it
+    happens and keep a running total instead -- summing fifteen 10K-token Haiku calls into one 150K-token
+    entry charges them all at the above-100K rates and overstates the report by 5x (ticket T12, defect A).
+    """
     total = 0.0
     for model, usage in usage_by_model.items():
         cost = call_cost_usd(model, usage, prices)

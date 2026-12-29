@@ -37,6 +37,7 @@ from datetime import datetime
 
 import httpx
 
+from bioagents.config import ModelPrice
 from bioagents.llm.types import LLMClient, LLMRequest, LLMResponse
 from bioagents.orchestrator.models import call_cost_usd
 
@@ -47,8 +48,11 @@ logger = logging.getLogger(__name__)
 # Stands in for a phase name that PhaseTiming would reject, so phase() never raises from its finally.
 _UNNAMED_PHASE = "unnamed"
 
-# USD per million tokens, (input, output), as in `Settings.model_prices_usd_per_mtok`.
-Prices = Mapping[str, tuple[float, float]]
+# USD per million tokens, as in `Settings.model_prices_usd_per_mtok`: each price is a flat
+# `(input, output)` pair or a tiered `(input, output, threshold_tokens, input_above, output_above)`
+# five-tuple (`bioagents.config.ModelPrice`). A price of any other shape is treated as no price at all by
+# `call_cost_usd`, never raised out of `complete`: the profiler must not break the run it is watching.
+Prices = Mapping[str, ModelPrice]
 
 
 class Profiler:
