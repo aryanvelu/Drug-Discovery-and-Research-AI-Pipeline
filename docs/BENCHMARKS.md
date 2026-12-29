@@ -397,3 +397,69 @@ fix is to open one pool in the app lifespan and pass it in; the pool is already 
 from the denominator by design. A first call that writes a 10,000-token prefix and a second that
 reads it reports ≈0.99, not ≈0.50. Self-consistent and documented, but do not compare the figure
 across runs with different write volumes.
+
+---
+
+## 8. T11: one process-wide per-host throttle (measured)
+
+The fix for §7's finding. The clock was a per-instance attribute, so every newly constructed client
+started with an empty per-host clock and got a free, unspaced request to every host.
+
+"Before" is the client loaded straight from git, not a simulation. Stub transport, no network.
+Host `eutils.ncbi.nlm.nih.gov`, no API key, so the required interval is 0.34 s.
+
+```
+BEFORE  4 clients, 8 threads, 24 requests in 1.706 s | smallest gap 0.000 s | most in any one second: 12
+AFTER   4 clients, 8 threads, 24 requests in 7.826 s | smallest gap 0.335 s | most in any one second: 3
+AFTER   8 clients, 8 threads, 24 requests in 7.826 s | smallest gap 0.336 s | most in any one second: 3
+```
+
+With an NCBI key (interval 0.11 s), 3 separately built clients, 12 threads: 36 requests in 3.852 s,
+smallest gap 0.105 s, **at most 10 in any one second** — which is exactly what NCBI allows with a key.
+
+**Honest caveat on the gaps.** The smallest *observed* gap (0.335 s against a 0.34 s constant) is a
+few ms under the interval. That is OS thread-scheduling jitter between the throttle granting a slot
+and the request being timestamped, **not an early grant**: the recorded slots are exactly
+`last + interval` (measured scheduled gaps `0.339999999851` x4, float rounding only). The 0.34 and
+0.11 constants are themselves padded above 1/3 s and 1/10 s for this reason. Against the documented
+limits the result is clean: never more than 3 requests in any one second without a key, never more
+than 10 with one.
+
+**Tests did not get slower.** Whole suite, same machine, back-to-back pairs (this machine drifts
+~20% between single runs, so only the pairs are meaningful):
+
+| | before | after |
+|---|---|---|
+| `pytest -q` | 77.99 s | 77.75 s |
+| **time inside the throttle, whole suite** | **8468 calls, 0.007 s** | **8468 calls, 0.008 s** |
+
+Identical call counts and 8 ms total. A process-global clock could easily have made unrelated tests
+wait on each other; it did not, because a client built with an injected clock gets a *private*
+throttle — mixing a fake clock's timestamps with `time.monotonic`'s in one dict would compute
+nonsense waits, so partitioning by time source is required for correctness and isolates fake-clock
+tests as a side effect.
+
+**Did the changed path actually run?** (§6's lesson.) A pytest plugin counted, over the whole suite:
+`{'calls': 8468, 'shared': 1680, 'second_request_to_same_host': 4557, 'spacing_enforced': 2731,
+'private': 6788}` — so 1,680 calls go through the process-global throttle under existing tests,
+across 27 test files. What the suite does **not** contain is two separately constructed clients
+hitting one host concurrently; that is why the standalone measurement above exists, and it is the
+test still to add.
+
+**A cache hit does not consume throttle budget and is not delayed, before or after** — verified with
+a spy, not assumed: `HttpCache` short-circuits above the transport in `get_bytes`, `get_json` and
+`post_json`, all of which return before the wait is reached. (`exists()` does a real HEAD and is
+never cached, so it always takes a slot. Unchanged.)
+
+### Still open after T11
+
+- **Two clients kept their own clocks** and one hits the same host: `literature/ncbi.py:122`
+  (`EUTILS_BASE_URL` is `eutils.ncbi.nlm.nih.gov`, and it has **no disk cache**, so agent 1's ingest
+  path can still burst on NCBI alongside the genomics clients) and `structure/sources.py:213`. Its
+  comment even reads "keep the spacing global", which it does not achieve across instances. Ticket T13.
+- **The interval is still per client, only the clock is shared.** `gnomad.broadinstitute.org` sits in
+  `VARIANT_HOSTS` at the default 0.34 s while the dedicated gnomAD client uses 6.5 s, so the variants
+  client can legally fire 0.34 s after a gnomAD request and exceed gnomAD's 10-per-60-s budget.
+  Fixing it means a per-host *minimum interval* table, or taking the longest interval any client
+  declares for a host — which changes how long a wait is, so it is an **owner decision**, not a
+  refactor.
