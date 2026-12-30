@@ -15,6 +15,10 @@ import pytest
 
 from bioagents.literature.ncbi import NCBIClient
 
+# Every test here starts with a clean process-wide request throttle -- without it, the one test that
+# uses the real clock and a real sleep waits out an interval another test's request started. That reset
+# is autouse for the whole suite, registered in tests/conftest.py (see tests/throttle_isolation.py).
+
 FIXTURES = Path(__file__).parent / "fixtures"
 
 EMAIL = "tester@example.org"

@@ -206,7 +206,8 @@ def answer_question(
     registry.register(make_submit_answer_tool(session, sink, search_ran=searched.is_set, conn_factory=conn_factory))
 
     config = LoopConfig(
-        model=settings.agent_model, system=SYSTEM_PROMPT, max_steps=_MAX_STEPS, llm_timeout_s=settings.llm_timeout_s
+        model=settings.agent_model, system=SYSTEM_PROMPT, max_steps=_MAX_STEPS,
+        effort=settings.agent_effort, llm_timeout_s=settings.llm_timeout_s,
     )
     run_id = logger.run_id if logger is not None else str(uuid.uuid4())
     ctx = ToolContext(run_id=run_id, settings=settings)

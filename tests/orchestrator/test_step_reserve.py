@@ -89,7 +89,9 @@ def test_a_zero_step_reserve_changes_nothing() -> None:
 
 def test_the_cost_reserve_still_works_and_names_its_setting() -> None:
     b = Budget.from_settings(Settings())
-    b.after_call(HAIKU, Usage(input_tokens=6_600_000))  # $0.66: past 1.00 - 0.35, with only 0 steps used
+    # $0.66: past 1.00 - 0.35, with only 0 steps used. 1.32M prompt tokens at Haiku's above-100K rate of
+    # $0.50/M (contract 20.2); the figure the reserve turns on is the $0.66, not the token count.
+    b.after_call(HAIKU, Usage(input_tokens=1_320_000))
     reason = b.before_specialist(keep_reserve=True)
     assert reason and "report_review_reserve_usd" in reason and b.stop_reason is None
 
@@ -128,7 +130,9 @@ def test_the_cost_reserve_still_stops_specialists_in_a_report(tmp_path, monkeypa
         env.llm.complete(LLMRequest(model=HAIKU, system="s", messages=[Message(role="user", content="x")]))
         return result("literature_qa", [1, 2, 5])
 
-    script = [FOUR_TASKS, end(), text_response("ok", usage=Usage(input_tokens=7_000_000)), DRAFT, end(), ok()]
+    # $0.70 on Haiku as 1.4M prompt tokens at the above-100K rate of $0.50/M (contract 20.2): the test turns on
+    # the spend passing 1.00 - 0.35 after one specialist, not on how many tokens that took.
+    script = [FOUR_TASKS, end(), text_response("ok", usage=Usage(input_tokens=1_400_000)), DRAFT, end(), ok()]
     w = World(tmp_path, monkeypatch, script, settings=Settings(reasoning_model=HAIKU),
               behaviours={"literature_qa": costly, "critique": uses_steps("critique", [], steps=1)})
     report = w.run()

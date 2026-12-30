@@ -15,6 +15,11 @@ Facts below were read from NCBI's live documentation on 2026-10-29 (rule 10), no
 * Large jobs should run off-peak (weekends, or 21:00-05:00 US Eastern on weekdays); ours are at most ~10
   papers per call, so no scheduling is needed.
 
+The spacing itself is not implemented here. The documented limit is per IP, not per client object, and the
+genomics clients reach this very host (`eutils.ncbi.nlm.nih.gov`) too, so the interval is enforced against
+the process-wide clock of `bioagents.genomics.throttle` — the project's only implementation of request
+spacing. A per-instance clock would hand every newly built client a free, unspaced request to NCBI.
+
 Errors reuse bioagents.llm.errors so the shared backoff (bioagents.llm.retry.retry_wait) applies as is.
 """
 from __future__ import annotations
@@ -22,13 +27,14 @@ from __future__ import annotations
 import logging
 import random
 import re
-import threading
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterator
+from urllib.parse import urlsplit
 
 import httpx
 
+from bioagents.genomics.throttle import HostThrottle, throttle_for_clock
 from bioagents.llm.errors import (
     LLMAuthError,
     LLMBadRequestError,
@@ -39,11 +45,17 @@ from bioagents.llm.errors import (
     RetryableLLMError,
 )
 from bioagents.llm.retry import RetryPolicy, retry_wait
+from bioagents.config import is_usable_contact_email
 
 logger = logging.getLogger(__name__)
 
 EUTILS_BASE_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/"
 TOOL_NAME = "bioagents-literature"  # NCBI: a string with no internal spaces identifying this software
+
+# The one host this client talks to, read from the base URL so the two cannot drift apart. Lower-cased,
+# because the genomics clients key the shared throttle on the lower-cased hostname and the keys must be
+# the same string for the spacing to actually be shared with them.
+EUTILS_HOST = (urlsplit(EUTILS_BASE_URL).hostname or "").lower()
 
 # Documented limits: 3 requests/s without a key, 10 requests/s with one. The intervals sit just above
 # 1/3 s and 1/10 s so that timing jitter can never put a fourth (or eleventh) request inside one second.
@@ -100,9 +112,10 @@ class NCBIClient:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         rng: Callable[[], float] = random.random,
+        throttle: HostThrottle | None = None,
     ) -> None:
         email = (email or "").strip()
-        if not email or "@" not in email or any(ch.isspace() for ch in email):
+        if not is_usable_contact_email(email):
             raise ValueError("NCBIClient needs a valid contact email (NCBI requires it)")
         if timeout_s <= 0:
             raise ValueError("timeout_s must be > 0")
@@ -114,13 +127,14 @@ class NCBIClient:
             _protect_api_key_in_logs()
         self._retry = retry
         self._sleep = sleep
-        self._clock = clock
+        self._clock = clock  # kept for subclasses; the spacing clock itself lives on the throttle
         self._rng = rng
         if min_interval_s is None:
             min_interval_s = MIN_INTERVAL_WITH_KEY_S if self._api_key else MIN_INTERVAL_NO_KEY_S
         self.min_interval_s: float = min_interval_s
-        self._last_request_at: float | None = None
-        self._lock = threading.Lock()  # tools may run in worker threads; keep the spacing global
+        # The clock for this host is process-wide, not per client: NCBI's limit is per IP, and the
+        # genomics clients reach the same host, so each new client must not get a free request.
+        self._throttle = throttle if throttle is not None else throttle_for_clock(clock)
         self._http = httpx.Client(
             base_url=EUTILS_BASE_URL,
             transport=transport,
@@ -194,15 +208,13 @@ class NCBIClient:
         return response
 
     def _wait_for_slot(self) -> None:
-        """Sleep long enough that consecutive requests are at least `min_interval_s` apart."""
-        with self._lock:
-            now = self._clock()
-            if self._last_request_at is not None:
-                remaining = self._last_request_at + self.min_interval_s - now
-                if remaining > 0:
-                    self._sleep(remaining)
-                    now += remaining  # do not re-read the clock: the slot is exactly last + interval
-            self._last_request_at = now
+        """Sleep long enough that consecutive requests are at least `min_interval_s` apart.
+
+        The interval is this client's (unchanged: NCBI's tighter one with a key, 3/s without); the clock
+        it is measured against is shared with every other client in the process that talks to
+        E-utilities, so a second client cannot hand itself an unspaced request to NCBI.
+        """
+        self._throttle.wait_for_slot(EUTILS_HOST, self.min_interval_s, self._sleep)
 
 
 def local_name(tag: str) -> str:

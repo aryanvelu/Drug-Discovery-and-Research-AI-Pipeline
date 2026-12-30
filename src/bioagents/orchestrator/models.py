@@ -1,15 +1,21 @@
 """Data models for agent 19's ledger and specialist adapters (contract 19.3)."""
 from __future__ import annotations
 
+import logging
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from bioagents.agents.claims import Citation, RecordCitation
+from bioagents.config import ModelPrice
+
+# The standard logging path every other module in this package uses; nothing new is introduced here.
+logger = logging.getLogger(__name__)
 
 LedgerKind = Literal["chunk_ref", "computation", "metadata", "critique"]
 EvidenceTier = Literal["literature", "database", "computational_prediction"]
@@ -36,6 +42,9 @@ SpecialistName = Literal[
 # documentation (checked 2026-11-07). Reads: 0.1x on claude-haiku-5-5 and claude-sonnet-5-5, 0.05x on claude-opus-5-5, 0.025x on
 # claude-fable-5-1, so 0.1 is exact or an upper bound for every priced model. 5-minute writes: 1.25x on all of
 # them. The client sends only 5-minute writes (no 1-hour TTL, which bills writes at 2x).
+# Claude Opus 5.6 and Claude Sonnet 5.6 read at the same $0.20 and $0.10 per MTok as the 5-5 pair (model docs
+# checked 2026-12-29), so 0.1 stays an upper bound for them too. On a tiered price the multipliers apply to
+# whichever tier the prompt size selects, which keeps a long Haiku prompt from being priced at the short rate.
 CACHE_READ_INPUT_MULTIPLIER = 0.1
 CACHE_WRITE_INPUT_MULTIPLIER = 1.25
 
@@ -139,12 +148,50 @@ class LedgerEntry(BaseModel):
     created_at: datetime
 
 
-def call_cost_usd(model: str, usage: Mapping[str, int], prices: Mapping[str, tuple[float, float]]) -> float | None:
-    """Estimated USD for one model's token usage at `prices` (USD per million tokens); None if the model has no price."""
+def _rates_for_prompt(price: object, prompt_tokens: int) -> tuple[float, float] | None:
+    """The (input, output) USD-per-million rates a prompt of this size pays; None if `price` has no known shape.
+
+    A flat `(input, output)` price pays the same rates at any prompt size. A tiered
+    `(input, output, threshold_tokens, input_above, output_above)` price pays the upper pair once the prompt
+    passes `threshold_tokens` (Claude Haiku 5.5: 100K tokens).
+
+    Anything else -- a bare number, a string, a sequence of another length or one holding something that is
+    not a number -- is treated as no price at all rather than raising: `ProfilingLLMClient` prices a call
+    from inside `complete`, and the profiler must never break the run it is only watching.
+    """
+    if not isinstance(price, Sequence) or isinstance(price, (str, bytes, bytearray)):
+        return None
+    try:
+        if len(price) == 2:
+            return float(price[0]), float(price[1])
+        if len(price) == 5:
+            if prompt_tokens > float(price[2]):
+                return float(price[3]), float(price[4])
+            return float(price[0]), float(price[1])
+    except (TypeError, ValueError):
+        return None
+    return None  # an unreadable price is no price: the caller fails closed
+
+
+def call_cost_usd(model: str, usage: Mapping[str, int], prices: Mapping[str, ModelPrice]) -> float | None:
+    """Estimated USD for one model's token usage at `prices` (USD per million tokens); None if the model has no price.
+
+    A model may carry a tiered price, in which case the tier is chosen by the size of this call's prompt.
+    """
     price = prices.get(model)
     if price is None:
         return None
-    input_price, output_price = price
+    # The tier is chosen by the whole prompt the API saw, `input_tokens + cache_read_tokens +
+    # cache_write_tokens`: the API reports `input_tokens` as the uncached remainder only, so a 150K-token
+    # prompt served mostly from cache arrives as a small `input_tokens` beside large cache counts. Pricing
+    # that as a short prompt would undercount a call Anthropic bills at the long-prompt rates.
+    prompt_tokens = (usage.get("input_tokens", 0)
+                     + usage.get("cache_read_tokens", 0)
+                     + usage.get("cache_write_tokens", 0))
+    rates = _rates_for_prompt(price, prompt_tokens)
+    if rates is None:
+        return None
+    input_price, output_price = rates
     tokens_in = (usage.get("input_tokens", 0)
                  + CACHE_READ_INPUT_MULTIPLIER * usage.get("cache_read_tokens", 0)
                  + CACHE_WRITE_INPUT_MULTIPLIER * usage.get("cache_write_tokens", 0))
@@ -153,8 +200,19 @@ def call_cost_usd(model: str, usage: Mapping[str, int], prices: Mapping[str, tup
 
 
 def estimate_cost(usage_by_model: Mapping[str, Mapping[str, int]],
-                  prices: Mapping[str, tuple[float, float]]) -> float | None:
-    """Estimated USD over every model's usage; None (unknown) when any model that was used has no price."""
+                  prices: Mapping[str, ModelPrice]) -> float | None:
+    """Estimated USD over every model's usage; None (unknown) when any model that was used has no price.
+
+    Each entry is priced as **one** call: on a tiered price the tier is chosen by the prompt size in that
+    entry, so a dict holding the *sum* of several calls of one model is priced as a single long prompt. Where
+    the individual calls are known -- which is everywhere in this codebase: `Budget.after_call` prices each
+    call as it happens, and both step-log callers go through `step_usage` below -- use those instead. Summing
+    fifteen 10K-token Haiku calls into one 150K-token entry charges them all at the above-100K rates and
+    overstates the report by 5x (ticket T12, defect A; ticket T15 removed the last caller that did it).
+
+    Kept because a caller that genuinely holds only per-model totals has no better option, and because the
+    tests pin its semantics. No production code calls it as of T15.
+    """
     total = 0.0
     for model, usage in usage_by_model.items():
         cost = call_cost_usd(model, usage, prices)
@@ -162,6 +220,109 @@ def estimate_cost(usage_by_model: Mapping[str, Mapping[str, int]],
             return None
         total += cost
     return total
+
+
+_STEP_USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
+
+
+@dataclass(frozen=True)
+class StepUsage:
+    """What a run's `llm` steps used and what they cost, each call priced on its own prompt.
+
+    `by_model` holds the per-model token totals (reporting only -- never priced as one call).
+    `cost_usd` is the exact sum of the per-call costs, and is None -- never 0.0 -- when no model call was
+    seen or when `unpriced_call` is set, so a caller that fails closed on an unknown cost still does.
+
+    `unreadable_steps` counts the `llm` steps whose recorded usage could not be read at all -- no `meta`
+    mapping, or no `meta["usage"]` mapping. Those steps contribute no tokens and no cost, so a run holding
+    one *understates* what it spent; the count is here so a caller can see that happened instead of being
+    handed a total that silently left calls out (ticket T21 finding 1). It is a **count of unreadable
+    records, not of model calls**: `model_calls` deliberately still excludes them, because the tokens of a
+    call that failed before the API answered are not known and must not be guessed at.
+    """
+
+    by_model: dict[str, dict[str, int]]
+    model_calls: int
+    unpriced_call: bool
+    cost_usd: float | None
+    # Last, with a default: the two existing callers (`api.runner.usage_from_steps`,
+    # `orchestrator.adapters._with_usage`) construct nothing here and read the fields they already read,
+    # so this is additive -- no caller and no test that builds a StepUsage has to change.
+    unreadable_steps: int = 0
+
+
+def _step_tokens(usage: Mapping[str, Any]) -> dict[str, int]:
+    """The four token counts from one `llm` step's recorded usage; anything unreadable counts as 0."""
+    counts: dict[str, int] = {}
+    for key in _STEP_USAGE_KEYS:
+        value = usage.get(key, 0)
+        readable = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+        counts[key] = int(value) if readable else 0
+    return counts
+
+
+def _step_model(record: Any, meta: Mapping[str, Any]) -> str:
+    """The model id an `llm` step names: its `meta["model"]`, else the step name the loop set to the model."""
+    model = meta.get("model")
+    if isinstance(model, str) and model:
+        return model
+    name = getattr(record, "name", "")
+    return name if isinstance(name, str) and name else "unknown"
+
+
+def step_usage(records: Sequence[Any], prices: Mapping[str, ModelPrice]) -> StepUsage:
+    """Total the `llm` steps' token usage per model and price **each call on its own prompt**.
+
+    The one implementation of that rule for step records: `api.runner.usage_from_steps` (a whole run) and
+    `orchestrator.adapters._with_usage` (one specialist) both call this, so the tiering rule cannot be
+    fixed in one of them and left wrong in the other (CLAUDE.md 18.19, 18.27, 18.34; ticket T15).
+
+    Per-call pricing is the point. On a tiered price the tier comes from the size of one prompt, so
+    pricing a model's *summed* tokens reads the wrong tier: fifteen genuinely base-tier 10K-token Haiku
+    calls sum to 150K and bill at the above-100K rates, overstating the cost 5x. The per-call costs are
+    added with `math.fsum` (exact, rounded once) so a long run does not drift.
+
+    Records are read by attribute (`kind`, `meta`, `name`) rather than by type, because the API layer
+    holds them as plain objects; a step with no readable `meta["usage"]` -- a call that failed before the
+    API answered -- reports no tokens and is not counted as a priced call. It **is** counted in
+    `unreadable_steps` and logged at warning level, because dropping it silently makes the run's cost
+    understate itself with nothing to show that it did (ticket T21 finding 1). Only `llm` steps are
+    counted: a `tool` or `retrieval` step carries no usage and was never a model call.
+    """
+    by_model: dict[str, dict[str, int]] = {}
+    costs: list[float] = []
+    unpriced = False
+    calls = 0
+    unreadable = 0
+    for record in records:
+        if getattr(record, "kind", None) != "llm":
+            continue
+        meta = getattr(record, "meta", None) or {}
+        if not isinstance(meta, Mapping):
+            unreadable += 1
+            logger.warning("llm step %r has no readable meta mapping; its tokens are missing from the "
+                           "run's usage", getattr(record, "name", "?"))
+            continue
+        usage = meta.get("usage")
+        if not isinstance(usage, Mapping):
+            unreadable += 1
+            logger.warning("llm step %r records no usage mapping (meta[\"usage\"] is %s); its tokens are "
+                           "missing from the run's usage", getattr(record, "name", "?"), type(usage).__name__)
+            continue
+        model = _step_model(record, meta)
+        call_usage = _step_tokens(usage)
+        bucket = by_model.setdefault(model, dict.fromkeys(_STEP_USAGE_KEYS, 0))
+        for key, value in call_usage.items():
+            bucket[key] += value
+        cost = call_cost_usd(model, call_usage, prices)
+        if cost is None:
+            unpriced = True  # one unpriced model makes the whole cost unknown, never zero
+        else:
+            costs.append(cost)
+        calls += 1
+    total = None if (calls == 0 or unpriced) else math.fsum(costs)
+    return StepUsage(by_model=by_model, model_calls=calls, unpriced_call=unpriced, cost_usd=total,
+                     unreadable_steps=unreadable)
 
 
 class AgentResult(BaseModel):

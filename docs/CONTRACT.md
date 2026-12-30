@@ -18,7 +18,7 @@ Source of truth for file paths, names, signatures, errors and the DB schema. Bui
 | Role | Default | Where |
 |---|---|---|
 | Agent loops, bulk steps | `claude-haiku-5-5` | `Settings.agent_model` |
-| Hard reasoning | `claude-opus-5-5` | `Settings.reasoning_model` |
+| Hard reasoning | `claude-opus-5-6` | `Settings.reasoning_model` |
 | Embeddings | **BAAI/bge-large-en-v1.5 locally, 1024 dims, since 18.12** (was OpenAI `text-embedding-3-large` at 1536) | `Settings.embedder` selects `local` or `openai`, behind the `Embedder` interface |
 
 ## 3. Layout and ownership
@@ -186,7 +186,7 @@ class StepLogger:
 
 Reference (authoritative over memory): `/private/tmp/claude-501/bundled-skills/2.1.301/aa6803245adde85f708b411c645c0a6a/claude-api/` -> `python/claude-api/README.md`, `python/claude-api/tool-use.md`, `shared/tool-use-concepts.md`, `shared/error-codes.md`. If that folder is missing, use https://github.com/anthropics/anthropic-sdk-python and https://docs.claude.com. SDK is `anthropic==1.17.0` (1.x; 2.x exists but is not what these docs cover).
 
-- Models: `claude-haiku-5-5` (loops), `claude-opus-5-5` (hard reasoning). Never add date suffixes.
+- Models: `claude-haiku-5-5` (loops), `claude-opus-5-6` (hard reasoning). Never add date suffixes.
 - Haiku 5.5 and Opus 5.5: no `temperature`/`top_p`/`top_k` (400), no prefill (400), no `thinking: disabled`/`budget_tokens` (400); thinking stays at its default. Forced `tool_choice` `any`/`tool` is a 400 on Opus 5.5: use auto + `strict: true`.
 - In a tool loop, append `response.assistant_content` back unchanged (thinking blocks included) and return all `tool_result` blocks for one assistant turn in ONE user message.
 - Always read `stop_reason` before `content`; `"refusal"` is a normal 200 response.
@@ -432,7 +432,21 @@ Rules: `max_results` validated `1..10` (owner's cap), `min_year` validated `>= 2
 
 ## 11. Out of scope for now
 
-Streaming responses, async code, API endpoints, UI (owner on 2026-10-30: UI later, agents first), Claude built-in citations, prompt caching. Do not add them.
+**Superseded in part on 2026-12-29 -- read this before treating anything below as a ban.** The owner
+asked for a deployed product on that date: a hosted HTTP API, a researcher-facing UI, and charts of
+what the agents compute. **API endpoints and the UI are therefore now in scope** and are being built
+(`src/bioagents/api/`, `src/bioagents/viz/`, `web/`); see section 20. **Prompt caching has been in
+use since wave 9** (19.10) -- the line below predates it. The rest of the list stands:
+
+- **Streaming responses:** still out of scope.
+- **Async code:** still out of scope *for the agents*. The agents, their tools and the API's runner
+  are fully synchronous; FastAPI runs each run endpoint in its threadpool and a bounded pool gives
+  each run a timeout. Only ASGI middleware and exception handlers are `async def`, which ASGI
+  requires. Do not make an agent, a tool or a data layer async.
+- **Claude built-in citations:** still out of scope. Our own verification stays either way.
+
+Original line, kept for the record: *"Streaming responses, async code, API endpoints, UI (owner on
+2026-10-30: UI later, agents first), Claude built-in citations, prompt caching. Do not add them."*
 
 ## 12. Wave 3: literature pipeline and gene dossier
 
@@ -1859,7 +1873,7 @@ Owner, verbatim, 2026-11-07, choosing from the combined list of cost options (sm
 - **Price:** `claude-sonnet-5-5` = $2 / $10 per M tokens in `model_prices_usd_per_mtok`, from Anthropic's model documentation, checked 2026-11-07, and now recorded in CLAUDE.md's model routing. Cache reads $0.20 = 0.1x, so 19.10's multipliers are exact for it. Without the price the budget would fail closed on the first call.
 - **Sonnet 5.5 API rules:** the same 5.x rules as the other models (no sampling parameters, no forced `tool_choice`, assistant content replayed verbatim); we never send `thinking`, so its `{type: "disabled"}` 400 cannot arise. Thinking blocks are tied to the model, and each loop uses one model throughout.
 - **`MAX_REPORT_SENTENCES = 15`** caps the draft (`submit_draft`'s schema and shape check, the writer's prompt) and the sentences code keeps (`guard_sentences`, including the listing written on a budget stop and on the agent-2 route). `MAX_REVIEW_STATEMENTS = 25` stays as agent 18's own limit; a module assert keeps 15 <= 25. `MAX_SUMMARY_SENTENCES = 6` is unchanged and counts within the 15.
-- **Effort:** the plan and draft loops send no `effort`, so Sonnet 5.5 runs at its API default `high`. Not changed without the owner; the live run checks that draft-call output stays well under the 16,000 `max_tokens`, since a draft cut off at `max_tokens` ends as `error` ("no accepted draft"), not `budget_stopped`.
+- **Effort:** the plan and draft loops send no `effort` unless `REPORT_EFFORT` is set (20.5), so the model runs at its own API default. **This default changed under us:** Sonnet 5.5 defaults to `high`, but Sonnet 5.6 -- the model the owner approved on 2026-12-29 -- defaults to `medium`. The upgrade was priced identically and read as a like-for-like swap, so nobody noticed it moved the planner and writer down one effort level. Whoever measures effort takes the default from the live API reference, never from this line. Not changed without the owner; the live run checks that draft-call output stays well under the 16,000 `max_tokens`, since a draft cut off at `max_tokens` ends as `error` ("no accepted draft"), not `budget_stopped`.
 - **What could break:** a weaker writer may drop more sentences to the citation guard (they are removed, never kept unverified); a report with many specialists now has fewer sentences per topic.
 - **Live run 5 (`bb35d8d9`, same question): the writer is cheap, the Opus review is not.** Sonnet planner + writer $0.17 over 6 calls (outputs 722-4,994 tokens, all well under `max_tokens`; cache reads on every later call), Haiku specialists $0.05, agent 18 on Opus $0.45 over 3 calls (its third call wrote 50,737 new tokens of tool results, $0.30). Stopped at $0.67 with the fourth Opus critique call projected at $0.65 (66k input at 1.25x plus 16,000 `max_tokens` at $20/M). The owner then chose 19.12.
 
@@ -1867,7 +1881,7 @@ Owner, verbatim, 2026-11-07, choosing from the combined list of cost options (sm
 Owner, verbatim, 2026-11-07, choosing from: critic on Sonnet / cap $1.25 / leave it: "Put the crtici on Sonnet".
 
 - **`Settings.critic_model = "claude-sonnet-5-5"`** (env `CRITIC_MODEL`) runs agent 18's loop (`hypothesis_critic.critique`), **everywhere it runs**: standalone and as the review inside agent 19's reports. Read as the critic itself rather than only its in-report use, since the owner said "the critic"; set `CRITIC_MODEL=claude-opus-5-5` to restore Opus. `reasoning_model` (Opus) is now used only by agent 5's statistics-method choice.
-- Same Sonnet 5.5 notes as 19.11 (price, no `thinking` sent, default effort `high`). Agent 18's own code verdicts (retraction or failing citation blocks) do not depend on the model.
+- Same Sonnet notes as 19.11 (price, no `thinking` sent, and the same silent effort change from `high` to `medium` when the critic moved from Sonnet 5.5 to 5.6). Agent 18's own code verdicts (retraction or failing citation blocks) do not depend on the model.
 - **Live run 6 (`ecc3249c`, same question, everything at 2bb77f6): the first finalised, reviewed report. Status `ok`, $0.39, 28 model calls, 4 specialists.** Sonnet (planner, writer, agent 18) $0.36 over 10 calls, max output 4,490 tokens; Haiku specialists $0.03. Agent 18 returned `pass_with_issues` and was not a rubber stamp: it flagged the summary's registry sentence as a **major** citation issue (the statement reached it without a citation, see below), and its first `submit_critique` was refused by code for citing database-tier chunks as literature, then fixed. Code removed 4 unsupported sentences before the review.
 - **Two gaps the run exposed, not fixed here:** (1) a ledger entry backed by a tool record (`tool:ct_stop_reasons:...`, database tier) reaches agent 18 with no citation, because `review_statements` maps only chunk-backed entries to quotes, so a correctly sourced registry sentence is flagged "cites no record"; (2) the report markdown does not render agent 18's items, only the verdict, so a reader sees "pass_with_issues" without the issues.
 
@@ -1958,3 +1972,232 @@ Owner, 2026-12-16: "push the test fix so the check turns green, make sure the gi
 - **README** rewritten for an outside reader: the biological problem, what each command answers and from which sources, install, sample commands, input and output, measured cost and speed, tests.
 - **Second CI run (8dd0822) failed on two more tests, both fixed.** (1) The same float test had a fourth exact compare (`plan.sensitivity`), hidden before because pytest stops a test at its first failing assert; now `approx` too. (2) `test_vector_search_does_not_change_session_settings_for_later_statements` hard-coded pgvector 0.8's default `off` for `hnsw.iterative_scan`; CI pulls the latest `pgvector/pgvector:pg16` image, which is **pgvector 1.0.0, whose default is `strict_order`** (verified on the image, 2026-12-16; the local container is 0.8.7). App behaviour is unchanged, since `vector_search` sets `relaxed_order` itself for its transaction. The test now compares with the value before the call, and **commits instead of rolling back**: Postgres undoes any `set_config` on rollback, so the old test passed even with `is_local = false` (mutation-checked: it now fails with that mutation and passes without it).
 - **2026-12-17: CI's disk filled during install.** On Linux the default `torch` wheel depends on several GB of NVIDIA CUDA libraries (`nvidia-*`, `triton`, `cuda-toolkit`); together with the rest of the stack that exhausted a runner's disk (`OSError: [Errno 28] No space left on device`), although the same `requirements.txt` had passed an hour earlier on another runner. CI now installs torch first from PyTorch's CPU-only index (`2.15.0+cpu`, which satisfies the `torch==2.15.0` pin, since PEP 440 ignores local version labels) and prints the installed version. The README tells Linux users to do the same. macOS wheels carry no CUDA, so the laptop setup is unchanged. Also noted: Docker Hub refused the CI image pull with HTTP 429 for about 40 minutes on 2026-12-16 (anonymous pulls are rate-limited per runner IP); it cleared without any change.
+
+## 20. Wave 10: measured optimisation, a hosted API, and charts (owner 2026-12-29)
+
+Scope decided by the owner on 2026-12-29. **Three standing constraints for this wave:** the
+retrieval, citation-guard and verification code may not change behaviour; the full existing suite
+must be green at every merge; and every optimisation claim must carry a measured before/after
+number. Measurements live in `docs/BENCHMARKS.md`, including hypotheses that measurement
+**disproved** so they are not re-investigated.
+
+### 20.1 Profile first (what was measured, and what was ruled out)
+
+Three plausible optimisations were tested and rejected before any code changed: prompt caching is
+correctly configured (top-level `cache_control` is the API's documented *automatic* form, confirmed
+against the current Claude API documentation, not from memory); the per-host rate limiter does not
+serialise distinct hosts (measured flat at 0.345 s for 2, 4 and 7 hosts, because each host's
+interval is timed from its own last request and the waits overlap); and external responses are
+already cached on disk with no expiry. CLI start-up is 59 ms and is not worth optimising.
+
+### 20.2 Model routing moved to the current generation, and Haiku's price is tiered
+
+`reasoning_model` is `claude-opus-5-6` and `report_model` / `critic_model` are `claude-sonnet-5-6`
+(owner 2026-12-29). Prices are **identical** to the 5-5 IDs, so this is quality at no cost. The
+5-5 entries stay in `model_prices_usd_per_mtok` so the env overrides can pin them without the
+budget failing closed. `agent_model` stays `claude-haiku-5-5`, which is already current. This
+supersedes the IDs named in 19.11 and 19.12; those sections stay as the record of the original
+decision.
+
+**A price may now be tiered.** `model_prices_usd_per_mtok` accepts either `(input, output)` or
+`(input, output, threshold_tokens, input_above, output_above)`. The first two items are the base
+rates in both shapes, so existing code that indexes `price[0]` / `price[1]` keeps working.
+Claude Haiku 5.5 is $0.10 / $0.50 per MTok **only up to a 100K-token prompt, and $0.50 / $2.50
+above it**; it was priced as flat $0.10 / $0.50. The tier is chosen by
+`input_tokens + cache_read_tokens + cache_write_tokens`, because the API reports `input_tokens` as
+the uncached remainder only, so a long prompt served from cache arrives as a small `input_tokens`
+beside large cache counts and only the sum is the prompt that is billed.
+
+**Consequence the owner must weigh:** agent 19 enforces its hard `$1.00` cap from these numbers, so
+a long Haiku prompt could previously overrun the cap *while reporting that it was respected*.
+Corrected, the cap bites up to five times earlier, and two tests now show a report stopping before
+its review. This does not make reports more expensive — it makes the existing cost visible, and it
+sharpens the open question already recorded in CLAUDE.md about whether a full reviewed report fits
+inside $1. **Still outstanding:** `Budget.projected_cost` in `agents/orchestrator.py` projects at
+the base tier, so a single very long Haiku call can still be admitted on an under-projection.
+Measured spend is correct; the pre-call projection is not.
+
+### 20.3 A turn's tool calls may run concurrently (`LoopConfig.max_parallel_tools`)
+
+Independent `tool_use` blocks from one turn may run on a bounded thread pool, with results
+assembled **by input index** so the model sees the order it asked for, and still returned as one
+user message. Per-tool timeouts, the abandoned-thread semantics of `tools/registry.py`, the
+`"skipped: time limit"` wall-clock behaviour and the step-log format are all unchanged; step
+logging stays on the calling thread so step indices remain deterministic. Measured 1.02 s -> 0.26 s
+(3.9x) for four 0.25 s tools.
+
+**The default is 1** — today's exact behaviour — and it stays 1, because a global default of 4
+fails exactly 10 tests: agent 17 reads `searched.is_set()` **when a tool call starts**
+(`experiment_designer.py:224`, contract 19.4), so a search racing it in the same turn no longer
+counts, and two tests pin the sequential skip boundary. Agent 17 must therefore stay at 1.
+**Corrected the same day: no agent may currently opt in, and none does.** The claim first written
+here -- that only agent 17 reads that event during a call -- was false. **All eleven specialist
+agents read state populated by a different tool in the same turn, inside their `submit_*` guard**,
+and agent 7 does so through `_RunState` without holding a `searched` event at all. Every one of
+those guards also reads the shared `RetrievalSession`.
+
+The experiment that appeared to clear them proved nothing: `loop.py:185` falls back to the serial
+path when a turn holds one call, and the suites of agents 6, 7, 8, 9 and 13 **never script a
+multi-call turn**, so the concurrent code never ran in them. Agent 17 is not structurally
+different -- it is the only agent whose tests deliberately script a search paired with the
+guard-reading submit call.
+
+Two failures reproduced against the real guards: agent 2 **fails closed** (a legitimate
+`submit_answer` is refused because the same-turn search has not yet marked itself), and agent 5
+**fails open** -- it can file a report saying the literature was unavailable when a `vector_search`
+completed successfully in that same run, which is a rule-5 evidence guard weakened by a race.
+Agents 8 and 9 share that branch shape; agent 14 can lose a legitimate wording-guard exemption
+(contract 18.21/18.37) and refuse correct output.
+
+So `max_parallel_tools` stays at **1 everywhere** and the feature is inert. Before any agent opts
+in, one of two designs must land: exclude the `submit_*` tool from the fan-out and run it alone
+after the turn's other calls complete, or snapshot the run state once per turn and have guards read
+the snapshot. **Either way the eleven suites need same-turn search+submit cases first**, since five
+of them cannot currently observe this class of bug.
+
+The standing test for whether an agent may ever opt in: **does any guard read state that a
+different tool in the same turn populates?** And the standing test for whether a green suite is
+evidence at all: **did the changed code path actually run?** Full write-up in
+`docs/BENCHMARKS.md` section 6.
+
+### 20.4 Not yet in this contract
+
+The hosted HTTP API (`src/bioagents/api/`), the chart layer (`src/bioagents/viz/`), the measurement
+harness (`src/bioagents/bench/`) and the deployment configuration are being built in this wave and
+will be specified here once their shape is settled and reviewed.
+
+**Corrected 2026-12-30: the chart layer and migration `0008_run_cost.sql` now have a writer.** This
+paragraph previously said "nothing writes them yet", which was true when it was written and is not
+true now. `AgentRunner._charts` builds the specs for whatever a run actually produced and persists
+them in the run's `output` JSONB as `output["charts"]`; `AgentRunner._record_cost` writes all five
+`0008` columns from the same per-call tiered pricing agent 19's budget uses. Two invariants hold and
+are pinned by tests: an agent whose report carries no chartable numbers gets **no chart and a
+recorded reason** in `output["charts_excluded"]` rather than a chart of zeroes, and a chart that
+fails to build **never fails the run** — the reason is recorded and the caller keeps its answer.
+`cost_usd` stays NULL when a model used has no price, because a zero would read as "this run was
+free". Migration `0008` was applied to the development database on 2026-12-30 and all five columns
+are present; a second apply is a no-op.
+
+**`output.charts` is on the run row, not in the POST response.** A UI reads the specs from
+`GET /v1/runs/{id}`. `RunEnvelope` deliberately has no `charts` field, because nothing would
+populate it and a permanently-null field is a lying schema. Adding one is a change to `app.py` and
+`schemas.py` and needs a writer first.
+
+### 20.5 Effort is settable per routing role, and set nowhere (T18, 2026-12-29)
+
+`output_config.effort` was plumbed from `LoopConfig` through `LLMRequest` to the client and **no agent
+set it**, so every call ran at its model's own default. Four settings now mirror the four model
+settings — `agent_effort` / `reasoning_effort` / `report_effort` / `critic_effort`, with
+`AGENT_EFFORT` / `REASONING_EFFORT` / `REPORT_EFFORT` / `CRITIC_EFFORT` as overrides.
+
+**Every default is `None`, meaning no `output_config` is sent at all.** Verified by diffing the exact
+`messages.create` parameters before and after the change: identical, with zero occurrences of
+`output_config`. The lever is reachable; nothing moves until someone measures.
+
+Which agents each role moves, since there is no per-agent setting:
+
+| Role | Env var | Agents |
+|---|---|---|
+| `agent_model` | `AGENT_EFFORT` | agents 1, 2, 4, 5 (loop), 6, 7, 8, 9, 10, 11, 12, 13, 14, 17, and agent 19's routing call — most of a report's call volume |
+| `reasoning_model` | `REASONING_EFFORT` | agent 5's statistics-method choice only (one Opus call per run) |
+| `report_model` | `REPORT_EFFORT` | agent 19's planning and drafting loops |
+| `critic_model` | `CRITIC_EFFORT` | agent 18, standalone and as the review inside a report |
+
+**No value is recommended.** Effort trades output quality against spend, and this project's quality
+has never been measured against it. An invalid level is refused at `Settings` construction, naming
+the variable and the five valid levels, rather than reaching the API.
+
+Known gap: agent 3's claim call in `agents/citation.py` uses `agent_model` and is **not** wired, so
+`AGENT_EFFORT` covers every `agent_model` call but that one. It was left out because this wave may
+not change citation or verification code for any reason. Closing it is one argument, for whoever
+owns agent 3.
+
+### 20.6 Owner decisions, 2026-12-29
+
+Recorded verbatim, because 20.5 and T17 both leave a choice open and a later session must not reopen
+one by guessing.
+
+**Effort stays unset on every role.** Asked whether to set `REPORT_EFFORT=high` and
+`CRITIC_EFFORT=high` to restore the level 19.11/19.12 documents — which the Sonnet 5.5 → 5.6 upgrade
+silently lowered to `medium` — the owner chose: *leave all unset until measured.* The reasoning
+offered with the choice, and accepted: restoring `high` would also be a guess, just a guess that
+matches the contract. No role is to be given an effort level until someone measures this project's
+quality against it. The contract's own `high` lines are corrected in 20.5 rather than acted on.
+
+**A run with no recorded owner stays invisible.** Asked whether to let any authenticated key read
+untagged runs so the UI could open a permalink for a CLI-started run, the owner chose:
+*leave it closed (fail-closed).* So `GET /v1/runs/{id}` shows a run only to the key named in
+`config.api_caller`, a CLI-started run is 404 for everyone, and this is **deliberate** — do not
+"fix" it. Restoring permalinks means recording an owner on CLI runs, not relaxing the check.
+
+**Landing order.** The owner chose to land this wave before building anything further, with the DB
+tests run (in CI, which starts a real Postgres with `RUN_DB_TESTS=1`) so that finding 8's access
+control is verified rather than assumed.
+
+### 20.7 Owner decisions of 2026-12-30
+
+Recorded verbatim on the day they were given, because each one settles a question 20.6 and the
+wave's review findings left open, and a later session must not reopen one by guessing.
+
+**An API key may write to the append-only gene dossier.** Asked whether to keep or revoke the
+ability of an authenticated API caller to append findings to the per-gene dossier, the owner chose
+to **keep it**. The append-only guarantee and the curator's evidence-tier validation (agent 4) are
+unchanged by this: a key may cause an append, it may not edit or delete one, and it may not bypass
+the curator. Nothing in this decision relaxes the citation guard or the evidence tiers.
+
+**The chart layer is wired up now, not later.** Asked whether `src/bioagents/viz/` (~2,700 lines,
+with no producer) and migration `0008_run_cost.sql` (five columns written by nothing) should be
+connected or left dormant, the owner chose to **wire it up next**. Two constraints hold: a component
+with no evidence stays excluded with its reason rather than being plotted as zero, and a failure to
+build a chart spec must never fail the run that produced the data.
+
+**The repository moves out of OneDrive.** The owner approved moving this repo from
+`~/Library/CloudStorage/OneDrive-Personal/Projects/biotech_ai_agents` to a plain local folder under
+`~/code`. OneDrive syncs `.git` while git writes to it, flips file permissions, and is the reason
+the worktree cleanup scan took three hours to compare 159 repo copies. The move happens **after**
+this wave lands and after the stale worktrees are removed, because a worktree records an absolute
+path and a move invalidates every one of them.
+
+**The UI is deployed publicly as a portfolio piece.** The owner asked for the web UI to be hosted
+on Vercel to show employers. This does not relax the release blocker at the top of `docs/DEPLOY.md`:
+the UI must not be reachable without authentication before it is public, because the API key lives
+server-side and CORS is a browser-only control that `curl` ignores. Deployment follows the auth
+fix, never precedes it.
+
+### 20.8 Specialist dispatch is concurrent; tool dispatch is still serial (T25, 2026-12-30)
+
+Agent 19 dispatches its **independent planned specialists** concurrently.
+`write_report(..., max_parallel_specialists=DEFAULT_MAX_PARALLEL_SPECIALISTS)`, default **4**.
+Passing `1` restores the previous dispatch exactly.
+
+**This number is NOT CALIBRATED.** Like agent 12's ranking weights and agent 10's 2.0 Å threshold, it
+is a placeholder until someone measures this project against it. It is a `write_report` keyword and
+not a `Settings` field, so making it tunable by environment variable is a small follow-up.
+
+**Two agents are deliberately excluded** (`SERIAL_ONLY`), and a test fails if the set changes:
+- `singlecell` (agent 9) — the only evicting cache in the project; the 4 GB budget holds only
+  because files are processed one at a time, and two downloaders can evict a file the other is reading.
+- `dock` (agent 10) — the only specialist that shells out; its working directory is named after the
+  ligand, so two docking tasks sharing a ligand would overwrite each other's `out.pdbqt`.
+
+Also serial: routing, planning, drafting and agent 18's review (each needs the previous output); two
+tasks for the same agent; and the single-specialist agent-2 route.
+
+**`max_parallel_tools` remains 1 for every agent and no agent has opted in.** 20.3's guard-ordering
+problem is a *within-one-turn* problem and is still unsolved. T25's fan-out is across whole agent
+runs, so no guard's view of its own run is reordered. Do not conflate the two.
+
+**What concurrency cost, stated honestly:** a specialist running alongside another no longer sees what
+agent 4 curated from that other one mid-report, because the dossier and RAG index are written as the
+report runs. That can only mean a specialist retrieves *less*, never that it retrieves something
+unverified — every claim still passes its own citation guard against what that run retrieved.
+
+**Budget safety.** The over-admission hazard (N calls each passing the check before any records its
+spend) is closed by reserving before dispatch, not checking before dispatch: `Budget._reservations`,
+released by `after_call` or by `BudgetedLLM`'s `except`. `_committed_usd()` is
+`math.fsum([*_call_costs, *_reservations])`, so a concurrent and a serial report on the same inputs
+produce the **identical** cost float. The review reserve is defined on *measured* spend, which a
+running specialist has not yet reported, so the first specialist of every report runs alone and
+another joins a wave only when `Budget.can_add_concurrent()` can show from measured cost that the
+reserve still covers everything in flight plus the new one. A task that cannot join **waits** for the
+next wave rather than being refused, so every refusal is still the serial dispatch's refusal.

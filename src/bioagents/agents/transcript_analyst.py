@@ -917,7 +917,7 @@ def analyse_transcripts(
     registry = _registry(transcript_tools, conn_factory, embedder, session, settings, outputs, searched, sink, monotonic,
                          search_failures)
     config = LoopConfig(model=settings.agent_model, system=SYSTEM_PROMPT, max_steps=MAX_STEPS,
-                        llm_timeout_s=settings.llm_timeout_s)
+                        effort=settings.agent_effort, llm_timeout_s=settings.llm_timeout_s)
     ctx = ToolContext(run_id=run_logger.run_id, settings=settings)
     task = (
         f"Gene: {identity.symbol} ({identity.hgnc_id}; Ensembl {identity.ensembl_id or 'none listed'}).\n"

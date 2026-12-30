@@ -1,0 +1,199 @@
+/**
+ * Every route handler is either on the open list or guarded — enumerated, not listed by hand.
+ *
+ * `authorize()` is tested exhaustively in `session.test.ts`, but a correct decision function is no
+ * use to a route that never asks it. This file walks `app/api/` on disk, so a route handler added in
+ * six months with no `requireSession` fails the suite instead of quietly becoming the next open
+ * proxy. CLAUDE.md asks for exactly this shape: enumerate, do not maintain a hand-written list.
+ *
+ * It reads source text rather than invoking the handlers because a Next.js route handler cannot be
+ * imported outside the framework. The end-to-end proof that the wiring works is the `curl`
+ * transcript; this is the proof that no route is missing from it.
+ */
+
+import assert from "node:assert/strict";
+import { readFileSync, readdirSync, statSync } from "node:fs";
+import { dirname, join, relative, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, it } from "node:test";
+
+import { demoMode } from "../lib/demo.ts";
+import { isOpenPath } from "../lib/session.ts";
+
+const webRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+/** Every `route.ts` under `app/`, as the URL path it serves. */
+function routeFiles(directory: string): { file: string; pathname: string }[] {
+  const found: { file: string; pathname: string }[] = [];
+  for (const entry of readdirSync(directory)) {
+    const full = join(directory, entry);
+    if (statSync(full).isDirectory()) {
+      found.push(...routeFiles(full));
+    } else if (entry === "route.ts" || entry === "route.tsx") {
+      const segments = relative(join(webRoot, "app"), dirname(full)).split(sep).filter(Boolean);
+      // `[agent]` is a parameter; any concrete value stands in for the purpose of the open-list test.
+      found.push({
+        file: relative(webRoot, full),
+        pathname: `/${segments.map((part) => (part.startsWith("[") ? "x" : part)).join("/")}`,
+      });
+    }
+  }
+  return found;
+}
+
+const routes = routeFiles(join(webRoot, "app"));
+
+/**
+ * One file's source with its comments removed.
+ *
+ * Every assertion below reads source text, and this repository writes long explanatory comments. A
+ * check for `requireSession(` or for a gated bypass that matched the *prose describing* the guard
+ * would pass a file whose guard had been deleted and whose comment still said it was there — which is
+ * not a hypothetical: an earlier version of the middleware test passed with the bypass mutated to an
+ * unconditional `return`, because the doc comment above it mentioned `demoMode().demo`. So the code is
+ * read, and the commentary about the code is not.
+ *
+ * `://` is left alone so a URL in a string survives; a trailing `// note` on a line of code is
+ * stripped with the rest.
+ */
+function code(file: string): string {
+  return readFileSync(join(webRoot, file), "utf8")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .split("\n")
+    .map((line) => line.replace(/(^|[^:])\/\/.*$/, "$1"))
+    .join("\n");
+}
+
+describe("every API route is guarded or deliberately open", () => {
+  it("finds the route handlers at all (a silent empty list would pass everything)", () => {
+    assert.equal(routes.length >= 5, true, `expected at least 5 route handlers, found ${routes.length}`);
+  });
+
+  for (const route of routes) {
+    it(`${route.pathname} (${route.file})`, () => {
+      const source = code(route.file);
+      const asksForSession = /requireSession\s*\(/.test(source);
+      const open = isOpenPath(route.pathname);
+
+      if (open) {
+        // ACCEPTED TWIN side: an open route is allowed to have no guard, and must not need one —
+        // but it must also never attach the API key, or "open" would mean "open and paid".
+        assert.equal(
+          /BIOAGENTS_API_KEY|callApi\s*\(/.test(source),
+          false,
+          `${route.file} is on the open list but calls the paid API. Either guard it or stop calling callApi.`,
+        );
+        return;
+      }
+
+      assert.equal(
+        asksForSession,
+        true,
+        `${route.file} serves ${route.pathname}, which is not on the open list in lib/session.ts, ` +
+          "and does not call requireSession(). Add the guard, or add the path to OPEN_PATHS if it " +
+          "genuinely costs nothing.",
+      );
+    });
+  }
+});
+
+describe("the middleware layer is wired up", () => {
+  it("middleware.ts asks authorize() and matches more than the api prefix", () => {
+    const source = code("middleware.ts");
+    assert.match(source, /authorize\s*\(/);
+    assert.match(source, /matcher/);
+  });
+
+  it("no route handler is excluded from the middleware matcher by name", () => {
+    const source = code("middleware.ts");
+    // The matcher may exclude Next's static output; it must not carve out an app route.
+    assert.equal(/api\\?\/agents/.test(source), false, "a paid route must not be excluded by the matcher");
+    assert.equal(/api\\?\/runs/.test(source), false, "a paid route must not be excluded by the matcher");
+  });
+
+  it("the middleware's only bypass is the demo switch, and every one is conditional", () => {
+    const source = code("middleware.ts");
+    assert.match(
+      source,
+      /if\s*\(\s*demoMode\(\)\.demo\s*\)\s*return NextResponse\.next\(\)/,
+      "the middleware's demo bypass must read the switch, not a hardcoded flag",
+    );
+    // The mutation this exists for: `if (demoMode().demo) return NextResponse.next();` becoming a
+    // bare `return NextResponse.next();`, which opens every paid route in a configured deployment.
+    // Every allow in this file has to be guarded by a condition on the same line.
+    for (const line of source.split("\n")) {
+      if (!line.includes("NextResponse.next()")) continue;
+      assert.match(
+        line.trim(),
+        /^if\s*\(/,
+        `middleware.ts lets a request through unconditionally: ${line.trim()}`,
+      );
+    }
+  });
+});
+
+/**
+ * Demo mode is open **because it is free**, and this says so in a form that fails if it stops being
+ * true. The question the enumeration below answers is not "is the password still there" — that is the
+ * block above — but "can a demo branch ever be the thing standing between a stranger and a paid call".
+ *
+ * The invariant: a route that can reach `callApi` calls `requireSession`, whether or not it also has a
+ * demo branch. A demo branch may come *before* the guard (it returns early, so the guard is not
+ * reached) but may never *replace* it, because `demoMode()` returning false must drop the request
+ * straight onto the session check with nothing in between.
+ */
+describe("the demo branches are open because they are free, not because the door was removed", () => {
+  const paid = routes.filter((route) => {
+    const source = code(route.file);
+    return /callApi\s*\(/.test(source);
+  });
+
+  it("finds the paid routes at all", () => {
+    assert.equal(paid.length >= 3, true, `expected at least 3 routes that call the paid API, found ${paid.length}`);
+  });
+
+  for (const route of paid) {
+    it(`${route.pathname} keeps requireSession() even though it has a demo branch`, () => {
+      const source = code(route.file);
+      assert.match(
+        source,
+        /requireSession\s*\(/,
+        `${route.file} can reach callApi and must keep its session guard`,
+      );
+      // A route that can serve a committed fixture must *ask the switch* and must act on its
+      // answer. The test keys off the fixtures, not off the word `demoMode`, on purpose: deleting
+      // the `demoMode()` call while leaving the fixture branch in place — `if (true) { ...serve the
+      // sample... }` — is precisely the "fake a live deployment" failure, and a check that looked
+      // for `demoMode` would be deleted along with it and pass.
+      const servesFixtures = /DEMO_RUNS|DEMO_AGENTS|demoRunById|demoRunByAgent|demoAgentsEnvelope/.test(
+        source,
+      );
+      if (servesFixtures) {
+        assert.match(
+          source,
+          /demoMode\s*\(\s*\)/,
+          `${route.file} can serve a committed fixture but never calls demoMode(): it would serve ` +
+            "samples in a configured deployment, which is faking a live deployment.",
+        );
+        assert.match(
+          source,
+          /mode\.demo|demoMode\(\)\.demo/,
+          `${route.file} calls demoMode() but does not branch on its answer`,
+        );
+      }
+    });
+  }
+
+  it("a demo route serves no key and makes no call: the switch is off in a configured deployment", () => {
+    // The code-level proof that `DEMO_MODE` off plus a configured backend is exactly today's
+    // behaviour. If this ever returned `{demo: true}`, every demo branch above would fire in
+    // production and the UI would silently show fixtures instead of results.
+    assert.deepEqual(
+      demoMode({
+        NEXT_PUBLIC_API_BASE_URL: "https://bioagents.example.com",
+        BIOAGENTS_API_KEY: "a-server-side-key-value",
+      }),
+      { demo: false },
+    );
+  });
+});

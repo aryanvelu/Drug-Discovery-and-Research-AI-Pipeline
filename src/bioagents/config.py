@@ -6,9 +6,9 @@ from pathlib import Path
 from urllib.parse import quote
 
 from dotenv import dotenv_values
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr, ValidationInfo, field_validator
 
 # Wave 7 (owner approved 2026-11-05): embeddings moved from OpenAI text-embedding-3-large (shortened to
 # 1536) to the local BAAI/bge-large-en-v1.5, which is 1024-dimensional. Must match vector(1024) in the
@@ -16,6 +16,30 @@ from pydantic import BaseModel, Field, SecretStr
 EMBEDDING_DIM = 1024
 MIN_PUB_YEAR = 2020   # literature scope: 2020-01-01 onwards
 DEFAULT_RETRIEVAL_MIN_SCORE = 0.68  # measured 2026-11-07 for BAAI/bge-large-en-v1.5; see Settings.retrieval_min_score
+
+# One model's price in USD per million tokens, in either of two shapes:
+#   (input, output)                                              - one rate whatever the prompt size;
+#   (input, output, threshold_tokens, input_above, output_above) - the upper pair applies once the prompt
+#   passes `threshold_tokens`, which is how Anthropic prices Claude Haiku 5.5 (model docs checked
+#   2026-12-29: $0.10 / $0.50 per MTok for prompts of 100K tokens or fewer, $0.50 / $2.50 above that).
+# `orchestrator.models.call_cost_usd` reads both shapes and picks the tier from the call's whole prompt.
+# The first two items are the base rates in both shapes, so code that reads price[0] / price[1] (the
+# orchestrator's projected_cost) keeps working unchanged.
+ModelPrice = tuple[float, float] | tuple[float, float, int, float, float]
+
+# `output_config.effort` on the Messages API: the five documented levels (Anthropic's API reference checked
+# 2026-12-29, `claude-api/python/claude-api/README.md` -> Extended Thinking). It is NOT a thinking config:
+# CLAUDE.md's rule against `thinking: disabled` / `budget_tokens` is untouched by setting effort.
+EffortLevel = Literal["low", "medium", "high", "xhigh", "max"]
+EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+# Each routing role's effort setting and the environment variable that pins it, so the error message can name
+# the variable an operator has to fix. One mapping feeds both the validator and load_settings' override list.
+EFFORT_ENV_VARS: dict[str, str] = {
+    "agent_effort": "AGENT_EFFORT",
+    "reasoning_effort": "REASONING_EFFORT",
+    "report_effort": "REPORT_EFFORT",
+    "critic_effort": "CRITIC_EFFORT",
+}
 
 
 class Settings(BaseModel):
@@ -29,13 +53,31 @@ class Settings(BaseModel):
     database_url: str = "postgresql://postgres@127.0.0.1:5432/bioagents"
     postgres_password: SecretStr | None = Field(default=None, repr=False)
 
+    # Owner approved the generation upgrade on 2026-12-29: Claude Opus 5.6 and Claude Sonnet 5.6 are the
+    # current generation at identical prices ($4 / $20 and $2 / $10 per MTok; Anthropic's model table checked
+    # 2026-12-29). Claude Haiku 5.5 is still the current Haiku, so `agent_model` does not move. To pin the
+    # previous ids without a code change, set REASONING_MODEL / REPORT_MODEL / CRITIC_MODEL in the
+    # environment; the 5-5 prices stay in `model_prices_usd_per_mtok` so a pinned id still prices correctly.
     agent_model: str = "claude-haiku-5-5"       # loops and bulk steps
-    reasoning_model: str = "claude-opus-5-5"    # hard reasoning only
+    reasoning_model: str = "claude-opus-5-6"    # hard reasoning only
     # Agent 19's planner and writer (contract 19.11, owner 2026-11-07: "Change it to sonnet").
-    report_model: str = "claude-sonnet-5-5"
+    report_model: str = "claude-sonnet-5-6"
     # Agent 18, the hypothesis critic, everywhere it runs (standalone and inside reports): contract 19.12, owner
     # 2026-11-07: "Put the crtici on Sonnet".
-    critic_model: str = "claude-sonnet-5-5"
+    critic_model: str = "claude-sonnet-5-6"
+
+    # Reasoning effort per routing role (env AGENT_EFFORT / REASONING_EFFORT / REPORT_EFFORT / CRITIC_EFFORT).
+    # `None` means "send no `output_config`", so the model runs at its own default effort and the request is
+    # byte-for-byte what it was before this setting existed. None is the default on purpose: nobody has measured
+    # this project's output quality against effort, so the lever is reachable but unmoved. A level set here goes
+    # to `LoopConfig.effort` / `LLMRequest.effort` for that role's calls only, and is never read in agent logic.
+    # Effort is part of a cached prefix: changing one mid-run would make the next call a cache write, which is
+    # why these are read once when a run's config is built, not per call.
+    agent_effort: EffortLevel | None = None      # loops and bulk steps (agent_model)
+    reasoning_effort: EffortLevel | None = None  # agent 5's statistics-method choice (reasoning_model)
+    report_effort: EffortLevel | None = None     # agent 19's planner and writer (report_model)
+    critic_effort: EffortLevel | None = None     # agent 18, standalone and inside reports (critic_model)
+
     embedder: Literal["local", "openai"] = "local"  # 'local' = BAAI/bge-large-en-v1.5 on this machine
     embedding_model: str = "text-embedding-3-large"  # only used when embedder == 'openai'
     # gt=0 because without it EMBEDDING_DIM=0 or -1024 loaded happily and only failed much later, at an
@@ -76,16 +118,25 @@ class Settings(BaseModel):
     # specialist does not start once the steps used, plus the most any specialist of this report has used, would
     # pass report_max_steps minus this (set from run 0a93da76, which hit 40 steps before drafting started).
     report_review_reserve_steps: int = Field(default=12, ge=0)
-    # USD per million tokens, (input, output), keyed by model id. FROM CLAUDE.md, CHECK AGAINST CURRENT PRICING
-    # before relying on a dollar figure. A model id missing here makes the cost unknown, and agent 19 treats an
-    # unknown cost as the budget exceeded (fail closed). Cache tokens are priced in code from Anthropic's caching
-    # docs (orchestrator.models: reads 0.1x the input price, 5-minute writes 1.25x; contract 19.10).
-    model_prices_usd_per_mtok: dict[str, tuple[float, float]] = Field(
+    # USD per million tokens, keyed by model id; each value is a `ModelPrice` (flat pair, or tiered by prompt
+    # size). FROM CLAUDE.md AND ANTHROPIC'S MODEL DOCS, CHECK AGAINST CURRENT PRICING before relying on a dollar
+    # figure. A model id missing here makes the cost unknown, and agent 19 treats an unknown cost as the budget
+    # exceeded (fail closed), so the superseded 5-5 ids stay listed: pinning one through REASONING_MODEL /
+    # REPORT_MODEL / CRITIC_MODEL must still price, not fail the run. Cache tokens are priced in code from
+    # Anthropic's caching docs (orchestrator.models: reads 0.1x the input price, 5-minute writes 1.25x;
+    # contract 19.10) against whichever tier the call's prompt size selects.
+    model_prices_usd_per_mtok: dict[str, ModelPrice] = Field(
         default_factory=lambda: {
-            "claude-haiku-5-5": (0.10, 0.50),
+            # Tiered (model docs checked 2026-12-29): $0.10 / $0.50 for a prompt of 100,000 tokens or fewer,
+            # $0.50 / $2.50 above it. A flat pair here under-priced long-prompt loop calls fivefold.
+            "claude-haiku-5-5": (0.10, 0.50, 100_000, 0.50, 2.50),
             # From Anthropic's model docs (checked 2026-11-07), also recorded in CLAUDE.md's model routing: $2 / $10.
             "claude-sonnet-5-5": (2.0, 10.0),
+            # Claude Sonnet 5.6 and Claude Opus 5.6: the current generation at the same prices as the 5-5 pair
+            # (model docs checked 2026-12-29). Owner approved the upgrade 2026-12-29.
+            "claude-sonnet-5-6": (2.0, 10.0),
             "claude-opus-5-5": (4.0, 20.0),
+            "claude-opus-5-6": (4.0, 20.0),
             "claude-fable-5-1": (10.0, 50.0),
         }
     )
@@ -149,6 +200,23 @@ class Settings(BaseModel):
     # `clinical` is the Open Targets 26.09 datatype id for drugs and clinical candidates (there is no
     # `known_drug` datatype). Its weight of 0 keeps its score visible on every row, labelled unweighted.
 
+    @field_validator(*EFFORT_ENV_VARS, mode="before")
+    @classmethod
+    def _check_effort(cls, value: Any, info: ValidationInfo) -> Any:
+        """Refuse an effort level the API does not document, naming the variable to fix and the valid levels."""
+        if value is None:
+            return None
+        text = value.strip() if isinstance(value, str) else value
+        if text == "":  # an env var set to nothing means "unset", as it does for every other setting here
+            return None
+        if text not in EFFORT_LEVELS:
+            env = EFFORT_ENV_VARS.get(info.field_name or "", info.field_name or "effort")
+            raise ValueError(
+                f"{env}={value!r} is not a valid effort level; set it to one of "
+                f"{', '.join(EFFORT_LEVELS)} (lower case), or leave it unset to use the model's own default"
+            )
+        return text
+
     def dsn(self) -> str:
         """Connection string including the password (never log this)."""
         url = self.database_url
@@ -181,6 +249,9 @@ def load_settings(env_file: str | os.PathLike[str] | None = ".env", environ: dic
         ("reasoning_model", "REASONING_MODEL"),
         ("report_model", "REPORT_MODEL"),
         ("critic_model", "CRITIC_MODEL"),
+        # Per-role effort; unset (the default) sends no output_config at all. Listed from EFFORT_ENV_VARS so a
+        # role cannot gain a setting without its override.
+        *EFFORT_ENV_VARS.items(),
         ("embedder", "EMBEDDER"),             # 'local' or 'openai'
         ("embedding_dim", "EMBEDDING_DIM"),   # must match the chunks.embedding column
         ("min_literature_documents", "MIN_LITERATURE_DOCUMENTS"),  # ingest threshold for `ask --ingest`
@@ -190,3 +261,23 @@ def load_settings(env_file: str | os.PathLike[str] | None = ".env", environ: dic
         if (v := get(env)) is not None:
             overrides[field] = v
     return Settings(**overrides)
+
+
+def is_usable_contact_email(value: str | None) -> bool:
+    """Whether `value` is an address the hosts that demand a contact will accept.
+
+    NCBI E-utilities and AlphaFold DB both refuse anonymous clients, both read this project's one
+    `NCBI_EMAIL` setting, and both applied this test as their own inline copy -- as did the API's
+    availability gate, making three byte-identical copies of one rule.
+
+    It has to agree in BOTH directions. A looser test in the gate lists an agent as available and
+    then lets a `ValueError` out of its wiring (T20 finding 1, which is how four agents came to
+    answer 500). A stricter one refuses runs the clients would have accepted. CONTRACT 18.19, 18.27
+    and 18.34 each record a guard duplicated across files being fixed in one copy and left wrong in
+    the others, so the rule lives here once and the three callers ask it.
+
+    This is deliberately a cheap shape check, not address validation: the hosts want someone to
+    contact, and the only way to know an address works is to send to it.
+    """
+    email = (value or "").strip()
+    return bool(email) and "@" in email and not any(character.isspace() for character in email)

@@ -271,8 +271,10 @@ def test_cost_is_none_when_no_model_call_was_made(monkeypatch, env, ledger_calls
 
 
 def test_cost_is_estimated_from_measured_usage(monkeypatch, env, ledger_calls, curated) -> None:
+    # Opus at $4/$20 (the superseded 5-5 id, still priced so a pinned id does not fail the budget closed):
+    # $0.40 input + $0.20 output. Haiku's 200,000-token prompt is above its 100K threshold, so $0.50/M = $0.10.
     steps = [{"model": "claude-opus-5-5", "usage": {"input_tokens": 100_000, "output_tokens": 10_000}},
-             {"model": "claude-haiku-5-5", "usage": {"input_tokens": 1_000_000}}]
+             {"model": "claude-haiku-5-5", "usage": {"input_tokens": 200_000}}]
     install_critique(monkeypatch, critique_report(), llm_steps=steps)
     result = run_specialist(env, CRITIQUE_TASK)
     assert result.steps == 2

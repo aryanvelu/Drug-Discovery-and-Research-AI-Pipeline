@@ -1022,7 +1022,7 @@ def analyse_single_cell(
                                               literature_unavailable=literature.unavailable_reason))
 
     config = LoopConfig(model=settings.agent_model, system=SYSTEM_PROMPT, max_steps=_MAX_STEPS,
-                        llm_timeout_s=settings.llm_timeout_s)
+                        effort=settings.agent_effort, llm_timeout_s=settings.llm_timeout_s)
     ctx = ToolContext(run_id=run_id, settings=settings)
     result = run_agent(llm, registry, f"Request: {query}", config, ctx, logger=run_logger)
     return _final_report(result, sink, ledger.for_run(run_id), run_id, literature.unavailable_reason())

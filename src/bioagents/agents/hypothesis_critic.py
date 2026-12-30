@@ -1083,7 +1083,7 @@ def critique(
     registry = _registry(critic_tools, log=log, context=context, sink=sink, conn_factory=conn_factory,
                          embedder=embedder, session=session, settings=settings)
     config = LoopConfig(model=settings.critic_model, system=SYSTEM_PROMPT, max_steps=MAX_STEPS,
-                        llm_timeout_s=settings.llm_timeout_s)
+                        effort=settings.critic_effort, llm_timeout_s=settings.llm_timeout_s)
     ctx = ToolContext(run_id=run_id, settings=settings)
     result = run_agent(llm, registry, task_text, config, ctx, logger=run_logger)
     return _final(result, sink, mode=mode, statements=statements, context=context, run_id=run_id)

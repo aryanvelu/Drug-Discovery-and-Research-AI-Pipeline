@@ -728,6 +728,7 @@ def make_method_choice_tool(
             messages=[Message(role="user", content=payload)],
             tools=[_METHOD_TOOL],
             max_tokens=_METHOD_MAX_TOKENS,
+            effort=settings.reasoning_effort,  # the only call on reasoning_model: it builds no LoopConfig
             timeout_s=settings.llm_timeout_s,
         )
         try:
@@ -1471,7 +1472,7 @@ def analyse_genomics(
     except (TypeError, ValueError) as exc:  # a misconfigured client or cache directory
         return _error(f"the genomics tools could not be built: {exc}")
     config = LoopConfig(model=settings.agent_model, system=SYSTEM_PROMPT, max_steps=MAX_STEPS,
-                        llm_timeout_s=settings.llm_timeout_s)
+                        effort=settings.agent_effort, llm_timeout_s=settings.llm_timeout_s)
     ctx = ToolContext(run_id=run_logger.run_id, settings=settings)
     task = (
         f"Gene: {identity.symbol} ({identity.hgnc_id}; Ensembl {identity.ensembl_id or 'none listed'}; "
