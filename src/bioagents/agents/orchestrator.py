@@ -14,6 +14,13 @@ every factual sentence traces to a verified ledger entry. What code decides, nev
   so the planner is asked for at most `report_max_specialist_calls - 1` tasks; a longer plan (up to 8) still
   runs and is stopped by the call limit before the review. Any task that would need a cloud GPU is refused
   (none exists; agent 10 runs local Vina only).
+* **Dispatch.** The planned tasks are independent (depth 1), so they run in waves: up to
+  `max_parallel_specialists` at a time, but never two tasks for one agent, never agent 9 or agent 10
+  (which share an evicting cache and a working directory with themselves), and never more than the review
+  reserve can cover, projected from what a specialist of this report has actually cost (`_next_wave`,
+  `Budget.can_add_concurrent`). The first specialist of a report always runs alone, because nothing has
+  been measured yet. Every accounting decision is taken in plan order after a wave joins, and
+  `max_parallel_specialists=1` is the serial dispatch, unchanged.
 * **Budget** (owner: "$1, 40 steps, 8 calls"), from measured usage. Every model call of the report, the
   orchestrator's and every specialist's, goes through `BudgetedLLM`, which refuses the call before it is sent
   once the estimated cost reaches `report_max_usd`, or when the cost so far plus the call's projected cost
