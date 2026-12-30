@@ -2118,3 +2118,33 @@ untagged runs so the UI could open a permalink for a CLI-started run, the owner 
 **Landing order.** The owner chose to land this wave before building anything further, with the DB
 tests run (in CI, which starts a real Postgres with `RUN_DB_TESTS=1`) so that finding 8's access
 control is verified rather than assumed.
+
+### 20.7 Owner decisions of 2026-12-30
+
+Recorded verbatim on the day they were given, because each one settles a question 20.6 and the
+wave's review findings left open, and a later session must not reopen one by guessing.
+
+**An API key may write to the append-only gene dossier.** Asked whether to keep or revoke the
+ability of an authenticated API caller to append findings to the per-gene dossier, the owner chose
+to **keep it**. The append-only guarantee and the curator's evidence-tier validation (agent 4) are
+unchanged by this: a key may cause an append, it may not edit or delete one, and it may not bypass
+the curator. Nothing in this decision relaxes the citation guard or the evidence tiers.
+
+**The chart layer is wired up now, not later.** Asked whether `src/bioagents/viz/` (~2,700 lines,
+with no producer) and migration `0008_run_cost.sql` (five columns written by nothing) should be
+connected or left dormant, the owner chose to **wire it up next**. Two constraints hold: a component
+with no evidence stays excluded with its reason rather than being plotted as zero, and a failure to
+build a chart spec must never fail the run that produced the data.
+
+**The repository moves out of OneDrive.** The owner approved moving this repo from
+`~/Library/CloudStorage/OneDrive-Personal/Projects/biotech_ai_agents` to a plain local folder under
+`~/code`. OneDrive syncs `.git` while git writes to it, flips file permissions, and is the reason
+the worktree cleanup scan took three hours to compare 159 repo copies. The move happens **after**
+this wave lands and after the stale worktrees are removed, because a worktree records an absolute
+path and a move invalidates every one of them.
+
+**The UI is deployed publicly as a portfolio piece.** The owner asked for the web UI to be hosted
+on Vercel to show employers. This does not relax the release blocker at the top of `docs/DEPLOY.md`:
+the UI must not be reachable without authentication before it is public, because the API key lives
+server-side and CORS is a browser-only control that `curl` ignores. Deployment follows the auth
+fix, never precedes it.
