@@ -7,6 +7,7 @@
  * every visitor, which is why the key is deliberately *not* prefixed.)
  */
 
+import { clampTimeout } from "./limits";
 import {
   isApiEnvelope,
   isProblemDetail,
@@ -15,6 +16,9 @@ import {
   type ProxyResult,
   type UiError,
 } from "./types";
+
+/** A `detail` is one sentence. Mirrors `MAX_DETAIL_CHARS` in `src/bioagents/api/app.py`. */
+const MAX_DETAIL_CHARS = 500;
 
 function assertServer(): void {
   if (typeof window !== "undefined") {
@@ -40,47 +44,111 @@ function configError(): UiError | undefined {
   if (!apiBaseUrl()) {
     return {
       message:
-        "NEXT_PUBLIC_API_BASE_URL is not set, so this UI does not know where the agent API is. " +
-        "Set it in the deployment's environment variables.",
+        "The backend is not configured: NEXT_PUBLIC_API_BASE_URL is not set, so this UI does not " +
+        "know where the agent API is. Set it in the deployment's environment variables. Nothing is " +
+        "broken here — this deployment has simply never been pointed at a running service.",
       status: 0,
     };
   }
   if (!apiKey()) {
     return {
       message:
-        "BIOAGENTS_API_KEY is not set on the server, so requests to the agent API cannot be " +
-        "authorised. Set it as a server-side environment variable (never as NEXT_PUBLIC_*).",
+        "The backend is not configured: BIOAGENTS_API_KEY is not set on the server, so requests to " +
+        "the agent API cannot be authorised. Set it as a server-side environment variable (never as " +
+        "NEXT_PUBLIC_*).",
       status: 0,
     };
   }
   return undefined;
 }
 
-/** Read a fetch Response as a problem detail, falling back to whatever text arrived. */
-async function readError(response: Response): Promise<UiError> {
-  let problem: ProblemDetail | undefined;
+/**
+ * One line of at most `limit` characters — the same backstop `_one_line` applies in
+ * `src/bioagents/api/app.py`. A `detail` is one sentence; anything longer is a mistake, so it is cut
+ * rather than pasted into the page.
+ */
+export function oneLine(detail: string, limit: number = MAX_DETAIL_CHARS): string {
+  const collapsed = detail.split(/\s+/).filter((part) => part.length > 0).join(" ");
+  return collapsed.length <= limit ? collapsed : `${collapsed.slice(0, limit)}...`;
+}
+
+/** A short id written into both the server log and the message, so the two can be joined later. */
+function correlationId(): string {
+  return crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+}
+
+/**
+ * The problem detail reduced to the RFC 9457 fields this UI knows, each cut to one line.
+ *
+ * Keys we do not recognise are dropped rather than rendered: `ErrorPanel` lists unknown scalar fields
+ * as a definition list, which would otherwise put whatever an upstream invented straight on the page.
+ */
+function safeProblem(problem: ProblemDetail): ProblemDetail {
+  const safe: ProblemDetail = {};
+  for (const key of ["type", "title", "detail", "instance"] as const) {
+    const value = problem[key];
+    if (typeof value === "string" && value.trim().length > 0) safe[key] = oneLine(value.trim());
+  }
+  if (typeof problem["status"] === "number") safe.status = problem["status"];
+  return safe;
+}
+
+/**
+ * Read a failed `Response` as something safe to show a person.
+ *
+ * **The upstream body is never echoed.** It used to be: up to 600 characters of any non-JSON body
+ * went straight into the message (review finding 10). If `API_BASE_URL` were ever pointed at
+ * something that reflects the request — a debugging echo service, a misconfigured proxy, a host
+ * someone else controls — that echo could have carried this UI's own `Authorization: Bearer <key>`
+ * header back into the page, and from there into a screenshot or a bug report.
+ *
+ * So there are exactly two outcomes now:
+ *
+ *   * the body parses as the API's own problem detail — its `detail`/`title` is shown, cut to one
+ *     line, with only the RFC 9457 fields kept;
+ *   * anything else — a short fixed sentence plus a correlation id, with the status and the id (never
+ *     the body) written to the server log.
+ */
+async function readError(response: Response, path: string): Promise<UiError> {
   let text = "";
   try {
     text = await response.text();
   } catch {
     text = "";
   }
+
+  let problem: ProblemDetail | undefined;
   if (text) {
     try {
       const parsed: unknown = JSON.parse(text);
       if (isProblemDetail(parsed)) problem = parsed;
     } catch {
-      // Not JSON. `text` is used as the message below.
+      // Not JSON, and that is the end of it: the text is not looked at again.
     }
   }
-  const detail = problem?.detail ?? problem?.title ?? (text.length > 0 && text.length <= 600 ? text : "");
-  const message =
-    detail && detail.trim().length > 0
-      ? detail.trim()
-      : `The agent API answered ${response.status} ${response.statusText || ""}`.trim();
-  const error: UiError = { message, status: response.status };
-  if (problem) error.problem = problem;
-  return error;
+
+  if (problem) {
+    const safe = safeProblem(problem);
+    const detail = safe.detail ?? safe.title ?? "";
+    if (detail.length > 0) {
+      return { message: detail, status: response.status, problem: safe };
+    }
+  }
+
+  const reference = correlationId();
+  // Status, route and id only. The body is deliberately not logged either: a server log is read by
+  // people and pasted into tickets.
+  console.error(
+    `[bioagents-ui] the agent API answered ${response.status} for ${path} with an unrecognised body ` +
+      `(reference ${reference}); the body was discarded, not echoed.`,
+  );
+  return {
+    message:
+      `The agent API answered ${response.status}${response.statusText ? ` ${response.statusText}` : ""} ` +
+      "with a body this UI does not recognise. Its contents are not shown here, on purpose. " +
+      `Reference ${reference} identifies this response in the server log.`,
+    status: response.status,
+  };
 }
 
 interface CallOptions {
@@ -103,8 +171,11 @@ export async function callApi<TResult = unknown>(
   const bad = configError();
   if (bad) return { ok: false, error: bad };
 
+  // The hard upper bound on this request's lifetime. A caller cannot ask for longer than
+  // `MAX_CALL_TIMEOUT_MS`, so there is no path through this module that waits indefinitely.
+  const timeoutMs = clampTimeout(options.timeoutMs);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), options.timeoutMs);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const headers: Record<string, string> = {
@@ -121,7 +192,7 @@ export async function callApi<TResult = unknown>(
       cache: "no-store",
     });
 
-    if (!response.ok) return { ok: false, error: await readError(response) };
+    if (!response.ok) return { ok: false, error: await readError(response, options.path) };
 
     const parsed: unknown = await response.json();
     if (!isApiEnvelope(parsed)) {
@@ -142,7 +213,7 @@ export async function callApi<TResult = unknown>(
       ok: false,
       error: {
         message: aborted
-          ? `The agent API did not answer within ${Math.round(options.timeoutMs / 1000)} s. The run ` +
+          ? `The agent API did not answer within ${Math.round(timeoutMs / 1000)} s. The run ` +
             "may still be finishing on the server — if you have a run id, open its permalink to check."
           : "Could not reach the agent API. Check that the service is running and that " +
             "NEXT_PUBLIC_API_BASE_URL points at it.",

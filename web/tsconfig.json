@@ -7,6 +7,10 @@
       "ES2022"
     ],
     "allowJs": false,
+    // The tests under `tests/` import `../lib/thing.ts` with the extension, because Node's own test
+    // runner (which is what `npm test` uses — there is no test framework here) resolves ESM
+    // specifiers literally. Safe with `noEmit: true`: nothing is ever written out.
+    "allowImportingTsExtensions": true,
     "skipLibCheck": true,
     "strict": true,
     "noUncheckedIndexedAccess": true,
