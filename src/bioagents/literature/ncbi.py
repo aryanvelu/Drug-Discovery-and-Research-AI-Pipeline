@@ -45,6 +45,7 @@ from bioagents.llm.errors import (
     RetryableLLMError,
 )
 from bioagents.llm.retry import RetryPolicy, retry_wait
+from bioagents.config import is_usable_contact_email
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +115,7 @@ class NCBIClient:
         throttle: HostThrottle | None = None,
     ) -> None:
         email = (email or "").strip()
-        if not email or "@" not in email or any(ch.isspace() for ch in email):
+        if not is_usable_contact_email(email):
             raise ValueError("NCBIClient needs a valid contact email (NCBI requires it)")
         if timeout_s <= 0:
             raise ValueError("timeout_s must be > 0")

@@ -58,6 +58,7 @@ from bioagents.llm.errors import (
 )
 from bioagents.llm.retry import RetryPolicy, retry_wait
 from bioagents.structure.cache import ResponseCache
+from bioagents.config import is_usable_contact_email
 
 logger = logging.getLogger(__name__)
 
@@ -198,7 +199,7 @@ class StructureHttp:
         throttle: HostThrottle | None = None,
     ) -> None:
         contact = (contact_email or "").strip()
-        if not contact or "@" not in contact or any(ch.isspace() for ch in contact):
+        if not is_usable_contact_email(contact):
             raise ValueError("StructureHttp needs a contact email: AlphaFold DB refuses anonymous agents")
         if timeout_s <= 0:
             raise ValueError("timeout_s must be > 0")

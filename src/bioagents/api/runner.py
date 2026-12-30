@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Final, Protocol
 
 from bioagents.api.schemas import REQUEST_MODELS, StrictModel, UsageSummary
-from bioagents.config import ModelPrice, Settings, load_settings
+from bioagents.config import ModelPrice, Settings, is_usable_contact_email, load_settings
 from bioagents.http.pool import HttpClientPool
 
 _log = logging.getLogger(__name__)
@@ -87,8 +87,7 @@ def _contact_configured(settings: Settings) -> bool:
     in both directions: a looser test here lists an agent as available and then lets a `ValueError` out of
     its wiring (ticket T20 finding 1), and a stricter one refuses runs those clients would have accepted.
     """
-    email = (settings.ncbi_email or "").strip()
-    return bool(email) and "@" in email and not any(character.isspace() for character in email)
+    return is_usable_contact_email(settings.ncbi_email)
 
 
 # Two hosts demand a contact address and read it from the same setting: NCBI E-utilities (agents 1-4,

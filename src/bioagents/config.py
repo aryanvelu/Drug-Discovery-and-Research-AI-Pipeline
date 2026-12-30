@@ -261,3 +261,23 @@ def load_settings(env_file: str | os.PathLike[str] | None = ".env", environ: dic
         if (v := get(env)) is not None:
             overrides[field] = v
     return Settings(**overrides)
+
+
+def is_usable_contact_email(value: str | None) -> bool:
+    """Whether `value` is an address the hosts that demand a contact will accept.
+
+    NCBI E-utilities and AlphaFold DB both refuse anonymous clients, both read this project's one
+    `NCBI_EMAIL` setting, and both applied this test as their own inline copy -- as did the API's
+    availability gate, making three byte-identical copies of one rule.
+
+    It has to agree in BOTH directions. A looser test in the gate lists an agent as available and
+    then lets a `ValueError` out of its wiring (T20 finding 1, which is how four agents came to
+    answer 500). A stricter one refuses runs the clients would have accepted. CONTRACT 18.19, 18.27
+    and 18.34 each record a guard duplicated across files being fixed in one copy and left wrong in
+    the others, so the rule lives here once and the three callers ask it.
+
+    This is deliberately a cheap shape check, not address validation: the hosts want someone to
+    contact, and the only way to know an address works is to send to it.
+    """
+    email = (value or "").strip()
+    return bool(email) and "@" in email and not any(character.isspace() for character in email)
