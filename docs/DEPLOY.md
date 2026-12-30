@@ -221,7 +221,13 @@ fly logs                                  # watch the boot line: "API ready in p
 
 > ## STOP — do not make the UI public until you have read this
 >
-> **Half of this blocker is now closed in code; the other half is still yours alone.**
+> **This blocker applies to a deployment with a live backend. It does not apply to demo mode.**
+> With `DEMO_MODE=1` and no `BIOAGENTS_API_KEY`, the UI serves committed sample fixtures, calls no
+> API, reads no database and cannot spend anything — there is nothing for a stranger to run up a bill
+> on. Deploying demo mode needs neither of the two items below. Everything from here concerns the
+> live option (Fly.io / Render + a funded key). See `web/README.md` for which variables select which.
+>
+> **Of the live blocker, half is now closed in code; the other half is still yours alone.**
 >
 > ~~**The UI is an unauthenticated proxy to a paid endpoint.**~~ Fixed 2026-12-30. `web/middleware.ts`
 > plus `requireSession()` in every paying route handler refuse an unauthenticated request with 401,
