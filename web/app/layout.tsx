@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { SignOutButton } from "@/components/SignOutButton";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -24,6 +25,9 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             <p className="text-sm text-[color:var(--muted)]">
               Research use only. Every claim carries its sources and its evidence tier.
             </p>
+            <div className="ml-auto">
+              <SignOutButton />
+            </div>
           </div>
         </header>
         <main id="main" className="mx-auto max-w-5xl px-4 py-6">

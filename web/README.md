@@ -10,12 +10,17 @@ Nothing in this directory changes any Python behaviour. It owns no file outside 
 
 ```bash
 cd web
-npm install
-cp .env.example .env.local      # then fill in the two values
-npm run dev                     # http://localhost:3000
+npm ci
+cp .env.example .env.local      # then fill in every value, including the two UI_* secrets
+npm run dev                     # http://localhost:3000, then sign in at /login
 ```
 
-`npm run build` produces the production build; `npm run typecheck` runs `tsc --noEmit`.
+`npm run build` produces the production build, `npm run typecheck` runs `tsc --noEmit`, and
+`npm test` runs the suite (see [Tests](#tests)).
+
+`npm run dev` serves a non-`Secure` session cookie so sign-in works over plain http on localhost. A
+production build (`npm run start`) always marks it `Secure`, so signing in against `http://localhost`
+with `next start` will not work in a browser — use `npm run dev` locally, or a real https origin.
 
 ## Configuration
 
@@ -24,9 +29,17 @@ npm run dev                     # http://localhost:3000
 | `NEXT_PUBLIC_API_BASE_URL` | server (route handlers) | Origin of the FastAPI service. Public by design — it is a URL, not a secret. |
 | `API_BASE_URL` | server only, optional | Overrides the above, so a deployment can point the server at a private hostname the browser never sees. |
 | `BIOAGENTS_API_KEY` | server only | Sent as `Authorization: Bearer <key>`. **Never** prefix this with `NEXT_PUBLIC_`: that prefix inlines a value into JavaScript served to every visitor. |
+| `UI_ACCESS_PASSWORD` | server only | The shared password a person types on `/login`. Required: with it unset, every paid route answers 503. |
+| `UI_SESSION_SECRET` | server only | HMAC key the session cookie is signed with. Required. Not the same value as the password; changing it signs everyone out. |
 
-On Vercel, set all three under Project → Settings → Environment Variables. Only the
-`NEXT_PUBLIC_` one is exposed to the browser.
+On Vercel, set all of them under Project → Settings → Environment Variables. Only the
+`NEXT_PUBLIC_` one is exposed to the browser. Generate the two secrets with
+`python3 -c "import secrets; print(secrets.token_urlsafe(32))"`; each must be at least 16
+characters or the app refuses to let anyone in.
+
+> Middleware on Vercel reads these at request time, but the edge bundle is built per deployment:
+> after **changing** either value in the project settings, redeploy so the running middleware picks
+> it up.
 
 ## Deploying to Vercel
 
@@ -37,11 +50,78 @@ This repository's root is a Python project, so the Vercel project's **Root Direc
 The Python service is deployed separately (Fly.io / Render) and only needs to accept requests from
 this app's server, not from browsers — all traffic to it originates server-side.
 
-**That is a statement about where the key lives, not a security control.** The browser is never
-authenticated, so this app's own `/api/*` routes are an open proxy to a paid endpoint: anyone who can
-reach the deployment can spend the owner's API budget. See the release blocker in
-`docs/DEPLOY.md` section 6 — put access control in front of the UI and set a spend ceiling on the
-key before it is reachable by anyone but you.
+Keeping the key server-side is a statement about where the key lives, not on its own a security
+control: it stops the key being *stolen*, not a stranger *spending* it. The door that stops the
+spending is described in [Access control](#access-control) below, and it is why
+`UI_ACCESS_PASSWORD` and `UI_SESSION_SECRET` are not optional.
+
+Access control is one half of the release blocker in `docs/DEPLOY.md` section 6. **The other half
+is still open and only the owner can do it: set a spend ceiling and a billing alert on the
+Anthropic key this deployment uses.** That is the only control in the chain that fails closed if
+everything else is wrong.
+
+## Access control
+
+**Nothing that can spend money is reachable without signing in.** A `curl` against
+`/api/agents/report/run` with no credential gets `401`, and so does one with a forged or expired
+cookie. CORS is not the control — it is browser-only and `curl` ignores it.
+
+How it works, in three moving parts and no dependencies:
+
+1. **`/login`** takes `UI_ACCESS_PASSWORD` in a POST **body** — never a query string, which would
+   land in server logs, browser history and the `Referer` of every later request.
+2. **`/api/auth/login`** compares it in constant time (as SHA-256 digests, so neither the characters
+   nor the length leak) and, on success, sets an `HttpOnly; SameSite=Lax; Secure` cookie holding
+   `v1.<expiry>.<HMAC-SHA256>` signed with `UI_SESSION_SECRET`. Page JavaScript cannot read it;
+   neither secret is in the bundle.
+3. **`middleware.ts` and every paid route handler** both call `authorize()` in `lib/session.ts`.
+   Two layers, one implementation: a wrong matcher cannot by itself reopen a paid endpoint, and
+   `tests/routes-guarded.test.ts` walks `app/api/` on disk so a route added later without the guard
+   fails the suite.
+
+Properties worth naming:
+
+* **Stateless.** Verifying a cookie needs the secret and nothing else — no session store, no
+  filesystem, no process memory. Any Vercel lambda verifies any cookie.
+* **Short-lived.** 12 hours, and the expiry is inside the signature, so a holder cannot extend it.
+* **Fails closed.** With either variable unset or shorter than 16 characters, every paid route
+  answers `503` and `/login` explains which value is missing. A misconfiguration cannot silently
+  remove the door.
+* **`/api/health` stays open**, because it costs nothing: it never calls `callApi`, sends no API
+  key, and reduces the service's answer to `{reachable, status}`.
+
+It is a shared secret, not an identity system, and deliberately so: no auth SaaS, no database, ~300
+reviewable lines. The per-researcher version — one password each, mapped to its own API key so the
+Python side's per-key rate limits mean something again — fits behind the same `authorize()` call
+whenever the owner wants it.
+
+## Limits on a run
+
+A run takes 30 s to 4 minutes, and before this there was no ceiling anywhere in the UI path: the
+browser's `fetch` has no timeout, so a connection the platform stopped answering left "Running…" and
+a climbing clock on screen until the tab was closed. `lib/limits.ts` now holds three ordered bounds:
+
+| Constant | Value | What it bounds |
+| --- | --- | --- |
+| `RUN_PROXY_TIMEOUT_MS` | 280 s | What the route handler waits for the Python service |
+| `MAX_CALL_TIMEOUT_MS` | 290 s | The cap `callApi` clamps **every** caller's `timeoutMs` to |
+| `RUN_DEADLINE_MS` | 300 s | The browser's own deadline on one run thread |
+
+They are ordered so the innermost fires first and the message a person reads is always ours — "the
+server may have finished it anyway, open the permalink" — never a blank platform cut-off. A run
+thread always ends.
+
+## Tests
+
+```bash
+npm test        # Node's own test runner; no test framework is installed
+```
+
+`tests/ts-resolve.mjs` lets Node's ESM loader find this app's extensionless imports, so the tests
+read the application code unchanged rather than the application bending to suit the tests. Every
+guard is tested in both directions: each refusal is paired with an **accepted twin** — a legitimate
+request with the same shape, asserted to succeed — because an over-wide guard in this repo has
+refused correct output twelve times.
 
 ## How the key stays out of the browser
 
@@ -68,7 +148,10 @@ browser. The build output under `.next/static/` contains neither the key nor the
 | `/api/agents` | route handler | Proxy for `GET /v1/agents`. |
 | `/api/agents/[agent]/run` | route handler | Proxy for `POST /v1/agents/{agent}/run`. `maxDuration = 300`. |
 | `/api/runs/[runId]` | route handler | Proxy for `GET /v1/runs/{run_id}`. |
-| `/api/health` | route handler | Liveness, reduced to `{reachable, status}`. |
+| `/api/health` | route handler | Liveness, reduced to `{reachable, status}`. **The only route that needs no session** — it costs nothing and sends no key. |
+| `/login` | page | The sign-in form. Open, and says so plainly when the deployment has no access control configured. |
+| `/api/auth/login` | route handler | Exchanges the access password (in the request **body**) for a signed session cookie. |
+| `/api/auth/logout` | route handler | Clears the session cookie. |
 
 ### Long runs on Vercel
 
@@ -137,4 +220,6 @@ Three runtime, five build-time, and no more:
 There is **no charting library**: `ChartSpec` maps directly onto SVG, and the rules above (never
 plotting `excluded[]`, shape-plus-pattern series, a text alternative that matches the picture) are
 easier to guarantee in ~700 lines of our own SVG than to bolt onto a general-purpose library. There
-is no component framework, no state-management library and no auth SDK.
+is no component framework, no state-management library and no auth SDK: the sign-in in
+[Access control](#access-control) is HMAC-SHA256 over Web Crypto, which both the edge runtime and
+Node already provide, and `npm test` runs on Node's own test runner. Neither added a package.

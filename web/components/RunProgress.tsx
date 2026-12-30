@@ -16,7 +16,12 @@ const PHASES: readonly { until: number; text: string }[] = [
   { until: 35, text: "The agent is running: retrieving sources and calling its tools." },
   { until: 120, text: "Still running. Tool calls and model steps take most of the time." },
   { until: 240, text: "Still running, and still within the normal 30 s to 4 minute range." },
-  { until: Number.POSITIVE_INFINITY, text: "Past 4 minutes. This is longer than a usual run." },
+  {
+    until: Number.POSITIVE_INFINITY,
+    text:
+      "Past 4 minutes, which is longer than a usual run. This page gives up at 5 minutes and says so; " +
+      "it will not keep counting forever.",
+  },
 ];
 
 function phaseFor(seconds: number): string {

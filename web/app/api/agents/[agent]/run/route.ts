@@ -1,4 +1,6 @@
+import { RUN_PROXY_TIMEOUT_MS } from "@/lib/limits";
 import { callApi, toResponse } from "@/lib/server-api";
+import { requireSession } from "@/lib/session";
 import { isRecord } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -18,6 +20,11 @@ export async function POST(
   request: Request,
   context: { params: Promise<{ agent: string }> },
 ): Promise<Response> {
+  // The most expensive route in the app: every run spends the owner's Anthropic credits. Nothing
+  // below this line runs for a caller without a valid session (review finding 15).
+  const refusal = await requireSession(request);
+  if (refusal) return refusal;
+
   const { agent } = await context.params;
   if (!AGENT_NAME.test(agent)) {
     return Response.json(
@@ -48,7 +55,8 @@ export async function POST(
       path: `/v1/agents/${encodeURIComponent(agent)}/run`,
       body,
       // Four minutes plus slack, under `maxDuration` so our own message wins over a platform cut-off.
-      timeoutMs: 280_000,
+      // `callApi` clamps this to `MAX_CALL_TIMEOUT_MS` as well, so no caller can ask for forever.
+      timeoutMs: RUN_PROXY_TIMEOUT_MS,
     }),
   );
 }
