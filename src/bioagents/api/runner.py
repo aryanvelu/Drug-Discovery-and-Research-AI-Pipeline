@@ -46,6 +46,16 @@ _log = logging.getLogger(__name__)
 # same shared object with none of the protection (ticket T21 finding 4).
 _EMBED_METHODS = frozenset({"embed", "embed_query", "embed_documents", "count_tokens"})
 
+# Migration 0008's five columns, written by `AgentRunner._record_cost` after the row is finished.
+_COST_SQL: Final = (
+    "UPDATE runs SET cost_usd = %s, input_tokens = %s, output_tokens = %s, "
+    "cache_read_tokens = %s, cache_write_tokens = %s WHERE id = %s::uuid"
+)
+
+#: At most this many chart specs are stored with one run. A spec is JSON on the run row, not an image,
+#: but an agent that returned thirty landscapes should not turn its run row into a document.
+MAX_CHART_SPECS: Final = 6
+
 
 class AgentUnavailable(RuntimeError):
     """This deployment cannot run that agent: a required setting (NCBI contact, Vina binary) is missing."""
@@ -188,6 +198,50 @@ class _SharedEmbedder:
                     return target(*args, **kwargs)
             return locked
         return target
+
+
+def _announcing_logger(inner_cls: type, announce: Callable[[str], None]) -> type:
+    """A `StepLogger` subclass that reports the run id the moment something re-points it at a run row.
+
+    Why this exists (review finding 6). Agents 1-4 create their own `runs` row *inside* the pipeline
+    (contract 12.6), so this layer did not learn the run id until the pipeline returned. A run that
+    timed out or crashed therefore left either no id for the caller (a 504 naming nothing) or an
+    untagged row (`config.api_caller` never written, so `GET /v1/runs/{id}` 404s forever, by the
+    owner's fail-closed decision of 2026-12-29). The run was permanently invisible.
+
+    The one thing the pipeline hands this layer *before* it does any work is the logger it re-points
+    at the row it just created (`pipeline._logger_for_run` assigns `logger.run_id`, immediately after
+    `create_run` commits and before the first model call). Watching that single assignment is how the
+    id arrives early enough to be useful, without changing a line of the pipeline or of `steplog`.
+
+    Built as a subclass rather than a wrapper because the pipeline reads `logger.run_id` as a plain
+    attribute and every other caller passes the logger to agent code that calls `log()` and `timed()`;
+    a proxy would have to forward those faithfully for no gain. `announce` must not raise -- it is
+    called from inside the pipeline's own call stack -- so the caller wraps its body.
+    """
+
+    class _AnnouncingStepLogger(inner_cls):  # type: ignore[misc,valid-type]
+        """A step logger that calls `announce` with each new run id it is pointed at."""
+
+        #: Class-level default, so `StepLogger.__init__`'s own `self.run_id = ...` has something to
+        #: read before the instance exists. Announcing the placeholder id would be announcing a row
+        #: that was never created, so the first assignment is deliberately skipped.
+        _announced: str | None = None
+
+        def __setattr__(self, name: str, value: Any) -> None:
+            super().__setattr__(name, value)
+            if name != "run_id":
+                return
+            new_id = str(value)
+            if self._announced is None:
+                super().__setattr__("_announced", new_id)  # the placeholder: recorded, not announced
+                return
+            if self._announced == new_id:
+                return
+            super().__setattr__("_announced", new_id)
+            announce(new_id)
+
+    return _AnnouncingStepLogger
 
 
 def usage_from_steps(records: Sequence[Any], prices: Mapping[str, ModelPrice]) -> UsageSummary:
@@ -365,6 +419,7 @@ class AgentRunner:
                 "findings": len(getattr(result, "findings", None) or []),
                 "api_caller": caller,
             }
+            output.update(self._charts(agent, result, step_logger))
             # "error" while curation runs, as the CLI does: a crash from here on can leave some findings
             # committed and others not, and the run row should say so rather than claim a clean finish.
             status = "error"
@@ -391,6 +446,40 @@ class AgentRunner:
                 postgres.close()
             if run_id is not None:
                 self._finish_run_row(run_id, status, output)
+                # Whatever happened -- a clean finish, a crash, or a timeout the caller gave up on --
+                # what this run spent belongs on its row (migration 0008).
+                self._record_cost(run_id, memory.records)
+
+    # ------------------------------------------------------------------------------------- charts
+
+    def _charts(self, agent: str, result: Any, step_logger: Any) -> dict[str, Any]:
+        """The run output's chart fields: `charts`, or `charts_excluded` saying why there are none.
+
+        Rule (b) of review finding 12 lives here: **a chart may never be the reason a run fails.** The
+        agent's answer is already in hand when this is called, and a spec builder is pure arithmetic over
+        data the report carries -- but "pure" is a claim about code, not a guarantee, so a failure is
+        caught, recorded in the run row and logged as a step, and the run returns its answer as if the
+        chart had simply not been available. The exception's type is recorded, never its message: a
+        builder reads report text, and a message quoting it could carry a quoted source into the row.
+        """
+        try:
+            specs, reason = chart_specs(agent, result)
+        except Exception as exc:  # noqa: BLE001 - rule (b): the run keeps its answer
+            _log.warning("chart specs for %s could not be built: %s", agent, type(exc).__name__)
+            failure = f"the chart specs could not be built ({type(exc).__name__})"
+            try:
+                step_logger.log("guard", "charts", {"agent": agent}, output={"outcome": "failed",
+                                                                             "reason": failure})
+            except Exception:  # noqa: BLE001 - a logger failure must not undo rule (b) either
+                _log.warning("could not record the chart failure for %s as a step", agent)
+            return {"charts_excluded": failure}
+        if specs:
+            step_logger.log("guard", "charts", {"agent": agent}, output={"outcome": "built",
+                                                                         "specs": len(specs)})
+            return {"charts": specs}
+        step_logger.log("guard", "charts", {"agent": agent}, output={"outcome": "none",
+                                                                     "reason": reason})
+        return {"charts_excluded": reason}
 
     def _run_ask(self, payload: StrictModel, *, caller: str,
                  on_run_id: Callable[[str], None] | None) -> RunOutcome:
@@ -402,19 +491,40 @@ class AgentRunner:
         # predicate as the gate, so this backstop cannot come to accept an address the gate refuses.
         if not NCBI_CONTACT.configured(self._settings):
             raise AgentUnavailable(NCBI_CONTACT.requirement)
+        # The run id, tagged with its caller as soon as the pipeline's row exists and before the run
+        # does any work -- not after it finishes. A run that then times out or crashes is still a
+        # readable, correctly-scoped record rather than nothing at all (review finding 6).
+        seen: dict[str, str] = {}
+
+        def announce(run_id: str) -> None:
+            """Tag the pipeline's brand-new row with this caller and publish its id. Never raises."""
+            try:
+                seen["run_id"] = run_id
+                self._tag_run_caller(run_id, caller)  # still fail-closed: a failed tag leaves it unreadable
+                if on_run_id is not None:
+                    on_run_id(run_id)
+            except Exception as exc:  # noqa: BLE001 - this runs inside the pipeline; never break the run
+                _log.warning("could not publish the ask run id (%s)", type(exc).__name__)
+
         # A placeholder id carrying the Postgres sink: the pipeline re-points the logger at the run row it
         # creates, and keeps the sinks, so the steps land on that row (as `cli.cmd_ask` does).
-        step_logger, memory, postgres = self._build_logger(None, to_postgres=True)
+        step_logger, memory, postgres = self._build_logger(None, to_postgres=True, announce=announce)
         try:
             result = self._ask_pipeline(payload, step_logger, NCBIClient(email))
         finally:
             if postgres is not None:
                 postgres.close()
+            # Whatever happened -- a clean finish, a crash, or a timeout the caller has already given up
+            # on -- the spend this run's own step log recorded belongs on its row (migration 0008).
+            if seen.get("run_id"):
+                self._record_cost(seen["run_id"], memory.records)
         run_id = getattr(result, "run_id", None)
-        if run_id is not None:
-            self._tag_run_caller(str(run_id), caller)
-        if run_id is not None and on_run_id is not None:
-            on_run_id(str(run_id))
+        # Normally `announce` has already done both of these from inside the pipeline; this covers the
+        # case where the logger was never re-pointed (the placeholder id happened to be the run's own,
+        # or a future pipeline stops re-pointing) rather than trusting that it was.
+        if run_id is not None and seen.get("run_id") != str(run_id):
+            announce(str(run_id))
+            self._record_cost(str(run_id), memory.records)  # the `finally` above had no id to write to
         _log.info("ask run %s finished for caller %s with status %s", run_id, caller,
                   getattr(result, "status", None))
         return RunOutcome(
@@ -450,13 +560,17 @@ class AgentRunner:
 
     # ---------------------------------------------------------------------------- run rows and step logs
 
-    def _build_logger(self, run_id: str | None, *, to_postgres: bool | None = None) -> tuple[Any, Any, Any]:
+    def _build_logger(self, run_id: str | None, *, to_postgres: bool | None = None,
+                      announce: Callable[[str], None] | None = None) -> tuple[Any, Any, Any]:
         """A StepLogger writing to memory (for the usage total) and to Postgres when the run has a row.
 
         Mirrors `cli._build_logger`, minus the `--log-file` sink: a server has no per-run file to write to,
         and its steps belong in `run_steps` where `/v1/runs/{run_id}` can read them back. `to_postgres`
         overrides the default for agents 1-4, whose logger carries the sink under a placeholder id until
         the pipeline re-points it at the run row it creates itself.
+
+        `announce` makes that re-pointing observable: it is called with the real run id the moment the
+        pipeline writes it, which is how a lost agent 1-4 run stays findable (see `_announcing_logger`).
         """
         from bioagents.steplog import MemorySink, PostgresSink, StepLogger
 
@@ -467,7 +581,8 @@ class AgentRunner:
         postgres = PostgresSink(self._conn_factory) if to_postgres else None
         if postgres is not None:
             sinks.append(postgres)
-        return StepLogger(run_id=run_id or str(uuid.uuid4()), sinks=sinks), memory, postgres
+        logger_cls = StepLogger if announce is None else _announcing_logger(StepLogger, announce)
+        return logger_cls(run_id=run_id or str(uuid.uuid4()), sinks=sinks), memory, postgres
 
     def _create_run_row(self, agent: str, inputs: dict[str, Any], caller: str) -> str | None:
         """Create the `runs` row and return its id, or None when the database cannot record it.
@@ -522,6 +637,36 @@ class AgentRunner:
         except Exception as exc:  # noqa: BLE001 - the run itself is done; only its readability is at stake
             _log.warning("could not record the API caller on run %s (%s); it will not be readable at "
                          "/v1/runs/%s", run_id, type(exc).__name__, run_id)
+
+    def _record_cost(self, run_id: str, records: Sequence[Any]) -> None:
+        """Write migration 0008's five columns on the run row, from this run's own step log.
+
+        The numbers are not computed here: `usage_from_steps` calls `orchestrator.models.step_usage`,
+        which prices **each model call on its own prompt** (contract 20.2's tiering rule), so the API's
+        cost accounting and agent 19's budget read the same arithmetic.
+
+        `cost_usd` is left NULL when the estimate is None -- a model that was used has no price on file.
+        Migration 0008's own comment says why: a zero would read as "this run was free", which is not
+        what is known. The four token counts are facts the step log recorded and are written either way.
+
+        Its own connection and its own transaction, run **after** `finish_run` has committed, because a
+        deployment whose database has not had 0008 applied must get a logged warning and a finished run
+        row, not a finish rolled back by an unknown column. Reported by exception type only: a driver
+        message can carry the DSN, and so the Postgres password.
+        """
+        try:
+            usage = usage_from_steps(records, self._settings.model_prices_usd_per_mtok)
+            conn = self._conn_factory()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(_COST_SQL, (usage.estimated_usd, usage.input_tokens, usage.output_tokens,
+                                            usage.cache_read_tokens, usage.cache_write_tokens, run_id))
+                conn.commit()
+            finally:
+                _close_quietly(conn)
+        except Exception as exc:  # noqa: BLE001 - accounting must never cost a caller its result
+            _log.warning("could not record what run %s spent (%s); migration 0008 may not be applied",
+                         run_id, type(exc).__name__)
 
     def _finish_run_row(self, run_id: str, status: str, output: dict[str, Any]) -> None:
         """Finish the `runs` row on a fresh connection; a failure is logged by type, never raised over the result."""
@@ -781,6 +926,114 @@ def _payload_of(result: Any) -> dict[str, Any] | None:
     return dump if isinstance(dump, dict) else {"value": dump}
 
 
+# ------------------------------------------------------------------------------------- chart specs
+#
+# `src/bioagents/viz/` builds neutral, JSON-serialisable chart specs from what an agent's report already
+# carries. Until this, nothing called it (review finding 12). Two rules decide everything below.
+#
+# (a) **Never invent data.** Every spec is built by a `viz` builder from a structure the report itself
+#     holds -- a ranking, an enrichment, a landscape, a single-cell result -- and nothing is passed to a
+#     builder that the agent did not measure. An agent whose report carries no chartable numbers gets no
+#     chart and a recorded *reason*, because an empty axis reads as zero. The within-chart version of the
+#     same rule is already the viz layer's: it excludes a row it cannot honestly plot and says why.
+# (b) **A chart may never fail a run.** `AgentRunner._charts` catches everything and records the failure.
+
+#: Why an agent that produced a real result still has no chart. Not an error: most agents return checked
+#: sentences and citations, which no axis can carry.
+_NO_CHART_REASON: Final[dict[str, str]] = {
+    "ask": "a cited literature answer carries no numeric series to plot",
+    "variant": "a variant evidence summary carries no numeric series to plot",
+    "transcripts": "a transcript report carries checked statements, not a numeric series",
+    "genomics": (
+        "a GenomicReport carries checked statements and findings, not the per-gene numbers a volcano "
+        "plot needs (see the module docstring of bioagents.viz)"
+    ),
+    "structure": "a structural verdict is a distance with its confidence, not a series",
+    "compound": "a medchem report carries per-property statements, not a series",
+    "design": "an experiment proposal carries a calculation trace, not a series",
+    "critique": "a critique carries verdicts and citation checks, not a series",
+    "report": "a written report carries traced sentences; its specialists' own runs carry the charts",
+}
+
+#: Agents whose report holds a list of chartable results: the field to read, the builder to call, and
+#: the sentence to record when the list is empty. Agent 10 is not here -- its spec is built from the
+#: whole `DockingReport`, which merges single docks and screens itself.
+_CHART_COLLECTIONS: Final[dict[str, tuple[str, str, str]]] = {
+    "targets": ("rankings", "target_evidence_spec", "the run ranked no target"),
+    "pathways": ("enrichments", "pathway_enrichment_spec", "the run produced no enrichment result"),
+    "trials": ("landscapes", "trials_landscape_spec", "the run built no registry landscape"),
+    "singlecell": ("results", "", "the run returned no single-cell result"),
+}
+
+# Every agent is either charted or carries a recorded reason; a new agent must be classified here rather
+# than silently charting nothing. Checked at import, like `_HANDLERS` below.
+assert set(_NO_CHART_REASON) | set(_CHART_COLLECTIONS) | {"dock"} == set(REQUEST_MODELS), (
+    "every agent needs either a chart builder or a recorded reason for having none"
+)
+
+
+def _volcano_input(view: Mapping[str, Any]) -> dict[str, Any]:
+    """Agent 9's pseudobulk DE result in the shape `volcano_spec` reads, with nothing added.
+
+    The DE rows live in the result view's own `summary.genes`, while the dataset and the evidence tier
+    sit at the top of the view. Both come from the same report entry: this copies the two labels down
+    beside the rows so the caption can name them, and invents nothing.
+    """
+    summary = view.get("summary")
+    merged = dict(summary) if isinstance(summary, Mapping) else {}
+    for key in ("evidence_tier", "dataset_id", "derived_from"):
+        if view.get(key) is not None and key not in merged:
+            merged[key] = view[key]
+    return merged
+
+
+def _singlecell_specs(results: Sequence[Any]) -> list[Any]:
+    """One spec per agent 9 result, chosen by the tool that produced it -- never by guesswork.
+
+    `gene_by_celltype` gives a bar per author cell type; `sc_pseudobulk_de` gives a volcano of its own
+    DE rows. A result from any other tool is skipped rather than handed to a builder that would read it
+    as empty and draw a "no data" panel under a title it did not earn.
+    """
+    from bioagents.viz.data import cell_type_expression_spec, volcano_spec
+
+    specs: list[Any] = []
+    for result in results:
+        view = result if isinstance(result, Mapping) else getattr(result, "__dict__", {})
+        tool = str(view.get("tool", ""))
+        if tool == "gene_by_celltype":
+            specs.append(cell_type_expression_spec(view))
+        elif tool == "sc_pseudobulk_de":
+            specs.append(volcano_spec(_volcano_input(view)))
+    return specs
+
+
+def chart_specs(agent: str, result: Any) -> tuple[list[dict[str, Any]], str]:
+    """The chart specs for what this run actually produced, and why there are none when there are none.
+
+    Returns `(specs, reason)`: exactly one of the two is ever non-empty. `specs` are
+    `ChartSpec.model_dump(mode="json")` dicts, ready to be stored on the run row and drawn by a UI.
+    """
+    from bioagents.viz import data as viz
+
+    if agent == "dock":
+        if not (getattr(result, "scores", None) or getattr(result, "screens", None)):
+            return [], "the run docked nothing, so there is no score to plot"
+        specs = [viz.docking_score_spec(result)]
+    elif agent in _CHART_COLLECTIONS:
+        field, builder_name, when_empty = _CHART_COLLECTIONS[agent]
+        items = list(getattr(result, field, None) or [])
+        if not items:
+            return [], when_empty
+        items = items[:MAX_CHART_SPECS]
+        specs = (_singlecell_specs(items) if not builder_name
+                 else [getattr(viz, builder_name)(item) for item in items])
+        if not specs:  # agent 9 returned results, but none from a tool with a chart
+            return [], "no result in this run came from a tool this layer charts"
+    else:
+        return [], _NO_CHART_REASON[agent]
+    return [spec.model_dump(mode="json") for spec in specs[:MAX_CHART_SPECS]], ""
+
+
 def _structure_protein(_payload: Any) -> Callable[[Any], str | None]:
     """Agent 6: the accession each verdict actually measured, read off the finding's own payload."""
     from bioagents.cli import structure_finding_protein
@@ -822,6 +1075,7 @@ assert set(_HANDLERS) | {"ask"} == set(REQUEST_MODELS), "every agent needs a han
 
 __all__ = [
     "CAPABILITIES",
+    "MAX_CHART_SPECS",
     "NCBI_CONTACT",
     "VINA_BINARY",
     "AgentRunner",
@@ -830,6 +1084,7 @@ __all__ = [
     "RunNotRecorded",
     "RunOutcome",
     "Runner",
+    "chart_specs",
     "unavailable_reason",
     "usage_from_steps",
 ]
