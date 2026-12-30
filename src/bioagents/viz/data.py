@@ -57,6 +57,11 @@ MAX_NOTES: Final = 6
 MAX_NOTE_CHARS: Final = 240
 MAX_EXCLUDED: Final = 200
 
+#: A ceiling for notes a source *requires* to be displayed (its `caveats`, its licence wording). They
+#: are never cut to `MAX_NOTES` -- see `_capped_notes` -- but an unbounded list from a tool result
+#: would still be unbounded text, so a generous hard ceiling stands in place of the readability cap.
+MAX_MANDATORY_NOTES: Final = 20
+
 #: p-values and FDRs reported as exactly 0 are below double precision; -log10(0) is infinite, so the
 #: point is drawn at this cap and a note says so rather than the point vanishing or the axis blowing up.
 MIN_PROBABILITY: Final = 1e-300
@@ -220,8 +225,13 @@ def build_caption(source: str, tier: str, extra: Iterable[str] = ()) -> str:
     return " ".join(parts)
 
 
-def _notes_from(data: Mapping[str, Any], *keys: str) -> list[str]:
-    """The source's own notes and caveats, clipped, de-duplicated and capped."""
+def _notes_from(data: Mapping[str, Any], *keys: str, limit: int = MAX_NOTES) -> list[str]:
+    """The source's own notes and caveats, clipped, de-duplicated and capped.
+
+    `limit` is `MAX_NOTES` for text that goes into a caption (a caption has a length budget), and
+    `MAX_MANDATORY_NOTES` for a source's mandatory caveats, which must not be thinned to fit a
+    readability cap: a caveat the source requires beside its numbers is not decoration.
+    """
     found: list[str] = []
     for key in keys:
         value = data.get(key)
@@ -231,7 +241,34 @@ def _notes_from(data: Mapping[str, Any], *keys: str) -> list[str]:
                 note = _text(item, MAX_NOTE_CHARS)
                 if note not in found:
                     found.append(note)
-    return found[:MAX_NOTES]
+    return found[:limit]
+
+
+def _capped_notes(notes: Sequence[str], *, optional: Sequence[str] = ()) -> list[str]:
+    """At most `MAX_NOTES` notes, cutting only the ones named as `optional`.
+
+    Notes are capped because the renderer repeats them under the chart and a wall of text is not
+    read. But `notes[:MAX_NOTES]` cut whichever note happened to come last, and in this module that
+    is usually a mandatory caveat: a source's own `caveats` list, the count of rows that are excluded
+    and not drawn, or a sentence saying that a drawn number is not what it looks like. Dropping one
+    of those silently is exactly the failure this module exists to prevent, so **everything not named
+    in `optional` is mandatory and is kept even when that takes the list past `MAX_NOTES`**. A note
+    added to a builder later is therefore protected by default, rather than quietly truncatable.
+
+    Order is the caller's; only optional notes are removed, from the end of the list backwards.
+    """
+    droppable = list(optional)
+    if len(notes) <= MAX_NOTES:
+        return list(notes)
+    room = max(MAX_NOTES - sum(1 for note in notes if note not in droppable), 0)
+    kept: list[str] = []
+    for note in notes:
+        if note not in droppable:
+            kept.append(note)
+        elif room > 0:
+            kept.append(note)
+            room -= 1
+    return kept
 
 
 def no_data_spec(
@@ -250,6 +287,10 @@ def no_data_spec(
 
     Every agent can legitimately return no result, so this is a normal outcome rather than an error:
     the caller still gets a titled, captioned chart, and never an empty axis that reads as zero.
+
+    Every note here is mandatory (see `_capped_notes`): an empty chart's notes are the source's own
+    caveats and the account of the rows it did not draw, which are the last text that should be
+    dropped to save a line.
     """
     return ChartSpec(
         kind=kind,
@@ -260,7 +301,7 @@ def no_data_spec(
         empty_reason=_text(reason, 400) or "no data",
         data_source=_text(source, 400),
         evidence_tier=(tier or "").strip(),
-        notes=[_text(note, MAX_NOTE_CHARS) for note in notes][:MAX_NOTES],
+        notes=_capped_notes([_text(note, MAX_NOTE_CHARS) for note in notes]),
         excluded=list(excluded),
     )
 
@@ -403,7 +444,10 @@ def volcano_spec(
             f"-log10 cap of {-math.log10(MIN_PROBABILITY):.0f}."
         )
     notes.extend(cut_notes)
-    notes.extend(_notes_from(data, "warnings"))
+    # The source's own `warnings` are the only notes here that may be dropped to fit the cap: every
+    # other note above accounts for rows this chart does not draw, or for a point drawn at a cap.
+    source_warnings = _notes_from(data, "warnings")
+    notes.extend(source_warnings)
     return ChartSpec(
         kind="scatter",
         title=heading,
@@ -413,7 +457,7 @@ def volcano_spec(
         series=series,
         thresholds=thresholds,
         excluded=kept_excluded,
-        notes=notes[:MAX_NOTES],
+        notes=_capped_notes(notes, optional=source_warnings),
         data_source=_text(source, 400),
         evidence_tier=tier,
     )
@@ -488,9 +532,10 @@ def cell_type_expression_spec(
             ) if part
         )
         points.append(ChartPoint(label=label, value=value, error=spread, note=note))
-    notes = [
-        "Bars are ordered by cell-type label. Cell-type labels are the dataset authors' own.",
-    ]
+    # How the bars are ordered is presentation, so it is the one note here that may be dropped to fit
+    # the cap; the error-bar, donor-count, downsampling and licence notes are all mandatory.
+    ordering_note = "Bars are ordered by cell-type label. Cell-type labels are the dataset authors' own."
+    notes = [ordering_note]
     if metric == "mean_log_norm":
         notes.append(
             "Error bars are the standard deviation of the per-donor means where the result carries "
@@ -500,7 +545,7 @@ def cell_type_expression_spec(
         notes.append(f"{single_donor} cell type(s) have no per-donor spread, so no error bar is shown for them.")
     if summary.get("downsampled"):
         notes.append("This slice was downsampled, so cell counts are not the dataset's full counts.")
-    notes.extend(_notes_from(data, "primary_note"))
+    notes.extend(_notes_from(data, "primary_note", limit=MAX_MANDATORY_NOTES))
     kept_excluded, cut_notes = _clip_excluded(excluded)
     notes.extend(cut_notes)
     return ChartSpec(
@@ -516,7 +561,7 @@ def cell_type_expression_spec(
             )
         ],
         excluded=kept_excluded,
-        notes=notes[:MAX_NOTES],
+        notes=_capped_notes(notes, optional=[ordering_note]),
         data_source=_text(source, 400),
         evidence_tier=tier,
         y_unit="log-normalised counts" if metric == "mean_log_norm" else "fraction",
@@ -552,6 +597,13 @@ def docking_score_spec(report: Any, *, top_n: int = 20, title: str | None = None
     A screen whose `rankings_meaningful` is false is *not* plotted: that flag exists because an
     ordering whose redock control did not pass means nothing, so its rows are excluded with that
     reason instead of being drawn as a ranking.
+
+    One chart shows **one** screen. A report can hold several, and a compound is usually in all of
+    them, so the rows of the screens this chart does not draw are not listed as excluded either: a
+    compound that is excluded *and* plotted makes the footer ("N row(s) excluded and not plotted")
+    describe a bar the reader can see, and there is no way to tell which claim is the true one. When
+    a usable screen is drawn, a note says how many other screens were left out and why; when no screen
+    in the report has a usable ranking, every row that was read is excluded with the flag's reason.
     """
     data = _as_mapping(report)
     rows = _rows(data.get("scores"))
@@ -562,29 +614,42 @@ def docking_score_spec(report: Any, *, top_n: int = 20, title: str | None = None
     notes: list[str] = []
     extra: list[str] = []
     if not rows:
+        # First find the screen this chart will draw, and only then decide what to say about the
+        # others: a row of a screen that is not drawn must not be excluded beside a bar of the same
+        # compound from the screen that is.
+        unusable: list[Mapping[str, Any]] = []
         for screen in screens:
             ranked = _rows(screen.get("ranked"))
             if not ranked:
                 continue
             if not screen.get("rankings_meaningful"):
-                # The tier is still the screen's own, even when its ordering may not be shown.
-                tier = tier or str(screen.get("evidence_tier") or "")
-                receptor = receptor or _text(screen.get("receptor"), 48)
-                notes.extend(_notes_from(screen, "caveats"))
-                excluded.extend(
-                    ChartPoint(
-                        label=_text(row.get("inchikey"), 40) or "unnamed compound",
-                        reason="this screen's ranking is not meaningful (its redock control did not pass)",
-                    )
-                    for row in ranked
-                )
+                unusable.append(screen)
                 continue
             rows = ranked
             receptor = _text(screen.get("receptor"), 48)
             tier = str(screen.get("evidence_tier") or "")
             extra.extend(_notes_from(screen, "wording"))
-            notes.extend(_notes_from(screen, "caveats"))
+            notes.extend(_notes_from(screen, "caveats", limit=MAX_MANDATORY_NOTES))
             break
+        if rows and unusable:
+            notes.append(
+                f"{len(unusable)} other screen(s) in this report have an ordering the source itself calls "
+                "not meaningful; this chart draws one screen, so their rows are neither plotted nor "
+                "listed as excluded here."
+            )
+        if not rows:
+            for screen in unusable:
+                # The tier is still the screen's own, even when its ordering may not be shown.
+                tier = tier or str(screen.get("evidence_tier") or "")
+                receptor = receptor or _text(screen.get("receptor"), 48)
+                notes.extend(_notes_from(screen, "caveats", limit=MAX_MANDATORY_NOTES))
+                excluded.extend(
+                    ChartPoint(
+                        label=_text(row.get("inchikey"), 40) or "unnamed compound",
+                        reason="this screen's ranking is not meaningful (its redock control did not pass)",
+                    )
+                    for row in _rows(screen.get("ranked"))
+                )
     if rows and not tier:
         tier = str(rows[0].get("evidence_tier") or data.get("evidence_tier") or "")
     if rows and not receptor:
@@ -625,6 +690,8 @@ def docking_score_spec(report: Any, *, top_n: int = 20, title: str | None = None
     notes.append("A Vina score is not a measured affinity and ranks compounds only against this receptor and box.")
     kept_excluded, cut_notes = _clip_excluded(excluded)
     notes.extend(cut_notes)
+    # Nothing here is presentation: the screen's own caveats, the count of compounds not shown, the
+    # screens not drawn and the "not a measured affinity" sentence are all mandatory.
     return ChartSpec(
         kind="barh",
         title=heading,
@@ -633,7 +700,7 @@ def docking_score_spec(report: Any, *, top_n: int = 20, title: str | None = None
         y_label="compound (InChIKey)",
         series=[ChartSeries(name="best score", points=_deduplicate_labels(ordered), hatch="//")],
         excluded=kept_excluded,
-        notes=notes[:MAX_NOTES],
+        notes=_capped_notes(notes),
         data_source=_text(source, 400),
         evidence_tier=tier,
         x_unit="kcal/mol",
@@ -762,7 +829,7 @@ def target_evidence_spec(ranking: Any, *, top_n: int = 10, title: str | None = N
         y_label="weighted contribution to the priority score",
         series=series,
         excluded=kept_excluded,
-        notes=notes[:MAX_NOTES],
+        notes=_capped_notes(notes),
         data_source=_text(source, 400),
         evidence_tier=tier,
     )
@@ -804,7 +871,7 @@ def pathway_enrichment_spec(enrichment: Any, *, top_n: int = 15, title: str | No
             f"the analysis ran and reported no term in an allowed category (status {data.get('status')})"
             if data.get("status") == "not_found" else "this result carries no terms",
             source=source, tier=tier, x_label="share of the term's genes in the submitted list",
-            y_label="term", notes=_notes_from(data, "caveats"),
+            y_label="term", notes=_notes_from(data, "caveats", limit=MAX_MANDATORY_NOTES),
         )
 
     below: list[ChartPoint] = []
@@ -855,7 +922,7 @@ def pathway_enrichment_spec(enrichment: Any, *, top_n: int = 15, title: str | No
         notes.append(f"{hidden} further term(s) are not shown; the {top_n} with the lowest FDR are.")
     if clamped:
         notes.append(f"{clamped} term(s) reported FDR 0 (below double precision) and are drawn at the colour cap.")
-    notes.extend(_notes_from(data, "caveats"))
+    notes.extend(_notes_from(data, "caveats", limit=MAX_MANDATORY_NOTES))
     kept_excluded, cut_notes = _clip_excluded(excluded)
     notes.extend(cut_notes)
     return ChartSpec(
@@ -866,7 +933,7 @@ def pathway_enrichment_spec(enrichment: Any, *, top_n: int = 15, title: str | No
         y_label="term",
         series=series,
         excluded=kept_excluded,
-        notes=notes[:MAX_NOTES],
+        notes=_capped_notes(notes),
         data_source=_text(source, 400),
         evidence_tier=tier,
         size_legend="dot size: genes of the submitted list found in the term",
@@ -933,7 +1000,7 @@ def trials_landscape_spec(
         return no_data_spec(
             "bar", heading, f"this landscape carries no {by.replace('_', ' ')} counts",
             source=source, tier=tier, x_label=by.replace("_", " "), y_label="trials",
-            notes=_notes_from(data, "caveats") + cut_notes, excluded=kept_excluded,
+            notes=_notes_from(data, "caveats", limit=MAX_MANDATORY_NOTES) + cut_notes, excluded=kept_excluded,
         )
     series = [
         ChartSeries(
@@ -955,7 +1022,7 @@ def trials_landscape_spec(
     registry_total = _number(data.get("registry_total_count"))
     if registry_total and trials:
         notes.append(f"{int(trials)} of the registry's own {int(registry_total)} matching record(s) were read.")
-    notes.extend(_notes_from(data, "caveats"))
+    notes.extend(_notes_from(data, "caveats", limit=MAX_MANDATORY_NOTES))
     notes.extend(cut_notes)
     return ChartSpec(
         kind="bar",
@@ -965,7 +1032,7 @@ def trials_landscape_spec(
         y_label="number of trials",
         series=series,
         excluded=kept_excluded,
-        notes=notes[:MAX_NOTES],
+        notes=_capped_notes(notes),
         data_source=_text(source, 400),
         evidence_tier=tier,
         y_unit="trials",
