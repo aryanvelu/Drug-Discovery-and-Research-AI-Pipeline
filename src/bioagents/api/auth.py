@@ -26,6 +26,8 @@ import re
 from collections.abc import Mapping
 from typing import Annotated, Final
 
+from bioagents.steplog.redact import redact_default
+
 from fastapi import Depends, HTTPException, Request, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
@@ -87,6 +89,17 @@ class ApiKeyStore:
             if not _NAME_PATTERN.match(name):
                 raise AuthConfigError(
                     f"{ENV_API_KEYS} {where} has an unusable name: use letters, digits, '.', '_' or '-'"
+                )
+            if redact_default(name) != name:
+                # A name the step-log redactor would mask cannot be used, because the caller is
+                # written into `runs.config` through that redactor and read back by matching the
+                # real name against the stored one: a masked row would never match, so the caller
+                # could never read its own runs. We ask the redactor rather than re-describing it,
+                # so this cannot drift if its rules change. It refuses a name shaped like a key
+                # (`sk-` plus twenty-odd key characters) and nothing else -- `sk-team` is fine.
+                raise AuthConfigError(
+                    f"{ENV_API_KEYS} {where} has a name shaped like a secret, which the step log "
+                    "would mask; name the caller after who it is, not after its key"
                 )
             if len(key) < MIN_KEY_CHARS:
                 # The length is the complaint; the key itself is not in the message.

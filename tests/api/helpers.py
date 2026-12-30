@@ -143,8 +143,14 @@ def build_app(
     environ: Mapping[str, str] | None = None,
     run_timeout_s: float | None = None,
     clock: Callable[[], float] | None = None,
+    conn_factory: Callable[[], Any] = no_database,
 ) -> FastAPI:
-    """The whole app over explicit settings, keys and environment. `api_keys` may be the raw string."""
+    """The whole app over explicit settings, keys and environment. `api_keys` may be the raw string.
+
+    `conn_factory` defaults to `no_database`, which raises: these tests are about the layers in front of
+    the database and must not open one. Ticket T19's run-scoping tests pass a factory onto a throw-away
+    Postgres, because an access control written in SQL can only be proved by the database running it.
+    """
     store = api_keys if isinstance(api_keys, ApiKeyStore) or api_keys is None else ApiKeyStore.parse(api_keys)
     extra: dict[str, Any] = {}
     if clock is not None:
@@ -152,7 +158,7 @@ def build_app(
     return create_app(
         Settings(),
         runner=runner if runner is not None else FakeRunner(),
-        conn_factory=no_database,
+        conn_factory=conn_factory,
         api_keys=store,
         limiter=limiter,
         limits=limits,
