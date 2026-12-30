@@ -55,6 +55,7 @@ import re
 import threading
 import uuid
 from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -72,7 +73,7 @@ from bioagents.critic.audit import CAUSAL_RE, PREDICTION_LABEL_RE, AuditStatemen
 from bioagents.critic.retraction import check_retraction
 from bioagents.llm.types import LLMRequest, LLMResponse, Message, ToolSpec, Usage
 from bioagents.orchestrator import ledger as ledger_store
-from bioagents.orchestrator.adapters import SpecialistEnv, run_specialist
+from bioagents.orchestrator.adapters import SpecialistEnv, locked_embedder, run_specialist
 from bioagents.orchestrator.models import (
     CACHE_WRITE_INPUT_MULTIPLIER,
     CHUNK_REF_PATTERN,
@@ -87,7 +88,7 @@ from bioagents.orchestrator.models import (
     call_cost_usd,
 )
 from bioagents.singlecell.tools import round_for_display
-from bioagents.steplog import StepLogger
+from bioagents.steplog import MemorySink, StepLogger
 from bioagents.steplog.record import utcnow
 from bioagents.tools import Tool, ToolContext, ToolRegistry
 
@@ -182,6 +183,7 @@ class Budget:
     reserve_usd: float = 0.0  # kept for drafting and review: no planned specialist starts once spent > max - reserve
     reserve_steps: int = 0    # likewise for model calls: steps + largest_specialist_steps > max_steps - reserve_steps
     largest_specialist_steps: int = 0  # the most model calls one specialist of this report has used (measured)
+    largest_specialist_usd: float = 0.0  # the most one specialist of this report has cost (measured, 0 = none yet)
     steps: int = 0
     specialist_calls: int = 0
     usage: dict[str, dict[str, int]] = field(default_factory=dict)
@@ -192,6 +194,13 @@ class Budget:
     # and the cap trips on the call that crosses it -- not one call early, not one late.
     _call_costs: list[float] = field(default_factory=list, repr=False)
     _unpriced_call: bool = field(default=False, repr=False)  # a call whose model had no price: cost is unknown
+    # The projected cost of every call that has been admitted but has not yet reported its usage (ticket T21).
+    # Admitting a call RESERVES its projection here and `after_call` releases it, so two calls in flight at once
+    # cannot each be admitted against the same unspent dollar: the cap is enforced on spend + in-flight, never on
+    # spend alone. Serially there is never more than one, and it is released before the next check, so a serial
+    # run sees exactly the numbers it saw before this existed. Kept as a list, not a running float, for the same
+    # reason `_call_costs` is: `math.fsum` over the list is order-independent, and concurrency reorders it.
+    _reservations: list[float] = field(default_factory=list, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     @classmethod
@@ -214,6 +223,25 @@ class Budget:
         if self._unpriced_call:
             return None
         return math.fsum(self._call_costs)
+
+    def _committed_usd(self) -> float | None:
+        """What `cost_usd` reports plus the projected cost of every admitted call still in flight; None when unknown.
+
+        This, not `cost_usd`, is what every admission check compares against the cap. With nothing in flight the
+        two are the same float (`math.fsum` over the same costs plus nothing), so a serial run is unchanged.
+        """
+        if self._unpriced_call:
+            return None
+        return math.fsum([*self._call_costs, *self._reservations])
+
+    def _release(self, reserved: float) -> None:
+        """Drop one reservation made by `before_call` (caller holds the lock)."""
+        if not reserved:
+            return
+        try:
+            self._reservations.remove(reserved)
+        except ValueError:  # already released: never double-count, and never go negative
+            _log.warning("a budget reservation was released twice; the spend total is unaffected")
 
     def projected_cost(self, request: LLMRequest) -> float | None:
         """Upper-bound USD for one call before it is sent: the input tokens of the previous call in the same loop
@@ -244,6 +272,11 @@ class Budget:
 
         `projected` is None when the next call's cost could not be worked out at all, which is as blocking
         as an unknown cost so far: it must not arrive here as 0.0.
+
+        The "estimated cost" in each message is `_committed_usd`: spend so far plus every call already admitted
+        and still in flight. Serially nothing is ever in flight at this point, so the numbers are the spend; with
+        specialists running concurrently the in-flight projections are counted, which is the whole point -- two
+        calls must not both be admitted against the same unspent dollar.
         """
         if model is not None and model not in self.prices:
             return (f"cost unknown: model {model!r} has no price in Settings.model_prices_usd_per_mtok, so the "
@@ -251,7 +284,7 @@ class Budget:
         if projected is None:
             return (f"cost unknown: the price on file for model {model!r} cannot be read, so the next call's "
                     "cost is unknown and the budget is treated as exceeded")
-        cost = self.cost_usd()
+        cost = self._committed_usd()
         if cost is None:
             return "cost unknown: a model used in this report has no price, so the budget is treated as exceeded"
         if cost >= self.max_usd:
@@ -268,21 +301,36 @@ class Budget:
             self.stop_reason = reason
         return reason
 
-    def before_call(self, model: str, request: LLMRequest | None = None) -> None:
-        """Count one model call, or raise BudgetExceeded (and record why) if the budget does not allow it.
+    def before_call(self, model: str, request: LLMRequest | None = None) -> float:
+        """Admit one model call, or raise BudgetExceeded (and record why) if the budget does not allow it.
 
         With the request, the call is also refused when the spend so far plus its projected cost would pass
-        `max_usd`, so the cap is not crossed by the call itself."""
+        `max_usd`, so the cap is not crossed by the call itself.
+
+        Returns what it RESERVED for this call (its projected cost, or 0.0 when there is nothing to project).
+        Hand that back to `after_call(..., reserved=...)`, or to `release_reservation` if the call never
+        completes -- an unreleased reservation holds budget that was never spent. `BudgetedLLM` does both.
+        """
         with self._lock:
             projected = self.projected_cost(request) if request is not None and model in self.prices else 0.0
             reason = self._spend_stop(model, projected)  # None stays None: `_spend_stop` refuses on it
             if reason is not None:
                 raise BudgetExceeded(self._stop(reason))
             self.steps += 1
+            reserved = float(projected or 0.0)
+            if reserved:
+                self._reservations.append(reserved)
+            return reserved
 
-    def after_call(self, model: str, usage: Usage, request: LLMRequest | None = None) -> None:
+    def release_reservation(self, reserved: float) -> None:
+        """Give back what `before_call` reserved for a call that never reported usage (it raised)."""
+        with self._lock:
+            self._release(reserved)
+
+    def after_call(self, model: str, usage: Usage, request: LLMRequest | None = None, *,
+                   reserved: float = 0.0) -> None:
         """Add one call's measured token usage and its cost (and remember its input size for the next call in
-        its loop).
+        its loop), releasing what `before_call` reserved for it.
 
         The cost is priced here, from this call's own tokens, because this is the only place that sees one
         call on its own: the token totals below are the report's sum, and a tiered price read off a sum is
@@ -291,6 +339,7 @@ class Budget:
         call_usage = {key: int(value or 0) for key, value in usage.model_dump().items()}
         cost = call_cost_usd(model, call_usage, self.prices)
         with self._lock:
+            self._release(reserved)  # the projection goes, the measured cost takes its place
             if cost is None:
                 self._unpriced_call = True  # unknown stays unknown; it must never collapse to 0.0
             else:
@@ -303,7 +352,7 @@ class Budget:
                                                         + int(usage.cache_write_tokens or 0))
 
     def _reserve_reason(self) -> str | None:
-        cost = self.cost_usd()
+        cost = self._committed_usd()
         if cost is not None and self.reserve_usd > 0 and cost > self.max_usd - self.reserve_usd:
             return (f"estimated cost ${cost:.4f} passed report_max_usd ${self.max_usd:g} minus the review "
                     f"reserve ${self.reserve_usd:g} (Settings.report_review_reserve_usd)")
@@ -317,6 +366,49 @@ class Budget:
         """Record how many model calls one specialist used, so the step reserve can project the next one."""
         with self._lock:
             self.largest_specialist_steps = max(self.largest_specialist_steps, steps)
+
+    def note_specialist_cost(self, cost_usd: float | None) -> None:
+        """Record what one specialist of this report cost, so a concurrent wave can be projected (ticket T21).
+
+        `None` (no model call, or a model with no price) records nothing: an unknown cost must never be read
+        as $0.00, and `can_add_concurrent` then keeps the dispatch serial because nothing has been measured.
+        """
+        if cost_usd is None:
+            return
+        with self._lock:
+            self.largest_specialist_usd = max(self.largest_specialist_usd, float(cost_usd))
+
+    def can_add_concurrent(self, in_flight: int) -> bool:
+        """Whether one more specialist may start while `in_flight` are already running. Never a stop, never counted.
+
+        A read-only question asked BEFORE `before_specialist`, so it can decide the size of a wave without
+        recording anything. The whole point of the review reserve is that no planned specialist starts once the
+        room left cannot cover drafting and review; measured spend is the only thing it can be judged on, and a
+        specialist still running has not reported any. So another one may join only when the room left covers
+        every running specialist AND the new one, each projected at the most any specialist of THIS report has
+        actually cost and used (`note_specialist_cost` / `note_specialist_steps`).
+
+        Before any specialist has finished, nothing is measured and this is False: the first specialist of a
+        report always runs alone, exactly as the serial dispatch runs it, and the projection that admits the
+        rest is a measurement rather than a guess. False is also the answer on an unknown cost or a reached
+        hard limit -- every unknown fails closed.
+        """
+        with self._lock:
+            if in_flight < 1:
+                return False
+            if self.specialist_calls >= self.max_specialist_calls:
+                return False
+            if self.largest_specialist_usd <= 0.0 or self.largest_specialist_steps <= 0:
+                return False  # nothing measured yet: stay serial
+            cost = self._committed_usd()
+            if cost is None:
+                return False
+            wanted = in_flight + 1  # the running ones and this one
+            usd_limit = self.max_usd - self.reserve_usd if self.reserve_usd > 0 else self.max_usd
+            if cost + wanted * self.largest_specialist_usd > usd_limit:
+                return False
+            step_limit = self.max_steps - self.reserve_steps if self.reserve_steps > 0 else self.max_steps
+            return self.steps + wanted * self.largest_specialist_steps <= step_limit
 
     def reserve_reached(self) -> str | None:
         """Why no further planned specialist should start (spend or steps past the reserve), or None. Not a stop."""
@@ -353,10 +445,19 @@ class BudgetedLLM:
         self._budget = budget
 
     def complete(self, request: LLMRequest) -> LLMResponse:
-        """Check the budget, make the call, record its usage under the requested model id."""
-        self._budget.before_call(request.model, request)
-        response = self._inner.complete(request)
-        self._budget.after_call(request.model, response.usage, request)
+        """Check the budget, make the call, record its usage under the requested model id.
+
+        The projection reserved before the call is released either way: by `after_call` when the call returns,
+        or explicitly when it raises. A call that failed must not go on holding budget nothing spent (which,
+        with several specialists in flight, would refuse calls the budget does in fact allow).
+        """
+        reserved = self._budget.before_call(request.model, request)
+        try:
+            response = self._inner.complete(request)
+        except BaseException:
+            self._budget.release_reservation(reserved)
+            raise
+        self._budget.after_call(request.model, response.usage, request, reserved=reserved)
         return response
 
 
@@ -1110,6 +1211,8 @@ class _Run:
     llm: BudgetedLLM
     out_dir: Path
     now: Callable[[], datetime]
+    max_parallel: int = 1  # planned specialists dispatched at once; 1 is the serial dispatch, unchanged
+    embedder_lock: threading.Lock = field(default_factory=threading.Lock)
     route: Literal["literature_qa", "orchestrated"] | None = None
     results: list[AgentResult] = field(default_factory=list)
     cache: dict[str, AgentResult] = field(default_factory=dict)
@@ -1165,6 +1268,228 @@ def _run_task(run: _Run, task: SpecialistTask, topic: str, *, keep_reserve: bool
     for entry_id in result.ledger_ids:
         run.topics.setdefault(entry_id, topic)
     return result
+
+
+# ======================================================= running several specialists at once (ticket T21)
+#
+# A report's planned tasks are independent BY CONSTRUCTION: the plan is depth 1 (contract 19.5), so no task
+# takes another task's output as its input, and each specialist is a separate `run_agent` with its own tool
+# registry, its own RetrievalSession (`cli._session()` per adapter call) and its own run state. The
+# guard-ordering problem of contract 20.3 is about two tool calls inside ONE turn of ONE agent, where a
+# `submit_*` guard reads state a sibling tool populates; nothing here changes `max_parallel_tools`, which
+# stays 1 for every agent, so no guard's view of its own run is reordered.
+#
+# Two specialists are nonetheless kept strictly serial, because they share something outside their own run:
+#
+# * `singlecell` (agent 9) -- the only cache in the project that EVICTS. Its downloader enforces the owner's
+#   4 GB budget by evicting least-recently-used files as the next arrives, which `singlecell/combine.py:17`
+#   states holds only because "files are processed ONE AT A TIME". Two downloaders can each make room against
+#   the same free space, and one can evict a file the other is still reading.
+# * `dock` (agent 10) -- the only specialist that runs a subprocess. Local AutoDock Vina writes into
+#   `work_dir_for(ligand)` (`docking/vina.py:348`), a directory named after the ligand, so two docking tasks
+#   with a ligand in common would write each other's `out.pdbqt`. It is also CPU-bound locally, so overlapping
+#   it buys nothing.
+#
+# Everything else writes only append-only or atomically-replaced files (`grep -rl evict src/bioagents` finds
+# single-cell alone; `grep -rl subprocess` finds docking alone), and keeps its own connection per call
+# (`cli._conn_factory` connects per call). The shared embedder is one in-process torch model, so concurrent
+# specialists reach it through `locked_embedder`: same calls, same results, one at a time.
+#
+# What a concurrent report can lose: a specialist that runs alongside another no longer sees what agent 4
+# curated from that other one mid-report, because the dossier and the RAG index are written as the report
+# runs. That can only mean a specialist retrieves LESS, never that it retrieves something unverified -- every
+# claim still passes its own citation guard against what that run actually retrieved. It is recorded here
+# because it is a real difference, not because it weakens a guard.
+
+DEFAULT_MAX_PARALLEL_SPECIALISTS = 4  # UNCALIBRATED: 4 planned specialists at once; 1 restores the serial dispatch
+
+SERIAL_ONLY: frozenset[str] = frozenset({"singlecell", "dock"})
+assert SERIAL_ONLY <= PLANNABLE
+
+
+@dataclass
+class _Dispatch:
+    """One planned task on its way through a concurrent wave, in plan order."""
+
+    index: int                      # position in `runnable`, which is the order everything is recorded in
+    planned: PlannedTask
+    key: str
+    cached: AgentResult | None = None       # served from this run's cache: no specialist ran
+    stop: str | None = None                 # the budget refused it before it started
+    result: AgentResult | None = None
+    records: list[Any] = field(default_factory=list)  # the specialist's steps, replayed in plan order
+    calls: int = 0                                    # its own admitted model calls (for the step reserve)
+
+
+def may_join_wave(running: Sequence[str], agent: str, max_parallel: int) -> bool:
+    """Whether `agent`'s task may run alongside the `running` ones, on structure alone (the budget is asked next).
+
+    No: a full wave, a `SERIAL_ONLY` agent (its own or one already running), or a second task for an agent
+    already running -- one agent's two tasks share that agent's caches and working directories, and nothing
+    promises that is safe. The accepted twin of every one of those refusals is the plain case: a different,
+    parallel-safe agent, with room left in the wave, joins.
+    """
+    if not running:
+        return True  # the first task of a wave always runs, exactly as the serial dispatch runs it
+    if len(running) >= max(1, max_parallel):
+        return False
+    if agent in SERIAL_ONLY or any(other in SERIAL_ONLY for other in running):
+        return False
+    return agent not in running
+
+
+def _replay(run: _Run, records: Sequence[Any]) -> None:
+    """Re-log a specialist's buffered steps on the report's own logger, in the order it made them.
+
+    Rule 6 again, and deterministically: a concurrent specialist logs into a private buffer, and its steps
+    reach the report's log only here, in plan order, as one unbroken block per specialist -- exactly the
+    sequence the serial dispatch produces. Nothing is dropped, summarised or re-ordered; `_RelaySink` relays
+    a step the same way, field for field.
+    """
+    for record in records:
+        run.log.log(record.kind, record.name, record.inputs, output=record.output, error=record.error,
+                    duration_ms=record.duration_ms, meta=record.meta)
+
+
+class _CountingLLM:
+    """The report's budgeted client, counting ONE specialist's admitted model calls.
+
+    The serial dispatch measured a specialist's calls as the change in `Budget.steps` across it, which only
+    works while nothing else is calling. This counts the same thing per specialist: a call the budget admitted,
+    whether it then succeeded or failed, and never one the budget refused (`before_call` raises before it counts
+    a step). Used only to feed the step reserve, which must project the next specialist, not the whole report.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.calls = 0
+
+    def complete(self, request: LLMRequest) -> LLMResponse:
+        try:
+            response = self._inner.complete(request)
+        except BudgetExceeded:
+            raise                 # refused before it was sent: the budget counted no step, and neither do we
+        except Exception:
+            self.calls += 1       # admitted (and counted by the budget), then failed
+            raise
+        self.calls += 1
+        return response
+
+
+def _run_specialist_buffered(run: _Run, task: SpecialistTask) -> tuple[AgentResult, list[Any], int]:
+    """Run one specialist off the calling thread, buffering its steps instead of logging them live."""
+    buffer = MemorySink()
+    counting = _CountingLLM(run.llm)
+    env = replace(run.env, llm=counting, step_logger=StepLogger(run_id=run.run_id, sinks=[buffer]),
+                  embedder=locked_embedder(run.env.embedder, run.embedder_lock))
+    try:
+        result = run_specialist(env, task)
+    except Exception as exc:  # noqa: BLE001 - `run_specialist` does not raise for a specialist failure; wiring can
+        _log.warning("specialist %s raised %s off-thread", task.agent, type(exc).__name__)
+        result = AgentResult(agent=task.agent, status="error", summary=f"{task.agent} could not be run",
+                             error=type(exc).__name__)
+    return result, list(buffer.records), counting.calls
+
+
+def _next_wave(run: _Run, runnable: Sequence[PlannedTask], start: int) -> tuple[list[_Dispatch], int]:
+    """The next group of tasks to run at the same time, in plan order, and where the plan continues.
+
+    Every slot is RESERVED here, before any thread starts, never checked and then taken: the first task of the
+    wave goes through exactly the admission the serial dispatch gives it (`before_specialist(keep_reserve=True)`,
+    which counts the call and can refuse it), and another task joins only when `may_join_wave` allows it
+    structurally and `Budget.can_add_concurrent` can show, from measured spend, that the review reserve still
+    covers everything already running plus this one. A task that cannot join is not refused: it waits for the
+    next wave, where it is admitted exactly as the serial dispatch would admit it. So the only tasks ever
+    refused, and the only reasons given, are the serial dispatch's.
+
+    A cache hit costs nothing and starts nothing, so it takes no slot.
+    """
+    items: list[_Dispatch] = []
+    running: list[str] = []
+    index = start
+    while index < len(runnable):
+        planned = runnable[index]
+        assert planned.task is not None
+        item = _Dispatch(index=index, planned=planned, key=_cache_key(planned.task))
+        cached = run.cache.get(item.key)
+        if cached is not None:
+            item.cached = cached
+            items.append(item)
+            index += 1
+            continue
+        if not may_join_wave(running, planned.agent, run.max_parallel):
+            break
+        if running and not run.budget.can_add_concurrent(len(running)):
+            break
+        item.stop = run.budget.before_specialist(keep_reserve=True)
+        items.append(item)
+        index += 1
+        if item.stop is not None:
+            break  # the serial dispatch stops the whole phase here; nothing later may start
+        running.append(planned.agent)
+    return items, index
+
+
+def _record(run: _Run, item: _Dispatch) -> AgentResult | None:
+    """Apply one finished dispatch to the run, in plan order; None when nothing ran (cache miss refused)."""
+    topic = item.planned.topic
+    if item.cached is not None:
+        run.cache_hits += 1
+        run.log.log("guard", "specialist_cache", {"agent": item.planned.agent, "topic": topic},
+                    output={"outcome": "served from this run's cache", "ledger_ids": item.cached.ledger_ids})
+        return item.cached
+    if item.stop is not None:
+        run.log.log("guard", "budget", {"agent": item.planned.agent, "topic": topic}, output={"stopped": item.stop})
+        return None
+    assert item.result is not None
+    _replay(run, item.records)
+    # The specialist's OWN measured model calls and cost, not a difference of `budget.steps` / `cost_usd`: with
+    # several specialists in flight that difference is everybody's, and the reserve would then project far too
+    # much for the next one. `AgentResult.cost_usd` is None (never 0.0) when the specialist made no priced call.
+    run.budget.note_specialist_steps(item.calls)
+    run.budget.note_specialist_cost(item.result.cost_usd)
+    run.cache[item.key] = item.result
+    run.results.append(item.result)
+    for entry_id in item.result.ledger_ids:
+        run.topics.setdefault(entry_id, topic)
+    return item.result
+
+
+def _run_planned_concurrently(run: _Run, runnable: Sequence[PlannedTask]) -> bool:
+    """Run the plan in waves of independent specialists; True when the budget stopped the report.
+
+    Every accounting decision -- which tasks are listed as not started, whether the report is budget-stopped,
+    the order results and steps are recorded in -- is the serial dispatch's, taken in plan order after a wave
+    joins. Only the waiting overlaps.
+    """
+    start = 0
+    while start < len(runnable):
+        items, start = _next_wave(run, runnable, start)
+        live = [item for item in items if item.cached is None and item.stop is None]
+        if live:
+            with ThreadPoolExecutor(max_workers=len(live), thread_name_prefix="agent19-specialist") as pool:
+                futures = {pool.submit(_run_specialist_buffered, run, item.planned.task): item for item in live}
+                for future in futures:
+                    item = futures[future]
+                    item.result, item.records, item.calls = future.result()
+        for item in items:
+            result = _record(run, item)
+            if result is None and run.budget.stop_reason is None:
+                why = run.budget.reserve_reached() or "the review reserve was reached"
+                run.not_completed += [f"{p.topic} ({p.agent}): not started, the rest of the budget is kept for "
+                                      f"drafting and review: {why}"
+                                      for p in runnable[item.index:]]
+                return False
+            if result is None:
+                run.not_completed += [f"{p.topic} ({p.agent}): not started, the budget was reached"
+                                      for p in runnable[item.index:]]
+                return True
+            _note_incomplete(run, item.planned.topic, result)
+            if run.budget.stop_reason is not None:
+                run.not_completed += [f"{p.topic} ({p.agent}): not started, the budget was reached"
+                                      for p in runnable[item.index + 1:]]
+                return True
+    return False
 
 
 def _note_incomplete(run: _Run, topic: str, result: AgentResult) -> None:
@@ -1347,7 +1672,7 @@ def _review(run: _Run, kept: Sequence[KeptSentence], entries: dict[int, LedgerEn
 
 
 def _orchestrate(run: _Run) -> OrchestratorReport:
-    """Plan, run the specialists one at a time, draft, guard, review, save."""
+    """Plan, run the planned specialists (independent ones together, see `_waves`), draft, guard, review, save."""
     plan, problem = _plan(run)
     if plan is None:
         if problem == "budget":
@@ -1363,27 +1688,10 @@ def _orchestrate(run: _Run) -> OrchestratorReport:
     if not runnable:
         return run.report("refused", "every planned task needs a cloud GPU, and none exists")
     stopped = False
-    for index, planned in enumerate(runnable):
-        assert planned.task is not None
-        result = _run_task(run, planned.task, planned.topic, keep_reserve=True)
-        if result is None and run.budget.stop_reason is None:
-            # The review reserve (cost or steps), not a stop: the rest are listed and drafting and review still run.
-            why = run.budget.reserve_reached() or "the review reserve was reached"
-            run.not_completed += [f"{p.topic} ({p.agent}): not started, the rest of the budget is kept for "
-                                  f"drafting and review: {why}"
-                                  for p in runnable[index:]]
-            break
-        if result is None:
-            run.not_completed += [f"{p.topic} ({p.agent}): not started, the budget was reached"
-                                  for p in runnable[index:]]
-            stopped = True
-            break
-        _note_incomplete(run, planned.topic, result)
-        if run.budget.stop_reason is not None:
-            run.not_completed += [f"{p.topic} ({p.agent}): not started, the budget was reached"
-                                  for p in runnable[index + 1:]]
-            stopped = True
-            break
+    if run.max_parallel > 1 and len(runnable) > 1:
+        stopped = _run_planned_concurrently(run, runnable)
+    else:
+        stopped = _run_planned_serially(run, runnable)
     entries = _verified_entries(run, (i for r in run.results for i in r.ledger_ids))
     if stopped:
         run.not_completed += ["Synthesis by the report writer: not started, the budget was reached",
@@ -1432,6 +1740,30 @@ def _orchestrate(run: _Run) -> OrchestratorReport:
                    summary_fallback="No summary sentence passed the citation guard.")
 
 
+def _run_planned_serially(run: _Run, runnable: Sequence[PlannedTask]) -> bool:
+    """Run the plan one specialist at a time (the dispatch as it has always been); True when the budget stopped."""
+    for index, planned in enumerate(runnable):
+        assert planned.task is not None
+        result = _run_task(run, planned.task, planned.topic, keep_reserve=True)
+        if result is None and run.budget.stop_reason is None:
+            # The review reserve (cost or steps), not a stop: the rest are listed and drafting and review still run.
+            why = run.budget.reserve_reached() or "the review reserve was reached"
+            run.not_completed += [f"{p.topic} ({p.agent}): not started, the rest of the budget is kept for "
+                                  f"drafting and review: {why}"
+                                  for p in runnable[index:]]
+            return False
+        if result is None:
+            run.not_completed += [f"{p.topic} ({p.agent}): not started, the budget was reached"
+                                  for p in runnable[index:]]
+            return True
+        _note_incomplete(run, planned.topic, result)
+        if run.budget.stop_reason is not None:
+            run.not_completed += [f"{p.topic} ({p.agent}): not started, the budget was reached"
+                                  for p in runnable[index + 1:]]
+            return True
+    return False
+
+
 def write_report(
     question: str,
     *,
@@ -1440,18 +1772,24 @@ def write_report(
     logger: StepLogger | None = None,
     out_dir: Path = Path("reports"),
     now: Callable[[], datetime] = utcnow,
+    max_parallel_specialists: int = DEFAULT_MAX_PARALLEL_SPECIALISTS,
 ) -> OrchestratorReport:
     """Run agent 19 on one question and save the markdown report; never raises, failures come back as a status.
 
     `env.step_logger.run_id` must be a `runs` row: ledger entries, specialists' steps and findings use it, and
     the report file is named after it. `logger` (default `env.step_logger`) logs the orchestrator's own steps.
+
+    `max_parallel_specialists` is how many independent planned specialists may run at once (`_waves` decides
+    which are independent). **1 is the serial dispatch**, unchanged in every respect; anything higher only
+    overlaps the waiting, and every accounting decision is still taken in plan order.
     """
     log = logger if logger is not None else env.step_logger
     run_id = env.step_logger.run_id
     text = question.strip() if isinstance(question, str) else ""
     budget = Budget.from_settings(settings)
     run = _Run(question=text, run_id=run_id, settings=settings, env=env, log=log, budget=budget,
-               llm=BudgetedLLM(env.llm, budget), out_dir=Path(out_dir), now=now)
+               llm=BudgetedLLM(env.llm, budget), out_dir=Path(out_dir), now=now,
+               max_parallel=max(1, int(max_parallel_specialists)))
     if not text or not any(ch.isalnum() for ch in text):
         return run.report("error", "the question is empty")
     if len(text) > MAX_QUESTION_CHARS:
