@@ -2096,3 +2096,25 @@ Known gap: agent 3's claim call in `agents/citation.py` uses `agent_model` and i
 `AGENT_EFFORT` covers every `agent_model` call but that one. It was left out because this wave may
 not change citation or verification code for any reason. Closing it is one argument, for whoever
 owns agent 3.
+
+### 20.6 Owner decisions, 2026-12-29
+
+Recorded verbatim, because 20.5 and T17 both leave a choice open and a later session must not reopen
+one by guessing.
+
+**Effort stays unset on every role.** Asked whether to set `REPORT_EFFORT=high` and
+`CRITIC_EFFORT=high` to restore the level 19.11/19.12 documents — which the Sonnet 5.5 → 5.6 upgrade
+silently lowered to `medium` — the owner chose: *leave all unset until measured.* The reasoning
+offered with the choice, and accepted: restoring `high` would also be a guess, just a guess that
+matches the contract. No role is to be given an effort level until someone measures this project's
+quality against it. The contract's own `high` lines are corrected in 20.5 rather than acted on.
+
+**A run with no recorded owner stays invisible.** Asked whether to let any authenticated key read
+untagged runs so the UI could open a permalink for a CLI-started run, the owner chose:
+*leave it closed (fail-closed).* So `GET /v1/runs/{id}` shows a run only to the key named in
+`config.api_caller`, a CLI-started run is 404 for everyone, and this is **deliberate** — do not
+"fix" it. Restoring permalinks means recording an owner on CLI runs, not relaxing the check.
+
+**Landing order.** The owner chose to land this wave before building anything further, with the DB
+tests run (in CI, which starts a real Postgres with `RUN_DB_TESTS=1`) so that finding 8's access
+control is verified rather than assumed.
