@@ -633,3 +633,77 @@ A run started from the **CLI** carries no `api_caller`, so it is now 404 at `/v1
 key. That follows directly from "a row with no recorded caller belongs to nobody", which is the
 fail-closed reading — but it means the UI cannot open a permalink for a CLI-started run. Owner's
 call: leave it closed, or let the API read untagged runs (which re-opens them to every key).
+
+## 14. T21-T25 — the second round of fixes, and the only latency win that reaches the product
+
+Measured 2026-12-30, after the five tickets of this round merged.
+
+### 14.1 Report latency: 240.14 s → 120.07 s (2.00×)
+
+The headline number of the whole wave, and the first one that a researcher would actually feel.
+Reproducible: `python -m bioagents.bench.report_latency --specialists 6 --calls 5 --delay 8.0
+--parallel 1 4`, which drives the **real** agent 19 — real routing, plan and draft loops, tool
+registry, `Budget`/`BudgetedLLM`, sentence guard, markdown writer, wave dispatch — against a fake
+model that waits before each call. No network, no database, no money.
+
+| max_parallel_specialists | wall clock | speed-up | model calls | cost | peak overlap |
+|---|---|---|---|---|---|
+| 1 | 240.14 s | 1.00× | 30 | $0.0078 | 1 |
+| 4 | 120.07 s | 2.00× | 30 | $0.0078 | 4 |
+
+Cost identical, model calls identical (30), logged steps identical (10).
+
+**Why 8 s a call:** a reviewed report is ~4 minutes over ~30 model calls inside its 40-step budget.
+The serial arm came out at 240.14 s, i.e. it reproduces the real 4 minutes — that is the point of the
+figure, not a coincidence. A tenth-scale run (`--delay 0.8`) gives 24.10 s → 12.08 s, the same ratio,
+so the speed-up is delay-independent.
+
+**Why 2.00× and not 4×, exactly:** of the 30 calls, 5 are irreducibly serial (plan 2, draft 2,
+review 1 = 40 s), the first specialist runs alone by design (5 calls = 40 s), and the step reserve
+admits only 5 of 6 planned specialists, so wave 2 is 4 specialists in parallel (40 s). 40+40+40 = 120.
+More specialists per report widens the gap; **the 5-call serial spine does not shrink.** Anyone
+promising 4× from this lever is counting the spine as parallelisable.
+
+### 14.2 The database tests finally ran
+
+CONTRACT 20.6 and §13 both recorded that `tests/api/test_run_scoping_db.py` had **never executed** —
+an access control that has never touched its database is a claim, not a control. On 2026-12-30 it
+ran against the local Postgres (`.env` loaded inside Python via `dotenv_values`, never shell-sourced):
+
+```
+tests/api/test_run_scoping_db.py ............  12 passed in 5.09s
+```
+
+Twelve ran, twelve passed, none skipped. **Finding 8 is closed by execution, not by argument.** The
+whole suite with `RUN_DB_TESTS=1`: **16,659 passed, 4 skipped, 2 xfailed** — against 439 skipped
+without it.
+
+Migration `0008_run_cost.sql` was applied the same day; all five columns are present on `runs` and a
+second apply reports nothing to do.
+
+### 14.3 The rest of the round
+
+Fixes whose value is correctness, not speed, so they have no before/after timing:
+
+- `step_usage()` no longer drops an unreadable `llm` step silently — `unreadable_steps` is additive,
+  so both existing callers needed no change, and `model_calls` still *excludes* those steps because
+  the tokens of a call that failed before the API answered are unknown and must not be guessed.
+- The autouse throttle reset now covers the whole suite instead of three packages, so a test can no
+  longer inherit throttle state and pass for the wrong reason.
+- `_SharedEmbedder` now serialises `count_tokens` too, which is how the one tokenizer is reached.
+- `docking_score_spec` no longer excludes a compound on one screen and plots it on another.
+- A **mandatory caveat can no longer be truncated away**: `_capped_notes` inverts the default, so a
+  note added later is protected unless explicitly named optional.
+- `matplotlib` is declared in `pyproject.toml` (it was in `requirements.txt` only, so an editable
+  install per the README left the viz layer failing at import).
+- A timed-out or crashed `ask` run is now tagged with its caller **before** the first model call, so
+  it is readable afterwards by its owner and still a 404 for everyone else. The owner's fail-closed
+  rule for untagged CLI runs is unchanged and re-pinned by test.
+- `AgentRunner` (808 lines, previously untested — findings 1 and 6 both lived there) has 61 tests.
+- The web UI is no longer an open proxy: unauthenticated `curl` is refused on every paying route.
+
+### 14.4 One honest negative
+
+`max_parallel_tools` is still 1 and no agent has opted in, so the 3.9× measured for parallel **tool**
+calls in §3 remains **unrealised in the product**. It is a measured capability, not a delivered
+improvement, and it should not be counted twice alongside 14.1 — they are different levers.

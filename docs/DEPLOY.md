@@ -221,10 +221,18 @@ fly logs                                  # watch the boot line: "API ready in p
 
 > ## STOP — do not make the UI public until you have read this
 >
-> **The UI is an unauthenticated proxy to a paid endpoint.** The browser is never authenticated:
-> `web/app/api/agents/[agent]/run/route.ts` accepts a JSON body from *any* visitor and attaches the
-> owner's API key to it server-side. Keeping the key out of the browser stops the key being stolen;
-> it does **not** stop a stranger spending it.
+> **Half of this blocker is now closed in code; the other half is still yours alone.**
+>
+> ~~**The UI is an unauthenticated proxy to a paid endpoint.**~~ Fixed 2026-12-30. `web/middleware.ts`
+> plus `requireSession()` in every paying route handler refuse an unauthenticated request with 401,
+> and with `UI_ACCESS_PASSWORD` or `UI_SESSION_SECRET` unset or under 16 characters every paid route
+> answers 503 — it fails closed rather than open. A test that walks `web/app/api/` on disk fails if a
+> paid route is ever added without a guard, so this cannot rot quietly. Proven with `curl`, which
+> ignores CORS: every paying route 401s without a credential, with a forged cookie, with a garbage
+> cookie, and with the password offered as a bearer token.
+>
+> Keeping the key out of the browser stops the key being *stolen*; the sign-in is what stops a
+> stranger *spending* it. You now have both. What you do not have is a ceiling.
 >
 > If the Vercel URL is shared, guessed or indexed, anyone who finds it can POST
 > `/api/agents/report/run` in a loop. At roughly **$0.44 a reviewed report**, two concurrently,
@@ -234,17 +242,21 @@ fly logs                                  # watch the boot line: "API ready in p
 > cumulative spend ceiling**: agent 19's `$1.00` cap is per report, and the other 13 agents have no
 > dollar cap at all.
 >
-> **Before the UI is reachable by anyone but you, do both:**
+> **Before the UI is reachable by anyone but you:**
 >
-> 1. **Put access control in front of it.** The simplest is Vercel Deployment Protection
->    (Settings -> Deployment Protection -> Vercel Authentication, or Password Protection), which
->    needs no code. Otherwise add a shared secret the UI asks for and the route handler checks
->    before it calls the API, or put the whole thing behind SSO. A per-researcher key, checked in
->    the route handler and mapped to its own API key, is the version that makes the per-caller rate
->    limits mean something again.
-> 2. **Set a spend ceiling you can enforce.** Anthropic's Console has usage limits and billing
->    alerts, per API key. Set one for the key this deployment uses. That is the only control here
->    that fails closed.
+> 1. ~~**Put access control in front of it.**~~ **Done in code, 2026-12-30.** Set `UI_ACCESS_PASSWORD`
+>    and `UI_SESSION_SECRET` in the Vercel project (each at least 16 characters, generated with
+>    `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`, and **not** the same value as
+>    each other). Both are server-side only; neither carries a `NEXT_PUBLIC_` prefix, so neither
+>    reaches the browser bundle. After *changing* either value, redeploy: the middleware bundle is
+>    built per deployment. Vercel Deployment Protection on top of this is belt-and-braces, not a
+>    substitute, and it is still the easier option if you only ever open the URL yourself.
+> 2. **Set a spend ceiling you can enforce. STILL OPEN — only you can do this.** Anthropic's Console
+>    has usage limits and billing alerts, per API key. Set one for the key this deployment uses.
+>    That is the only control here that fails closed, and no amount of code in this repo substitutes
+>    for it: the sign-in stops a stranger spending your money, it does not stop *you* — or anyone you
+>    give the password to — spending more than you meant to. Until this is set, treat the deployment
+>    as still blocked.
 >
 > This is not hypothetical and not a style preference: a public URL plus a funded key is a stranger
 > spending the owner's money. Treat it as a release blocker.

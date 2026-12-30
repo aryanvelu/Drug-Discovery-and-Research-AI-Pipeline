@@ -2064,9 +2064,24 @@ evidence at all: **did the changed code path actually run?** Full write-up in
 
 The hosted HTTP API (`src/bioagents/api/`), the chart layer (`src/bioagents/viz/`), the measurement
 harness (`src/bioagents/bench/`) and the deployment configuration are being built in this wave and
-will be specified here once their shape is settled and reviewed. Migration `0008_run_cost.sql` adds
-NULLable `cost_usd` and token columns to `runs` so a hosted API can do per-caller cost accounting;
-nothing writes them yet.
+will be specified here once their shape is settled and reviewed.
+
+**Corrected 2026-12-30: the chart layer and migration `0008_run_cost.sql` now have a writer.** This
+paragraph previously said "nothing writes them yet", which was true when it was written and is not
+true now. `AgentRunner._charts` builds the specs for whatever a run actually produced and persists
+them in the run's `output` JSONB as `output["charts"]`; `AgentRunner._record_cost` writes all five
+`0008` columns from the same per-call tiered pricing agent 19's budget uses. Two invariants hold and
+are pinned by tests: an agent whose report carries no chartable numbers gets **no chart and a
+recorded reason** in `output["charts_excluded"]` rather than a chart of zeroes, and a chart that
+fails to build **never fails the run** — the reason is recorded and the caller keeps its answer.
+`cost_usd` stays NULL when a model used has no price, because a zero would read as "this run was
+free". Migration `0008` was applied to the development database on 2026-12-30 and all five columns
+are present; a second apply is a no-op.
+
+**`output.charts` is on the run row, not in the POST response.** A UI reads the specs from
+`GET /v1/runs/{id}`. `RunEnvelope` deliberately has no `charts` field, because nothing would
+populate it and a permanently-null field is a lying schema. Adding one is a change to `app.py` and
+`schemas.py` and needs a writer first.
 
 ### 20.5 Effort is settable per routing role, and set nowhere (T18, 2026-12-29)
 
@@ -2148,3 +2163,41 @@ on Vercel to show employers. This does not relax the release blocker at the top 
 the UI must not be reachable without authentication before it is public, because the API key lives
 server-side and CORS is a browser-only control that `curl` ignores. Deployment follows the auth
 fix, never precedes it.
+
+### 20.8 Specialist dispatch is concurrent; tool dispatch is still serial (T25, 2026-12-30)
+
+Agent 19 dispatches its **independent planned specialists** concurrently.
+`write_report(..., max_parallel_specialists=DEFAULT_MAX_PARALLEL_SPECIALISTS)`, default **4**.
+Passing `1` restores the previous dispatch exactly.
+
+**This number is NOT CALIBRATED.** Like agent 12's ranking weights and agent 10's 2.0 Å threshold, it
+is a placeholder until someone measures this project against it. It is a `write_report` keyword and
+not a `Settings` field, so making it tunable by environment variable is a small follow-up.
+
+**Two agents are deliberately excluded** (`SERIAL_ONLY`), and a test fails if the set changes:
+- `singlecell` (agent 9) — the only evicting cache in the project; the 4 GB budget holds only
+  because files are processed one at a time, and two downloaders can evict a file the other is reading.
+- `dock` (agent 10) — the only specialist that shells out; its working directory is named after the
+  ligand, so two docking tasks sharing a ligand would overwrite each other's `out.pdbqt`.
+
+Also serial: routing, planning, drafting and agent 18's review (each needs the previous output); two
+tasks for the same agent; and the single-specialist agent-2 route.
+
+**`max_parallel_tools` remains 1 for every agent and no agent has opted in.** 20.3's guard-ordering
+problem is a *within-one-turn* problem and is still unsolved. T25's fan-out is across whole agent
+runs, so no guard's view of its own run is reordered. Do not conflate the two.
+
+**What concurrency cost, stated honestly:** a specialist running alongside another no longer sees what
+agent 4 curated from that other one mid-report, because the dossier and RAG index are written as the
+report runs. That can only mean a specialist retrieves *less*, never that it retrieves something
+unverified — every claim still passes its own citation guard against what that run retrieved.
+
+**Budget safety.** The over-admission hazard (N calls each passing the check before any records its
+spend) is closed by reserving before dispatch, not checking before dispatch: `Budget._reservations`,
+released by `after_call` or by `BudgetedLLM`'s `except`. `_committed_usd()` is
+`math.fsum([*_call_costs, *_reservations])`, so a concurrent and a serial report on the same inputs
+produce the **identical** cost float. The review reserve is defined on *measured* spend, which a
+running specialist has not yet reported, so the first specialist of every report runs alone and
+another joins a wave only when `Budget.can_add_concurrent()` can show from measured cost that the
+reserve still covers everything in flight plus the new one. A task that cannot join **waits** for the
+next wave rather than being refused, so every refusal is still the serial dispatch's refusal.
