@@ -1,0 +1,579 @@
+{
+  "notice": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. They were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). No agent ran, no model was called and no database was read.",
+  "generated_by": "PYTHONPATH=src:. python -m bioagents.bench.demo_fixtures",
+  "generated_from": "tests/viz/samples.py + src/bioagents/viz builders; no network, no database, no model call",
+  "api_version": "1",
+  "agents": [
+    {
+      "name": "ask",
+      "description": "Agents 1-4: answer a question from the indexed literature, with verified citations.",
+      "path": "/v1/agents/ask/run",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Agents 1-4: a literature question, optionally scoped to a gene, optionally ingesting first.",
+        "properties": {
+          "question": {
+            "description": "The question to answer from the indexed literature.",
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Question",
+            "type": "string"
+          },
+          "gene": {
+            "anyOf": [
+              {
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9.:\\-]{0,31}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Gene the question is about, e.g. APOE.",
+            "title": "Gene"
+          },
+          "ingest": {
+            "default": false,
+            "description": "Pull papers from PubMed/PMC first if the index is thin.",
+            "title": "Ingest",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "question"
+        ],
+        "title": "AskRequest",
+        "type": "object"
+      },
+      "available": true,
+      "unavailable_reason": null
+    },
+    {
+      "name": "variant",
+      "description": "Agent 7: a variant's evidence summary; ClinVar's own classification is quoted, never ours.",
+      "path": "/v1/agents/variant/run",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Agent 7: one variant's evidence summary.",
+        "properties": {
+          "query": {
+            "description": "The variant question, e.g. \"What is known about APOE C130R?\"",
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Query",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "title": "VariantRequest",
+        "type": "object"
+      },
+      "available": true,
+      "unavailable_reason": null
+    },
+    {
+      "name": "transcripts",
+      "description": "Agent 8: isoforms, UTRs, codon usage and RNA folding for one gene.",
+      "path": "/v1/agents/transcripts/run",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Agent 8: isoforms, UTRs, codon usage and folding for one gene.",
+        "properties": {
+          "gene": {
+            "description": "The gene, e.g. MAPT.",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9.:\\-]{0,31}$",
+            "title": "Gene",
+            "type": "string"
+          },
+          "question": {
+            "description": "What to analyse about its transcripts.",
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Question",
+            "type": "string"
+          }
+        },
+        "required": [
+          "gene",
+          "question"
+        ],
+        "title": "TranscriptsRequest",
+        "type": "object"
+      },
+      "available": true,
+      "unavailable_reason": null
+    },
+    {
+      "name": "singlecell",
+      "description": "Agent 9: per-cell-type expression and composition, using the dataset authors' labels.",
+      "path": "/v1/agents/singlecell/run",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Agent 9: per-cell-type expression and composition from published atlases.",
+        "properties": {
+          "query": {
+            "description": "e.g. \"Which cortical cell types express TREM2 in Alzheimer donors?\"",
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Query",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "title": "SinglecellRequest",
+        "type": "object"
+      },
+      "available": true,
+      "unavailable_reason": null
+    },
+    {
+      "name": "genomics",
+      "description": "Agent 5: differential expression on public data; statistics need a human-confirmed split.",
+      "path": "/v1/agents/genomics/run",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Agent 5: differential expression on public data.\n\n`confirm_as` names the person taking responsibility for the case/control split the model proposed.\nWithout it the agent returns the proposals and runs no statistics, which is the correct default\n(contract 13.1): nobody has checked the split. Over HTTP the name is whatever the caller claims, so\nthe authenticated API key's name is recorded next to it on the run row.",
+        "properties": {
+          "gene": {
+            "description": "The gene, e.g. SNCA.",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9.:\\-]{0,31}$",
+            "title": "Gene",
+            "type": "string"
+          },
+          "question": {
+            "description": "The differential-expression question.",
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Question",
+            "type": "string"
+          },
+          "confirm_as": {
+            "anyOf": [
+              {
+                "maxLength": 120,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Confirm the proposed split as this person; omit to only propose.",
+            "title": "Confirm As"
+          }
+        },
+        "required": [
+          "gene",
+          "question"
+        ],
+        "title": "GenomicsRequest",
+        "type": "object"
+      },
+      "available": true,
+      "unavailable_reason": null
+    },
+    {
+      "name": "structure",
+      "description": "Agent 6: check a paper's structural claim against PDB or AlphaFold DB.",
+      "path": "/v1/agents/structure/run",
+      "input_schema": {
+        "$defs": {
+          "ClaimSite": {
+            "additionalProperties": false,
+            "description": "One residue of the claim, already in UniProt canonical numbering, with the frame it was read in.\n\nThis is agent 7's `link_variant_to_structure` handoff (contract 17.7): `uniprot_id` and `position` are\nalways canonical, and `numbering_frame` records the convention the paper's own name used, e.g.\n\"isoform P10636-8, 2N4R tau\" for tau P301L or \"mature protein, signal peptide 1-39 removed\" for GBA1\nN370S. The frame is carried, never applied: this layer re-runs the guard on canonical and refuses when\nthe residue does not match, so a dropped frame costs a refusal, never a measurement at the wrong atom.",
+            "properties": {
+              "uniprot_id": {
+                "maxLength": 16,
+                "minLength": 6,
+                "pattern": "^[A-Za-z0-9-]+$",
+                "title": "Uniprot Id",
+                "type": "string"
+              },
+              "wild_type": {
+                "maxLength": 1,
+                "minLength": 1,
+                "pattern": "^[ACDEFGHIKLMNPQRSTVWYacdefghiklmnpqrstvwy]$",
+                "title": "Wild Type",
+                "type": "string"
+              },
+              "position": {
+                "maximum": 100000,
+                "minimum": 1,
+                "title": "Position",
+                "type": "integer"
+              },
+              "numbering_frame": {
+                "default": "UniProt canonical",
+                "maxLength": 200,
+                "minLength": 1,
+                "title": "Numbering Frame",
+                "type": "string"
+              },
+              "legacy_name": {
+                "anyOf": [
+                  {
+                    "maxLength": 60,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Legacy Name"
+              },
+              "frame_source": {
+                "anyOf": [
+                  {
+                    "maxLength": 400,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Frame Source"
+              }
+            },
+            "required": [
+              "uniprot_id",
+              "wild_type",
+              "position"
+            ],
+            "title": "ClaimSite",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "Agent 6: check a paper's structural claim against an experimental or predicted structure.",
+        "properties": {
+          "question": {
+            "description": "The structural claim to check.",
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Question",
+            "type": "string"
+          },
+          "sites": {
+            "description": "Residues the claim is about, in UniProt CANONICAL numbering. A legacy position is refused by the numbering guard, never silently measured.",
+            "items": {
+              "$ref": "#/$defs/ClaimSite"
+            },
+            "maxItems": 6,
+            "title": "Sites",
+            "type": "array"
+          },
+          "hgnc_id": {
+            "anyOf": [
+              {
+                "pattern": "^HGNC:[0-9]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Gene the verdicts would be filed under, e.g. HGNC:4177.",
+            "title": "Hgnc Id"
+          }
+        },
+        "required": [
+          "question"
+        ],
+        "title": "StructureRequest",
+        "type": "object"
+      },
+      "available": true,
+      "unavailable_reason": null
+    },
+    {
+      "name": "dock",
+      "description": "Agent 10: dock a compound library into a box on a real structure, with a redock control.",
+      "path": "/v1/agents/dock/run",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Agent 10: dock a compound library into a box on a real structure.",
+        "properties": {
+          "query": {
+            "description": "What to dock, and where.",
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Query",
+            "type": "string"
+          },
+          "smiles": {
+            "description": "Compounds to screen, as SMILES.",
+            "items": {
+              "maxLength": 500,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 200,
+            "title": "Smiles",
+            "type": "array"
+          },
+          "hgnc_id": {
+            "anyOf": [
+              {
+                "pattern": "^HGNC:[0-9]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Gene the scores would be filed under.",
+            "title": "Hgnc Id"
+          },
+          "uniprot_id": {
+            "anyOf": [
+              {
+                "pattern": "^([OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){1,2})$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Its protein; needs hgnc_id with it.",
+            "title": "Uniprot Id"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "title": "DockRequest",
+        "type": "object"
+      },
+      "available": true,
+      "unavailable_reason": null
+    },
+    {
+      "name": "compound",
+      "description": "Agent 11: ChEMBL bioactivity, property rules and brain-penetration heuristics.",
+      "path": "/v1/agents/compound/run",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Agent 11: ChEMBL bioactivity, property rules and CNS heuristics.",
+        "properties": {
+          "request": {
+            "description": "e.g. \"What does ChEMBL record for donepezil?\"",
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Request",
+            "type": "string"
+          },
+          "hgnc_id": {
+            "anyOf": [
+              {
+                "pattern": "^HGNC:[0-9]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Gene for a compound-target pairing.",
+            "title": "Hgnc Id"
+          },
+          "uniprot_id": {
+            "anyOf": [
+              {
+                "pattern": "^([OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){1,2})$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Its protein; the pair is verified first.",
+            "title": "Uniprot Id"
+          }
+        },
+        "required": [
+          "request"
+        ],
+        "title": "CompoundRequest",
+        "type": "object"
+      },
+      "available": true,
+      "unavailable_reason": null
+    },
+    {
+      "name": "targets",
+      "description": "Agent 12: Open Targets evidence ranking, every association with its datatype breakdown.",
+      "path": "/v1/agents/targets/run",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Agent 12: Open Targets evidence ranking.",
+        "properties": {
+          "query": {
+            "description": "e.g. \"Rank targets for Parkinson disease\".",
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Query",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "title": "TargetsRequest",
+        "type": "object"
+      },
+      "available": true,
+      "unavailable_reason": null
+    },
+    {
+      "name": "pathways",
+      "description": "Agent 13: Reactome membership and STRING network context for a gene.",
+      "path": "/v1/agents/pathways/run",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Agent 13: Reactome membership and STRING network context.",
+        "properties": {
+          "query": {
+            "description": "e.g. \"Which pathways is LRRK2 listed in?\"",
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Query",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "title": "PathwaysRequest",
+        "type": "object"
+      },
+      "available": true,
+      "unavailable_reason": null
+    },
+    {
+      "name": "trials",
+      "description": "Agent 14: the ClinicalTrials.gov landscape for a condition (registry records, not results).",
+      "path": "/v1/agents/trials/run",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Agent 14: the registered-trial landscape for a condition.",
+        "properties": {
+          "question": {
+            "description": "The trials question. Use the condition's full name, not an abbreviation.",
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Question",
+            "type": "string"
+          }
+        },
+        "required": [
+          "question"
+        ],
+        "title": "TrialsRequest",
+        "type": "object"
+      },
+      "available": true,
+      "unavailable_reason": null
+    },
+    {
+      "name": "design",
+      "description": "Agent 17: propose an experiment for a hypothesis; every number traced to a calculation.",
+      "path": "/v1/agents/design/run",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Agent 17: propose an experiment for one hypothesis. A proposal only; nothing is run or filed.",
+        "properties": {
+          "question": {
+            "description": "The hypothesis.",
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Question",
+            "type": "string"
+          },
+          "gene": {
+            "anyOf": [
+              {
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9.:\\-]{0,31}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Gene the hypothesis is about.",
+            "title": "Gene"
+          }
+        },
+        "required": [
+          "question"
+        ],
+        "title": "DesignRequest",
+        "type": "object"
+      },
+      "available": true,
+      "unavailable_reason": null
+    },
+    {
+      "name": "critique",
+      "description": "Agent 18: challenge a claim; a retracted or failing citation blocks it.",
+      "path": "/v1/agents/critique/run",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Agent 18: challenge one claim; a retracted or failing citation blocks it.",
+        "properties": {
+          "claim": {
+            "description": "The claim to challenge.",
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Claim",
+            "type": "string"
+          }
+        },
+        "required": [
+          "claim"
+        ],
+        "title": "CritiqueRequest",
+        "type": "object"
+      },
+      "available": true,
+      "unavailable_reason": null
+    },
+    {
+      "name": "report",
+      "description": "Agent 19: a cited, reviewed report across the agents (budget about $1, 40 steps, 8 calls).",
+      "path": "/v1/agents/report/run",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Agent 19: a cited, reviewed report across the agents (budget about $1, 40 steps, 8 calls).",
+        "properties": {
+          "question": {
+            "description": "e.g. \"Is TREM2 a good therapeutic target for Alzheimer's disease?\"",
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Question",
+            "type": "string"
+          }
+        },
+        "required": [
+          "question"
+        ],
+        "title": "ReportRequest",
+        "type": "object"
+      },
+      "available": true,
+      "unavailable_reason": null
+    }
+  ]
+}

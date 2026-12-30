@@ -1,3 +1,5 @@
+import { demoMode, demoNotFound, demoRunById, demoRunIds, DEMO_NOTICE } from "@/lib/demo";
+import { DEMO_RUNS } from "@/lib/demo-data";
 import { callApi, toResponse } from "@/lib/server-api";
 import { requireSession } from "@/lib/session";
 
@@ -10,6 +12,24 @@ export async function GET(
   request: Request,
   context: { params: Promise<{ runId: string }> },
 ): Promise<Response> {
+  // Demo mode serves the committed sample run of that id and returns before anything paid: no
+  // `callApi`, no key, nothing spent. The session check below is untouched and simply not reached.
+  const mode = demoMode();
+  if (mode.demo) {
+    const { runId: wanted } = await context.params;
+    const recorded = RUN_ID.test(wanted) ? demoRunById(DEMO_RUNS, wanted) : undefined;
+    if (!recorded) {
+      return Response.json(
+        demoNotFound(
+          `There is no sample run with the id "${wanted}". The sample runs are: ` +
+            `${demoRunIds(DEMO_RUNS).join(", ")}. ${DEMO_NOTICE}`,
+        ),
+        { status: 404, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    return Response.json(recorded, { status: 200, headers: { "Cache-Control": "no-store" } });
+  }
+
   // Reading a recorded run costs no model tokens, but it is still the owner's data behind the
   // owner's key, and a run id is guessable enough that it is not a credential.
   const refusal = await requireSession(request);

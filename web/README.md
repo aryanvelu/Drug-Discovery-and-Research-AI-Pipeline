@@ -4,7 +4,17 @@ A Next.js (App Router) + TypeScript + Tailwind app that runs the agents and show
 It deploys to Vercel as-is. The Python agent platform is **not** here: it runs as a FastAPI service
 on Fly.io or Render (owner's split, 2026-12-29), and this app only talks to it over HTTP.
 
-Nothing in this directory changes any Python behaviour. It owns no file outside `web/`.
+It has **two modes**, and which one a deployment is in is decided by its environment variables alone:
+
+* **Live** — the default. It calls the Python service, requires a sign-in, and every run spends money.
+* **Demo, $0** — it serves committed [sample outputs](#demo-mode-the-0-deployment) and calls nothing:
+  no Postgres, no embedding model, no Anthropic spend, no sign-in. This is what the public portfolio
+  deployment runs, because a live backend needs a ~4 GB instance (about $85 a month) just to hold the
+  local embedding model. **The samples are fixture-derived examples of the real pipeline's output
+  shape, not recordings of live runs**, and every page of the demo says so.
+
+Nothing in this directory changes any Python behaviour. It owns no file outside `web/`, except the
+fixture generator `src/bioagents/bench/demo_fixtures.py`, which writes `web/demo/*.json`.
 
 ## Running it locally
 
@@ -31,6 +41,10 @@ with `next start` will not work in a browser — use `npm run dev` locally, or a
 | `BIOAGENTS_API_KEY` | server only | Sent as `Authorization: Bearer <key>`. **Never** prefix this with `NEXT_PUBLIC_`: that prefix inlines a value into JavaScript served to every visitor. |
 | `UI_ACCESS_PASSWORD` | server only | The shared password a person types on `/login`. Required: with it unset, every paid route answers 503. |
 | `UI_SESSION_SECRET` | server only | HMAC key the session cookie is signed with. Required. Not the same value as the password; changing it signs everyone out. |
+| `DEMO_MODE` | server only | `1` turns on [demo mode](#demo-mode-the-0-deployment): committed sample outputs, no backend call, no sign-in, no spend. `0` forces the live mode even with nothing configured. Unset means "demo if there is no backend to call". |
+
+In demo mode **none of the four variables above is used**: no API URL, no key, no password, no
+session secret. That is the whole point — there is nothing to protect, because nothing can be spent.
 
 On Vercel, set all of them under Project → Settings → Environment Variables. Only the
 `NEXT_PUBLIC_` one is exposed to the browser. Generate the two secrets with
@@ -47,6 +61,47 @@ This repository's root is a Python project, so the Vercel project's **Root Direc
 `web`** (Project → Settings → General). Everything else is detected: Next.js, `npm install`,
 `npm run build`. No `vercel.json` is needed and none is committed.
 
+### The exact settings
+
+| Setting | Value |
+| --- | --- |
+| Framework preset | Next.js (detected) |
+| **Root Directory** | **`web`** — not the repository root, which is a Python project |
+| Build command | `npm run build` (detected) |
+| Install command | `npm install` (detected) |
+| Output directory | detected; do not set one |
+| Node version | 22 or later (the default) |
+
+### Option A — the $0 demo (what the public deployment runs)
+
+Set exactly **one** environment variable, for the Production environment (and Preview, if you want
+previews to work the same way):
+
+```
+DEMO_MODE = 1
+```
+
+Set **none** of `NEXT_PUBLIC_API_BASE_URL`, `API_BASE_URL`, `BIOAGENTS_API_KEY`,
+`UI_ACCESS_PASSWORD` or `UI_SESSION_SECRET`. There is no backend to point at, no key to attach and
+nothing to sign in to. **It costs nothing**: Vercel's free tier serves it, there is no Postgres, no
+embedding model and no Anthropic call, and no request from it can spend a cent. Deploy and open the
+URL — every page carries the sample-output notice, and the six sample runs are linked from the home
+page.
+
+Strictly, `DEMO_MODE=1` is belt and braces here: with no API URL and no key, the app falls into demo
+mode by itself. Setting it explicitly is better anyway — it states the intent, and it keeps working
+if someone later adds an API URL without meaning to make the deployment live.
+
+### Option B — live, against a real backend
+
+Set `NEXT_PUBLIC_API_BASE_URL` (or `API_BASE_URL`), `BIOAGENTS_API_KEY`, `UI_ACCESS_PASSWORD` and
+`UI_SESSION_SECRET` as described under [Configuration](#configuration), and leave `DEMO_MODE` unset.
+Read the release blocker in `docs/DEPLOY.md` section 6 first: the spend ceiling on the Anthropic key
+is still the owner's to set and nothing in this repository substitutes for it.
+
+Changing `DEMO_MODE` (like changing either secret) needs a **redeploy**, because the middleware
+bundle is built per deployment.
+
 The Python service is deployed separately (Fly.io / Render) and only needs to accept requests from
 this app's server, not from browsers — all traffic to it originates server-side.
 
@@ -60,9 +115,89 @@ is still open and only the owner can do it: set a spend ceiling and a billing al
 Anthropic key this deployment uses.** That is the only control in the chain that fails closed if
 everything else is wrong.
 
+## Demo mode: the $0 deployment
+
+### What the samples are, and are not
+
+They are **sample outputs: fixture-derived examples of the real pipeline's output shape, not results
+of a live run.** No live run happened. No agent ran, no model was called and no database was read to
+produce them. `src/bioagents/bench/demo_fixtures.py` builds them by calling this repository's real
+chart builders in `src/bioagents/viz/` over its real test sample data in `tests/viz/samples.py`, and
+writes `web/demo/agents.json` and `web/demo/runs.json`:
+
+```bash
+# from the repository root
+PYTHONPATH=src:. python -m bioagents.bench.demo_fixtures
+```
+
+Nothing in those files is hand-written. Every coordinate, caption, excluded row and exclusion reason
+is what `bioagents.viz` produced; the agent list is built from `bioagents.api.schemas`' own request
+models, so the demo's forms are generated from the same JSON schemas a live API publishes.
+
+This is said **in the UI**, not only here: a band across the top of every page, and again directly
+above every result, where someone reading a chart is actually looking. A portfolio piece that
+overstates what it is, is worse than one that is modest and exact — an employer who notices the
+overstatement has learned the wrong thing about the author. `tests/demo-mode.test.ts` walks `app/` on
+disk and fails if a page is added that is not demo-aware.
+
+Two smaller honesty consequences, both asserted in the tests:
+
+* **`usage` is `null`, never zero.** No model was called, so there is no token count and no cost. The
+  result view already renders a null usage as "this run reported no cost"; zeros would say the run was
+  free, which is a different and false claim.
+* **An agent with no sample says so.** Asking the demo to run `report` gets a 404 naming the six
+  agents that do have one. It never invents a result.
+
+### The charts are real, and really rendered
+
+This app has no charting library on purpose, and the demo did not add one. `components/Chart.tsx`
+draws a `ChartSpec` as interactive SVG, and in demo mode it is handed the spec straight out of
+`web/demo/runs.json` — so what a visitor sees is **the production chart code drawing real
+`src/bioagents/viz/` output**, not a picture of a chart. A pre-rendered SVG from `viz/render.py`
+would have been simpler and would have proved less: it would show that matplotlib works, not that
+this UI's chart layer does, and it could not have kept the `excluded[]` rules (never plotting a
+withheld value, listing it with its reason instead) visible as behaviour rather than as pixels.
+
+Seven charts across six runs, one per builder, enumerated from `bioagents.viz.__all__` so that a
+seventh builder added later makes the generator fail rather than quietly go undemoed:
+
+| Run id | Agent | Chart |
+| --- | --- | --- |
+| `demo-genomics-volcano` | 5 — genomics | volcano plot (scatter), two genes excluded |
+| `demo-singlecell-celltypes` | 9 — singlecell | expression by author cell type (bar), one excluded |
+| `demo-dock-scores` | 10 — dock | docking scores (barh), one unscored compound excluded |
+| `demo-targets-evidence` | 12 — targets | evidence by datatype (stacked bar), one component excluded |
+| `demo-pathways-enrichment` | 13 — pathways | enrichment dot plot, two unusable terms excluded |
+| `demo-trials-landscape` | 14 — trials | registry counts by phase and by status |
+
+### Why the demo routes are open, and why that is not a hole
+
+The release blocker in `docs/DEPLOY.md` section 6 is about a stranger **spending the owner's money**.
+A demo route reads a committed JSON file: it never calls `callApi`, never attaches an API key and
+never reaches the Python service. It costs exactly what `/api/health` costs, which is nothing — and
+`/api/health` has been open for that same reason since the day the door was built. A password in
+front of a portfolio piece that cannot spend anything is friction, not security.
+
+The door is not weakened, and that is checked rather than asserted:
+
+* `requireSession()` is still called in **every** paid route handler. The demo branch sits *in front
+  of* it and returns early; it never replaces it. With `DEMO_MODE` off and a backend configured, the
+  behaviour is exactly what it was before demo mode existed — `curl` still gets `401`.
+* `tests/routes-guarded.test.ts` enumerates `app/api/` on disk and fails if a route that can reach
+  `callApi` loses its guard, **and** if a route that can serve a fixture stops asking `demoMode()` or
+  stops branching on its answer. It reads the source with comments stripped, because an earlier
+  version of that check passed a mutated middleware whose doc comment still described the guard.
+* The middleware's one bypass must be `if (demoMode().demo) return NextResponse.next();`, and every
+  `NextResponse.next()` in the file must be conditional.
+
+Five mutations were run against these tests — switch stuck off, switch stuck on, a paid route's
+`requireSession` deleted, a demo branch ungated, and the middleware's bypass made unconditional — and
+each one fails the suite. See the ticket's report for the counts.
+
 ## Access control
 
-**Nothing that can spend money is reachable without signing in.** A `curl` against
+**In live mode, nothing that can spend money is reachable without signing in.** (In demo mode nothing
+can spend money at all; see [Demo mode](#demo-mode-the-0-deployment) for why its routes are open.) A `curl` against
 `/api/agents/report/run` with no credential gets `401`, and so does one with a forged or expired
 cookie. CORS is not the control — it is browser-only and `curl` ignores it.
 
@@ -153,6 +288,10 @@ browser. The build output under `.next/static/` contains neither the key nor the
 | `/api/auth/login` | route handler | Exchanges the access password (in the request **body**) for a signed session cookie. |
 | `/api/auth/logout` | route handler | Clears the session cookie. |
 
+In demo mode the three proxy routes answer from `web/demo/*.json` and return before the session check
+and before `callApi`, `/api/health` reports `{reachable: false, demo: true}` with the reason, and
+`/login` says there is nothing to sign in to. Everything else is unchanged.
+
 ### Long runs on Vercel
 
 A run takes 30 s to 4 minutes. The run proxy asks for `maxDuration = 300` and gives up at 280 s so
@@ -223,3 +362,7 @@ easier to guarantee in ~700 lines of our own SVG than to bolt onto a general-pur
 is no component framework, no state-management library and no auth SDK: the sign-in in
 [Access control](#access-control) is HMAC-SHA256 over Web Crypto, which both the edge runtime and
 Node already provide, and `npm test` runs on Node's own test runner. Neither added a package.
+
+[Demo mode](#demo-mode-the-0-deployment) added none either: the fixtures are plain JSON imports, the
+switch is three environment-variable reads, and the charts are drawn by the same `Chart.tsx` that
+draws a live run's.

@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { fetchAgents, runAgent } from "@/lib/client-api";
 import { buildBody, fieldsFor, type FormField } from "@/lib/schema";
@@ -14,6 +15,7 @@ import {
   type UiError,
 } from "@/lib/types";
 import { AgentForm } from "./AgentForm";
+import { DemoNotice } from "./DemoNotice";
 import { ErrorPanel } from "./ErrorPanel";
 import { ResultView } from "./ResultView";
 import { RunProgress } from "./RunProgress";
@@ -28,6 +30,12 @@ import { RunProgress } from "./RunProgress";
  * other but marked unrunnable, with its form and its run button disabled and the service's own reason
  * shown. It is never hidden: "this capability exists and is not configured here" is a different fact
  * from "there is no such agent", and only the first one is worth asking an administrator about.
+ *
+ * **In demo mode nothing is run.** `demo` is decided on the server (see `app/page.tsx`) and passed
+ * down, so the browser never has its own opinion about it. Every sentence that would be a lie in a
+ * demo is replaced rather than hidden: the button says it is showing a sample, the "costs real money"
+ * warning is replaced by what is actually happening, and the sample's notice is rendered directly
+ * above the result where someone reading a chart is actually looking.
  */
 
 type Phase =
@@ -46,7 +54,17 @@ function readAgents(result: unknown): AgentDescriptor[] {
   return list.filter(isAgentDescriptor).sort((left, right) => left.name.localeCompare(right.name));
 }
 
-export function AgentRunner({ initialAgent }: { initialAgent?: string }) {
+export function AgentRunner({
+  initialAgent,
+  demo = false,
+  sampleRuns = [],
+}: {
+  initialAgent?: string;
+  /** True when this deployment serves committed sample outputs and runs nothing. */
+  demo?: boolean;
+  /** The sample runs, as permalinks to offer. Empty when not in demo mode. */
+  sampleRuns?: readonly { runId: string; agent: string }[];
+}) {
   const router = useRouter();
   const [agents, setAgents] = useState<AgentDescriptor[]>([]);
   const [listError, setListError] = useState<UiError | null>(null);
@@ -215,15 +233,22 @@ export function AgentRunner({ initialAgent }: { initialAgent?: string }) {
                 className="rounded bg-slate-900 px-4 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-400"
               >
                 {phase.state === "running"
-                  ? "Running…"
+                  ? demo
+                    ? "Loading the sample…"
+                    : "Running…"
                   : blocked
                     ? `${agent?.name ?? "This agent"} cannot run here`
-                    : `Run ${agent?.name ?? "agent"}`}
+                    : demo
+                      ? `Show the sample output for ${agent?.name ?? "agent"}`
+                      : `Run ${agent?.name ?? "agent"}`}
               </button>
               <span className="text-sm text-[color:var(--muted)]">
                 {blocked
                   ? "Pick another agent, or ask whoever runs this deployment to configure this one."
-                  : "A run takes 30 seconds to 4 minutes and costs real money. The cost is shown with the result."}
+                  : demo
+                    ? "No agent is run here and nothing is charged: this returns a committed sample " +
+                      "output. Agents with no sample say so instead of pretending."
+                    : "A run takes 30 seconds to 4 minutes and costs real money. The cost is shown with the result."}
               </span>
             </div>
           </form>
@@ -234,9 +259,44 @@ export function AgentRunner({ initialAgent }: { initialAgent?: string }) {
         <RunProgress agent={selected} startedAt={phase.startedAt} onCancel={cancel} />
       ) : null}
 
-      {phase.state === "failed" ? <ErrorPanel error={phase.error} title="The run failed" /> : null}
+      {phase.state === "failed" ? (
+        <ErrorPanel
+          error={phase.error}
+          title={demo ? "There is no sample for that agent" : "The run failed"}
+        />
+      ) : null}
 
-      {phase.state === "done" ? <ResultView agent={selected} envelope={phase.envelope} /> : null}
+      {phase.state === "done" ? (
+        <div className="flex flex-col gap-3">
+          {demo ? <DemoNotice variant="inline" /> : null}
+          <ResultView agent={selected} envelope={phase.envelope} />
+        </div>
+      ) : null}
+
+      {demo && sampleRuns.length > 0 ? (
+        <section
+          aria-labelledby="samples-heading"
+          className="rounded border border-[color:var(--line)] bg-white p-4"
+        >
+          <h2 id="samples-heading" className="m-0 text-lg font-semibold">
+            The sample outputs, by permalink
+          </h2>
+          <p className="m-0 mt-1 text-sm text-[color:var(--muted)]">
+            One per chart the pipeline can draw. Each opens the same page a real run's permalink would,
+            with the same notice on it.
+          </p>
+          <ul className="m-0 mt-2 list-disc pl-5 text-sm">
+            {sampleRuns.map((sample) => (
+              <li key={sample.runId}>
+                <Link href={`/runs/${sample.runId}`} className="text-blue-800 underline">
+                  {sample.runId}
+                </Link>{" "}
+                <span className="text-[color:var(--muted)]">— agent {sample.agent}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
 
       <section
         aria-labelledby="lookup-heading"
@@ -246,8 +306,11 @@ export function AgentRunner({ initialAgent }: { initialAgent?: string }) {
           Open a recorded run
         </h2>
         <p className="m-0 mt-1 text-sm text-[color:var(--muted)]">
-          Every run has a permalink. Paste a run id to open the result a colleague shared, or to
-          pick up a run whose request timed out in the browser while the server kept going.
+          {demo
+            ? "Every run has a permalink. In this demonstration the only ids that resolve are the " +
+              "sample ones listed above; any other id says plainly that there is no such sample."
+            : "Every run has a permalink. Paste a run id to open the result a colleague shared, or to " +
+              "pick up a run whose request timed out in the browser while the server kept going."}
         </p>
         <form
           className="mt-2 flex flex-wrap items-end gap-2"
