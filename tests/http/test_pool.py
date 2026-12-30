@@ -317,3 +317,55 @@ def test_an_empty_pool_closes_cleanly() -> None:
     pool.close()
     assert pool.is_closed
     assert pool.names == ()
+
+
+# --------------------------------------------------------------------------------------------
+# What the pool does NOT own: per-host request spacing (ticket T21 finding 2).
+#
+# The module docstring used to say each client kept its own per-host last-request timestamp and that
+# two clients for different sources were independent. Both became false when the shared throttle
+# landed, and a docstring is only worth correcting if something pins the fact it now states -- so
+# these two tests are the pin. They are about `genomics.throttle`, deliberately asserted from the
+# pool's own test file, because the pool's docstring is what makes the claim.
+
+
+def test_two_pool_slots_share_one_per_host_clock() -> None:
+    """Different sources, one process-wide throttle: the spacing is per host, not per client object."""
+    from bioagents.genomics.cache import GenomicsHTTPClient
+    from bioagents.genomics.throttle import shared_throttle
+
+    host = "t21-pool-doc-check.invalid"
+    with HttpClientPool() as pool:
+        genomics = pool.get("genomics", GenomicsHTTPClient)
+        variants = pool.get("variants", GenomicsHTTPClient)
+
+        assert genomics is not variants  # two clients, as the pool promises
+        assert genomics._throttle is variants._throttle is shared_throttle()
+
+        # A slot taken through one client is visible to the other: that is the whole point.
+        genomics._throttle.wait_for_slot(host, 0.0, sleep=lambda _seconds: None)
+        assert variants._throttle.last_request_at(host) is not None
+
+
+def test_a_client_with_an_injected_clock_keeps_a_private_clock() -> None:
+    """The accepted twin: the shared clock is for the default clock only, so tests stay isolated.
+
+    Same shape as the test above -- two clients, one host -- but one of them injects a clock, which
+    must keep it off the shared throttle entirely. An over-wide reading of "spacing is process-wide"
+    would put a fake clock's timestamps in the same dictionary as `time.monotonic`'s and compute
+    nonsense waits from the mixture.
+    """
+    from bioagents.genomics.cache import GenomicsHTTPClient
+    from bioagents.genomics.throttle import shared_throttle
+
+    host = "t21-pool-doc-twin.invalid"
+    with HttpClientPool() as pool:
+        pooled = pool.get("genomics", GenomicsHTTPClient)
+        injected = pool.get("fake-clock", lambda: GenomicsHTTPClient(clock=lambda: 1000.0))
+
+        assert pooled._throttle is shared_throttle()
+        assert injected._throttle is not shared_throttle()
+
+        injected._throttle.wait_for_slot(host, 0.0, sleep=lambda _seconds: None)
+        assert injected._throttle.last_request_at(host) == 1000.0
+        assert pooled._throttle.last_request_at(host) is None

@@ -39,8 +39,12 @@ from bioagents.http.pool import HttpClientPool
 
 _log = logging.getLogger(__name__)
 
-# Methods whose calls are serialised on the shared embedder (see `_SharedEmbedder`).
-_EMBED_METHODS = frozenset({"embed", "embed_query", "embed_documents"})
+# Methods whose calls are serialised on the shared embedder (see `_SharedEmbedder`). Every one of them
+# reaches the single underlying model object: the three `embed*` methods run `SentenceTransformer.encode`,
+# and `count_tokens` calls the model's tokenizer (`retrieval/local_embedder.py`). Serialising the three and
+# leaving the fourth open left the tokenizer reachable from several request threads at once, which is the
+# same shared object with none of the protection (ticket T21 finding 4).
+_EMBED_METHODS = frozenset({"embed", "embed_query", "embed_documents", "count_tokens"})
 
 
 class AgentUnavailable(RuntimeError):
@@ -158,16 +162,23 @@ class Runner(Protocol):
 
 
 class _SharedEmbedder:
-    """One embedder shared by every run in this process, with its embedding calls serialised.
+    """One embedder shared by every run in this process, with every call into the model serialised.
 
-    Everything else (`dim`, `max_tokens`, the tokenizer) is forwarded untouched, and an attribute the
-    wrapped embedder does not have still raises `AttributeError`, so `hasattr(embedder, "embed_query")`
-    keeps telling the truth -- retrieval branches on exactly that (contract: `QueryEmbedder`).
+    Serialised: the three `embed*` methods **and** `count_tokens`, which is how the one tokenizer is
+    reached (the chunker asks the embedder to size text while another request may be embedding). Locking
+    the embedding calls alone still let two threads into the shared model through `count_tokens`.
+
+    Plain data (`dim`, `max_tokens`, `query_prefix`) is forwarded untouched, and an attribute the wrapped
+    embedder does not have still raises `AttributeError`, so `hasattr(embedder, "embed_query")` keeps
+    telling the truth -- retrieval branches on exactly that (contract: `QueryEmbedder`).
     """
 
     def __init__(self, inner: Any) -> None:
         self._inner = inner
-        self._lock = threading.Lock()
+        # Re-entrant: an inner method that reaches another locked name *through this wrapper* would
+        # otherwise deadlock on itself. `LocalEmbedder` calls its own `count_tokens` directly on itself
+        # and so never does, but one lock that cannot self-deadlock is the cheaper invariant to keep.
+        self._lock = threading.RLock()
 
     def __getattr__(self, name: str) -> Any:
         target = getattr(self._inner, name)  # AttributeError propagates on purpose
