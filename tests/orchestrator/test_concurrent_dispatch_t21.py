@@ -439,6 +439,59 @@ def test_a_specialists_own_steps_are_replayed_as_one_block_in_plan_order(tmp_pat
     assert own == [f"{agent}:{i}" for agent in IDS for i in range(3)], "steps interleaved or were lost"
 
 
+def test_the_real_run_specialist_logs_into_the_buffer_and_nothing_leaks_live(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`_run_specialist_buffered` against the REAL `run_specialist`, not a stub of it.
+
+    Verified by calling: the adapter's own wrapper step (`specialist:<agent>`) and the agent's relayed steps
+    must all land in the returned buffer, and NOTHING may reach the report's logger until `_replay` puts it
+    there. A stubbed `run_specialist` could not show that, because the step relay is inside it.
+    """
+    from dataclasses import replace as dataclass_replace
+
+    from bioagents.orchestrator import adapters
+    from bioagents.orchestrator.models import SpecialistTask
+
+    def fake_call(env: Any, task: Any, log: Any) -> Any:
+        log.log("tool", "vector_search", {"query": task.question}, output={"chunks": []})
+        return AgentResultLike(agent=task.agent)
+
+    monkeypatch.setitem(adapters.ADAPTERS, "literature_qa", (fake_call, lambda report, producer: []))
+    world = four_specialist_world(tmp_path, monkeypatch, calls=0)
+    monkeypatch.setattr(orch, "run_specialist", adapters.run_specialist)  # undo World's stub: the real one here
+    run = orch._Run(question=ORCH_Q, run_id=world.logger.run_id, settings=world.settings,
+                    env=dataclass_replace(world.env, conn_factory=_no_conn), log=world.logger,
+                    budget=orch.Budget.from_settings(world.settings),
+                    llm=orch.BudgetedLLM(world.env.llm, orch.Budget.from_settings(world.settings)),
+                    out_dir=world.out, now=lambda: NOW, max_parallel=4)
+    before = len(world.sink.records)
+    result, records, calls = orch._run_specialist_buffered(
+        run, SpecialistTask(agent="literature_qa", question="What is known about TREM2?"))
+    assert result.status == "refused" and calls == 0
+    # the agent's own step, the adapter's "ledger: skipped" guard step (logged straight on `env.step_logger`,
+    # so this is what proves the WHOLE adapter logs into the buffer), and the adapter's wrapper step last
+    assert [(r.kind, r.name) for r in records] == [("tool", "vector_search"), ("guard", "ledger"),
+                                                   ("guard", "specialist:literature_qa")]
+    assert len(world.sink.records) == before, "a concurrent specialist's steps must not reach the report live"
+    orch._replay(run, records)
+    assert [(r.kind, r.name) for r in world.sink.records[before:]] == [(r.kind, r.name) for r in records]
+
+
+class AgentResultLike:
+    """A refused specialist report: refused means no ledger write and no curation, so no database is needed."""
+
+    def __init__(self, agent: str) -> None:
+        self.status = "refused"
+        self.message = "nothing to answer from"
+        self.findings: list[Any] = []
+        self.claims: list[Any] = []
+        self.agent = agent
+
+
+def _no_conn() -> Any:
+    raise AssertionError("a refused specialist must not reach the database")
+
+
 # ============================================================ the shared embedder
 
 
