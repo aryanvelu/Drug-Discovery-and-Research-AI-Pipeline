@@ -135,6 +135,42 @@ class _RelaySink:
                          duration_ms=record.duration_ms, meta=record.meta)
 
 
+class _LockedEmbedder:
+    """One shared embedder, entered by one caller at a time (ticket T21, for concurrently dispatched specialists).
+
+    The specialists of one report share the process's embedder: by default `LocalEmbedder`, one in-process
+    bge/torch model, whose `encode` and `tokenizer` were written for one caller (and whose threading
+    guarantees neither sentence-transformers nor this project documents). Nothing about a call changes here:
+    same method, same arguments, same result, in each specialist's own order. Callers are only kept from
+    entering the model at the same moment.
+
+    Attribute access is forwarded, so `getattr(embedder, "embed_query", None)` (`retrieval/search.py:131`) and
+    `getattr(embedder, "count_tokens", None)` (`ingest/chunker.py:222`) still find the method on an embedder
+    that has one -- and still find nothing on one that does not (`OpenAIEmbedder`, `FakeEmbedder`), because
+    the inner object's own `AttributeError` is what propagates.
+    """
+
+    def __init__(self, inner: Any, lock: Any) -> None:
+        self._inner = inner
+        self._lock = lock
+
+    def __getattr__(self, name: str) -> Any:
+        value = getattr(self._inner, name)  # an AttributeError here is the inner embedder's own answer
+        if not callable(value):
+            return value
+
+        def guarded(*args: Any, **kwargs: Any) -> Any:
+            with self._lock:
+                return value(*args, **kwargs)
+
+        return guarded
+
+
+def locked_embedder(embedder: Any, lock: Any) -> Any:
+    """`embedder` with every call serialised by `lock`; the embedder itself when there is no lock."""
+    return embedder if lock is None else _LockedEmbedder(embedder, lock)
+
+
 _USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
 
 
