@@ -706,7 +706,6 @@ def target_evidence_spec(ranking: Any, *, top_n: int = 10, title: str | None = N
             component = next(
                 (item for item in _rows(row.get("components")) if _text(item.get("name"), 40) == name), None
             )
-            weighted = _number(component.get("weighted")) if component is not None else 0.0
             if component is not None and not component.get("present", True):
                 # Excluded means not plotted: the row keeps its reason and its place in the excluded
                 # count, and contributes no segment (the stacked drawer reads a missing label as 0.0).
@@ -714,8 +713,23 @@ def target_evidence_spec(ranking: Any, *, top_n: int = 10, title: str | None = N
                     ChartPoint(label=f"{label} / {name}", reason="Open Targets lists no evidence of these datatypes")
                 )
                 continue
+            if component is None:
+                # The row carries no component of this datatype at all: a true zero, and exactly what the
+                # note below describes to the reader.
+                weighted = 0.0
+            else:
+                weighted = _number(component.get("weighted"))
+                if weighted is None:
+                    # The datatype is there but its contribution is unreadable (null, a string, NaN, inf).
+                    # Drawn at 0.0 it would assert the note's meaning -- "Open Targets lists no evidence of
+                    # that datatype" -- which is a claim this row does not make (ticket T20 finding 4).
+                    excluded.append(ChartPoint(
+                        label=f"{label} / {name}",
+                        reason="the weighted contribution for this datatype could not be read",
+                    ))
+                    continue
             note = "text-mined co-mention" if component is not None and component.get("text_mined") else ""
-            points.append(ChartPoint(label=label, value=weighted if weighted is not None else 0.0, note=note))
+            points.append(ChartPoint(label=label, value=weighted, note=note))
         series.append(
             ChartSeries(
                 name=name, points=points, hatch=hatches[index % len(hatches)],

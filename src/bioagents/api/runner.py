@@ -79,12 +79,27 @@ class Capability:
         return f"{self.requirement} and this deployment has none"
 
 
-# Agents 1-4 call NCBI with a contact address (E-utilities requires one); agent 10 shells out to the
-# hand-installed AutoDock Vina binary, which no container image contains.
+def _contact_configured(settings: Settings) -> bool:
+    """Whether `NCBI_EMAIL` holds an address the clients that demand one will accept.
+
+    Deliberately the *same* test those clients apply -- non-empty, an `@`, no whitespace -- as written in
+    `literature.ncbi.NCBIClient.__init__` and `structure.sources.StructureHttp.__init__`. It has to match
+    in both directions: a looser test here lists an agent as available and then lets a `ValueError` out of
+    its wiring (ticket T20 finding 1), and a stricter one refuses runs those clients would have accepted.
+    """
+    email = (settings.ncbi_email or "").strip()
+    return bool(email) and "@" in email and not any(character.isspace() for character in email)
+
+
+# Two hosts demand a contact address and read it from the same setting: NCBI E-utilities (agents 1-4,
+# through `NCBIClient`) and AlphaFold DB, which answers 403 to an anonymous agent (agents 6, 7, 8 and 10,
+# through `StructureHttp` -- each of those four wires `_structure_http`). One capability rather than two,
+# because the two clients want the same variable and test it identically; agent 10 additionally shells out
+# to the hand-installed AutoDock Vina binary, which no container image contains.
 NCBI_CONTACT: Final = Capability(
-    agents=frozenset({"ask"}),
-    requirement="agents 1-4 need a contact address for NCBI (NCBI_EMAIL)",
-    configured=lambda settings: bool(settings.ncbi_email),
+    agents=frozenset({"ask", "variant", "transcripts", "structure", "dock"}),
+    requirement="agents 1-4, 6, 7, 8 and 10 need a valid contact address for NCBI and AlphaFold DB (NCBI_EMAIL)",
+    configured=_contact_configured,
 )
 VINA_BINARY: Final = Capability(
     agents=frozenset({"dock"}),
@@ -373,7 +388,9 @@ class AgentRunner:
         from bioagents.literature.ncbi import NCBIClient
 
         email = self._settings.ncbi_email
-        if not email:  # `_check_available` has already said so; never let an empty contact reach NCBI
+        # `_check_available` has already said so; never let an unusable contact reach NCBI. The same
+        # predicate as the gate, so this backstop cannot come to accept an address the gate refuses.
+        if not NCBI_CONTACT.configured(self._settings):
             raise AgentUnavailable(NCBI_CONTACT.requirement)
         # A placeholder id carrying the Postgres sink: the pipeline re-points the logger at the run row it
         # creates, and keeps the sinks, so the steps land on that row (as `cli.cmd_ask` does).

@@ -83,6 +83,7 @@ from bioagents.orchestrator.models import (
     ReportStatement,
     SpecialistName,
     SpecialistTask,
+    _rates_for_prompt,
     call_cost_usd,
 )
 from bioagents.singlecell.tools import round_for_display
@@ -218,21 +219,38 @@ class Budget:
         """Upper-bound USD for one call before it is sent: the input tokens of the previous call in the same loop
         (FIRST_CALL_INPUT_TOKENS for a loop's first call) at the cache-write rate (CACHE_WRITE_INPUT_MULTIPLIER
         times the input price, the most an input token can cost with caching on, e.g. after a 5-minute cache
-        expiry), plus `max_tokens` at the output price. None when the model has no price."""
+        expiry), plus `max_tokens` at the output price. None when the model has no readable price.
+
+        The rates come from `_rates_for_prompt` at that same prompt size, so a tiered price is projected at
+        the tier the call will actually be billed at: projecting a 150K-token Haiku prompt at the base rates
+        under-projects it fivefold, and the cap is then crossed by the very call this guard exists to refuse
+        (ticket T20 finding 3). `None` means "unknown" here exactly as it does in `cost_usd`, and
+        `before_call` refuses on it -- an unreadable price must never be spent as $0.00.
+        """
         price = self.prices.get(request.model)
         if price is None:
             return None
         tokens_in = FIRST_CALL_INPUT_TOKENS
         if len(request.messages) > 1:
             tokens_in = self._last_input.get(_loop_key(request), FIRST_CALL_INPUT_TOKENS)
-        input_rate = max(1.0, CACHE_WRITE_INPUT_MULTIPLIER) * price[0]
-        return (tokens_in * input_rate + request.max_tokens * price[1]) / 1_000_000
+        rates = _rates_for_prompt(price, tokens_in)
+        if rates is None:
+            return None  # the one fail-closed reading of a price shape, shared with `call_cost_usd`
+        input_rate = max(1.0, CACHE_WRITE_INPUT_MULTIPLIER) * rates[0]
+        return (tokens_in * input_rate + request.max_tokens * rates[1]) / 1_000_000
 
-    def _spend_stop(self, model: str | None, projected: float = 0.0) -> str | None:
-        """Why no further model call is allowed, or None."""
+    def _spend_stop(self, model: str | None, projected: float | None = 0.0) -> str | None:
+        """Why no further model call is allowed, or None.
+
+        `projected` is None when the next call's cost could not be worked out at all, which is as blocking
+        as an unknown cost so far: it must not arrive here as 0.0.
+        """
         if model is not None and model not in self.prices:
             return (f"cost unknown: model {model!r} has no price in Settings.model_prices_usd_per_mtok, so the "
                     "budget is treated as exceeded")
+        if projected is None:
+            return (f"cost unknown: the price on file for model {model!r} cannot be read, so the next call's "
+                    "cost is unknown and the budget is treated as exceeded")
         cost = self.cost_usd()
         if cost is None:
             return "cost unknown: a model used in this report has no price, so the budget is treated as exceeded"
@@ -257,7 +275,7 @@ class Budget:
         `max_usd`, so the cap is not crossed by the call itself."""
         with self._lock:
             projected = self.projected_cost(request) if request is not None and model in self.prices else 0.0
-            reason = self._spend_stop(model, projected or 0.0)
+            reason = self._spend_stop(model, projected)  # None stays None: `_spend_stop` refuses on it
             if reason is not None:
                 raise BudgetExceeded(self._stop(reason))
             self.steps += 1
