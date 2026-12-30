@@ -1,11 +1,17 @@
 "use client";
 
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useState } from "react";
 
-/** Clears the session cookie and returns to the sign-in form. */
+/**
+ * Clears the session cookie and returns to the sign-in form.
+ *
+ * It lives in the shared header, so it hides itself on `/login`: offering to sign out of the page
+ * you sign in on reads as a bug to anyone looking at this as a portfolio piece.
+ */
 export function SignOutButton() {
   const router = useRouter();
+  const pathname = usePathname();
   const [busy, setBusy] = useState(false);
 
   async function signOut(): Promise<void> {
@@ -19,6 +25,8 @@ export function SignOutButton() {
     router.refresh();
     setBusy(false);
   }
+
+  if (pathname === "/login") return null;
 
   return (
     <button
