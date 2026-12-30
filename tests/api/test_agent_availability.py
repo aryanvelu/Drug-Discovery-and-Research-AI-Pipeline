@@ -198,8 +198,12 @@ def test_without_an_ncbi_contact_only_the_agents_that_need_one_are_marked(tmp_pa
         entries = listed(client)
     # Written out, not derived from the capability: a test that reads the same constant the code reads
     # would still pass if someone widened that constant to block an agent that needs no NCBI contact.
-    assert marked_unavailable_from(entries) == {"ask"}
-    assert set(runner_module.NCBI_CONTACT.agents) == {"ask"}
+    # T20 widened it from {"ask"} to these five, because variant, transcripts, structure and dock all
+    # build the structure client, which refuses an anonymous contact exactly as the NCBI client does --
+    # so they were listed available and then 500'd. The literal list is the point: it must be edited
+    # deliberately, with a reason, and never derived from the thing it checks.
+    assert marked_unavailable_from(entries) == {"ask", "dock", "structure", "transcripts", "variant"}
+    assert set(runner_module.NCBI_CONTACT.agents) == {"ask", "dock", "structure", "transcripts", "variant"}
     assert entries["ask"]["unavailable_reason"] == runner_module.NCBI_CONTACT.reason
     # The accepted twin: every other agent is still offered, with no reason attached.
     for name, entry in entries.items():
@@ -223,7 +227,7 @@ def test_a_deployment_with_nothing_configured_marks_both_and_still_lists_all_fou
     with client_for(settings_with(tmp_path, ncbi=False, vina=False)) as client:
         entries = listed(client)
     assert len(entries) == 14, "an unrunnable agent is marked, never dropped from the list"
-    assert marked_unavailable_from(entries) == {"ask", "dock"}
+    assert marked_unavailable_from(entries) == {"ask", "dock", "structure", "transcripts", "variant"}
 
 
 def test_the_descriptor_stays_additive_for_a_client_that_knows_nothing_about_availability(

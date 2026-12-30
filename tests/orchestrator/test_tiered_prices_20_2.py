@@ -206,18 +206,27 @@ def test_an_unpriced_model_is_refused_by_the_budget_before_the_request_is_sent()
 
 
 def test_an_unreadable_price_stops_the_report_as_soon_as_it_is_measured() -> None:
-    """A price agent 19 cannot read is not a free model: the measured cost becomes unknown, which the budget
-    treats as exceeded, so the next call is refused. (The first call is still sent: the projection reads
-    price[0] / price[1], which a malformed tuple may still carry. Recorded, not asserted as desirable.)"""
+    """A price agent 19 cannot read is not a free model: the cost is unknown, which the budget treats as
+    exceeded, so NOT EVEN THE FIRST CALL is sent.
+
+    This test used to record the opposite and say so: the first call went out, because the projection
+    read `price[0]` / `price[1]`, which a malformed tuple may still carry. T20 made the projection ask
+    `_rates_for_prompt` -- the one reader of a price shape, shared with `call_cost_usd` -- which returns
+    None for a shape it cannot read, and `_spend_stop` now refuses on None rather than coercing it to
+    $0.00. A model that IS in `prices` but priced unreadably was the one path where an unknown cost
+    could still have been spent as if it were free.
+
+    `Settings` validation already refuses a three-item price (line 62), so this shape is reachable only
+    by mutating `b.prices` as below -- which is the point: the budget must not rely on that validation.
+    """
     b = Budget.from_settings(Settings())
     b.prices["m"] = (0.10, 0.50, 100_000)  # type: ignore[assignment]
     fake = FakeLLMClient([text_response("ok", usage=Usage(input_tokens=1_000)), text_response("ok")])
     llm = BudgetedLLM(fake, b)
-    llm.complete(request("m"))
-    assert b.cost_usd() is None
     with pytest.raises(BudgetExceeded):
         llm.complete(request("m"))
-    assert len(fake.requests) == 1 and "cost unknown" in (b.stop_reason or "")
+    assert fake.requests == [], "an unreadable price must stop the call, not bill it as free"
+    assert "cost unknown" in (b.stop_reason or "")
 
 
 # ====================================================================== the superseded ids still price
@@ -265,7 +274,11 @@ def test_the_projection_still_prices_a_long_haiku_call_at_the_base_tier() -> Non
                                                  Message(role="user", content="b")]})
     base_tier = (500_000 * 1.25 * BASE_IN + 4_000 * BASE_OUT) / 1_000_000
     upper_tier = (500_000 * 1.25 * ABOVE_IN + 4_000 * ABOVE_OUT) / 1_000_000
-    assert b.projected_cost(later) == pytest.approx(base_tier)
+    # T20 fixed this: the projection now reads the tier from the same prompt size it already looks up,
+    # so the pre-send guard and the measured cost agree. Before the fix it projected `base_tier` and
+    # the $1 cap could be crossed by the very call the guard exists to stop -- admitted at $0.0208,
+    # billed at $0.0850 -- with the overshoot visible only on the next call.
+    assert b.projected_cost(later) == pytest.approx(upper_tier)
     assert upper_tier == pytest.approx(5 * base_tier)
     # the measured cost of that same call, by contrast, is already the upper tier
     assert b.cost_usd() == pytest.approx(dollars(500_000, ABOVE_IN))
