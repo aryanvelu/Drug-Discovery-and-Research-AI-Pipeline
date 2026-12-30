@@ -29,10 +29,20 @@ factory runs while the lock is held, which is deliberate: these factories only c
 "exactly one client per name, however many threads ask at once" is true by construction rather than
 by luck.
 
-Per-host rate limits are **not** owned here. Each client keeps its own last-request timestamp per
-host, so sharing one client per source makes that spacing hold across every agent in the run
-instead of being restarted by each copy. Two clients for *different* sources that happen to allow
-the same host still have independent timestamps, exactly as before; see the ticket report.
+Per-host rate limits are **not** owned here, and no longer depend on this pool either. They live in
+`bioagents.genomics.throttle`, which holds **one** process-wide `HostThrottle` keyed by host, shared
+by every client built on the default `time.monotonic` clock. So the polite interval this project
+promises NCBI and the EBI now holds per host across the whole process: two clients for *different*
+sources that both reach `eutils.ncbi.nlm.nih.gov` share that host's last-request time, and a client
+built outside this pool is spaced against the pooled ones too. (A client given an **injected** clock
+gets a private throttle instead, because timestamps from different time sources are not comparable;
+that is how tests stay isolated.)
+
+What pooling still buys is therefore connection reuse -- one `httpx` pool per source instead of
+eight, with TCP and TLS setup paid once and the clients actually closed -- not request spacing. The
+earlier version of this paragraph said each client kept its own per-host timestamp and that two
+clients for different sources were independent "exactly as before"; both statements became false
+when the shared throttle landed. See `genomics/throttle.py` for the rule and the ticket report.
 """
 from __future__ import annotations
 

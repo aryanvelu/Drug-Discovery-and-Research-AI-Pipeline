@@ -1,6 +1,7 @@
 """Data models for agent 19's ledger and specialist adapters (contract 19.3)."""
 from __future__ import annotations
 
+import logging
 import math
 import re
 from collections.abc import Mapping, Sequence
@@ -12,6 +13,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from bioagents.agents.claims import Citation, RecordCitation
 from bioagents.config import ModelPrice
+
+# The standard logging path every other module in this package uses; nothing new is introduced here.
+logger = logging.getLogger(__name__)
 
 LedgerKind = Literal["chunk_ref", "computation", "metadata", "critique"]
 EvidenceTier = Literal["literature", "database", "computational_prediction"]
@@ -228,12 +232,23 @@ class StepUsage:
     `by_model` holds the per-model token totals (reporting only -- never priced as one call).
     `cost_usd` is the exact sum of the per-call costs, and is None -- never 0.0 -- when no model call was
     seen or when `unpriced_call` is set, so a caller that fails closed on an unknown cost still does.
+
+    `unreadable_steps` counts the `llm` steps whose recorded usage could not be read at all -- no `meta`
+    mapping, or no `meta["usage"]` mapping. Those steps contribute no tokens and no cost, so a run holding
+    one *understates* what it spent; the count is here so a caller can see that happened instead of being
+    handed a total that silently left calls out (ticket T21 finding 1). It is a **count of unreadable
+    records, not of model calls**: `model_calls` deliberately still excludes them, because the tokens of a
+    call that failed before the API answered are not known and must not be guessed at.
     """
 
     by_model: dict[str, dict[str, int]]
     model_calls: int
     unpriced_call: bool
     cost_usd: float | None
+    # Last, with a default: the two existing callers (`api.runner.usage_from_steps`,
+    # `orchestrator.adapters._with_usage`) construct nothing here and read the fields they already read,
+    # so this is additive -- no caller and no test that builds a StepUsage has to change.
+    unreadable_steps: int = 0
 
 
 def _step_tokens(usage: Mapping[str, Any]) -> dict[str, int]:
@@ -269,20 +284,30 @@ def step_usage(records: Sequence[Any], prices: Mapping[str, ModelPrice]) -> Step
 
     Records are read by attribute (`kind`, `meta`, `name`) rather than by type, because the API layer
     holds them as plain objects; a step with no readable `meta["usage"]` -- a call that failed before the
-    API answered -- reports no tokens and is not counted as a priced call.
+    API answered -- reports no tokens and is not counted as a priced call. It **is** counted in
+    `unreadable_steps` and logged at warning level, because dropping it silently makes the run's cost
+    understate itself with nothing to show that it did (ticket T21 finding 1). Only `llm` steps are
+    counted: a `tool` or `retrieval` step carries no usage and was never a model call.
     """
     by_model: dict[str, dict[str, int]] = {}
     costs: list[float] = []
     unpriced = False
     calls = 0
+    unreadable = 0
     for record in records:
         if getattr(record, "kind", None) != "llm":
             continue
         meta = getattr(record, "meta", None) or {}
         if not isinstance(meta, Mapping):
+            unreadable += 1
+            logger.warning("llm step %r has no readable meta mapping; its tokens are missing from the "
+                           "run's usage", getattr(record, "name", "?"))
             continue
         usage = meta.get("usage")
         if not isinstance(usage, Mapping):
+            unreadable += 1
+            logger.warning("llm step %r records no usage mapping (meta[\"usage\"] is %s); its tokens are "
+                           "missing from the run's usage", getattr(record, "name", "?"), type(usage).__name__)
             continue
         model = _step_model(record, meta)
         call_usage = _step_tokens(usage)
@@ -296,7 +321,8 @@ def step_usage(records: Sequence[Any], prices: Mapping[str, ModelPrice]) -> Step
             costs.append(cost)
         calls += 1
     total = None if (calls == 0 or unpriced) else math.fsum(costs)
-    return StepUsage(by_model=by_model, model_calls=calls, unpriced_call=unpriced, cost_usd=total)
+    return StepUsage(by_model=by_model, model_calls=calls, unpriced_call=unpriced, cost_usd=total,
+                     unreadable_steps=unreadable)
 
 
 class AgentResult(BaseModel):
