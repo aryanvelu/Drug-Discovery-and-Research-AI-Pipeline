@@ -1,4 +1,6 @@
+import Link from "next/link";
 import { LoginForm } from "@/components/LoginForm";
+import { demoMode } from "@/lib/demo";
 import { sessionConfig } from "@/lib/session";
 
 /** Never cached: whether this deployment is configured is read at request time. */
@@ -19,6 +21,33 @@ export default async function LoginPage({
 }) {
   const params = await searchParams;
   const config = sessionConfig();
+  const demo = demoMode();
+
+  // Nothing here can spend money, so there is nothing to sign in to. Saying so beats showing a form
+  // that no password opens, and beats a silent redirect that leaves someone wondering what they missed.
+  if (demo.demo) {
+    return (
+      <div className="flex max-w-2xl flex-col gap-4">
+        <section>
+          <h1 className="m-0 text-xl font-semibold">No sign-in needed</h1>
+          <p className="m-0 mt-1 text-sm text-[color:var(--muted)]">{demo.reason}</p>
+          <p className="m-0 mt-2 text-sm">
+            Every page is open because every page is free: no route in this deployment can reach the
+            agent API, attach an API key or spend a cent, which is the same reason the health endpoint
+            has always been open. The sign-in is still in the code, still enforced by{" "}
+            <code>middleware.ts</code> and by every paid route handler, and comes back the moment a
+            backend is configured.
+          </p>
+          <p className="m-0 mt-2 text-sm">
+            <Link href="/" className="text-blue-800 underline">
+              Go to the sample outputs
+            </Link>
+            .
+          </p>
+        </section>
+      </div>
+    );
+  }
 
   return (
     <div className="flex max-w-2xl flex-col gap-4">

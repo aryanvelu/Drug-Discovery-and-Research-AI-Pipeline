@@ -1,4 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { demoMode } from "@/lib/demo";
 import { authorize, refusalResponse } from "@/lib/session";
 
 /**
@@ -12,10 +13,22 @@ import { authorize, refusalResponse } from "@/lib/session";
  * again for itself, so a wrong matcher here cannot on its own reopen a paid endpoint.
  *
  * It runs on the edge runtime, which has Web Crypto and no filesystem — the HMAC check needs nothing
- * else, which is why the session is a signed token rather than a stored row.
+ * else, which is why the session is a signed token rather than a stored row. `lib/demo.ts` is pure
+ * and reads only environment variables, so it is safe to ask here too.
+ *
+ * **Demo mode opens the whole app, and that is the point.** When `demoMode().demo` is true this
+ * deployment serves committed sample JSON and cannot reach the Python service at all: no route can
+ * attach an API key, call `callApi` or spend a cent, so there is nothing for a password to protect
+ * and a password would only be friction in front of a portfolio piece. It is the same argument that
+ * has always kept `/api/health` open. The guard is not weakened: `requireSession()` is still in every
+ * paid route handler, the demo branches sit in front of it and only fire when demo mode is on, and
+ * `tests/routes-guarded.test.ts` fails if a route that can reach `callApi` ever loses its guard.
  */
 export async function middleware(request: NextRequest): Promise<Response> {
   const { pathname } = request.nextUrl;
+
+  if (demoMode().demo) return NextResponse.next();
+
   const decision = await authorize({
     pathname,
     cookieHeader: request.headers.get("cookie"),
