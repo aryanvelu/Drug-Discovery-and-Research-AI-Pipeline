@@ -14,12 +14,12 @@ import { isArray, isRecord } from "@/lib/types";
 const MAX_DEPTH = 12;
 
 function Scalar({ value }: { value: unknown }) {
-  if (value === null) return <span className="text-[color:var(--muted)]">null</span>;
+  if (value === null) return <span className="text-muted">null</span>;
   if (typeof value === "string") return <span className="break-words">{value}</span>;
   if (typeof value === "number" || typeof value === "boolean") {
     return <span className="tabular-nums">{String(value)}</span>;
   }
-  return <span className="text-[color:var(--muted)]">(not shown)</span>;
+  return <span className="text-muted">(not shown)</span>;
 }
 
 function Node({ name, value, depth }: { name: string; value: unknown; depth: number }) {
@@ -27,7 +27,7 @@ function Node({ name, value, depth }: { name: string; value: unknown; depth: num
     return (
       <li>
         <span className="font-medium">{name}</span>:{" "}
-        <span className="text-[color:var(--muted)]">(nested too deeply to show)</span>
+        <span className="text-muted">(nested too deeply to show)</span>
       </li>
     );
   }
@@ -37,7 +37,7 @@ function Node({ name, value, depth }: { name: string; value: unknown; depth: num
       return (
         <li>
           <span className="font-medium">{name}</span>:{" "}
-          <span className="text-[color:var(--muted)]">empty list</span>
+          <span className="text-muted">empty list</span>
         </li>
       );
     }
@@ -46,9 +46,9 @@ function Node({ name, value, depth }: { name: string; value: unknown; depth: num
         <details>
           <summary className="cursor-pointer">
             <span className="font-medium">{name}</span>{" "}
-            <span className="text-[color:var(--muted)]">({value.length} item(s))</span>
+            <span className="text-muted">({value.length} item(s))</span>
           </summary>
-          <ul className="m-0 list-none border-l border-slate-300 pl-3">
+          <ul className="m-0 list-none border-l border-line pl-3">
             {value.map((item, index) => (
               <Node key={index} name={`${index}`} value={item} depth={depth + 1} />
             ))}
@@ -64,7 +64,7 @@ function Node({ name, value, depth }: { name: string; value: unknown; depth: num
       return (
         <li>
           <span className="font-medium">{name}</span>:{" "}
-          <span className="text-[color:var(--muted)]">empty object</span>
+          <span className="text-muted">empty object</span>
         </li>
       );
     }
@@ -73,9 +73,9 @@ function Node({ name, value, depth }: { name: string; value: unknown; depth: num
         <details>
           <summary className="cursor-pointer">
             <span className="font-medium">{name}</span>{" "}
-            <span className="text-[color:var(--muted)]">({entries.length} field(s))</span>
+            <span className="text-muted">({entries.length} field(s))</span>
           </summary>
-          <ul className="m-0 list-none border-l border-slate-300 pl-3">
+          <ul className="m-0 list-none border-l border-line pl-3">
             {entries.map(([key, child]) => (
               <Node key={key} name={key} value={child} depth={depth + 1} />
             ))}
@@ -94,8 +94,8 @@ function Node({ name, value, depth }: { name: string; value: unknown; depth: num
 
 export function JsonTree({ value, label }: { value: unknown; label: string }) {
   return (
-    <details className="rounded border border-[color:var(--line)] bg-white p-3">
-      <summary className="cursor-pointer text-sm font-semibold">{label}</summary>
+    <details className="card p-4">
+      <summary className="cursor-pointer text-sm font-semibold text-brand-700">{label}</summary>
       <ul className="m-0 mt-2 list-none p-0 font-mono text-xs leading-relaxed">
         {isRecord(value) ? (
           Object.entries(value).map(([key, child]) => (

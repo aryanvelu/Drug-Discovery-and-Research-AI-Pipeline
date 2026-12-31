@@ -49,18 +49,19 @@ export function TierBadge({
   const prediction = key === "computational_prediction";
   const unknown = !isEvidenceTier(key);
 
-  const base =
-    "inline-flex items-baseline gap-1.5 rounded px-2 py-0.5 text-xs font-semibold tracking-wide";
+  // `.pill` from globals.css gives the shape; only the colour pair and the border pattern are set
+  // here, and both pairs are the measured ones already in that file (the `.notice-warn` tint for a
+  // prediction, the brand ramp for a database record). Nothing new is invented.
   const style = prediction
-    ? "border-2 border-dashed border-amber-700 bg-amber-50 text-amber-900"
+    ? "border-dashed border-[#fdba74] bg-[#fff7ed] text-[#8a4b00]"
     : unknown
-      ? "border-2 border-dotted border-slate-500 bg-slate-100 text-slate-800"
+      ? "border-dotted border-line-strong bg-page text-muted"
       : key === "database"
-        ? "border border-sky-800 bg-sky-50 text-sky-900"
-        : "border border-slate-800 bg-white text-slate-900";
+        ? "border-brand-200 bg-brand-50 text-brand-700"
+        : "border-line-strong bg-surface text-ink";
 
   return (
-    <span className={`${base} ${style}`}>
+    <span className={`pill ${style}`}>
       <span aria-hidden="true">{prediction ? "▲" : key === "database" ? "■" : unknown ? "?" : "●"}</span>
       <span>
         <span className="visually-hidden">Evidence tier: </span>
@@ -72,5 +73,5 @@ export function TierBadge({
 
 /** The full sentence form, for places where there is room to be explicit. */
 export function TierSentence({ tier }: { tier: string | null | undefined }) {
-  return <span className="text-sm text-[color:var(--muted)]">Evidence tier: {tierWording(tier).long}.</span>;
+  return <span className="text-sm text-muted">Evidence tier: {tierWording(tier).long}.</span>;
 }
