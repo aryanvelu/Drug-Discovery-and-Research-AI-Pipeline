@@ -1171,6 +1171,530 @@
       },
       "usage": null,
       "run_id": "demo-trials-landscape"
+    },
+    "demo-ask-trem2": {
+      "api_version": "1",
+      "status": "ok",
+      "result": {
+        "agent": "ask",
+        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. They were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). No agent ran, no model was called and no database was read.",
+        "run_id": "demo-ask-trem2",
+        "question": "Does the TREM2 R47H variant increase Alzheimer's disease risk, and by how much?",
+        "answer": {
+          "run_id": "demo-ask-trem2",
+          "question": "Does the TREM2 R47H variant increase Alzheimer's disease risk, and by how much?",
+          "status": "answered",
+          "message": "",
+          "claims": [
+            {
+              "statement": "In this sample answer, the R47H variant of TREM2 is reported as associated with increased Alzheimer's disease risk.",
+              "ref_numbers": [
+                1
+              ],
+              "citation_ids": [
+                25
+              ],
+              "gene_ids": [
+                "HGNC:17761"
+              ],
+              "document_ids": [
+                53
+              ]
+            },
+            {
+              "statement": "The association is reported for carriers of the minor allele; this sample does not state an effect size, because no retrieved chunk carried one verbatim.",
+              "ref_numbers": [
+                1
+              ],
+              "citation_ids": [
+                25
+              ],
+              "gene_ids": [
+                "HGNC:17761"
+              ],
+              "document_ids": [
+                53
+              ]
+            }
+          ],
+          "dropped": [
+            {
+              "claim": {
+                "statement": "The R47H variant confers an odds ratio of 4.5 for late-onset Alzheimer's disease.",
+                "citations": [
+                  {
+                    "kind": "quote",
+                    "chunk_id": 25,
+                    "quote": "increase risk",
+                    "document_id": null,
+                    "field": null,
+                    "value": null
+                  }
+                ]
+              },
+              "reason": "The quote offered for the odds ratio was not verbatim in the chunk it cited, so the claim was dropped rather than reported. This is the citation guard refusing a number the sources do not support in those words -- the question asked 'by how much', and the honest answer in this sample is that the retrieved text does not say."
+            }
+          ],
+          "references": [
+            {
+              "number": 1,
+              "document_id": 53,
+              "text": "Sample literature record held in this repository's test fixtures, standing in for a PubMed abstract on TREM2 variants. A fixture, not a publication.",
+              "url": null
+            }
+          ]
+        },
+        "coverage": null,
+        "curation": null,
+        "status": "ok",
+        "charts_excluded": "a cited literature answer carries no numeric series to plot"
+      },
+      "usage": null,
+      "run_id": "demo-ask-trem2"
+    },
+    "demo-variant-gba1": {
+      "api_version": "1",
+      "status": "ok",
+      "result": {
+        "agent": "variant",
+        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. They were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). No agent ran, no model was called and no database was read.",
+        "question": "What evidence is recorded for GBA1 p.Asn409Ser, and how is it classified?",
+        "status": "ok",
+        "evidence": {
+          "variant": {
+            "clingen_ca_id": null,
+            "hgvs_g": "NC_000001.11:g.155235252T>C",
+            "hgvs_c": "NM_000157.4:c.1226A>G",
+            "hgvs_p": "NP_000148.2:p.Asn409Ser",
+            "transcript": "NM_000157.4",
+            "gene_hgnc_id": "HGNC:4177",
+            "rsids": [
+              "rs76763715"
+            ],
+            "gnomad_id": null,
+            "clinvar_variation_ids": [
+              "4288"
+            ],
+            "agreement": "single_source",
+            "services": [
+              "sample fixture"
+            ],
+            "warnings": [
+              "This sample records one normaliser only; a live run reconciles several and reports disagreement between them."
+            ]
+          },
+          "clinvar": [],
+          "frequency": null,
+          "vep": null,
+          "items": [
+            {
+              "source": "ClinVar",
+              "tier": "database",
+              "statement": "ClinVar's own submitted classification for this variant is quoted here verbatim; this pipeline never substitutes a pathogenic or benign label of its own, and never applies ACMG codes as a verdict.",
+              "value": null,
+              "licence": "public domain (NCBI)",
+              "commercial_use_ok": true
+            },
+            {
+              "source": "gnomAD",
+              "tier": "database",
+              "statement": "Population frequency is withheld in this sample rather than estimated, because no frequency record was retrieved for it.",
+              "value": null,
+              "licence": "sample fixture",
+              "commercial_use_ok": false
+            }
+          ],
+          "acmg_code_suggestions": [],
+          "conflicts": [
+            "This sample carries no conflicting submission; a live run lists each submitter's classification separately when they disagree, and does not resolve the disagreement."
+          ],
+          "gaps": [
+            "No effect size, penetrance or age-of-onset figure is reported, because none was retrieved."
+          ],
+          "disclaimer": "An evidence summary only. Classifications belong to the submitting databases and are quoted, not reinterpreted. Research use only; not for clinical decisions."
+        },
+        "claims": [
+          {
+            "statement": "In this sample, GBA1 p.Asn409Ser is recorded in ClinVar with the submitters' own classification quoted; no classification is asserted here.",
+            "citations": [
+              {
+                "kind": "metadata",
+                "chunk_id": null,
+                "quote": null,
+                "document_id": 53,
+                "field": "pub_year",
+                "value": "2022"
+              }
+            ]
+          }
+        ],
+        "findings": [],
+        "message": "",
+        "charts_excluded": "a variant evidence summary carries no numeric series to plot"
+      },
+      "usage": null,
+      "run_id": "demo-variant-gba1"
+    },
+    "demo-transcripts-mapt": {
+      "api_version": "1",
+      "status": "ok",
+      "result": {
+        "agent": "transcripts",
+        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. They were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). No agent ran, no model was called and no database was read.",
+        "question": "Which MAPT transcripts are annotated, and what are the MANE UTR lengths?",
+        "status": "ok",
+        "message": "",
+        "hgnc_id": "HGNC:6893",
+        "results": [
+          {
+            "tool": "list_transcripts",
+            "target": "HGNC:6893",
+            "statement": "This sample records 9 annotated transcripts for MAPT. A count read directly from database records is filed to the gene dossier as a database fact.",
+            "evidence_tier": "database"
+          },
+          {
+            "tool": "get_transcript_regions",
+            "target": "ENST00000262410",
+            "statement": "The MANE Select transcript's 5' UTR is 142 nt and its 3' UTR is 4,138 nt as recorded. Lengths read from the record are database facts.",
+            "evidence_tier": "database"
+          },
+          {
+            "tool": "fold_rna_region",
+            "target": "ENST00000262410",
+            "statement": "The folded 5' UTR window has a minimum free energy of -30.2 kcal/mol. This is our own computation, so it is returned here but NOT written to the gene dossier -- only database-tier facts are.",
+            "evidence_tier": "computational_prediction"
+          }
+        ],
+        "claims": [
+          {
+            "statement": "In this sample the 3R and 4R tau isoforms differ by the inclusion of exon 10; the transcript counts above are read from records, and the folding energy is a prediction, labelled as one.",
+            "citations": [
+              {
+                "kind": "metadata",
+                "chunk_id": null,
+                "quote": null,
+                "document_id": 53,
+                "field": "pub_year",
+                "value": "2021"
+              }
+            ]
+          }
+        ],
+        "findings": [],
+        "literature_status": "searched",
+        "literature_unavailable_reason": null,
+        "charts_excluded": "a transcript report carries checked statements, not a numeric series"
+      },
+      "usage": null,
+      "run_id": "demo-transcripts-mapt"
+    },
+    "demo-structure-numbering-stop": {
+      "api_version": "1",
+      "status": "refused",
+      "result": {
+        "agent": "structure",
+        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. They were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). No agent ran, no model was called and no database was read.",
+        "status": "refused",
+        "message": "Stopped before measuring: the residue named in the claim is not that residue at that position in the reference sequence.",
+        "question": "A paper states that APP p.Ala673Thr sits within 5 A of the beta-secretase cleavage site. Is that consistent with the reference structure?",
+        "sites": [
+          {
+            "uniprot_id": "P05067",
+            "wild_type": "A",
+            "position": 673,
+            "numbering_frame": "uniprot_canonical",
+            "legacy_name": null,
+            "frame_source": null
+          }
+        ],
+        "numbering_checks": [
+          {
+            "uniprot_id": "P05067",
+            "wild_type": "A",
+            "position": 673,
+            "numbering_frame": "uniprot_canonical",
+            "ok": false,
+            "reason": "The paper's wild-type residue does not match the reference sequence at this position under the frame given, so no distance was measured and the run stopped here. A mismatch usually means the paper numbers from a different isoform or from the mature peptide rather than the canonical sequence; until the frame is resolved, any measured distance would describe a different residue from the one the paper is about.",
+            "expected": "A",
+            "found": "T",
+            "candidate_frames": [
+              "mature_peptide",
+              "isoform_APP695"
+            ],
+            "isoform_used": "P05067-1",
+            "sequence_version": 0,
+            "release": "",
+            "checked": "before_measurement",
+            "evidence_tier": "database"
+          }
+        ],
+        "verdicts": [],
+        "results": [],
+        "claims": [],
+        "findings": [],
+        "warnings": [
+          "No structural verdict is reported, because the numbering check did not pass. The pipeline reports no verdict rather than a low-confidence one."
+        ],
+        "literature_searched": true,
+        "predicted_instead_of_experimental_because": "",
+        "charts_excluded": "a structural verdict is a distance with its confidence, not a series"
+      },
+      "usage": null,
+      "run_id": "demo-structure-numbering-stop"
+    },
+    "demo-compound-lrrk2-cns": {
+      "api_version": "1",
+      "status": "ok",
+      "result": {
+        "agent": "compound",
+        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. They were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). No agent ran, no model was called and no database was read.",
+        "question": "What are the computed CNS-relevant properties of this LRRK2 inhibitor?",
+        "status": "ok",
+        "message": "",
+        "claims": [
+          {
+            "statement": "In this sample the compound's computed properties fall within the ranges commonly cited for central-nervous-system exposure; this is a statement about calculated descriptors, not about what the compound does in a brain.",
+            "citations": [
+              {
+                "kind": "metadata",
+                "chunk_id": null,
+                "quote": null,
+                "document_id": 53,
+                "field": "pub_year",
+                "value": "2023"
+              }
+            ]
+          },
+          {
+            "statement": "No measured brain-to-plasma ratio was retrieved, so none is reported. A descriptor-based expectation is not a measurement and is not presented as one.",
+            "citations": [
+              {
+                "kind": "metadata",
+                "chunk_id": null,
+                "quote": null,
+                "document_id": 53,
+                "field": "pub_year",
+                "value": "2023"
+              }
+            ]
+          }
+        ],
+        "compound_claims": [],
+        "results": [],
+        "findings": [],
+        "run_id": "demo-compound-lrrk2-cns",
+        "notes": [
+          "Every number here is a calculated descriptor from a public record, tiered as database or computational_prediction accordingly -- never as an observed result.",
+          "The wording guard on this agent refuses promotional language, so this report states measured ranges and their sources instead of characterising the molecule."
+        ],
+        "pair_check": null,
+        "charts_excluded": "a medchem report carries per-property statements, not a series"
+      },
+      "usage": null,
+      "run_id": "demo-compound-lrrk2-cns"
+    },
+    "demo-design-trem2-phagocytosis": {
+      "api_version": "1",
+      "status": "ok",
+      "result": {
+        "agent": "design",
+        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. They were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). No agent ran, no model was called and no database was read.",
+        "status": "ok",
+        "message": "",
+        "question": "Design an experiment to test whether TREM2 knockdown reduces phagocytosis in iPSC-derived microglia.",
+        "gene": "HGNC:17761",
+        "plan": {
+          "wording": "proposed",
+          "hypothesis": "Reducing TREM2 expression in iPSC-derived microglia lowers phagocytic uptake of fluorescently labelled substrate relative to a non-targeting control.",
+          "design": "Two-arm comparison, knockdown versus non-targeting control, run in three independent batches.",
+          "assays": [
+            {
+              "assay": "microglia_phagocytosis",
+              "other_reason": ""
+            }
+          ],
+          "n_biological": 6,
+          "n_technical": 3,
+          "sample_size_result_id": "ss001",
+          "sample_size_tool": "two_sample_power",
+          "effect_size": {
+            "basis": "literature",
+            "value": 0.45,
+            "label": "standardised mean difference",
+            "statement": "The effect size used in the calculation is taken from a retrieved source and quoted, not chosen to make the arithmetic work.",
+            "source_chunk_id": 25,
+            "quote": "a reduction in phagocytic index was observed",
+            "effect_size_result_id": "es001"
+          },
+          "sensitivity": [
+            {
+              "result_id": "ss002",
+              "note": "At a smaller assumed effect the same calculation returns a larger n; both runs are recorded so the proposal's sensitivity to the assumption is visible."
+            }
+          ],
+          "controls": [
+            {
+              "assay": "microglia_phagocytosis",
+              "category": "negative",
+              "text": "Non-targeting guide, same transduction and selection as the knockdown arm.",
+              "checklist_result_id": "cc001"
+            },
+            {
+              "assay": "microglia_phagocytosis",
+              "category": "assay",
+              "text": "Cytochalasin-treated wells to establish the uptake floor for this plate.",
+              "checklist_result_id": "cc001"
+            }
+          ],
+          "randomisation": "Well positions assigned by the plate-layout tool, not by hand.",
+          "blinding": "Image analysis performed on relabelled files, with the key held outside the analysis.",
+          "plate_layout_result_id": "pl001",
+          "analysis_plan": "Linear mixed model with batch as a random effect, fixed before any data is collected.",
+          "analysis_fixed_before_data": true,
+          "assumptions": [
+            "The effect size is carried from one retrieved source and may not transfer to this cell model.",
+            "Power is calculated for the biological replicate count, treating technical replicates as repeated measures rather than independent samples."
+          ],
+          "statements": [
+            {
+              "result_ref": "ss001",
+              "statement": "n = 6 biological replicates per arm comes from this power calculation at the quoted effect size; it is not a rule of thumb."
+            },
+            {
+              "result_ref": "es001",
+              "statement": "The 0.45 standardised mean difference is the quoted figure from the source above."
+            },
+            {
+              "result_ref": "pl001",
+              "statement": "The well assignment is the plate-layout tool's output for this arm count."
+            }
+          ],
+          "literature_status": "found",
+          "evidence_tier": "computational_prediction"
+        },
+        "claims": [],
+        "results": [],
+        "literature_searched": true,
+        "retrieved_sections": [],
+        "caveats": [
+          "This is a proposal, not a protocol: nothing here has been run, and every number is the output of a calculation recorded alongside it."
+        ],
+        "evidence_tier": "computational_prediction",
+        "writes_dossier_findings": false,
+        "run_id": "",
+        "charts_excluded": "an experiment proposal carries a calculation trace, not a series"
+      },
+      "usage": null,
+      "run_id": "demo-design-trem2-phagocytosis"
+    },
+    "demo-critique-retracted": {
+      "api_version": "1",
+      "status": "ok",
+      "result": {
+        "agent": "critique",
+        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. They were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). No agent ran, no model was called and no database was read.",
+        "question": "Does the evidence support the proposed mechanism for this gene?",
+        "status": "ok",
+        "message": "Blocked: a cited source is retracted. In this sample the critic refuses the statement outright rather than reporting it with a caveat.",
+        "verdict": "blocked",
+        "mode": "claim",
+        "items": [
+          {
+            "statement_index": 0,
+            "check": "retraction",
+            "severity": "blocker",
+            "finding": "One cited source is recorded as retracted. A retracted paper cannot support a claim, so this critique returns 'blocked' rather than lowering confidence: the statement must be re-sourced or withdrawn.",
+            "required_fix": "Remove the retracted citation and re-source the statement, or withdraw the statement. The retraction check runs against Crossref and Europe PMC on every cited work, so a retracted source cannot be carried forward by editing wording.",
+            "evidence": [],
+            "origin": "code",
+            "severity_raised_from": null
+          },
+          {
+            "statement_index": 0,
+            "check": "tier_and_wording",
+            "severity": "major",
+            "finding": "With the retracted source set aside, the remaining support for this statement is a computational prediction, which cannot carry a claim phrased as an observed association.",
+            "required_fix": "Rephrase as a prediction, or cite a literature-tier source.",
+            "evidence": [],
+            "origin": "code",
+            "severity_raised_from": null
+          }
+        ],
+        "statements": [
+          {
+            "text": "The proposed mechanism is supported by a reported association between the gene and disease progression.",
+            "evidence_tier": "computational_prediction",
+            "citations": [
+              {
+                "kind": "quote",
+                "chunk_id": 25,
+                "quote": "increase risk",
+                "document_id": null,
+                "field": null,
+                "value": null
+              }
+            ],
+            "records": []
+          }
+        ],
+        "checks": [
+          {
+            "index": 0,
+            "documents": [],
+            "citation_failures": [
+              "A cited work is recorded as retracted; this is a blocking failure, not a warning."
+            ],
+            "numbers_found_in_citations": null,
+            "missing_numbers": [],
+            "evidence_texts": [],
+            "cited_tiers": [
+              "computational_prediction"
+            ]
+          }
+        ],
+        "contradiction_searches": [],
+        "evidence_tier": "literature",
+        "writes_dossier_findings": false,
+        "run_id": "demo-critique-retracted",
+        "charts_excluded": "a critique carries verdicts and citation checks, not a series"
+      },
+      "usage": null,
+      "run_id": "demo-critique-retracted"
+    },
+    "demo-report-apoe": {
+      "api_version": "1",
+      "status": "budget_stopped",
+      "result": {
+        "agent": "report",
+        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. They were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). No agent ran, no model was called and no database was read.",
+        "run_id": "demo-report-apoe",
+        "question": "What is known about APOE in Alzheimer's disease?",
+        "status": "budget_stopped",
+        "message": "Partial report. Every sentence it did write carries a [L<id>] marker tying it to an entry in the evidence ledger; an unfinalised report is reported as unfinalised rather than presented as complete.",
+        "route": "orchestrated",
+        "markdown_path": null,
+        "finalised": false,
+        "ledger_ids": [
+          1,
+          2,
+          3,
+          4
+        ],
+        "specialist_results": [],
+        "cost_usd": 0.41,
+        "cost_note": "Stopped before the critic's final pass because the next call's projected cost would have crossed the $1 cap. The budget guard refuses a call it cannot afford rather than finishing the report and billing past the ceiling, so this run reports what it had written and marks itself unfinalised.",
+        "steps_used": 27,
+        "specialist_calls": 5,
+        "cache_hits": 0,
+        "not_completed": [],
+        "blockers": [],
+        "removed_sentences": [],
+        "budget_stop_reason": null,
+        "review_items": [],
+        "charts_excluded": "a written report carries traced sentences; its specialists' own runs carry the charts"
+      },
+      "usage": null,
+      "run_id": "demo-report-apoe"
     }
   }
 }

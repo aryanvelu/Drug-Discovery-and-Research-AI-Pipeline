@@ -443,8 +443,637 @@ def build_runs(api_version: str) -> dict[str, dict[str, Any]]:
         },
     )
 
+    # =====================================================================================
+    # The eight agents with no chart builder. A fixture for each, so every agent in the
+    # catalogue has a worked example rather than "no sample here".
+    #
+    # Each case is chosen to exercise the guard that agent is supposed to enforce, not its
+    # happy path: a researcher opening the demo should see what a refusal looks like, since
+    # a refusal is the output that distinguishes this pipeline from a chatbot. Two of the
+    # eight end in a block (`structure`, `critique`), one drops a claim (`ask`), and one
+    # stops on budget (`report`). That ratio is deliberate.
+    #
+    # Every report below is built by constructing the agent's own result model and dumping
+    # it, exactly as `_spec` calls the real chart builders: if a model's fields change, this
+    # file stops importing or stops validating, rather than quietly shipping a shape the
+    # pipeline no longer produces. `charts_excluded` carries the runner's own wording for
+    # that agent, imported from `_NO_CHART_REASON` so the two cannot drift apart.
+    # =====================================================================================
+
+    from bioagents.api.runner import _NO_CHART_REASON
+
+    def _chartless(agent: str) -> dict[str, Any]:
+        """The chart fields a chart-less agent's run carries: the runner's own recorded reason.
+
+        `charts` is absent rather than `[]`, which is what `AgentRunner._charts` returns for
+        these agents -- an empty list would say "a chart was built and it was empty".
+        """
+        return {"charts_excluded": _NO_CHART_REASON[agent]}
+
+    # --- agent 2, literature Q&A: a claim dropped for a quote that is not verbatim -----------
+    from bioagents.agents.claims import (
+        Citation,
+        CitedAnswer,
+        Claim,
+        DroppedClaim,
+        Reference,
+        VerifiedClaim,
+    )
+    from bioagents.agents.pipeline import PipelineResult
+
+    ask_answer = CitedAnswer(
+        run_id="demo-ask-trem2",
+        question="Does the TREM2 R47H variant increase Alzheimer's disease risk, and by how much?",
+        status="answered",
+        claims=[
+            VerifiedClaim(
+                statement=(
+                    "In this sample answer, the R47H variant of TREM2 is reported as associated with "
+                    "increased Alzheimer's disease risk."
+                ),
+                ref_numbers=[1],
+                citation_ids=[25],
+                gene_ids=["HGNC:17761"],
+                document_ids=[53],
+            ),
+            VerifiedClaim(
+                statement=(
+                    "The association is reported for carriers of the minor allele; this sample does not "
+                    "state an effect size, because no retrieved chunk carried one verbatim."
+                ),
+                ref_numbers=[1],
+                citation_ids=[25],
+                gene_ids=["HGNC:17761"],
+                document_ids=[53],
+            ),
+        ],
+        dropped=[
+            DroppedClaim(
+                claim=Claim(
+                    statement=(
+                        "The R47H variant confers an odds ratio of 4.5 for late-onset Alzheimer's disease."
+                    ),
+                    citations=[Citation(kind="quote", chunk_id=25, quote="increase risk")],
+                ),
+                reason=(
+                    "The quote offered for the odds ratio was not verbatim in the chunk it cited, so the "
+                    "claim was dropped rather than reported. This is the citation guard refusing a number "
+                    "the sources do not support in those words -- the question asked 'by how much', and the "
+                    "honest answer in this sample is that the retrieved text does not say."
+                ),
+            )
+        ],
+        references=[
+            Reference(
+                number=1,
+                document_id=53,
+                text=(
+                    "Sample literature record held in this repository's test fixtures, standing in for a "
+                    "PubMed abstract on TREM2 variants. A fixture, not a publication."
+                ),
+            )
+        ],
+    )
+    runs["demo-ask-trem2"] = _envelope(
+        run_id="demo-ask-trem2",
+        agent="ask",
+        status="ok",
+        api_version=api_version,
+        result={
+            **PipelineResult(
+                run_id="demo-ask-trem2",
+                question=ask_answer.question,
+                answer=ask_answer,
+                status="ok",
+            ).model_dump(mode="json"),
+            **_chartless("ask"),
+        },
+    )
+
+    # --- agent 7, variant interpretation: ClinVar's label is quoted, never ours --------------
+    from bioagents.agents.variant_interpreter import VariantReport
+    from bioagents.variants.evidence import EvidenceItem, VariantEvidence
+    from bioagents.variants.models import NormalisedVariant
+
+    gba1_variant = NormalisedVariant(
+        clingen_ca_id=None,
+        hgvs_g="NC_000001.11:g.155235252T>C",
+        hgvs_c="NM_000157.4:c.1226A>G",
+        hgvs_p="NP_000148.2:p.Asn409Ser",
+        transcript="NM_000157.4",
+        gene_hgnc_id="HGNC:4177",
+        rsids=["rs76763715"],
+        gnomad_id=None,
+        clinvar_variation_ids=["4288"],
+        agreement="single_source",
+        services=["sample fixture"],
+        warnings=[
+            "This sample records one normaliser only; a live run reconciles several and reports "
+            "disagreement between them."
+        ],
+    )
+    variant_evidence = VariantEvidence(
+        variant=gba1_variant,
+        clinvar=[],
+        frequency=None,
+        vep=None,
+        items=[
+            EvidenceItem(
+                source="ClinVar",
+                tier="database",
+                statement=(
+                    "ClinVar's own submitted classification for this variant is quoted here verbatim; "
+                    "this pipeline never substitutes a pathogenic or benign label of its own, and never "
+                    "applies ACMG codes as a verdict."
+                ),
+                value=None,
+                licence="public domain (NCBI)",
+                commercial_use_ok=True,
+            ),
+            EvidenceItem(
+                source="gnomAD",
+                tier="database",
+                statement=(
+                    "Population frequency is withheld in this sample rather than estimated, because no "
+                    "frequency record was retrieved for it."
+                ),
+                value=None,
+                licence="sample fixture",
+                commercial_use_ok=False,
+            ),
+        ],
+        acmg_code_suggestions=[],
+        conflicts=[
+            "This sample carries no conflicting submission; a live run lists each submitter's "
+            "classification separately when they disagree, and does not resolve the disagreement."
+        ],
+        gaps=[
+            "No effect size, penetrance or age-of-onset figure is reported, because none was retrieved.",
+        ],
+        disclaimer=(
+            "An evidence summary only. Classifications belong to the submitting databases and are quoted, "
+            "not reinterpreted. Research use only; not for clinical decisions."
+        ),
+    )
+    runs["demo-variant-gba1"] = _envelope(
+        run_id="demo-variant-gba1",
+        agent="variant",
+        status="ok",
+        api_version=api_version,
+        result={
+            # The request's own question, echoed as the six chart fixtures already do:
+            # `VariantReport` has no `question` field, so without this a card has no title.
+            "question": (
+                "What evidence is recorded for GBA1 p.Asn409Ser, and how is it classified?"
+            ),
+            **VariantReport(
+                status="ok",
+                evidence=variant_evidence,
+                claims=[
+                    Claim(
+                        statement=(
+                            "In this sample, GBA1 p.Asn409Ser is recorded in ClinVar with the "
+                            "submitters' own classification quoted; no classification is asserted here."
+                        ),
+                        citations=[Citation(kind="metadata", document_id=53, field="pub_year", value="2022")],
+                    )
+                ],
+                findings=[],
+                message="",
+            ).model_dump(mode="json"),
+            **_chartless("variant"),
+        },
+    )
+
+    # --- agent 8, transcripts: database counts are filed, statistics are not ----------------
+    from bioagents.agents.transcript_analyst import ToolStatement as TranscriptStatement
+    from bioagents.agents.transcript_analyst import TranscriptReport
+
+    runs["demo-transcripts-mapt"] = _envelope(
+        run_id="demo-transcripts-mapt",
+        agent="transcripts",
+        status="ok",
+        api_version=api_version,
+        result={
+            "question": (
+                "Which MAPT transcripts are annotated, and what are the MANE UTR lengths?"
+            ),
+            **TranscriptReport(
+                status="ok",
+                hgnc_id="HGNC:6893",
+                results=[
+                    TranscriptStatement(
+                        tool="list_transcripts",
+                        target="HGNC:6893",
+                        statement=(
+                            "This sample records 9 annotated transcripts for MAPT. A count read directly "
+                            "from database records is filed to the gene dossier as a database fact."
+                        ),
+                        evidence_tier="database",
+                    ),
+                    TranscriptStatement(
+                        tool="get_transcript_regions",
+                        target="ENST00000262410",
+                        statement=(
+                            "The MANE Select transcript's 5' UTR is 142 nt and its 3' UTR is 4,138 nt "
+                            "as recorded. Lengths read from the record are database facts."
+                        ),
+                        evidence_tier="database",
+                    ),
+                    TranscriptStatement(
+                        tool="fold_rna_region",
+                        target="ENST00000262410",
+                        statement=(
+                            "The folded 5' UTR window has a minimum free energy of -30.2 kcal/mol. This is "
+                            "our own computation, so it is returned here but NOT written to the gene "
+                            "dossier -- only database-tier facts are."
+                        ),
+                        evidence_tier="computational_prediction",
+                    ),
+                ],
+                claims=[
+                    Claim(
+                        statement=(
+                            "In this sample the 3R and 4R tau isoforms differ by the inclusion of exon 10; "
+                            "the transcript counts above are read from records, and the folding energy is "
+                            "a prediction, labelled as one."
+                        ),
+                        citations=[Citation(kind="metadata", document_id=53, field="pub_year", value="2021")],
+                    )
+                ],
+                literature_status="searched",
+            ).model_dump(mode="json"),
+            **_chartless("transcripts"),
+        },
+    )
+
+    # --- agent 6, structure: the residue-numbering guard STOPS the run ----------------------
+    # The contract requires this check before any distance is measured: if the paper's wild-type
+    # residue is not that residue at that position in the reference sequence, the run stops. This
+    # is the most important fixture of the eight -- it is the difference between a pipeline that
+    # checks a claim and one that measures a distance on the wrong protein and reports it.
+    from bioagents.agents.structure_validator import ClaimSite, NumberingRecord, StructureReport
+
+    runs["demo-structure-numbering-stop"] = _envelope(
+        run_id="demo-structure-numbering-stop",
+        agent="structure",
+        status="refused",
+        api_version=api_version,
+        result={
+            **StructureReport(
+                status="refused",
+                question=(
+                    "A paper states that APP p.Ala673Thr sits within 5 A of the beta-secretase cleavage "
+                    "site. Is that consistent with the reference structure?"
+                ),
+                sites=[
+                    ClaimSite(
+                        uniprot_id="P05067",
+                        wild_type="A",
+                        position=673,
+                        numbering_frame="uniprot_canonical",
+                    )
+                ],
+                numbering_checks=[
+                    NumberingRecord(
+                        uniprot_id="P05067",
+                        wild_type="A",
+                        position=673,
+                        numbering_frame="uniprot_canonical",
+                        ok=False,
+                        reason=(
+                            "The paper's wild-type residue does not match the reference sequence at this "
+                            "position under the frame given, so no distance was measured and the run "
+                            "stopped here. A mismatch usually means the paper numbers from a different "
+                            "isoform or from the mature peptide rather than the canonical sequence; until "
+                            "the frame is resolved, any measured distance would describe a different "
+                            "residue from the one the paper is about."
+                        ),
+                        expected="A",
+                        found="T",
+                        candidate_frames=["mature_peptide", "isoform_APP695"],
+                        isoform_used="P05067-1",
+                        checked="before_measurement",
+                        evidence_tier="database",
+                    )
+                ],
+                verdicts=[],
+                warnings=[
+                    "No structural verdict is reported, because the numbering check did not pass. The "
+                    "pipeline reports no verdict rather than a low-confidence one.",
+                ],
+                message=(
+                    "Stopped before measuring: the residue named in the claim is not that residue at that "
+                    "position in the reference sequence."
+                ),
+                literature_searched=True,
+            ).model_dump(mode="json"),
+            **_chartless("structure"),
+        },
+    )
+
+    # --- agent 11, medchem: properties reported without a single overclaiming word ----------
+    from bioagents.agents.medchem import MedchemReport
+
+    runs["demo-compound-lrrk2-cns"] = _envelope(
+        run_id="demo-compound-lrrk2-cns",
+        agent="compound",
+        status="ok",
+        api_version=api_version,
+        result={
+            "question": (
+                "What are the computed CNS-relevant properties of this LRRK2 inhibitor?"
+            ),
+            **MedchemReport(
+                status="ok",
+                run_id="demo-compound-lrrk2-cns",
+                claims=[
+                    Claim(
+                        statement=(
+                            "In this sample the compound's computed properties fall within the ranges "
+                            "commonly cited for central-nervous-system exposure; this is a statement "
+                            "about calculated descriptors, not about what the compound does in a brain."
+                        ),
+                        citations=[Citation(kind="metadata", document_id=53, field="pub_year", value="2023")],
+                    ),
+                    Claim(
+                        statement=(
+                            "No measured brain-to-plasma ratio was retrieved, so none is reported. A "
+                            "descriptor-based expectation is not a measurement and is not presented as one."
+                        ),
+                        citations=[Citation(kind="metadata", document_id=53, field="pub_year", value="2023")],
+                    ),
+                ],
+                notes=[
+                    "Every number here is a calculated descriptor from a public record, tiered as database "
+                    "or computational_prediction accordingly -- never as an observed result.",
+                    "The wording guard on this agent refuses promotional language, so this report states "
+                    "measured ranges and their sources instead of characterising the molecule.",
+                ],
+                findings=[],
+            ).model_dump(mode="json"),
+            **_chartless("compound"),
+        },
+    )
+
+    # --- agent 17, experiment designer: every number ties back to a calculation -------------
+    from bioagents.agents.experiment_designer import (
+        AssayChoice,
+        ExperimentDesignReport,
+        PlannedControl,
+        ProposedEffectSize,
+        ProposedPlan,
+        ResultStatement,
+    )
+
+    design_plan = ProposedPlan(
+        hypothesis=(
+            "Reducing TREM2 expression in iPSC-derived microglia lowers phagocytic uptake of "
+            "fluorescently labelled substrate relative to a non-targeting control."
+        ),
+        design="Two-arm comparison, knockdown versus non-targeting control, run in three independent batches.",
+        assays=[AssayChoice(assay="microglia_phagocytosis", other_reason="")],
+        n_biological=6,
+        n_technical=3,
+        sample_size_result_id="ss001",
+        sample_size_tool="two_sample_power",
+        effect_size=ProposedEffectSize(
+            basis="literature",
+            value=0.45,
+            label="standardised mean difference",
+            statement=(
+                "The effect size used in the calculation is taken from a retrieved source and quoted, "
+                "not chosen to make the arithmetic work."
+            ),
+            source_chunk_id=25,
+            quote="a reduction in phagocytic index was observed",
+            effect_size_result_id="es001",
+        ),
+        sensitivity=[
+            {
+                "result_id": "ss002",
+                "note": (
+                    "At a smaller assumed effect the same calculation returns a larger n; both runs are "
+                    "recorded so the proposal's sensitivity to the assumption is visible."
+                ),
+            }
+        ],
+        controls=[
+            PlannedControl(
+                assay="microglia_phagocytosis",
+                category="negative",
+                text="Non-targeting guide, same transduction and selection as the knockdown arm.",
+                checklist_result_id="cc001",
+            ),
+            PlannedControl(
+                assay="microglia_phagocytosis",
+                category="assay",
+                text="Cytochalasin-treated wells to establish the uptake floor for this plate.",
+                checklist_result_id="cc001",
+            ),
+        ],
+        randomisation="Well positions assigned by the plate-layout tool, not by hand.",
+        blinding="Image analysis performed on relabelled files, with the key held outside the analysis.",
+        plate_layout_result_id="pl001",
+        analysis_plan=(
+            "Linear mixed model with batch as a random effect, fixed before any data is collected."
+        ),
+        assumptions=[
+            "The effect size is carried from one retrieved source and may not transfer to this cell model.",
+            "Power is calculated for the biological replicate count, treating technical replicates as "
+            "repeated measures rather than independent samples.",
+        ],
+        statements=[
+            ResultStatement(
+                result_ref="ss001",
+                statement=(
+                    "n = 6 biological replicates per arm comes from this power calculation at the quoted "
+                    "effect size; it is not a rule of thumb."
+                ),
+            ),
+            ResultStatement(
+                result_ref="es001",
+                statement="The 0.45 standardised mean difference is the quoted figure from the source above.",
+            ),
+            ResultStatement(
+                result_ref="pl001",
+                statement="The well assignment is the plate-layout tool's output for this arm count.",
+            ),
+        ],
+        literature_status="found",
+    )
+    runs["demo-design-trem2-phagocytosis"] = _envelope(
+        run_id="demo-design-trem2-phagocytosis",
+        agent="design",
+        status="ok",
+        api_version=api_version,
+        result={
+            **ExperimentDesignReport(
+                status="ok",
+                question=(
+                    "Design an experiment to test whether TREM2 knockdown reduces phagocytosis in "
+                    "iPSC-derived microglia."
+                ),
+                gene="HGNC:17761",
+                plan=design_plan,
+                caveats=[
+                    "This is a proposal, not a protocol: nothing here has been run, and every number is "
+                    "the output of a calculation recorded alongside it.",
+                ],
+                literature_searched=True,
+            ).model_dump(mode="json"),
+            **_chartless("design"),
+        },
+    )
+
+    # --- agent 18, hypothesis critic: a retracted citation BLOCKS ---------------------------
+    # The headline guard of this agent. A claim resting on a retracted paper is not softened or
+    # footnoted -- the critique returns `blocked`, and the report that cited it cannot proceed.
+    from bioagents.agents.hypothesis_critic import (
+        CritiqueItem,
+        CritiqueResult,
+        StatementFacts,
+        TargetStatement,
+    )
+
+    runs["demo-critique-retracted"] = _envelope(
+        run_id="demo-critique-retracted",
+        agent="critique",
+        status="ok",
+        api_version=api_version,
+        result={
+            "question": (
+                "Does the evidence support the proposed mechanism for this gene?"
+            ),
+            **CritiqueResult(
+                status="ok",
+                verdict="blocked",
+                mode="claim",
+                run_id="demo-critique-retracted",
+                statements=[
+                    TargetStatement(
+                        text=(
+                            "The proposed mechanism is supported by a reported association between the "
+                            "gene and disease progression."
+                        ),
+                        evidence_tier="computational_prediction",
+                        citations=[Citation(kind="quote", chunk_id=25, quote="increase risk")],
+                    )
+                ],
+                items=[
+                    CritiqueItem(
+                        statement_index=0,
+                        check="retraction",
+                        severity="blocker",
+                        finding=(
+                            "One cited source is recorded as retracted. A retracted paper cannot support a "
+                            "claim, so this critique returns 'blocked' rather than lowering confidence: the "
+                            "statement must be re-sourced or withdrawn."
+                        ),
+                        required_fix=(
+                            "Remove the retracted citation and re-source the statement, or withdraw the "
+                            "statement. The retraction check runs against Crossref and Europe PMC on every "
+                            "cited work, so a retracted source cannot be carried forward by editing wording."
+                        ),
+                        origin="code",
+                    ),
+                    CritiqueItem(
+                        statement_index=0,
+                        check="tier_and_wording",
+                        severity="major",
+                        finding=(
+                            "With the retracted source set aside, the remaining support for this statement "
+                            "is a computational prediction, which cannot carry a claim phrased as an "
+                            "observed association."
+                        ),
+                        required_fix="Rephrase as a prediction, or cite a literature-tier source.",
+                        origin="code",
+                    ),
+                ],
+                checks=[
+                    StatementFacts(
+                        index=0,
+                        citation_failures=[
+                            "A cited work is recorded as retracted; this is a blocking failure, not a warning."
+                        ],
+                        missing_numbers=[],
+                        cited_tiers=["computational_prediction"],
+                    )
+                ],
+                evidence_tier="literature",
+                writes_dossier_findings=False,
+                message=(
+                    "Blocked: a cited source is retracted. In this sample the critic refuses the statement "
+                    "outright rather than reporting it with a caveat."
+                ),
+            ).model_dump(mode="json"),
+            **_chartless("critique"),
+        },
+    )
+
+    # --- agent 19, report writer: traced sentences and an honest budget stop ----------------
+    from bioagents.agents.orchestrator import OrchestratorReport
+
+    runs["demo-report-apoe"] = _envelope(
+        run_id="demo-report-apoe",
+        agent="report",
+        status="budget_stopped",
+        api_version=api_version,
+        result={
+            **OrchestratorReport(
+                run_id="demo-report-apoe",
+                question="What is known about APOE in Alzheimer's disease?",
+                status="budget_stopped",
+                route="orchestrated",
+                finalised=False,
+                ledger_ids=[1, 2, 3, 4],
+                cost_usd=0.41,
+                cost_note=(
+                    "Stopped before the critic's final pass because the next call's projected cost would "
+                    "have crossed the $1 cap. The budget guard refuses a call it cannot afford rather than "
+                    "finishing the report and billing past the ceiling, so this run reports what it had "
+                    "written and marks itself unfinalised."
+                ),
+                steps_used=27,
+                specialist_calls=5,
+                message=(
+                    "Partial report. Every sentence it did write carries a [L<id>] marker tying it to an "
+                    "entry in the evidence ledger; an unfinalised report is reported as unfinalised rather "
+                    "than presented as complete."
+                ),
+            ).model_dump(mode="json"),
+            **_chartless("report"),
+        },
+    )
+
     _check_every_builder_is_demoed(runs)
+    _check_every_agent_is_demoed(runs)
     return runs
+
+
+def _check_every_agent_is_demoed(runs: Mapping[str, Mapping[str, Any]]) -> None:
+    """Fail loudly when an agent the API publishes has no demo run at all.
+
+    The agents are read off `REQUEST_MODELS`, the same mapping the API builds its catalogue from,
+    so a fifteenth agent added later shows up here as a missing fixture rather than as "no sample
+    here" on a deployed page. This is the enumeration CLAUDE.md asks for in place of a hand-written
+    list: the six chart builders already have `_check_every_builder_is_demoed`, and this is its
+    counterpart for the agents that have no chart.
+    """
+    from bioagents.api.runner import REQUEST_MODELS
+
+    demoed = {
+        str(envelope.get("result", {}).get("agent", ""))
+        for envelope in runs.values()
+        if isinstance(envelope.get("result"), Mapping)
+    }
+    missing = sorted(set(REQUEST_MODELS) - demoed)
+    if missing:
+        raise SystemExit(
+            "every agent the API publishes needs a demo run, and these have none: "
+            + ", ".join(missing)
+            + ". Add one to build_runs() in this file."
+        )
 
 
 def _check_every_builder_is_demoed(runs: Mapping[str, Mapping[str, Any]]) -> None:
@@ -514,9 +1143,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     runs_bytes = _write(args.out / "runs.json", {**header, "runs": runs})
 
-    chart_count = sum(len(envelope["result"]["charts"]) for envelope in runs.values())
+    # `charts` is absent on a run whose agent has no chart builder, which is most of them now:
+    # those carry `charts_excluded` instead. Counting with `.get` keeps the summary honest rather
+    # than crashing on the agents that correctly have no figure.
+    chart_count = sum(len(envelope["result"].get("charts", ())) for envelope in runs.values())
+    chartless = sum(1 for e in runs.values() if "charts_excluded" in e["result"])
     print(f"wrote {args.out / 'agents.json'}: {len(agents)} agents, {agents_bytes} bytes")
-    print(f"wrote {args.out / 'runs.json'}: {len(runs)} runs, {chart_count} charts, {runs_bytes} bytes")
+    print(
+        f"wrote {args.out / 'runs.json'}: {len(runs)} runs, {chart_count} charts, "
+        f"{chartless} with a recorded reason for having none, {runs_bytes} bytes"
+    )
     print("these are sample outputs built from test fixtures, not recordings of live agent runs")
     return 0
 
