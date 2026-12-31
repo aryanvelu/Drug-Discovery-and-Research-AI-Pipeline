@@ -96,6 +96,10 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
+          # Pinned to the same major as `web/package.json`'s `engines.node`, which is what Vercel
+          # reads to choose its build image. Keeping the two in step is the point: a green build here
+          # is then evidence about the build that will actually run on the deployment, not about a
+          # different Node major that happens to be installed on the runner.
           node-version: "22"
           cache: npm
           cache-dependency-path: web/package-lock.json
@@ -110,3 +114,16 @@ jobs:
 
       - name: Run the UI suite
         run: npm test
+
+      # The production build, which until now nothing ran anywhere but a laptop. It is the one check
+      # that fails the way a Vercel deployment fails: a route that throws while its page is being
+      # prerendered, a server component that reads an environment variable that is not there, or a
+      # font fetch that does not resolve, all pass `tsc` and the unit suite and only show up here.
+      #
+      # Run with **no** API base URL, no API key and no session secrets, because that is exactly the
+      # environment the $0 demo deployment has. `lib/demo.ts` then reports demo mode, every page
+      # serves committed fixtures, and nothing reaches the Python service or spends a cent.
+      - name: Production build (as the demo deployment is configured)
+        run: npm run build
+        env:
+          DEMO_MODE: "1"

@@ -72,19 +72,25 @@ characters or the app refuses to let anyone in.
 ## Deploying to Vercel
 
 This repository's root is a Python project, so the Vercel project's **Root Directory must be set to
-`web`** (Project → Settings → General). Everything else is detected: Next.js, `npm install`,
-`npm run build`. No `vercel.json` is needed and none is committed.
+`web`** (Project → Settings → General). That is the one setting Vercel cannot work out for itself, and
+the one that fails the build if it is wrong: there is no `package.json` at the repository root, so a
+project pointed there will not detect Next.js at all. It is also what keeps the Python side out of the
+build, since Vercel installs and builds only inside the root directory.
+
+The rest is committed rather than detected, so a change in Vercel's detection cannot quietly change the
+build: **`vercel.json`** pins the framework, the install command and the build command, and
+**`package.json`'s `engines.node`** pins the Node major.
 
 ### The exact settings
 
 | Setting | Value |
 | --- | --- |
-| Framework preset | Next.js (detected) |
+| Framework preset | Next.js — detected, and stated in `vercel.json` |
 | **Root Directory** | **`web`** — not the repository root, which is a Python project |
-| Build command | `npm run build` (detected) |
-| Install command | `npm install` (detected) |
+| Build command | `npm run build` — from `vercel.json`; leave the dashboard field empty |
+| Install command | `npm ci` — from `vercel.json`, so the lockfile is honoured exactly |
 | Output directory | detected; do not set one |
-| Node version | 22 or later (the default) |
+| Node version | **22.x**, pinned by `engines.node` in `package.json`, which overrides the dashboard dropdown. Pinned rather than left to Vercel's default (26.x at the time of writing) because 22 is the major CI runs the suite and the production build on. |
 
 ### Option A — the $0 demo (what the public deployment runs)
 
