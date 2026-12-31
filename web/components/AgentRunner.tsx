@@ -90,8 +90,12 @@ export function AgentRunner({
   initialAgent?: string;
   /** True when this deployment serves committed sample outputs and runs nothing. */
   demo?: boolean;
-  /** The sample runs, as permalinks to offer. Empty when not in demo mode. */
-  sampleRuns?: readonly { runId: string; agent: string }[];
+  /**
+   * The sample runs, as permalinks to offer, each with the question it was built to answer. Empty
+   * when not in demo mode. `question` is the fixture's own recorded question — it is used to fill
+   * the form, so nothing here is a sentence this UI invented.
+   */
+  sampleRuns?: readonly { runId: string; agent: string; question?: string }[];
 }) {
   const router = useRouter();
   const [agents, setAgents] = useState<AgentDescriptor[]>([]);
@@ -127,6 +131,18 @@ export function AgentRunner({
   );
   /** Those names, for the sentence that tells someone where to go instead. Read from the fixtures. */
   const sampledNames = useMemo(() => [...sampleAgents].sort(), [sampleAgents]);
+
+  /** Each sampled agent's own recorded question, by agent name. Empty outside demo mode. */
+  const sampleQuestions = useMemo(() => {
+    const byAgent = new Map<string, string>();
+    for (const sample of sampleRuns) {
+      const question = (sample.question ?? "").trim();
+      if (sample.agent.length > 0 && question.length > 0 && !byAgent.has(sample.agent)) {
+        byAgent.set(sample.agent, question);
+      }
+    }
+    return byAgent;
+  }, [sampleRuns]);
 
   /**
    * Which agent the page opens on, once the list has arrived.
@@ -168,13 +184,59 @@ export function AgentRunner({
    */
   const noSample = demo && sampleAgents.size > 0 && agent !== undefined && !sampleAgents.has(agent.name);
 
-  // A new agent means a new form: start from the schema's defaults, not the last agent's answers.
+  /**
+   * The one field that holds a natural-language question, when the schema has exactly one.
+   *
+   * Used only to fill in a sample's recorded question. It is matched on the property **name** the
+   * service published — `question`, `query`, `request` or `claim` are the four the fleet uses — and
+   * only when exactly one required text field is named one of them. If an agent has two, or none,
+   * this returns undefined and nothing is filled: putting a question into a field that wanted a gene
+   * symbol or an accession would be this UI inventing an input, which is the one thing it may never
+   * do. `genomics` is the live example — it requires `gene` **and** `question`, so its form is left
+   * for the visitor rather than half-guessed.
+   */
+  const questionField = useMemo((): FormField | undefined => {
+    const QUESTION_NAMES = ["question", "query", "request", "claim"];
+    // Both kinds: `fieldsFor` renders a long free-text property as a `textarea` rather than a
+    // `text` input (`dock`'s `query` has `maxLength: 2000` and lands there), and either one holds a
+    // sentence perfectly well.
+    const candidates = fields.filter(
+      (field) =>
+        field.required &&
+        (field.kind === "text" || field.kind === "textarea") &&
+        QUESTION_NAMES.includes(field.name),
+    );
+    const onlyOne = fields.filter((field) => field.required).length === 1 && candidates.length === 1;
+    return onlyOne ? candidates[0] : undefined;
+  }, [fields]);
+
+  /**
+   * A new agent means a new form: start from the schema's defaults, not the last agent's answers.
+   *
+   * **In demo mode the sample's own recorded question is filled in**, which is why this is not just
+   * a reset. Without it the demo's whole first interaction failed: the page opened on an agent with
+   * a sample, the primary button said "Show the sample output for dock", and clicking it answered
+   * "This field is required" over an empty form with no example chip to fill — because `dock`'s
+   * published schema carries no `e.g.` clause for `examplesFor` to read. A visitor's first act was
+   * to watch the thing refuse them.
+   *
+   * The value is the question the recorded output actually answers, read off the fixture. Nothing is
+   * asserted by filling it: the demo route ignores the request body entirely and returns the sample
+   * for the agent, so the form now says what the sample is a sample *of* rather than sitting blank.
+   * A visitor is free to type over it, and on a live deployment none of this runs at all.
+   */
   useEffect(() => {
     const next: Record<string, string> = {};
     for (const field of fields) next[field.name] = field.initial;
+
+    if (demo && agent !== undefined && questionField !== undefined) {
+      const recorded = sampleQuestions.get(agent.name);
+      if (recorded !== undefined) next[questionField.name] = recorded;
+    }
+
     setValues(next);
     setErrors({});
-  }, [fields]);
+  }, [fields, demo, agent, questionField, sampleQuestions]);
 
   const setValue = useCallback((name: string, value: string) => {
     setValues((current) => ({ ...current, [name]: value }));

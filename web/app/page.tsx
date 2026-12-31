@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { AgentRunner } from "@/components/AgentRunner";
 import { DemoNotice } from "@/components/DemoNotice";
-import { demoMode, demoRunIndex } from "@/lib/demo";
+import { demoGalleryEntries, demoMode } from "@/lib/demo";
 import { DEMO_RUNS } from "@/lib/demo-data";
 
 /** The workbench page. Nothing is prerendered from the API, so a new agent needs no redeploy. */
@@ -47,7 +47,22 @@ export const dynamic = "force-dynamic";
  */
 export default function HomePage() {
   const demo = demoMode().demo;
-  const sampleRuns = demo ? demoRunIndex(DEMO_RUNS) : [];
+  /**
+   * The sample runs, each carrying the question it was built to answer.
+   *
+   * The question comes along because the canvas uses it to fill the form, so the demo's primary
+   * button works on the first click instead of answering with "This field is required" — see
+   * `AgentRunner`. It is read from `demoGalleryEntries`, which reads it off the fixture, so the value
+   * shown in the form is the one the recorded output actually answers and not a plausible sentence
+   * this UI wrote.
+   */
+  const sampleRuns = demo
+    ? demoGalleryEntries(DEMO_RUNS).map((entry) => ({
+        runId: entry.runId,
+        agent: entry.agent,
+        question: entry.question,
+      }))
+    : [];
 
   return (
     <>
