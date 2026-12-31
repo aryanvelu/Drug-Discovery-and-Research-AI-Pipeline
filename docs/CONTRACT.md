@@ -2292,6 +2292,13 @@ agent's work, or a follow-up on a run that already exists - and say why, before 
    bill cannot be un-charged.
 4. **It is honest about not knowing.** No confidence score is invented; the reason is prose the
    caller can show the user.
+5. **The cost estimate is internal, never shown to a researcher** (owner, 2026-12-30: "users don't
+   need to be shown estimated cost of their run"). The estimate is still computed and still carried
+   on the returned object, because the point of C2 is that an expensive path is chosen deliberately
+   rather than stumbled into, and budget enforcement needs the number. What is forbidden is putting
+   it in front of the researcher: no dollar figure in the `reason` prose, no cost sentence for a UI
+   to render. The reason explains the route in research terms, not in money. The field is for
+   callers; the prose is for people.
 
 **Done-check.** `pytest tests/router -q`, including a test that an unknown agent name from the model
 is rejected rather than dispatched, and one that an ambiguous question routes to the cheaper option.
