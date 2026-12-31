@@ -7,11 +7,21 @@ on Fly.io or Render (owner's split, 2026-12-29), and this app only talks to it o
 It has **two modes**, and which one a deployment is in is decided by its environment variables alone:
 
 * **Live** — the default. It calls the Python service, requires a sign-in, and every run spends money.
-* **Demo, $0** — it serves committed [sample outputs](#demo-mode-the-0-deployment) and calls nothing:
-  no Postgres, no embedding model, no Anthropic spend, no sign-in. This is what the public portfolio
-  deployment runs, because a live backend needs a ~4 GB instance (about $85 a month) just to hold the
-  local embedding model. **The samples are fixture-derived examples of the real pipeline's output
-  shape, not recordings of live runs**, and every page of the demo says so.
+* **Demo, $0** — the three proxy routes answer from committed
+  [sample outputs](#demo-mode-the-0-deployment) and call nothing: no Postgres, no embedding model, no
+  Anthropic spend, no sign-in. This is what the public portfolio deployment runs, because a live
+  backend needs a ~4 GB instance (about $85 a month) just to hold the local embedding model.
+
+Three pages are the same in both modes: **`/examples`**, the sample gallery; **`/about`**, which
+explains what the pipeline does; and each example's own permalink. All three render committed JSON
+and can spend nothing, so they are open without a sign-in for the same reason `/api/health` is.
+
+> **The standing "Demonstration — Sample output" band is gone** (2026-12-30). It used to sit above
+> the fold of every page, the live ones included, where it was false — a deployment with a backend
+> runs real agents and spends real money — and a visitor still could not tell from it what the
+> product was. The samples now live in one deliberately-visited place, `/examples`, which says in
+> full what they are; the live UI never mentions samples at all. The notice still appears on anything
+> fixture-derived, and `tests/demo-mode.test.ts` fails if a page reads the fixtures without it.
 
 Nothing in this directory changes any Python behaviour. It owns no file outside `web/`, except the
 fixture generator `src/bioagents/bench/demo_fixtures.py`, which writes `web/demo/*.json`.
@@ -24,6 +34,10 @@ npm ci
 cp .env.example .env.local      # then fill in every value, including the two UI_* secrets
 npm run dev                     # http://localhost:3000, then sign in at /login
 ```
+
+For the **whole stack** on one machine — Postgres in Docker, the migrations, the FastAPI service and
+this UI calling the real agents through a real session — follow [`docs/LOCAL_DEV.md`](../docs/LOCAL_DEV.md),
+which also states the one blocker that stops a run finishing today.
 
 `npm run build` produces the production build, `npm run typecheck` runs `tsc --noEmit`, and
 `npm test` runs the suite (see [Tests](#tests)).
@@ -85,8 +99,8 @@ Set **none** of `NEXT_PUBLIC_API_BASE_URL`, `API_BASE_URL`, `BIOAGENTS_API_KEY`,
 `UI_ACCESS_PASSWORD` or `UI_SESSION_SECRET`. There is no backend to point at, no key to attach and
 nothing to sign in to. **It costs nothing**: Vercel's free tier serves it, there is no Postgres, no
 embedding model and no Anthropic call, and no request from it can spend a cent. Deploy and open the
-URL — every page carries the sample-output notice, and the six sample runs are linked from the home
-page.
+URL — `/examples` lists the six sample runs with the notice that says what they are, and `/about`
+explains what the pipeline does. Neither needs a sign-in.
 
 Strictly, `DEMO_MODE=1` is belt and braces here: with no API URL and no key, the app falls into demo
 mode by itself. Setting it explicitly is better anyway — it states the intent, and it keeps working
@@ -134,11 +148,20 @@ Nothing in those files is hand-written. Every coordinate, caption, excluded row 
 is what `bioagents.viz` produced; the agent list is built from `bioagents.api.schemas`' own request
 models, so the demo's forms are generated from the same JSON schemas a live API publishes.
 
-This is said **in the UI**, not only here: a band across the top of every page, and again directly
-above every result, where someone reading a chart is actually looking. A portfolio piece that
-overstates what it is, is worse than one that is modest and exact — an employer who notices the
-overstatement has learned the wrong thing about the author. `tests/demo-mode.test.ts` walks `app/` on
-disk and fails if a page is added that is not demo-aware.
+This is said **in the UI**, not only here. Where it is said changed on 2026-12-30: it used to be a
+band across the top of every page, which on a live deployment was simply false. It is now the
+explainer panel at the top of [`/examples`](#routes), plus a compact note directly above every
+fixture-derived result — where someone reading a chart is actually looking. A portfolio piece that
+overstates what it is, is worse than one that is modest and exact; one that *understates* a live
+deployment as a demo is worse still, because the researcher it misleads is the user.
+
+`tests/demo-mode.test.ts` walks `app/` on disk and classifies every page from its comment-stripped
+source: a page that reads the fixtures **must** render `DemoNotice`, a page that can show a live
+result must at least ask `demoMode()`, and a page that does neither is asserted to contain no
+`callApi`, no `ResultView` and no fixture import — so `/about` has a checked exemption rather than a
+free pass. The source is read with comments stripped because the root layout's doc comment explains
+why the band was deleted, and therefore legitimately contains the words "sample output": a check
+phrased over vocabulary would refuse correct prose.
 
 Two smaller honesty consequences, both asserted in the tests:
 
@@ -158,8 +181,12 @@ would have been simpler and would have proved less: it would show that matplotli
 this UI's chart layer does, and it could not have kept the `excluded[]` rules (never plotting a
 withheld value, listing it with its reason instead) visible as behaviour rather than as pixels.
 
-Seven charts across six runs, one per builder, enumerated from `bioagents.viz.__all__` so that a
-seventh builder added later makes the generator fail rather than quietly go undemoed:
+**Six runs carrying seven charts** — one run per chart builder, and `demo-trials-landscape` carries
+two (by phase and by status). The runs are enumerated from the builders in `bioagents.viz.__all__`,
+so a builder added later makes the generator fail rather than quietly go undemoed. `/examples` counts
+both numbers off the fixture file rather than printing them, and `tests/demo-mode.test.ts` asserts
+the six and the seven, because a wrong count on the one page whose purpose is honesty is worse than a
+wrong count anywhere else:
 
 | Run id | Agent | Chart |
 | --- | --- | --- |
@@ -189,10 +216,18 @@ The door is not weakened, and that is checked rather than asserted:
   version of that check passed a mutated middleware whose doc comment still described the guard.
 * The middleware's one bypass must be `if (demoMode().demo) return NextResponse.next();`, and every
   `NextResponse.next()` in the file must be conditional.
+* The same test asserts that `/about`, `/examples` and `/examples/[runId]` — the three pages that are
+  open in **both** modes — reach no `callApi`, name no `BIOAGENTS_API_KEY` and import no
+  `lib/server-api.ts`, paired with the twin that they really are on the open list. Without that
+  pairing the check would pass just as happily with the pages closed, which is the opposite of what
+  it is for.
 
 Five mutations were run against these tests — switch stuck off, switch stuck on, a paid route's
 `requireSession` deleted, a demo branch ungated, and the middleware's bypass made unconditional — and
-each one fails the suite. See the ticket's report for the counts.
+each one fails the suite. Five more were run on 2026-12-30 against the restructure: `DemoNotice`
+deleted from a page that still reads the fixtures, `/about` grown a `callApi`, `/about` grown a
+fixture import, `isExampleRun` widened to a `startsWith`, and the two pages dropped off `OPEN_PATHS`.
+Each one fails the suite too.
 
 ## Access control
 
@@ -222,8 +257,13 @@ Properties worth naming:
 * **Fails closed.** With either variable unset or shorter than 16 characters, every paid route
   answers `503` and `/login` explains which value is missing. A misconfiguration cannot silently
   remove the door.
-* **`/api/health` stays open**, because it costs nothing: it never calls `callApi`, sends no API
-  key, and reduces the service's answer to `{reachable, status}`.
+* **`/api/health`, `/about` and `/examples` stay open**, because none of them costs anything.
+  `/api/health` never calls `callApi`, sends no API key and reduces the service's answer to
+  `{reachable, status}`. The two pages render prose and committed JSON; neither imports
+  `lib/server-api.ts`, the one module that attaches the key. `/examples/<id>` is open through an
+  exact three-segment rule with a character class on the id, not a `startsWith` — so
+  `/examples-internal`, `/examples/..`, `/examples/../api/agents` and `/examples/a/b` all stay
+  closed, each asserted in `tests/session.test.ts` alongside the twin that must stay open.
 
 It is a shared secret, not an identity system, and deliberately so: no auth SaaS, no database, ~300
 reviewable lines. The per-researcher version — one password each, mapped to its own API key so the
@@ -280,10 +320,13 @@ browser. The build output under `.next/static/` contains neither the key nor the
 | --- | --- | --- |
 | `/` | page | The agent runner: pick an agent, fill its generated form, run it, read the result. |
 | `/runs/[runId]` | page (server-rendered) | The shareable permalink for one recorded run. |
+| `/examples` | page | The sample gallery: six fixture-derived runs carrying seven charts, with the notice that says what they are. **Identical in both modes, and deliberately never asks `demoMode()`** — an employer gets the gallery, a researcher gets the workbench, and neither sees the other's framing. Open: it reads committed JSON and can spend nothing. |
+| `/examples/[runId]` | page | One sample, rendered by the same `ResultView` a live run uses. An unknown id lists the six valid ids instead of 404ing. Open, for the same reason. |
+| `/about` | page | How it works: the pipeline, the three evidence tiers, and what this is not. Prose only — no API call, no fixture, no result view. Open, and `tests/demo-mode.test.ts` holds it to that. |
 | `/api/agents` | route handler | Proxy for `GET /v1/agents`. |
 | `/api/agents/[agent]/run` | route handler | Proxy for `POST /v1/agents/{agent}/run`. `maxDuration = 300`. |
 | `/api/runs/[runId]` | route handler | Proxy for `GET /v1/runs/{run_id}`. |
-| `/api/health` | route handler | Liveness, reduced to `{reachable, status}`. **The only route that needs no session** — it costs nothing and sends no key. |
+| `/api/health` | route handler | Liveness, reduced to `{reachable, status}`. **The only *route handler* that needs no session** — it costs nothing and sends no key. |
 | `/login` | page | The sign-in form. Open, and says so plainly when the deployment has no access control configured. |
 | `/api/auth/login` | route handler | Exchanges the access password (in the request **body**) for a signed session cookie. |
 | `/api/auth/logout` | route handler | Clears the session cookie. |

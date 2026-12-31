@@ -254,6 +254,91 @@ describe("isOpenPath: /api/health stays open, paid routes do not", () => {
   });
 });
 
+/**
+ * The two explanatory pages, and the one-segment rule under `/examples`.
+ *
+ * `/about` is prose and `/examples` renders committed JSON, so neither can reach `callApi`, attach a
+ * key or spend a cent — the same reason `/api/health` has always been open. A password in front of
+ * "here is what this project does" is friction in front of something free, and it would make the one
+ * link worth sending someone a dead end.
+ *
+ * `isExampleRun` is the part that needs both directions. It is written as an exact three-segment test
+ * with a character class rather than `startsWith("/examples")`, and every twin below is a path that a
+ * prefix test would have opened. The 7 open and 14 closed paths the coordinator walked by hand are
+ * encoded here so the walk cannot rot; `tests/routes-guarded.test.ts` asserts the no-`callApi` half
+ * of the "they cannot spend anything" claim, which is the other load-bearing half.
+ */
+describe("isOpenPath: /about and /examples are open; nothing that merely looks like them is", () => {
+  it("ACCEPTED TWIN: both pages and a real example permalink are open", () => {
+    for (const path of [
+      "/about",
+      "/examples",
+      "/examples/demo-dock-scores",
+      "/examples/demo-genomics-volcano",
+      "/examples/demo-trials-landscape",
+    ]) {
+      assert.equal(isOpenPath(path), true, `${path} must be open`);
+    }
+  });
+
+  it("ACCEPTED TWIN: a trailing slash is the same path, on the page and on a permalink", () => {
+    assert.equal(isOpenPath("/about/"), true);
+    assert.equal(isOpenPath("/examples/"), true);
+    assert.equal(isOpenPath("/examples/demo-dock-scores/"), true);
+  });
+
+  it("ACCEPTED TWIN: a run id made only of the characters a run id has is accepted", () => {
+    // The character class is `[A-Za-z0-9._-]`. An id that uses all of it must still pass, or the
+    // guard would refuse a legitimate permalink the generator could produce tomorrow.
+    assert.equal(isOpenPath("/examples/a_b-c.1"), true);
+    assert.equal(isOpenPath("/examples/A"), true);
+  });
+
+  it("does not open a path that merely starts with /examples", () => {
+    for (const path of ["/examples-internal", "/examplesomething", "/examplesx/run", "/aboutx"]) {
+      assert.equal(isOpenPath(path), false, `${path} must not be open`);
+    }
+  });
+
+  it("does not open a dot segment, even though it is three segments with a non-empty last one", () => {
+    // A length test alone would have opened `/examples/..`. The character class is not enough on its
+    // own either, since `.` and `-` are legitimate inside a run id: the dot segments are named.
+    assert.equal(isOpenPath("/examples/.."), false);
+    assert.equal(isOpenPath("/examples/."), false);
+    assert.equal(isOpenPath("/examples/../api/agents"), false);
+    assert.equal(isOpenPath("/examples/../../api/agents/report/run"), false);
+  });
+
+  it("does not open a second segment under an example", () => {
+    assert.equal(isOpenPath("/examples/a/b"), false);
+    assert.equal(isOpenPath("/examples/demo-dock-scores/raw"), false);
+    assert.equal(isOpenPath("/examples/demo-dock-scores/export/json"), false);
+  });
+
+  it("does not open an id carrying a character a run id cannot hold", () => {
+    assert.equal(isOpenPath("/examples/demo dock"), false);
+    assert.equal(isOpenPath("/examples/demo%2Fdock"), false);
+    assert.equal(isOpenPath("/examples/"), true, "the gallery itself is still open, though");
+  });
+
+  it("leaves the paid routes closed, which is the whole point of the exercise", () => {
+    for (const path of ["/api/agents", "/api/agents/report/run", "/api/runs/abc123", "/runs/abc123"]) {
+      assert.equal(isOpenPath(path), false, `${path} must not be open`);
+    }
+  });
+
+  it("authorize() agrees with isOpenPath on both pages, with no cookie and no configuration", async () => {
+    for (const path of ["/about", "/examples", "/examples/demo-dock-scores"]) {
+      assert.equal((await authorize({ pathname: path, env: ENV })).allow, true, path);
+      assert.equal((await authorize({ pathname: path, env: {} })).allow, true, path);
+    }
+    // And the refusal side, through the same function: a lookalike still needs a session.
+    for (const path of ["/examples-internal", "/examples/a/b", "/examples/../api/agents"]) {
+      assert.equal((await authorize({ pathname: path, env: ENV })).allow, false, path);
+    }
+  });
+});
+
 describe("authorize: the one decision every entry point asks", () => {
   it("refuses a paid route with no cookie at all — this is the curl case", async () => {
     const decision = await authorize({ pathname: "/api/agents/report/run", env: ENV });

@@ -184,6 +184,51 @@ describe("the demo branches are open because they are free, not because the door
     });
   }
 
+  /**
+   * The open pages, held to the reason they are open.
+   *
+   * `lib/session.ts` opens `/about`, `/examples` and `/examples/<id>` on the claim that they cannot
+   * spend anything. That claim has a structural form, and this is it: the pages must not reach
+   * `callApi` and must not name `BIOAGENTS_API_KEY`. `lib/server-api.ts` is the only module in the
+   * app that reads that variable for a request (`lib/demo.ts` reads it too, but only to decide
+   * whether a backend exists — it attaches it to nothing), so a page that mentions it is a page that
+   * has grown a way to call the paid service.
+   */
+  const openPages: readonly string[] = [
+    join("app", "about", "page.tsx"),
+    join("app", "examples", "page.tsx"),
+    join("app", "examples", "[runId]", "page.tsx"),
+  ];
+
+  for (const page of openPages) {
+    it(`${page} is open, and reaches no paid API to justify it`, () => {
+      const source = code(page);
+      assert.equal(
+        /callApi\s*\(/.test(source),
+        false,
+        `${page} is reachable without a session and calls callApi: that is a stranger spending money.`,
+      );
+      assert.equal(
+        /BIOAGENTS_API_KEY/.test(source),
+        false,
+        `${page} is reachable without a session and names the API key.`,
+      );
+      assert.equal(
+        /server-api/.test(source),
+        false,
+        `${page} imports lib/server-api.ts, the one module that attaches the key.`,
+      );
+    });
+  }
+
+  it("ACCEPTED TWIN: those same pages really are on the open list", () => {
+    // Without this the block above would pass just as well if the pages were closed, which is the
+    // opposite of what it is meant to be checking.
+    for (const path of ["/about", "/examples", "/examples/demo-dock-scores"]) {
+      assert.equal(isOpenPath(path), true, `${path} must be open`);
+    }
+  });
+
   it("a demo route serves no key and makes no call: the switch is off in a configured deployment", () => {
     // The code-level proof that `DEMO_MODE` off plus a configured backend is exactly today's
     // behaviour. If this ever returned `{demo: true}`, every demo branch above would fire in
