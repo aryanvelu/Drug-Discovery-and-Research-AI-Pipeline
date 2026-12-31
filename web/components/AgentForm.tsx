@@ -8,6 +8,10 @@ import type { FormField } from "@/lib/schema";
  * Every control has a real `<label>` tied to it by `id`, its description is linked with
  * `aria-describedby`, and an invalid field is marked `aria-invalid` with its message in the same
  * described-by chain — so a screen reader reads the label, the hint and the error together.
+ *
+ * The visual layer is the shared design system: `.field` and `.field-invalid` from `globals.css`,
+ * whose focus ring and invalid colours were measured there. Nothing is restyled locally, so a
+ * change to the field treatment happens in one place rather than fourteen.
  */
 export function AgentForm({
   fields,
@@ -23,7 +27,7 @@ export function AgentForm({
   onChange: (name: string, value: string) => void;
 }) {
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex flex-col gap-5">
       {fields.map((field) => {
         const id = `field-${field.name}`;
         const hintId = `${id}-hint`;
@@ -41,9 +45,7 @@ export function AgentForm({
           "aria-invalid": error ? true : undefined,
           "aria-describedby": described.length > 0 ? described : undefined,
           "aria-required": field.required || undefined,
-          className: `w-full rounded border px-2 py-1.5 text-sm ${
-            error ? "border-rose-800 bg-rose-50" : "border-slate-400 bg-white"
-          }`,
+          className: `field${error ? " field-invalid" : ""}`,
           value: values[field.name] ?? "",
           onChange: (
             event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>,
@@ -52,22 +54,33 @@ export function AgentForm({
 
         return (
           <div key={field.name}>
-            <label htmlFor={id} className="block text-sm font-medium">
-              {field.label}
-              {field.required ? (
-                <span className="ml-1 font-normal text-rose-900">(required)</span>
-              ) : (
-                <span className="ml-1 font-normal text-[color:var(--muted)]">(optional)</span>
-              )}
-            </label>
+            <div className="flex items-baseline justify-between gap-3">
+              <label htmlFor={id} className="text-sm font-medium text-ink">
+                {field.label}
+              </label>
+              {/* Required/optional is a word, not a red asterisk nobody can hear. */}
+              <span className="text-xs font-medium text-muted">
+                {field.required ? "Required" : "Optional"}
+              </span>
+            </div>
 
-            <div className="mt-1">
+            <div className="mt-1.5">
               {field.kind === "textarea" ? (
                 <textarea {...common} rows={3} />
               ) : field.kind === "json" ? (
-                <textarea {...common} rows={6} spellCheck={false} className={`${common.className} font-mono`} />
+                <textarea
+                  {...common}
+                  rows={6}
+                  spellCheck={false}
+                  className={`${common.className} font-mono`}
+                />
               ) : field.kind === "list" ? (
-                <textarea {...common} rows={4} spellCheck={false} className={`${common.className} font-mono`} />
+                <textarea
+                  {...common}
+                  rows={4}
+                  spellCheck={false}
+                  className={`${common.className} font-mono`}
+                />
               ) : field.kind === "select" ? (
                 <select {...common}>
                   <option value="">— choose —</option>
@@ -97,7 +110,7 @@ export function AgentForm({
             </div>
 
             {hasHint ? (
-              <p id={hintId} className="m-0 mt-1 text-xs text-[color:var(--muted)]">
+              <p id={hintId} className="m-0 mt-1.5 text-xs leading-relaxed text-muted">
                 {field.description}
                 {field.kind === "list"
                   ? `${field.description ? " " : ""}One ${field.itemLabel || "entry"} per line.`
@@ -107,7 +120,8 @@ export function AgentForm({
             ) : null}
 
             {error ? (
-              <p id={errorId} className="m-0 mt-1 text-xs font-medium text-rose-900">
+              // Utilities sit above `@layer components`, so the tighter padding wins without `!`.
+              <p id={errorId} className="notice notice-error m-0 mt-1.5 px-3 py-1.5 text-xs font-medium">
                 {error}
               </p>
             ) : null}

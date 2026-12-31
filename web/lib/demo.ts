@@ -10,9 +10,16 @@
  * output shape*. They are **not** recordings of live agent runs. `src/bioagents/bench/demo_fixtures.py`
  * builds them by calling this repository's real chart builders (`src/bioagents/viz/`) over its real
  * test sample data (`tests/viz/samples.py`); no agent ran, no model was called and no database was
- * read. `DEMO_NOTICE` below is that sentence, and it is rendered on **every page** of the demo, not
- * buried in a README: a portfolio piece that overstates what it is, is worse than one that is modest
- * and exact.
+ * read. `DEMO_NOTICE` below is that sentence.
+ *
+ * **Where that sentence is shown changed on 2026-12-30, and the change was the point.** It used to
+ * sit in a band across the top of *every* page, the live ones included. On a deployment with a real
+ * backend that band was simply false — real agents run and real money is spent — and a visitor could
+ * not tell from it what the product even was. The samples now live in one deliberately-visited place,
+ * `/examples`, which says what they are in full; the live UI never mentions samples at all. The
+ * notice still appears on anything fixture-derived, because the alternative is a portfolio piece that
+ * overstates itself, and an employer who notices the overstatement has learned the wrong thing about
+ * the author.
  *
  * **Why demo routes may be open.** The release blocker in `docs/DEPLOY.md` section 6 is about a
  * stranger *spending the owner's money*. A demo route reads a committed JSON file: it never calls
@@ -28,7 +35,14 @@
  * logic directly and read the JSON from disk themselves.
  */
 
-import { isApiEnvelope, isRecord, type AgentDescriptor, type ApiEnvelope } from "./types";
+import {
+  isApiEnvelope,
+  isArray,
+  isChartSpec,
+  isRecord,
+  type AgentDescriptor,
+  type ApiEnvelope,
+} from "./types";
 
 /**
  * The sentence a visitor reads, in the UI, on every page of the demo. Also written into every
@@ -190,4 +204,80 @@ export function demoRunByAgent(file: DemoRunsFile, agent: string): ApiEnvelope |
  */
 export function demoNotFound(message: string): { error: { message: string; status: number } } {
   return { error: { message, status: 404 } };
+}
+
+// ---------------------------------------------------------------------------- the gallery
+
+/** One chart of one sample, reduced to what a gallery card states about it. */
+export interface DemoGalleryChart {
+  title: string;
+  kind: string;
+  /** Points this chart actually draws. */
+  plotted: number;
+  /** Rows the builders held back, which the chart must never draw. Shown as a count, never hidden. */
+  excluded: number;
+}
+
+/** One card on `/examples`: a sample run, summarised without opening it. */
+export interface DemoGalleryEntry {
+  runId: string;
+  agent: string;
+  question: string;
+  charts: DemoGalleryChart[];
+  /** Claims that passed verification. */
+  claims: number;
+  /** Claims the pipeline discarded. Counted on the card because a zero here would be the surprise. */
+  dropped: number;
+}
+
+/** How many points a spec draws, across every series. The excluded rows are not among them. */
+function plottedPoints(spec: { series?: readonly { points: readonly unknown[] }[] }): number {
+  return (spec.series ?? []).reduce((total, series) => total + series.points.length, 0);
+}
+
+/** The length of `result[key]` when it is an array, and 0 when the agent did not send one. */
+function countOf(result: Record<string, unknown>, key: string): number {
+  const value = result[key];
+  return isArray(value) ? value.length : 0;
+}
+
+/**
+ * Every sample run as a gallery card, in run-id order.
+ *
+ * Pure, like everything else in this module: it takes the parsed file rather than importing it, so
+ * the tests can read `web/demo/runs.json` off disk and assert on the same function the page calls.
+ *
+ * Every field is narrowed with the shared guards rather than cast. A fixture that drifted — a chart
+ * that stopped being a `ChartSpec`, a run that lost its question — then shows up as a missing card or
+ * a missing chart, which is visible, instead of as a crash or a confidently wrong count.
+ */
+export function demoGalleryEntries(file: DemoRunsFile): DemoGalleryEntry[] {
+  const entries: DemoGalleryEntry[] = [];
+  for (const runId of demoRunIds(file)) {
+    const envelope = demoRunById(file, runId);
+    if (!envelope || !isRecord(envelope.result)) continue;
+    const result = envelope.result;
+
+    const rawCharts = result["charts"];
+    const charts: DemoGalleryChart[] = (isArray(rawCharts) ? rawCharts : [])
+      .filter(isChartSpec)
+      .map((spec) => ({
+        title: spec.title,
+        kind: spec.kind,
+        plotted: plottedPoints(spec),
+        excluded: (spec.excluded ?? []).length,
+      }));
+
+    const question = result["question"];
+    const agent = result["agent"];
+    entries.push({
+      runId,
+      agent: typeof agent === "string" ? agent : "",
+      question: typeof question === "string" ? question : "",
+      charts,
+      claims: countOf(result, "claims"),
+      dropped: countOf(result, "dropped_claims"),
+    });
+  }
+  return entries;
 }

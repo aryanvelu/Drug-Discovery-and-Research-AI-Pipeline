@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { usePathname } from "next/navigation";
 import { EXPORT_FORMATS, fileStem, type ExportInput } from "@/lib/export";
 
 /**
@@ -8,11 +9,19 @@ import { EXPORT_FORMATS, fileStem, type ExportInput } from "@/lib/export";
  * the run so a colleague can open the same result.
  *
  * Downloads are built in the browser from data already on the page — no round trip, nothing sent
- * anywhere. The permalink is this site's `/runs/<id>` page, which re-fetches the run through the
- * same server-side proxy, so sharing a link never shares a credential.
+ * anywhere. The permalink points at a page of this site, which re-fetches the run through the same
+ * server-side proxy, so sharing a link never shares a credential.
+ *
+ * **Which page it points at is read from the current path, not assumed.** It used to always be
+ * `/runs/<id>`, which is wrong on `/examples/<id>`: that page is open to signed-out visitors and
+ * renders a committed fixture, whereas `/runs/<id>` needs a session and asks the live service for a
+ * run id the service has never heard of. An employer following a copied link off the one page they
+ * were sent would have landed on a sign-in form. A permalink that does not open the page it was
+ * copied from is not a permalink.
  */
 export function ExportBar({ input }: { input: ExportInput }) {
   const [copied, setCopied] = useState<string>("");
+  const pathname = usePathname();
 
   async function copy(text: string, what: string): Promise<void> {
     try {
@@ -36,62 +45,74 @@ export function ExportBar({ input }: { input: ExportInput }) {
     setCopied(`Downloaded ${fileStem(input)}.${extension}.`);
   }
 
+  /**
+   * The path this result is permanently reachable at.
+   *
+   * `/examples/<id>` keeps itself — it is open, it is fixture-backed, and it is the link worth
+   * sending. Everywhere else falls back to `/runs/<id>`, which is the run's own permalink and the
+   * right answer for a live result. The example case is matched on the literal current path rather
+   * than by sniffing the run id for a `demo-` prefix: the prefix is a fixture-naming convention, and
+   * a permalink should not rest on one.
+   */
+  const path =
+    pathname === `/examples/${input.runId}`
+      ? pathname
+      : `/runs/${encodeURIComponent(input.runId)}`;
+
   const permalink =
     input.runId.length > 0 && typeof window !== "undefined"
-      ? `${window.location.origin}/runs/${encodeURIComponent(input.runId)}`
+      ? `${window.location.origin}${path}`
       : "";
 
   return (
-    <section
-      aria-labelledby="export-heading"
-      className="rounded border border-[color:var(--line)] bg-white p-4"
-    >
-      <h3 id="export-heading" className="m-0 text-sm font-semibold">
-        Export and share
+    <section aria-labelledby="export-heading" className="card p-5">
+      <p className="eyebrow m-0">Export</p>
+      <h3 id="export-heading" className="m-0 mt-1 text-base font-semibold text-ink">
+        Take this result with you
       </h3>
-      <ul className="m-0 mt-2 list-none p-0">
+      <ul className="m-0 mt-4 list-none divide-y divide-[color:var(--color-line)] border-t border-line p-0">
         {EXPORT_FORMATS.map((format) => (
-          <li key={format.id} className="mb-2 flex flex-wrap items-center gap-2">
-            <span className="w-20 text-sm font-medium">{format.label}</span>
+          <li key={format.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 py-3">
+            <span className="w-16 text-sm font-semibold text-ink">{format.label}</span>
             <button
               type="button"
-              className="rounded border border-slate-700 bg-white px-2 py-1 text-sm hover:bg-slate-100"
+              className="btn btn-secondary !px-3 !py-1.5 !text-[0.8125rem]"
               onClick={() => void copy(format.build(input), format.label)}
             >
               Copy
             </button>
             <button
               type="button"
-              className="rounded border border-slate-700 bg-white px-2 py-1 text-sm hover:bg-slate-100"
+              className="btn btn-secondary !px-3 !py-1.5 !text-[0.8125rem]"
               onClick={() => download(format.build(input), format.extension, format.mime)}
             >
               Download .{format.extension}
             </button>
-            <span className="text-xs text-[color:var(--muted)]">{format.hint}</span>
+            <span className="min-w-0 flex-1 text-xs text-muted">{format.hint}</span>
           </li>
         ))}
       </ul>
 
-      <div className="mt-3 border-t border-[color:var(--line)] pt-3">
-        <label htmlFor="permalink" className="block text-sm font-medium">
+      <div className="mt-4 border-t border-line pt-4">
+        <label htmlFor="permalink" className="block text-sm font-semibold text-ink">
           Permalink to this run
         </label>
         {input.runId.length === 0 ? (
-          <p className="m-0 mt-1 text-sm text-[color:var(--muted)]">
+          <p className="m-0 mt-2 text-sm text-muted">
             The API returned no run id for this response, so there is nothing to link to.
           </p>
         ) : (
-          <div className="mt-1 flex flex-wrap items-center gap-2">
+          <div className="mt-2 flex flex-wrap items-center gap-2">
             <input
               id="permalink"
               type="text"
               readOnly
               value={permalink || `/runs/${input.runId}`}
-              className="min-w-[18rem] flex-1 rounded border border-slate-400 bg-slate-50 px-2 py-1 font-mono text-sm"
+              className="field min-w-[18rem] flex-1 bg-page font-mono"
             />
             <button
               type="button"
-              className="rounded border border-slate-700 bg-white px-2 py-1 text-sm hover:bg-slate-100"
+              className="btn btn-secondary !px-3 !py-1.5 !text-[0.8125rem]"
               onClick={() => void copy(permalink || `/runs/${input.runId}`, "The permalink")}
             >
               Copy link
@@ -100,7 +121,7 @@ export function ExportBar({ input }: { input: ExportInput }) {
         )}
       </div>
 
-      <p aria-live="polite" className="m-0 mt-2 min-h-[1.25rem] text-sm text-[color:var(--muted)]">
+      <p aria-live="polite" className="m-0 mt-2 min-h-[1.25rem] text-sm text-muted">
         {copied}
       </p>
     </section>

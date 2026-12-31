@@ -1,56 +1,94 @@
 import type { Metadata } from "next";
-import Link from "next/link";
-import { DemoNotice } from "@/components/DemoNotice";
-import { SignOutButton } from "@/components/SignOutButton";
+import { Inter } from "next/font/google";
+import { cookies } from "next/headers";
+import { SiteFooter } from "@/components/brand/SiteFooter";
+import { SiteHeader } from "@/components/brand/SiteHeader";
 import { demoMode } from "@/lib/demo";
+import { SESSION_COOKIE, sessionConfig, verifyToken } from "@/lib/session";
 import "./globals.css";
-
-export const metadata: Metadata = {
-  title: "Drug-discovery agent platform",
-  description:
-    "Run the research agents and read their results with every citation, evidence tier and " +
-    "dropped claim in view.",
-};
 
 /**
  * The shell every page is rendered inside.
  *
- * It is a server component, which is what lets it ask `demoMode()` once and put the demonstration
- * notice above the fold on **every** page — the honesty requirement is that a visitor reads it, not
- * that it exists somewhere in the repository. The sign-out button is hidden in demo mode for the same
- * reason it hides itself on `/login`: there is nothing to sign out of when nothing is signed in to.
+ * It is a server component, which is what lets it ask two questions once, on the server, and hand
+ * the answers down as props: whether anyone is signed in (so the header shows sign-out only when
+ * there is something to sign out of), and whether this deployment has a backend at all.
+ *
+ * **There is no demonstration banner here, and that is deliberate.** An earlier version put a
+ * standing "sample output" band above the fold of every page, including the live one. It was the
+ * loudest thing on the screen and it was usually false: a deployment with a backend configured runs
+ * real agents, and a band telling the researcher their result is a sample would be a lie. The
+ * sample outputs now live in one place that says what it is — `/examples` — and the only place a
+ * notice appears is on a result that genuinely came from a fixture.
  */
-export default function RootLayout({ children }: { children: React.ReactNode }) {
+
+const inter = Inter({
+  subsets: ["latin"],
+  display: "swap",
+  variable: "--font-inter",
+});
+
+/**
+ * One description, used for the `<meta name="description">` and for the link preview, so the two
+ * cannot say different things. Every number in it was read out of this repository: seventeen agents
+ * are built (1-14 and 17-19; 15 and 16 were cut), which `/about` states and sources in the same words.
+ */
+const DESCRIPTION =
+  "Seventeen research agents over public biomedical data. Every claim carries the sources it " +
+  "cites, every fact its evidence tier, and every discarded claim the reason it was discarded.";
+
+export const metadata: Metadata = {
+  // No `title.template` here on purpose: `/about` and `/examples` already end their own titles with
+  // "— Evidence Engine", so a template would render "Examples — Evidence Engine · Evidence Engine".
+  // The pages append the product name themselves; this is only the default for pages that do not.
+  title: "Evidence Engine — drug discovery agents",
+  description: DESCRIPTION,
+  applicationName: "Evidence Engine",
+  // Without this a link pasted into a message renders as a bare URL. There is deliberately **no
+  // `images` entry**: this app ships no image asset, and a generated preview card would be the one
+  // picture in the product that nobody had looked at. Title and description alone are enough for a
+  // preview to say what the link is.
+  openGraph: {
+    type: "website",
+    siteName: "Evidence Engine",
+    title: "Evidence Engine — drug discovery agents",
+    description: DESCRIPTION,
+  },
+  twitter: {
+    card: "summary",
+    title: "Evidence Engine — drug discovery agents",
+    description: DESCRIPTION,
+  },
+};
+
+/** Whether the request carries a valid session. Read here so the header never guesses. */
+async function signedIn(): Promise<boolean> {
+  const config = sessionConfig();
+  if (!config.ok) return false;
+  const token = (await cookies()).get(SESSION_COOKIE)?.value;
+  if (!token) return false;
+  // (secret, token), in that order. Both parameters are strings, so passing them the wrong way
+  // round type-checks cleanly and fails silently: a real secret contains no ".", so the token
+  // split yields one part, every session reads as invalid, and the sign-out button never appears
+  // for anyone who is in fact signed in.
+  const checked = await verifyToken(config.secret, token);
+  return checked.ok;
+}
+
+export default async function RootLayout({ children }: { children: React.ReactNode }) {
+  // In demo mode nothing is signed in to, so the header's sign-out would have nothing to clear.
   const demo = demoMode().demo;
+  const authed = demo ? false : await signedIn();
 
   return (
-    <html lang="en">
-      <body>
+    <html lang="en" className={inter.variable}>
+      <body className="min-h-screen bg-page">
         <a href="#main" className="visually-hidden">
           Skip to the main content
         </a>
-        {demo ? <DemoNotice variant="banner" /> : null}
-        <header className="border-b border-[color:var(--line)] bg-white">
-          <div className="mx-auto flex max-w-5xl flex-wrap items-baseline gap-x-4 gap-y-1 px-4 py-3">
-            <Link href="/" className="text-base font-semibold text-slate-900 no-underline">
-              Drug-discovery agent platform
-            </Link>
-            <p className="text-sm text-[color:var(--muted)]">
-              Research use only. Every claim carries its sources and its evidence tier.
-            </p>
-            <div className="ml-auto">{demo ? null : <SignOutButton />}</div>
-          </div>
-        </header>
-        <main id="main" className="mx-auto max-w-5xl px-4 py-6">
-          {children}
-        </main>
-        <footer className="mx-auto max-w-5xl px-4 pb-10 pt-4 text-xs text-[color:var(--muted)]">
-          <p>
-            Results are produced by language-model agents over public data sources. A{" "}
-            <strong>computational prediction</strong> is never an established fact, and a dropped
-            claim is never a citable one.
-          </p>
-        </footer>
+        <SiteHeader signedIn={authed} />
+        <main id="main">{children}</main>
+        <SiteFooter />
       </body>
     </html>
   );

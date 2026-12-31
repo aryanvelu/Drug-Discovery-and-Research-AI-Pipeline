@@ -4,7 +4,7 @@ The split the owner approved on 2026-12-29:
 
 | Piece | Where | What is in this repo |
 |---|---|---|
-| UI | Vercel | not here (separate project) |
+| UI | Vercel | `web/`, with `web/vercel.json` — see [section 11](#11-the-vercel-ui-as-a-0-demo-no-backend) |
 | FastAPI service (`src/bioagents/api`) | Fly.io **or** Render | `Dockerfile`, `.dockerignore`, `fly.toml`, `render.yaml` |
 | Postgres 16 + pgvector | a managed Postgres | `src/bioagents/db/migrations/` |
 
@@ -15,6 +15,11 @@ running both means two processes with two independent rate limiters and two bill
 > run, no image was pushed, no platform was contacted and no database was migrated. What was checked is
 > listed in [Verified and unverified](#verified-and-unverified) at the end — read it before you trust a
 > number or a flag here.
+>
+> **If you only want the UI live, skip to [section 11](#11-the-vercel-ui-as-a-0-demo-no-backend).** It is
+> self-contained, needs no backend and no database, costs $0, and is about two minutes of dashboard
+> settings. Unlike the rest of this document, the build and the running server in that section *were*
+> exercised on this machine — section 11.5 says exactly what was run and what is still unproven.
 
 ---
 
@@ -374,6 +379,138 @@ Nothing below is guessable from the repo; each needs a decision or an account.
 | `plan: pro` / `plan: basic-1gb` | `render.yaml` | confirm the current Render plan names and their memory |
 | which platform | — | Fly **or** Render, not both |
 | which managed Postgres | section 5 | must have pgvector >= 0.5 |
+
+## 11. The Vercel UI, as a $0 demo (no backend)
+
+This section is self-contained. **It needs none of sections 1–10**: no Fly, no Render, no Postgres, no
+Anthropic key, no spend. The UI ships committed sample outputs in `web/demo/` and serves those instead
+of calling anything. Follow it and nothing in this repository costs money.
+
+### 11.1 What the owner enters in the Vercel dashboard
+
+Five settings. Nothing else.
+
+| Setting | Where | Value |
+|---|---|---|
+| **Root Directory** | Settings → Build and Deployment | **`web`** |
+| Framework Preset | same page | **Next.js** (auto-detected; `web/vercel.json` also states it) |
+| Build / Install command | same page | leave on the defaults — `web/vercel.json` sets them |
+| Node.js Version | same page | leave it; `web/package.json`'s `engines.node` pins **22.x** and overrides the dropdown |
+| **Environment variable** | Settings → Environment Variables | name `DEMO_MODE`, value `1`, for **all** environments |
+
+**Root Directory is the one that breaks the deploy if you get it wrong.** The repository root is a
+Python project: there is no `package.json` there, so a Vercel project pointed at the root will not
+detect Next.js and the build will fail before it starts. Pointing it at `web` is also what keeps the
+Python side out of the build — Vercel installs and builds only inside the root directory, so
+`requirements.txt`, `src/` and the 4 GB of model dependencies are never touched.
+
+`web/vercel.json` lives **inside** `web/`, which is where Vercel reads it from once the Root Directory
+is set (the monorepo docs' own examples use `apps/web/vercel.json`). It pins the framework and makes the
+install `npm ci`, so the lockfile is honoured exactly rather than resolved afresh on the build machine.
+
+### 11.2 `DEMO_MODE=1` is the only variable, and the password is deliberately not set
+
+Do **not** set `UI_ACCESS_PASSWORD` or `UI_SESSION_SECRET` on this deployment, and do **not** set
+`API_BASE_URL`, `NEXT_PUBLIC_API_BASE_URL` or `BIOAGENTS_API_KEY`.
+
+A password here would protect nothing, and shipping one would be worse than shipping none. The reason is
+structural, not a judgement call — read `web/middleware.ts` and the route handlers:
+
+* `middleware.ts` returns `NextResponse.next()` for every path when `demoMode().demo` is true, before
+  the session check is reached.
+* Every paid route (`app/api/agents/route.ts`, `app/api/agents/[agent]/run/route.ts`,
+  `app/api/runs/[runId]/route.ts`) takes its demo branch and returns committed JSON **before** its
+  `requireSession()` call. The guard is not removed; there is simply no paid call left to guard.
+* With no API base URL and no API key, `callApi` could not reach the Python service even if it were
+  called. There is nothing on this deployment that can spend a cent.
+
+So the demo is **open on purpose**, for the same reason `/api/health` has always been open. Section 6's
+release blocker is about a stranger spending the owner's money; a deployment that cannot spend money is
+not what that blocker is about. Setting the two variables anyway would put a sign-in in front of a free
+page, and — because `sessionConfig()` fails closed — it would be a sign-in that no password can ever
+open, since `middleware.ts` returns before ever asking for one. A door with no handle is worse than no
+door: a visitor reads it as the product being broken.
+
+`DEMO_MODE=1` is strictly speaking optional — with no API base URL and no API key, `demoMode()` already
+reports demo mode on its third branch. Set it anyway. It makes the intent explicit, and it means that
+adding an API base URL later cannot silently turn a public URL into one that spends money: you have to
+come back here and change `DEMO_MODE` deliberately.
+
+### 11.3 When the backend does go live
+
+Then, and only then: set `DEMO_MODE=0`, `NEXT_PUBLIC_API_BASE_URL`, `BIOAGENTS_API_KEY`,
+`UI_ACCESS_PASSWORD` and `UI_SESSION_SECRET` (see section 6 for the generator command and the spend
+ceiling that is still open), and redeploy — the proxy bundle is built per deployment, so a changed
+secret needs a new build. Make the origin Vercel serves from exactly what `BIOAGENTS_CORS_ORIGINS`
+names.
+
+### 11.4 On the `middleware` → `proxy` deprecation warning
+
+`next build` prints `The "middleware" file convention is deprecated. Please use "proxy" instead.`
+**It is advisory and `middleware.ts` is deliberately kept.** Two reasons, both checked:
+
+1. Next.js's own migration page says *"If your Middleware relies on the Edge runtime, keep using
+   `middleware` instead of migrating to `proxy`"*, and that *"Proxy always runs on the Node.js runtime,
+   and you can't configure it to use a different runtime."* No removal version is published. The
+   codemod renames the file and the exported function and removes the `runtime` config key; it changes
+   no behaviour this app depends on.
+2. `web/tests/routes-guarded.test.ts` asserts the access guards by reading `middleware.ts` **by
+   filename** — that the file asks `authorize()`, that its matcher is wider than the `/api` prefix, and
+   that its only bypass is the demo switch and is conditional. Renaming the file would mean editing a
+   load-bearing security test on the way to a cosmetic warning. Not worth it. Migrate when the warning
+   becomes an error, and update that test in the same change.
+
+The runtime question that warning raises was settled directly: **nothing in the proxy's import graph
+uses a Node-only API.** `web/lib/session.ts` signs and verifies with Web Crypto — `crypto.subtle.importKey`,
+`crypto.subtle.sign`, `crypto.subtle.digest` and `btoa` — which exist on both the Edge and the Node.js
+runtime. There is no `node:crypto` import anywhere under `web/app`, `web/lib`, `web/components` or
+`web/middleware.ts`. This was then proved by running it, not by reading it: see below.
+
+### 11.5 What was actually run, and what it proved
+
+Against a real `next build` output served by `next start` on this machine, Next.js 16.5.3, Node 24.16.0:
+
+**With no `API_BASE_URL`, no `BIOAGENTS_API_KEY`, no `DEMO_MODE`, no `UI_ACCESS_PASSWORD` and no
+`UI_SESSION_SECRET` — i.e. exactly what Vercel will have:**
+
+* `next build` succeeds. `next/font/google` fetched Inter at build time with no network failure.
+  `/about` and `/examples` prerender as static; the rest are server-rendered on demand.
+* `/`, `/about`, `/examples`, `/examples/demo-trials-landscape`, `/examples/<unknown id>`, `/login`,
+  `/runs/demo-trials-landscape` and `/api/health` all return **200**. Nothing throws for want of a
+  backend.
+* `GET /api/agents` returns the 14 committed descriptors; `POST /api/agents/ask/run` returns the demo's
+  own 404 explaining there is no sample for that agent. Neither attaches a key or reaches the service.
+
+**With a backend configured and `DEMO_MODE=0`, using throwaway local values — i.e. the sign-in path:**
+
+* A signed-out browser navigation to `/` returns **307** to `/login`; a signed-out `GET /api/agents`
+  returns **401** JSON. `/about`, `/examples`, `/login` and `/api/health` stay 200.
+* `POST /api/auth/login` mints the HMAC-SHA256 cookie (`HttpOnly; SameSite=Lax; Secure`), the proxy
+  verifies it on the next request (`/` returns 200, no redirect), and the paid route then passes the
+  guard and fails only on the unreachable upstream (502). **The Web Crypto path works end to end in a
+  production build.**
+* The four security headers set in `web/next.config.ts` are present on both a dynamic and a static
+  route.
+
+**Not verified, and only the owner can:**
+
+* **No deployment was made.** `vercel login`, `vercel deploy` and the dashboard were never touched. Every
+  dashboard setting in 11.1 is from the documentation, not from a deploy that happened.
+* That Vercel reads `web/vercel.json` rather than a repository-root one. The docs do not state the rule
+  outright; the monorepo examples imply it. If the first build ignores the file, move it to the
+  repository root and redeploy.
+* The Node 22.x build image. The local build ran on Node 24.16.0 and CI runs the suite and the build on
+  Node 22; Vercel's published majors are 22.x, 24.x and 26.x, and its default for a new project is 26.x
+  — which is why `engines.node` pins 22.x rather than leaving the default to a major nothing has tested.
+* `export const maxDuration = 300` in the run route is exactly the Hobby plan maximum per Vercel's
+  duration table, so it should not be refused. On the demo it never matters: no run is executed.
+* An **Ignored Build Step** is deliberately *not* configured. `"ignoreCommand": "git diff --quiet HEAD^ HEAD ./"`
+  would skip rebuilds when nothing under `web/` changed, but Vercel documents only its exit codes 0 and
+  1, and the command errors on a first commit or a shallow clone. A misfiring ignore step silently does
+  not deploy, which is the worst failure available here. Add it later, from the dashboard, once there is
+  a deploy history to test it against.
+
+---
 
 ## Verified and unverified
 
