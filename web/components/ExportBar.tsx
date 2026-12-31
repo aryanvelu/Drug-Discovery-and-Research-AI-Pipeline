@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { usePathname } from "next/navigation";
 import { EXPORT_FORMATS, fileStem, type ExportInput } from "@/lib/export";
 
 /**
@@ -8,11 +9,19 @@ import { EXPORT_FORMATS, fileStem, type ExportInput } from "@/lib/export";
  * the run so a colleague can open the same result.
  *
  * Downloads are built in the browser from data already on the page — no round trip, nothing sent
- * anywhere. The permalink is this site's `/runs/<id>` page, which re-fetches the run through the
- * same server-side proxy, so sharing a link never shares a credential.
+ * anywhere. The permalink points at a page of this site, which re-fetches the run through the same
+ * server-side proxy, so sharing a link never shares a credential.
+ *
+ * **Which page it points at is read from the current path, not assumed.** It used to always be
+ * `/runs/<id>`, which is wrong on `/examples/<id>`: that page is open to signed-out visitors and
+ * renders a committed fixture, whereas `/runs/<id>` needs a session and asks the live service for a
+ * run id the service has never heard of. An employer following a copied link off the one page they
+ * were sent would have landed on a sign-in form. A permalink that does not open the page it was
+ * copied from is not a permalink.
  */
 export function ExportBar({ input }: { input: ExportInput }) {
   const [copied, setCopied] = useState<string>("");
+  const pathname = usePathname();
 
   async function copy(text: string, what: string): Promise<void> {
     try {
@@ -36,9 +45,23 @@ export function ExportBar({ input }: { input: ExportInput }) {
     setCopied(`Downloaded ${fileStem(input)}.${extension}.`);
   }
 
+  /**
+   * The path this result is permanently reachable at.
+   *
+   * `/examples/<id>` keeps itself — it is open, it is fixture-backed, and it is the link worth
+   * sending. Everywhere else falls back to `/runs/<id>`, which is the run's own permalink and the
+   * right answer for a live result. The example case is matched on the literal current path rather
+   * than by sniffing the run id for a `demo-` prefix: the prefix is a fixture-naming convention, and
+   * a permalink should not rest on one.
+   */
+  const path =
+    pathname === `/examples/${input.runId}`
+      ? pathname
+      : `/runs/${encodeURIComponent(input.runId)}`;
+
   const permalink =
     input.runId.length > 0 && typeof window !== "undefined"
-      ? `${window.location.origin}/runs/${encodeURIComponent(input.runId)}`
+      ? `${window.location.origin}${path}`
       : "";
 
   return (

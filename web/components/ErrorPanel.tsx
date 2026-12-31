@@ -8,6 +8,12 @@ import type { UiError } from "@/lib/types";
  * The panel uses the shared `.notice-error` treatment, whose text/tint pair was measured in
  * `globals.css` (7.30:1). The leading glyph is `aria-hidden`: `role="alert"` already tells a screen
  * reader this is an error, so the mark is for eyes only and carries no meaning of its own.
+ *
+ * **The title is an `h2`, not an `h3`.** Every place this panel is rendered — the workbench canvas
+ * below its `h1`, `/runs/<id>` and `/examples/<id>` below theirs — put an `h3` directly under an
+ * `h1`, which is a skipped level and breaks heading navigation exactly when something has already
+ * gone wrong. `h2` is correct at all three call sites and needed no change at any of them. It stays
+ * visually the same size: a heading's level is its position in the outline, not its type scale.
  */
 export function ErrorPanel({ error, title = "That did not work" }: { error: UiError; title?: string }) {
   const extras = Object.entries(error.problem ?? {}).filter(
@@ -18,13 +24,13 @@ export function ErrorPanel({ error, title = "That did not work" }: { error: UiEr
 
   return (
     <div role="alert" className="notice notice-error p-5">
-      <h3 className="m-0 flex items-baseline gap-2 text-sm font-semibold">
+      <h2 className="m-0 flex items-baseline gap-2 text-sm font-semibold">
         <span aria-hidden="true">✕</span>
         <span>
           {title}
           {error.status > 0 ? ` (HTTP ${error.status})` : ""}
         </span>
-      </h3>
+      </h2>
       <p className="m-0 mt-1.5 pl-5">{error.message}</p>
       {error.problem?.title && error.problem.title !== error.message ? (
         <p className="m-0 mt-1 pl-5">{error.problem.title}</p>
