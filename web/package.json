@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "description": "Researcher-facing UI for the drug-discovery agent platform. Talks to the FastAPI service over a server-side proxy.",
+  "engines": {
+    "node": "22.x"
+  },
   "scripts": {
     "dev": "next dev",
     "build": "next build",

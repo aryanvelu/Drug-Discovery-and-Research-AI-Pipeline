@@ -11,8 +11,12 @@
  *     `src/bioagents/viz/`, with the `excluded[]` rows still excluded (the honesty invariant the
  *     Python side enforces) and — the accepted twin — with points that really are plotted, since a
  *     generator that excluded everything would satisfy every exclusion assertion and draw nothing.
- *  3. Every page is demo-aware, enumerated by walking `app/` on disk, so a page added later cannot
- *     quietly render a sample output with no notice on it.
+ *  3. Every page under `app/` is classified by walking the directory on disk and reading its
+ *     comment-stripped source: a page that reads the fixtures **must** render the notice, a page that
+ *     can show a live result must at least ask the switch, and a page that does neither is held to
+ *     that — asserted to contain no `callApi`, no `ResultView` and no fixture import. The third class
+ *     is a *checked* exemption rather than a free pass, which is what the old "notice or `demoMode()`"
+ *     either/or had become.
  *
  * The fixtures are read from disk with `readFileSync` rather than imported, so this file does not
  * depend on how a bundler resolves a JSON import; `lib/demo-data.ts` is the one module that imports
@@ -30,6 +34,7 @@ import {
   DEMO_PROVENANCE,
   demoAgentsEnvelope,
   demoAgentsWithRuns,
+  demoGalleryEntries,
   demoMode,
   demoNotFound,
   demoRunByAgent,
@@ -316,6 +321,80 @@ describe("web/demo/runs.json holds real chart specs, with the honesty invariants
   });
 });
 
+/**
+ * The gallery cards, which is where the honesty problem moved to.
+ *
+ * `/examples` is the one page whose whole purpose is to say truthfully what these outputs are, so a
+ * wrong count on it is worse than a wrong count anywhere else. It is **six runs carrying seven
+ * charts** — `demo-trials-landscape` holds two, by phase and by status — and the page derives both
+ * numbers from the file rather than printing them, so this checks the derivation.
+ */
+describe("demoGalleryEntries: what a visitor is told before opening a sample", () => {
+  const entries = demoGalleryEntries(runsFile);
+
+  it("is six runs carrying seven charts, derived from the file and not from a sentence", () => {
+    assert.equal(entries.length, 6, `expected 6 sample runs, found ${entries.length}`);
+    const charts = entries.reduce((total, entry) => total + entry.charts.length, 0);
+    assert.equal(charts, 7, `expected 7 charts across the runs, found ${charts}`);
+    assert.equal(
+      entries.filter((entry) => entry.charts.length > 1).length,
+      1,
+      "exactly one run is expected to carry more than one chart",
+    );
+  });
+
+  it("gives every card an agent, a question and at least one chart", () => {
+    for (const entry of entries) {
+      assert.equal(entry.agent.length > 0, true, `${entry.runId} names no agent`);
+      assert.equal(entry.question.length > 0, true, `${entry.runId} carries no question`);
+      assert.equal(entry.charts.length > 0, true, `${entry.runId} has no chart to show`);
+      assert.equal(entry.claims > 0, true, `${entry.runId} claims nothing`);
+    }
+  });
+
+  it("counts plotted and excluded points the way the charts themselves do", () => {
+    for (const entry of entries) {
+      for (const chart of entry.charts) {
+        assert.equal(chart.plotted > 0, true, `${entry.runId}/${chart.title} plots nothing`);
+        assert.equal(chart.excluded >= 0, true);
+        assert.equal(chart.title.length > 0, true);
+        assert.equal(chart.kind.length > 0, true);
+      }
+    }
+    // ACCEPTED TWIN for the exclusion count: a card must be able to say "nothing excluded" as well
+    // as a number, so neither direction is a bug. Both occur in the committed fixtures today.
+    const excludedCounts = entries.flatMap((entry) => entry.charts.map((chart) => chart.excluded));
+    assert.equal(excludedCounts.some((count) => count > 0), true, "no chart excludes anything");
+    assert.equal(excludedCounts.some((count) => count === 0), true, "every chart excludes something");
+  });
+
+  it("agrees with the lower-level index rather than counting independently", () => {
+    assert.deepEqual(
+      entries.map((entry) => entry.runId),
+      demoRunIds(runsFile),
+    );
+    assert.deepEqual(
+      entries.map((entry) => entry.agent),
+      demoRunIndex(runsFile).map((item) => item.agent),
+    );
+  });
+
+  it("every gallery agent has a published description to put on its card", () => {
+    // The card shows the agent's own description from `agents.json`, never one written in the UI.
+    const described = new Set(agentsFile.agents.map((agent) => agent.name));
+    for (const entry of entries) {
+      assert.equal(described.has(entry.agent), true, `${entry.agent} has no published description`);
+    }
+  });
+
+  it("an empty file yields an empty gallery rather than a card with nothing on it", () => {
+    assert.deepEqual(
+      demoGalleryEntries({ notice: "", generated_by: "", generated_from: "", runs: {} }),
+      [],
+    );
+  });
+});
+
 describe("looking a sample up", () => {
   it("finds a run by its id and by its agent name", () => {
     const first = demoRunIndex(runsFile)[0];
@@ -335,7 +414,76 @@ describe("looking a sample up", () => {
 
 // ---------------------------------------------------------------------------- the pages
 
-describe("no page can render a sample output without saying so", () => {
+/**
+ * One file's source with its comments removed.
+ *
+ * The same stripper as `routes-guarded.test.ts`, duplicated rather than imported: under Node's test
+ * runner, importing another `*.test.ts` would register that file's tests inside this file's process
+ * and count every one of them twice. Keep the two in step.
+ *
+ * It matters here for one specific reason. `app/layout.tsx` carries a doc comment explaining why the
+ * standing "sample output" band was deleted — so the comment contains the words *sample output* and
+ * the component's name while the code contains neither. A check that read the raw text would refuse
+ * that comment, which is correct and explanatory prose. **That is the accepted twin this repository
+ * keeps re-learning**: the guard is pointed at the code, and the commentary about the code is not.
+ */
+function code(file: string): string {
+  return readFileSync(join(webRoot, file), "utf8")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .split("\n")
+    .map((line) => line.replace(/(^|[^:])\/\/.*$/, "$1"))
+    .join("\n");
+}
+
+/**
+ * Does this source actually *render* the sample-output notice?
+ *
+ * The question is about a JSX element, not about vocabulary, which is what makes it survive the
+ * mutation that matters: a page that keeps the fixtures and quietly deletes `<DemoNotice/>` fails,
+ * and a page whose prose merely discusses samples passes.
+ */
+function rendersSampleBanner(source: string): boolean {
+  return /<\s*DemoNotice\b/.test(source);
+}
+
+/** Does this source read the committed fixtures? */
+function referencesFixtures(source: string): boolean {
+  return /DEMO_RUNS|demoRunById|demoRunByAgent|DEMO_AGENTS|demoAgentsEnvelope/.test(source);
+}
+
+describe("the sample-banner predicate is tested in both directions", () => {
+  it("recognises the notice being rendered", () => {
+    assert.equal(rendersSampleBanner('<DemoNotice variant="banner" />'), true);
+    assert.equal(rendersSampleBanner("<DemoNotice variant=\"inline\" />"), true);
+  });
+
+  it("ACCEPTED TWIN: prose that talks about the removed banner is not the banner", () => {
+    // The layout's real comment, which an un-stripped check would have refused.
+    const prose =
+      'There is no demonstration banner here, and that is deliberate. An earlier version put a ' +
+      'standing "sample output" band above the fold of every page, including the live one.';
+    assert.equal(rendersSampleBanner(prose), false);
+  });
+
+  it("ACCEPTED TWIN: the root layout renders no banner, and its comment is not mistaken for one", () => {
+    // Both halves matter. The layout must not render the band (the owner's complaint), and the check
+    // must not refuse the comment that explains why it does not.
+    const raw = readFileSync(join(webRoot, "app", "layout.tsx"), "utf8");
+    assert.equal(rendersSampleBanner(code(join("app", "layout.tsx"))), false, "the layout renders it again");
+
+    // The concrete reason the stripper is here rather than being a style preference: the layout's
+    // doc comment really does contain the words "sample output", so a check phrased over vocabulary
+    // instead of over the JSX element would refuse this correct, explanatory prose.
+    assert.match(raw, /sample output/i);
+    assert.equal(
+      /sample output/i.test(code(join("app", "layout.tsx"))),
+      false,
+      "the phrase survived comment stripping, so it is in the layout's code and not only its comment",
+    );
+  });
+});
+
+describe("a page that shows fixtures says so; a page that shows neither is held to that", () => {
   /** Every `page.tsx` under `app/`. Enumerated, so a page added later is covered the day it is added. */
   function pageFiles(directory: string): string[] {
     const found: string[] = [];
@@ -353,30 +501,64 @@ describe("no page can render a sample output without saying so", () => {
     assert.equal(pages.length >= 3, true, `expected at least 3 pages, found ${pages.length}`);
   });
 
-  it("the root layout puts the notice on every page, gated on the switch", () => {
-    const source = readFileSync(join(webRoot, "app", "layout.tsx"), "utf8");
-    assert.match(source, /demoMode\s*\(/);
-    assert.match(source, /DemoNotice/);
+  it("finds a page in each of the three classes, so no branch below is vacuous", () => {
+    const classes = { fixtures: 0, live: 0, neither: 0 };
+    for (const page of pages) {
+      const source = code(page);
+      if (referencesFixtures(source)) classes.fixtures += 1;
+      else if (/ResultView|AgentRunner/.test(source)) classes.live += 1;
+      else classes.neither += 1;
+    }
+    assert.equal(classes.fixtures > 0, true, "no page reads the fixtures; the gallery is missing");
+    assert.equal(classes.neither > 0, true, "no page is in the exempt class, so it is never checked");
   });
 
   for (const page of pages) {
-    it(`${page} is demo-aware`, () => {
-      const source = readFileSync(join(webRoot, page), "utf8");
-      // ACCEPTED TWIN side: a page satisfies this either by rendering the notice itself or by asking
-      // the switch and writing its own honest copy — `/login` does the second, since "no sign-in
-      // needed, and here is why" is the right sentence there and the banner is already above it.
-      assert.equal(
-        /DemoNotice/.test(source) || /demoMode\s*\(/.test(source),
-        true,
-        `${page} neither renders DemoNotice nor asks demoMode(); a visitor could read a sample ` +
-          "output there with nothing saying it is one.",
-      );
+    const source = code(page);
+
+    if (referencesFixtures(source)) {
+      it(`${page} reads the fixtures, so it MUST render the notice`, () => {
+        // Strictly stronger than the old "renders the notice *or* asks demoMode()". Asking the
+        // switch and then saying nothing is exactly how a sample ends up on screen unlabelled.
+        assert.equal(
+          rendersSampleBanner(source),
+          true,
+          `${page} reads the committed fixtures but renders no DemoNotice: a visitor could read a ` +
+            "fixture-derived result there with nothing on the page saying what it is.",
+        );
+      });
+      continue;
+    }
+
+    if (/ResultView|AgentRunner/.test(source)) {
+      it(`${page} can show a live result, so it must be demo-aware`, () => {
+        assert.equal(
+          /demoMode\s*\(/.test(source) || rendersSampleBanner(source),
+          true,
+          `${page} can render a result but never asks demoMode(), so it cannot tell a live result ` +
+            "from a sample.",
+        );
+      });
+      continue;
+    }
+
+    it(`${page} shows no result at all — a checked exemption, not a free pass`, () => {
+      // `/about` lands here. The old rule let any page off simply by mentioning `demoMode`; this one
+      // makes a page earn the exemption by genuinely having no result and no API call in it.
+      assert.equal(/callApi\s*\(/.test(source), false, `${page} calls the paid API`);
+      assert.equal(/<\s*ResultView\b/.test(source), false, `${page} renders a result view`);
+      assert.equal(referencesFixtures(source), false, `${page} imports a fixture`);
     });
   }
 
-  it("the demo notice component renders both the claim and its provenance", () => {
-    const source = readFileSync(join(webRoot, "components", "DemoNotice.tsx"), "utf8");
+  it("the demo notice component renders both the claim and its provenance, in both variants", () => {
+    const source = code(join("components", "DemoNotice.tsx"));
     assert.match(source, /DEMO_NOTICE/);
     assert.match(source, /DEMO_PROVENANCE/);
+    assert.match(source, /role="note"/);
+    // The band is gone, not restyled into a band of another colour: amber was the register of a
+    // warning, and a page someone chose to open is not a warning.
+    assert.equal(/amber/.test(source), false, "DemoNotice is amber again");
+    assert.match(source, /notice-info/);
   });
 });

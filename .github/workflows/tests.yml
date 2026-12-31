@@ -76,3 +76,54 @@ jobs:
 
       - name: Run the suite
         run: pytest -q --maxfail=5
+
+  # The UI's own suite. Until now nothing ran it in CI, so `web/`'s guards -- the ones that walk
+  # `app/api/` on disk and fail when a paid route loses its session check -- could only break locally,
+  # which is the one place a broken guard is least likely to be noticed. They are the checks that keep a
+  # stranger from spending the owner's model budget, so they belong on every pull request.
+  #
+  # A separate job, not a step of `pytest`: it shares nothing with the Python suite (no database, no
+  # Python) and there is no reason for a UI type error to wait forty minutes behind torch.
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          # Pinned to the same major as `web/package.json`'s `engines.node`, which is what Vercel
+          # reads to choose its build image. Keeping the two in step is the point: a green build here
+          # is then evidence about the build that will actually run on the deployment, not about a
+          # different Node major that happens to be installed on the runner.
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install
+        run: npm ci
+
+      - name: Types
+        # Strict mode is a hard requirement for this app, so a type error fails the build rather than
+        # being left for whoever next opens the file.
+        run: npm run typecheck
+
+      - name: Run the UI suite
+        run: npm test
+
+      # The production build, which until now nothing ran anywhere but a laptop. It is the one check
+      # that fails the way a Vercel deployment fails: a route that throws while its page is being
+      # prerendered, a server component that reads an environment variable that is not there, or a
+      # font fetch that does not resolve, all pass `tsc` and the unit suite and only show up here.
+      #
+      # Run with **no** API base URL, no API key and no session secrets, because that is exactly the
+      # environment the $0 demo deployment has. `lib/demo.ts` then reports demo mode, every page
+      # serves committed fixtures, and nothing reaches the Python service or spends a cent.
+      - name: Production build (as the demo deployment is configured)
+        run: npm run build
+        env:
+          DEMO_MODE: "1"

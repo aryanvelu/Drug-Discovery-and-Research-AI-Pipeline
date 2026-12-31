@@ -1,0 +1,23 @@
+<!--
+  The tab icon: the same mark as `components/brand/Logo.tsx`, redrawn for 16px.
+
+  Drawn here rather than imported, for the reason the wordmark is: this app carries no image asset
+  and no icon dependency. Next's App Router picks `app/icon.svg` up by file convention and emits the
+  `<link rel="icon">` itself, so this needs no configuration and no `public/` directory.
+
+  Two differences from the wordmark's glyph, both because 16px is not 26px: the tile bleeds to the
+  edges instead of sitting on a 1px inset that would vanish, and the strata are thicker and further
+  apart so three bars still read as three at tab size. Colours are the brand tokens' literal values
+  (`--color-brand-900` and `--color-brand-300`) because an SVG served as a static file cannot see
+  the stylesheet's custom properties. brand-300 on brand-900 is 7.9:1 — decorative here, but the
+  mark has to survive being shrunk, so the contrast is held to the body-text bar anyway.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <rect width="32" height="32" rx="8" fill="#07312f" />
+  <path
+    d="M7 10.5h18M9.5 16h13M13 21.5h6"
+    stroke="#7fcdc5"
+    stroke-width="3"
+    stroke-linecap="round"
+  />
+</svg>

@@ -28,12 +28,14 @@ export function SignOutButton() {
 
   if (pathname === "/login") return null;
 
+  // `.btn-secondary` from the design system, one size down: it sits in the 64 px header chrome
+  // beside a pill, so it must not read as loud as the run button on the canvas.
   return (
     <button
       type="button"
       onClick={() => void signOut()}
       disabled={busy}
-      className="rounded border border-slate-400 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:text-slate-400"
+      className="btn btn-secondary px-2.5 py-1.5 text-xs"
     >
       {busy ? "Signing out…" : "Sign out"}
     </button>

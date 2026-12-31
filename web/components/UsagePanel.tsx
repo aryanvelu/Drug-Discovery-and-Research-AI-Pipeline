@@ -29,36 +29,39 @@ export function UsagePanel({ usage }: { usage: Usage | null | undefined }) {
   }).filter((row): row is { label: string; value: number } => row !== null);
 
   return (
-    <section
-      aria-labelledby="usage-heading"
-      className="rounded border border-[color:var(--line)] bg-white p-4"
-    >
-      <h3 id="usage-heading" className="m-0 text-sm font-semibold">
+    <section aria-labelledby="usage-heading" className="card p-5">
+      <p className="eyebrow m-0">Cost</p>
+      <h3 id="usage-heading" className="visually-hidden">
         What this run cost
       </h3>
-      <p className="m-0 mt-1 text-2xl font-semibold tabular-nums">
+      <p className="m-0 mt-1 text-2xl font-semibold tabular-nums text-ink">
         {cost === undefined ? (
-          <span className="text-base font-normal text-[color:var(--muted)]">
+          /* Never `$0.00`: a zero would read as "this run was free", a claim the API did not make. */
+          <span className="text-base font-normal text-muted">
             The API reported no cost for this run.
           </span>
         ) : (
           <>
             ${cost.toFixed(4)}
-            <span className="ml-2 text-xs font-normal text-[color:var(--muted)]">estimated</span>
+            <span className="ml-2 text-xs font-normal text-muted">estimated</span>
           </>
         )}
       </p>
       {rows.length > 0 ? (
-        <dl className="m-0 mt-3 grid grid-cols-2 gap-x-4 gap-y-1 text-sm sm:grid-cols-3">
+        <dl className="m-0 mt-4 grid grid-cols-2 gap-x-6 gap-y-3 border-t border-line pt-4 sm:grid-cols-3">
           {rows.map((row) => (
             <div key={row.label}>
-              <dt className="text-[color:var(--muted)]">{row.label}</dt>
-              <dd className="m-0 font-medium tabular-nums">{formatTokens(row.value)}</dd>
+              <dt className="text-[0.6875rem] font-semibold tracking-wide text-muted uppercase">
+                {row.label}
+              </dt>
+              <dd className="m-0 mt-0.5 text-sm font-medium tabular-nums text-ink">
+                {formatTokens(row.value)}
+              </dd>
             </div>
           ))}
         </dl>
       ) : (
-        <p className="m-0 mt-2 text-sm text-[color:var(--muted)]">No token counts were reported.</p>
+        <p className="m-0 mt-3 text-sm text-muted">No token counts were reported.</p>
       )}
     </section>
   );

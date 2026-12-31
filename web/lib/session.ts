@@ -42,7 +42,43 @@ export const MIN_SECRET_LENGTH = 16;
  * `/api/health` is here because it costs nothing. The two auth routes are here because a door that
  * requires you to already be through it cannot be opened. `/login` is the page with the form.
  */
-const OPEN_PATHS: readonly string[] = ["/api/health", "/api/auth/login", "/api/auth/logout", "/login"];
+const OPEN_PATHS: readonly string[] = [
+  "/api/health",
+  "/api/auth/login",
+  "/api/auth/logout",
+  "/login",
+  // The two pages that explain what this is. They are open for exactly the reason `/api/health` is:
+  // they cannot spend anything. `/about` is prose, and `/examples` renders committed JSON fixtures
+  // that ship in the bundle -- neither imports `lib/server-api.ts`, so neither can reach `callApi`,
+  // attach an API key or touch the agent API. Requiring a password to read "here is what this
+  // project does" is friction in front of something free, and it would make the one link worth
+  // sending someone a dead end. `tests/routes-guarded.test.ts` asserts the no-`callApi` half of
+  // that claim structurally, so this stays true rather than merely being asserted here.
+  "/about",
+  "/examples",
+];
+
+/**
+ * `/examples/<run id>`: one sample, under the gallery that is already open.
+ *
+ * Written as an exact segment test rather than `startsWith("/examples")`, which would also open
+ * `/examples-internal` or `/examplesomething` -- a path this app does not serve today but might
+ * one day, and an over-wide path guard is how that becomes a hole nobody notices. One further
+ * segment only, so a nested route added later is closed until it is considered on its own.
+ *
+ * The run id is held to the characters a run id actually has, which also settles the traversal
+ * case: `/examples/..` is three segments and a non-empty last one, so a length test alone would
+ * open it. The existing suite already asserts `/api/health/../agents` is closed, so this file is
+ * expected to refuse a dot segment rather than trust the platform to normalise one away first.
+ */
+const EXAMPLE_RUN_ID = /^[A-Za-z0-9._-]+$/;
+
+function isExampleRun(pathname: string): boolean {
+  const parts = pathname.split("/");
+  if (parts.length !== 3 || parts[0] !== "" || parts[1] !== "examples") return false;
+  const id = parts[2]!;
+  return id !== "." && id !== ".." && EXAMPLE_RUN_ID.test(id);
+}
 
 /** Next.js's own assets and the favicon: static files, no API key anywhere near them. */
 function isPlatformAsset(pathname: string): boolean {
@@ -57,7 +93,7 @@ function isPlatformAsset(pathname: string): boolean {
 /** True for a path that may be served without a session. */
 export function isOpenPath(pathname: string): boolean {
   const path = pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
-  return isPlatformAsset(path) || OPEN_PATHS.includes(path);
+  return isPlatformAsset(path) || OPEN_PATHS.includes(path) || isExampleRun(path);
 }
 
 // ---------------------------------------------------------------------------- configuration

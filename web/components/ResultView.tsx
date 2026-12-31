@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo } from "react";
-import { claimCounts, extractResult } from "@/lib/result";
+import { extractResult } from "@/lib/result";
 import type { ApiEnvelope } from "@/lib/types";
 import { Chart } from "./Chart";
 import { ClaimList, DroppedClaims, References } from "./Claims";
@@ -11,12 +11,23 @@ import { TierBadge } from "./TierBadge";
 import { UsagePanel } from "./UsagePanel";
 
 /**
- * One finished run, read the way this platform insists results be read: claims with their numbered
- * citations, the dropped claims in full, every chart with its caption and its excluded rows, the
- * evidence tier on every fact, and what the run cost.
+ * One finished run, laid out as a short paper rather than a stack of panels.
  *
- * The ordering is deliberate. Cost and tier come first, because they frame everything below them;
- * the dropped claims sit directly under the kept ones rather than at the bottom of the page.
+ * The order is the argument:
+ *
+ *   1. a **stat strip** — agent, status, run id, the evidence tiers present, what it cost. Five
+ *      facts that frame everything underneath, on one line.
+ *   2. **claims**, each with its numbered citations.
+ *   3. **dropped claims**, open and in full, directly under the kept ones. They are a result, not
+ *      an error log: a researcher has to see what the citation and quote checks threw out, and why.
+ *   4. the **figure panel**, numbered in document order.
+ *   5. **references**, **exports**, then the raw payload in a collapsed `<details>`.
+ *
+ * Figure numbers are assigned here, not in `Chart`, because "Figure 1" only means anything relative
+ * to the other figures on the page. Each figure gets `id="figure-N"` so the contents strip above can
+ * link to it.
+ *
+ * Exported name and props are fixed: `AgentRunner` and `/runs/[runId]` both render this.
  */
 export function ResultView({
   agent,
@@ -39,63 +50,148 @@ export function ResultView({
     usage,
   };
 
-  return (
-    <div className="flex flex-col gap-5">
-      <section
-        aria-labelledby="summary-heading"
-        className="rounded border border-[color:var(--line)] bg-white p-4"
-      >
-        <h2 id="summary-heading" className="m-0 text-lg font-semibold">
-          Result — {agent}
-        </h2>
-        <dl className="m-0 mt-2 grid grid-cols-1 gap-x-6 gap-y-1 text-sm sm:grid-cols-3">
-          <div>
-            <dt className="text-[color:var(--muted)]">Status</dt>
-            <dd className="m-0 font-medium">{envelope.status}</dd>
-          </div>
-          <div>
-            <dt className="text-[color:var(--muted)]">Run id</dt>
-            <dd className="m-0 font-mono text-xs break-all">{runId || "not returned"}</dd>
-          </div>
-          <div>
-            <dt className="text-[color:var(--muted)]">API version</dt>
-            <dd className="m-0 font-medium">{envelope.api_version}</dd>
-          </div>
-        </dl>
-        {extracted.tiers.length > 0 ? (
-          <div className="mt-3 flex flex-wrap items-center gap-2">
-            <span className="text-sm text-[color:var(--muted)]">Evidence tiers in this result:</span>
-            {extracted.tiers.map((tier) => (
-              <TierBadge key={tier} tier={tier} showLong />
-            ))}
-          </div>
-        ) : null}
-        <p className="m-0 mt-2 text-sm">{claimCounts(extracted)}</p>
-        {extracted.message ? <p className="m-0 mt-1 text-sm">{extracted.message}</p> : null}
-      </section>
+  const sections: readonly { href: string; label: string; count: number }[] = [
+    { href: "#claims", label: "Claims", count: extracted.claims.length },
+    { href: "#dropped", label: "Dropped", count: extracted.dropped.length },
+    { href: "#figures", label: "Figures", count: extracted.charts.length },
+    { href: "#references", label: "References", count: extracted.references.length },
+  ];
 
-      <UsagePanel usage={usage} />
+  return (
+    <div className="flex flex-col gap-8">
+      <StatStrip
+        agent={agent}
+        status={envelope.status}
+        runId={runId}
+        apiVersion={envelope.api_version}
+        tiers={extracted.tiers}
+        kept={extracted.claims.length}
+        dropped={extracted.dropped.length}
+        message={extracted.message}
+      />
+
+      {/* A short contents row, so a long result is navigable without scrolling it twice. */}
+      <nav aria-label="Sections of this result" className="-mt-4">
+        <ul className="m-0 flex list-none flex-wrap gap-x-4 gap-y-1 p-0 text-[0.8125rem]">
+          {sections.map((section) => (
+            <li key={section.href}>
+              <a href={section.href} className="link">
+                {section.label}
+              </a>
+              <span className="ml-1 tabular-nums text-faint">{section.count}</span>
+            </li>
+          ))}
+        </ul>
+      </nav>
 
       <ClaimList claims={extracted.claims} references={extracted.references} />
 
       <DroppedClaims dropped={extracted.dropped} />
 
-      {extracted.charts.length > 0 ? (
-        <section aria-labelledby="charts-heading" className="flex flex-col gap-4">
-          <h2 id="charts-heading" className="m-0 text-lg font-semibold">
-            Charts ({extracted.charts.length})
-          </h2>
-          {extracted.charts.map((spec, index) => (
-            <Chart key={`${index}-${spec.title}`} spec={spec} />
-          ))}
-        </section>
-      ) : null}
+      <section aria-labelledby="figures-heading" id="figures" className="scroll-mt-24">
+        <h2 id="figures-heading" className="m-0 text-base font-semibold text-ink">
+          Figures{" "}
+          <span className="font-normal tabular-nums text-muted">({extracted.charts.length})</span>
+        </h2>
+        {extracted.charts.length === 0 ? (
+          <p className="card-flush m-0 mt-3 p-4 text-sm text-muted">
+            This result carries no figures. Agents produce a chart spec only where there is something
+            to plot; an absent figure is not a missing one.
+          </p>
+        ) : (
+          <div className="mt-3 flex flex-col gap-6">
+            {extracted.charts.map((spec, index) => (
+              <Chart
+                key={`${index}-${spec.title}`}
+                spec={spec}
+                number={index + 1}
+                anchorId={`figure-${index + 1}`}
+              />
+            ))}
+          </div>
+        )}
+      </section>
 
       <References references={extracted.references} />
+
+      <UsagePanel usage={usage} />
 
       <ExportBar input={exportInput} />
 
       <JsonTree value={envelope} label="The whole response, field by field" />
     </div>
+  );
+}
+
+/**
+ * The five facts at the top. Cost is here as well as in the usage panel on purpose: the number a
+ * reader wants at a glance is "what did this cost", and sending them to the bottom of the page for
+ * it is how a cost stops being looked at. A run the API priced at nothing says so in words — never
+ * `$0.00`, which would read as "free".
+ */
+function StatStrip({
+  agent,
+  status,
+  runId,
+  apiVersion,
+  tiers,
+  kept,
+  dropped,
+  message,
+}: {
+  agent: string;
+  status: string;
+  runId: string;
+  apiVersion: string;
+  tiers: readonly string[];
+  kept: number;
+  dropped: number;
+  message: string;
+}) {
+  return (
+    <section aria-labelledby="result-heading" className="card p-5">
+      <p className="eyebrow m-0">Result</p>
+      <h2 id="result-heading" className="m-0 mt-1 text-xl font-semibold text-ink">
+        {agent}
+      </h2>
+
+      <dl className="m-0 mt-4 grid grid-cols-2 gap-x-6 gap-y-3 border-t border-line pt-4 sm:grid-cols-4">
+        <div>
+          <dt className="text-[0.6875rem] font-semibold tracking-wide text-muted uppercase">
+            Status
+          </dt>
+          <dd className="m-0 mt-0.5 text-sm font-medium text-ink">{status}</dd>
+        </div>
+        <div>
+          <dt className="text-[0.6875rem] font-semibold tracking-wide text-muted uppercase">
+            Claims
+          </dt>
+          <dd className="m-0 mt-0.5 text-sm font-medium tabular-nums text-ink">
+            {kept} kept · {dropped} dropped
+          </dd>
+        </div>
+        <div className="col-span-2 min-w-0">
+          <dt className="text-[0.6875rem] font-semibold tracking-wide text-muted uppercase">
+            Run id
+          </dt>
+          <dd className="m-0 mt-0.5 font-mono text-xs break-all text-ink">
+            {runId || <span className="font-sans text-muted">not returned</span>}
+          </dd>
+        </div>
+      </dl>
+
+      {tiers.length > 0 ? (
+        <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-line pt-4">
+          <span className="text-[0.8125rem] text-muted">Evidence tiers in this result:</span>
+          {tiers.map((tier) => (
+            <TierBadge key={tier} tier={tier} showLong />
+          ))}
+        </div>
+      ) : null}
+
+      {message ? <p className="m-0 mt-3 text-sm text-ink">{message}</p> : null}
+
+      <p className="m-0 mt-3 text-[0.75rem] text-faint">API version {apiVersion}</p>
+    </section>
   );
 }

@@ -58,9 +58,9 @@ export function LoginForm({ next }: { next: string }) {
   }
 
   return (
-    <form onSubmit={(event) => void submit(event)} className="mt-4 flex max-w-md flex-col gap-3">
+    <form onSubmit={(event) => void submit(event)} className="mt-6 flex flex-col gap-4">
       <div>
-        <label htmlFor="access-password" className="block text-sm font-medium">
+        <label htmlFor="access-password" className="block text-sm font-medium text-ink">
           Access password
         </label>
         <input
@@ -72,28 +72,24 @@ export function LoginForm({ next }: { next: string }) {
           value={password}
           disabled={busy}
           onChange={(event) => setPassword(event.target.value)}
+          aria-invalid={error ? true : undefined}
           aria-describedby={error ? "login-error" : undefined}
-          className="mt-1 w-full rounded border border-slate-400 bg-white px-2 py-1.5 text-sm"
+          // `.field-invalid` as well as the message: a wrong password is told, not only tinted.
+          className={`field mt-1.5${error ? " field-invalid" : ""}`}
         />
       </div>
       {error ? (
-        <p
-          id="login-error"
-          role="alert"
-          className="m-0 rounded border-2 border-rose-800 bg-rose-50 px-2 py-1.5 text-sm text-rose-950"
-        >
+        <p id="login-error" role="alert" className="notice notice-error m-0">
           {error}
         </p>
       ) : null}
-      <div>
-        <button
-          type="submit"
-          disabled={busy || password.length === 0}
-          className="rounded bg-slate-900 px-4 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-400"
-        >
-          {busy ? "Signing in…" : "Sign in"}
-        </button>
-      </div>
+      <button
+        type="submit"
+        disabled={busy || password.length === 0}
+        className="btn btn-primary w-full"
+      >
+        {busy ? "Signing in…" : "Sign in"}
+      </button>
     </form>
   );
 }

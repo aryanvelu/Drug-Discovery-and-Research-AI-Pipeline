@@ -21,18 +21,56 @@ import {
 } from "./types";
 
 /**
- * A colourblind-safe qualitative palette (Okabe-Ito, minus the pure red/green pairing). Colour is
- * the *last* channel: shape and hatch carry the same information.
+ * The series palette: six hues led by a deep teal a step away from the brand accent, so a figure
+ * sits inside the app's own colour world instead of importing a generic chart look.
+ *
+ * **Every value here was measured, and the exact numbers are below. Do not "tidy" a hex.** The teal
+ * is one thousandth of a chroma unit above the floor: `#008a80` measures chroma 0.0999 and fails.
+ *
+ * Measured with `dataviz/scripts/validate_palette.js ... --mode light` (surface #ffffff,
+ * categorical), 2026-12-30:
+ *
+ *   All six, adjacent pairs (bars, stacked bars) -> exit 0, ALL CHECKS PASS
+ *     Lightness band      all 6 inside L 0.43-0.78
+ *     Chroma floor        all 6 >= 0.1
+ *     CVD separation      worst adjacent #5e7a00<->#a01a5c dE 11.7 (deutan) - tritan 7.9
+ *     Normal-vision floor worst adjacent #00688f<->#5e7a00 dE 19.8 (normal)
+ *     Contrast vs surface all 6 >= 3:1
+ *
+ *   First four, ALL pairs (`--pairs all`; scatter and dot, where any two series can touch)
+ *     -> exit 0, ALL CHECKS PASS
+ *     CVD separation      worst all-pairs #a01a5c<->#018d82 dE 9.9 (deutan) - tritan 8.8
+ *     Normal-vision floor worst all-pairs #a01a5c<->#b4530a dE 16.5 (normal)
+ *
+ *   Five, ALL pairs -> exit 1, FAILED
+ *     CVD separation      worst all-pairs #5e7a00<->#b4530a dE 2.8 (deutan)
+ *     Normal-vision floor worst all-pairs #5e7a00<->#018d82 dE 12.9 (normal), below 15
+ *
+ * That last line is why `POINT_SERIES_CAP` exists: slots 5 and 6 may appear only where series are
+ * laid out side by side and never adjacent in the colour sense (bars), never scattered among each
+ * other. The CVD figures sit in the 6-8 "legal only with secondary encoding" band, which this
+ * renderer satisfies by construction: marker shape, fill pattern, a named legend and a data table.
+ *
+ * The palette the previous version shipped (Okabe-Ito plus a grey) measured exit 1: chroma floor
+ * FAIL on #525252 (chroma 0), CVD WARN #cc79a7<->#009e73 dE 7.6 deutan, contrast WARN #e69f00 2.25
+ * and #56b4e9 2.31.
  */
 export const SERIES_COLOURS: readonly string[] = [
-  "#0072b2",
-  "#e69f00",
-  "#009e73",
-  "#cc79a7",
-  "#56b4e9",
-  "#d55e00",
-  "#525252",
+  "#018d82",
+  "#b4530a",
+  "#6a4ce2",
+  "#a01a5c",
+  "#5e7a00",
+  "#00688f",
 ] as const;
+
+/**
+ * How many series a scatter or dot plot may colour before folding the rest together.
+ *
+ * Four, because only the first four slots clear the all-pairs check above. In a point cloud any two
+ * series can end up side by side, so the adjacent-pairs result does not apply.
+ */
+export const POINT_SERIES_CAP = 4;
 
 export const SERIES_MARKERS: readonly MarkerShape[] = [
   "circle",
@@ -46,7 +84,35 @@ export const SERIES_MARKERS: readonly MarkerShape[] = [
 export const SERIES_HATCHES: readonly string[] = ["none", "diagonal", "dots", "cross", "vertical"] as const;
 
 export function seriesColour(index: number): string {
-  return SERIES_COLOURS[index % SERIES_COLOURS.length] ?? "#0072b2";
+  return SERIES_COLOURS[index % SERIES_COLOURS.length] ?? "#018d82";
+}
+
+/**
+ * Point series, capped at `POINT_SERIES_CAP`. Past the cap the tail is folded into one "Other"
+ * series that keeps **every** point — nothing is dropped, only the colour slot is shared — and the
+ * folded series' name lists the series it merged, so the reader can still see what went in. The
+ * data table and the text alternative are built from the unfolded spec, so the exact per-series
+ * numbers remain available.
+ */
+export function foldPointSeries(series: readonly ChartSeries[]): {
+  series: ChartSeries[];
+  note: string;
+} {
+  if (series.length <= POINT_SERIES_CAP) return { series: [...series], note: "" };
+  const kept = series.slice(0, POINT_SERIES_CAP - 1);
+  const tail = series.slice(POINT_SERIES_CAP - 1);
+  const names = tail.map((group) => group.name);
+  const folded: ChartSeries = {
+    name: `Other (${tail.length} series: ${names.join(", ")})`,
+    points: tail.flatMap((group) => [...group.points]),
+  };
+  return {
+    series: [...kept, folded],
+    note:
+      `${tail.length} series share one colour here (${names.join(", ")}). A point plot can only ` +
+      `tell ${POINT_SERIES_CAP} colours apart under colour-vision deficiency; every point is still ` +
+      `drawn, and the data table below lists each series separately.`,
+  };
 }
 
 export function seriesMarker(series: ChartSeries, index: number): MarkerShape {
@@ -103,14 +169,93 @@ export function scale(value: number, range: Range, from: number, to: number): nu
   return from + t * (to - from);
 }
 
-/** Tick values across a range: a small fixed count, rounded for legibility. */
+/**
+ * Tick values across a range, at nice round numbers.
+ *
+ * The old version walked `range.min + step * i`, and because `range` is **padded** (see `padded`)
+ * its minimum is an arbitrary float — the volcano plot's x axis read -0.09, 0.31, 0.71, 1.11. A
+ * reader cannot locate a value on an axis whose labels are not round, so the step is snapped to
+ * 1, 2, 2.5 or 5 times a power of ten and the first tick to a multiple of that step. Ticks are only
+ * emitted inside the range, so a gridline is never drawn outside the plot box.
+ *
+ * `count` is a *target*: a nice step rarely divides the range into exactly that many intervals.
+ */
 export function ticks(range: Range, count = 5): number[] {
+  if (!Number.isFinite(range.min) || !Number.isFinite(range.max)) return [];
   if (range.max === range.min) return [range.min];
-  const step = (range.max - range.min) / (count - 1);
+  const span = range.max - range.min;
+  const rough = span / Math.max(1, count - 1);
+  const magnitude = 10 ** Math.floor(Math.log10(rough));
+  const normalised = rough / magnitude;
+  // Snap to 1, 2, 5 or 10 at the *geometric* midpoints (sqrt 2, sqrt 10, sqrt 50) rather than at the
+  // values themselves. Rounding up at 2 and 5 instead pushed the docking axis from a 2-wide step to
+  // a 5-wide one and left it labelled "-5, 0" across a span of ten — two ticks for the whole plot.
+  const nice =
+    normalised < Math.SQRT2 ? 1 : normalised < Math.sqrt(10) ? 2 : normalised < Math.sqrt(50) ? 5 : 10;
+  const step = nice * magnitude;
+
+  const first = Math.ceil(range.min / step - 1e-9) * step;
   const out: number[] = [];
-  for (let index = 0; index < count; index += 1) out.push(range.min + step * index);
+  // Accumulating `first + index * step` rather than `value += step` keeps float error from growing.
+  for (let index = 0; index < 64; index += 1) {
+    const value = first + index * step;
+    if (value > range.max + step * 1e-9) break;
+    // -0 and 1.0000000000000002 both read as noise on an axis; snap to the step's own precision.
+    const snapped = Number((Math.abs(value) < step * 1e-9 ? 0 : value).toPrecision(12));
+    out.push(snapped === 0 ? 0 : snapped);
+  }
+  // A range narrower than one nice step would otherwise label a single edge, or nothing at all.
+  if (out.length < 2) return [range.min, range.max];
   return out;
 }
+
+/** How many decimals it takes to write `step` exactly, capped at six. */
+function decimalsFor(step: number): number {
+  const text = step.toPrecision(12).replace(/0+$/, "");
+  const dot = text.indexOf(".");
+  if (dot < 0) return 0;
+  return Math.min(6, text.length - dot - 1);
+}
+
+/**
+ * Tick labels for one axis, all at the same precision.
+ *
+ * `formatNumber` picks its precision per value, which on an axis produces "0.500, 1.00, 1.50" —
+ * three different precisions in one column — and turns a count axis into "5.00 trials, 10.00
+ * trials". An axis is read as a column of numbers, so the precision comes from the **step**, once,
+ * and every label on the axis uses it.
+ */
+export function tickLabels(values: readonly number[]): string[] {
+  if (values.length === 0) return [];
+  const first = values[0];
+  if (first === undefined) return [];
+  if (values.length === 1) return [formatNumber(first)];
+  const second = values[1];
+  const step = second === undefined ? 0 : Math.abs(second - first);
+  if (!Number.isFinite(step) || step === 0) return values.map((value) => formatNumber(value));
+  const largest = Math.max(...values.map((value) => Math.abs(value)));
+  // Outside this band a fixed-decimal label is unreadable; fall back to exponents, still uniform.
+  if (largest >= 1e6 || (largest > 0 && largest < 1e-3)) {
+    return values.map((value) => value.toExponential(2));
+  }
+  const decimals = decimalsFor(step);
+  return values.map((value) => (Object.is(value, -0) ? 0 : value).toFixed(decimals));
+}
+
+/**
+ * Mark geometry, in pixels, kept beside the arithmetic because these are measurements rather than
+ * styling: a figure whose bars are 60px wide and whose markers are 9px across is a dashboard.
+ */
+/** No bar is thicker than this, however few categories there are. */
+export const BAR_MAX_THICKNESS = 24;
+/** The gap between adjacent bars, and between stacked segments. Painted as the surface colour. */
+export const BAR_GAP = 2;
+/** The corner radius on a bar's data end. The baseline end stays square. */
+export const BAR_RADIUS = 4;
+/** The smallest scatter marker radius: 4px radius is an 8px mark, the floor for a hit target. */
+export const MARKER_MIN_RADIUS = 4;
+/** The surface-coloured ring that separates overlapping markers. */
+export const MARKER_RING = 2;
 
 /** A number as a researcher would read it: no 17-digit floats, no scientific notation for 0.5. */
 export function formatNumber(value: number | null | undefined): string {
@@ -171,6 +316,25 @@ export function barLayout(spec: ChartSpec): BarLayout {
 
   const range = padded(stacked ? stackTotals : values, true);
   return { categories, cells, range };
+}
+
+/**
+ * How thick one bar is, and how wide the group of bars for one category is.
+ *
+ * `bandSize * 0.72` on its own gives a 120px bar when there are three categories, which reads as a
+ * dashboard tile rather than a measurement — so the thickness is capped at `BAR_MAX_THICKNESS` and
+ * the group is re-centred in its band at that width.
+ */
+export function barThickness(
+  bandSize: number,
+  seriesCount: number,
+  stacked: boolean,
+): { thickness: number; slot: number } {
+  const count = Math.max(1, seriesCount);
+  const available = bandSize * 0.72;
+  const raw = stacked ? available : available / count;
+  const thickness = Math.max(1, Math.min(raw, BAR_MAX_THICKNESS));
+  return { thickness, slot: stacked ? thickness : thickness * count };
 }
 
 export interface PointDatum {
@@ -246,13 +410,52 @@ export function dotCategories(spec: ChartSpec): string[] {
   return categories;
 }
 
-/** Marker radius for a dot plot's size channel, in pixels. */
+/**
+ * Marker radius for a dot plot's size channel, in pixels. The floor is `MARKER_MIN_RADIUS`, so the
+ * smallest dot is still an 8px mark that can be hit with a pointer and seen on a printout.
+ */
 export function markerRadius(size: number | null | undefined, range: Range | undefined): number {
   const value = finiteNumber(size);
-  if (value === undefined || range === undefined) return 4.5;
+  if (value === undefined || range === undefined) return MARKER_MIN_RADIUS + 1;
   if (range.max === range.min) return 7;
   const t = (value - range.min) / (range.max - range.min);
-  return 3.5 + t * 8.5;
+  return MARKER_MIN_RADIUS + t * 8;
+}
+
+/** Which end of a bar carries the data, and therefore the rounded corners. */
+export type BarEnd = "top" | "bottom" | "left" | "right" | "none";
+
+/**
+ * A bar as an SVG path: square at the baseline, rounded at the data end.
+ *
+ * A rectangle with all four corners rounded reads as a pill and loses the baseline; a rectangle
+ * with none reads as a dashboard. The radius is clamped against the bar's own size so a one-pixel
+ * bar is not bent into an arc.
+ */
+export function barPath(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  end: BarEnd,
+  radius = BAR_RADIUS,
+): string {
+  const w = Math.max(0, width);
+  const h = Math.max(0, height);
+  const r = Math.max(0, Math.min(radius, w / 2, h / 2));
+  if (r === 0 || end === "none") return `M${x},${y} h${w} v${h} h${-w} Z`;
+  const right = x + w;
+  const bottom = y + h;
+  if (end === "top") {
+    return `M${x},${bottom} V${y + r} Q${x},${y} ${x + r},${y} H${right - r} Q${right},${y} ${right},${y + r} V${bottom} Z`;
+  }
+  if (end === "bottom") {
+    return `M${x},${y} V${bottom - r} Q${x},${bottom} ${x + r},${bottom} H${right - r} Q${right},${bottom} ${right},${bottom - r} V${y} Z`;
+  }
+  if (end === "right") {
+    return `M${x},${y} H${right - r} Q${right},${y} ${right},${y + r} V${bottom - r} Q${right},${bottom} ${right - r},${bottom} H${x} Z`;
+  }
+  return `M${right},${y} H${x + r} Q${x},${y} ${x},${y + r} V${bottom - r} Q${x},${bottom} ${x + r},${bottom} H${right} Z`;
 }
 
 /**
