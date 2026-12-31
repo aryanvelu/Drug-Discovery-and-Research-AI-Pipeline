@@ -2078,6 +2078,13 @@ fails to build **never fails the run** — the reason is recorded and the caller
 free". Migration `0008` was applied to the development database on 2026-12-30 and all five columns
 are present; a second apply is a no-op.
 
+**NULL cost is not by itself evidence of a cheap run.** A run that fails at its first model call —
+a revoked key, for instance — records zero tokens and `cost_usd` NULL, which in the cost columns
+alone is indistinguishable from a run that genuinely spent nothing. `usage_from_steps` logs
+"llm step records no usage mapping" when this happens, but the columns do not say so. **Read
+`status` before reading cost**; a cost query that does not filter on it will quietly count failures
+as free successes. Observed 2026-12-30 on a live `pathways` run during an API-key outage.
+
 **`output.charts` is on the run row, not in the POST response.** A UI reads the specs from
 `GET /v1/runs/{id}`. `RunEnvelope` deliberately has no `charts` field, because nothing would
 populate it and a permanently-null field is a lying schema. Adding one is a change to `app.py` and
