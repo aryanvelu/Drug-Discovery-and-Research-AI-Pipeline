@@ -2208,3 +2208,95 @@ running specialist has not yet reported, so the first specialist of every report
 another joins a wave only when `Budget.can_add_concurrent()` can show from measured cost that the
 reserve still covers everything in flight plus the new one. A task that cannot join **waits** for the
 next wave rather than being refused, so every refusal is still the serial dispatch's refusal.
+
+---
+
+## 21. Conversation over a finished run, and query routing (owner asked 2026-12-30)
+
+### 21.1 What the owner asked for, in their words
+
+> "I was thinking for chat capability it would mean the system answers from the run that already
+> happened and this is where the retrieved chunks, the citations, and the evidence get expanded on.
+> I also think there should be a feature that adds on whether you want the full report from the
+> start or just want a single agent to do that singular agent's work - based on what the query is."
+
+> "I need it to be similar to a chatbot - just for biology, biostatistics, and integrating different
+> agents and tools together to help give researchers real and basic insights from an abundance of
+> papers and stuff that the agents search for and retrieve through their own pgvector/postgres
+> database."
+
+### 21.2 Why a follow-up is cheap, and the line that makes it so
+
+A reviewed report costs $0.30-0.44 (19.10, 19.15). Almost none of that is the final prose: it is
+retrieval, the citation guard, agent 18's review and the evidence ledger. Those outputs are already
+on the run row and in migration `0007`'s ledger. A follow-up turn therefore **re-reads** what the run
+already earned instead of earning it again, and costs one model call over a context that prompt
+caching has already paid for.
+
+**The line, and it is the whole design:** a follow-up may *expand on* what the run retrieved. It may
+not *add* to it. No new vector search, no new external fetch, no new agent dispatch. The moment a
+question needs evidence the run does not hold, the honest answer is "this run does not contain that"
+plus an offer to start a run that would — never a quiet retrieval that makes a cheap turn expensive
+and an audited answer unaudited.
+
+This is rule 5 (CLAUDE.md) applied to a second turn: answers come only from retrieved sources, every
+claim cites a chunk ID, and code checks the ID was actually retrieved. A follow-up inherits exactly
+the chunk IDs its run retrieved, so the existing citation guard is reused unchanged. **Retrieval, the
+citation guard and the verification code are not modified** (owner's standing constraint).
+
+### 21.3 Ticket C1 - conversation over a finished run
+
+**Goal.** `POST`-able in a later wave, usable now from the CLI: ask a question about run `R` and get
+an answer drawn only from `R`'s retrieved chunks, citations and ledger entries, with the same
+citation discipline the report had.
+
+**Files.** New package `src/bioagents/chat/` (`store.py`, `context.py`, `answer.py`), migration
+`0009_conversation.sql`, tests in `tests/chat/`. **Not** `src/bioagents/api/`, `web/` or
+`src/bioagents/viz/` - another session holds those; the HTTP surface is a later ticket.
+
+**Design choices, for the owner to review here rather than per-piece:**
+
+1. **Turns are append-only**, like the dossier. A turn records the question, the answer, the chunk
+   IDs cited and the model usage. Editing history would let a later turn silently contradict an
+   audited one.
+2. **The context is assembled from the run row, not re-retrieved.** `context.py` reads the run's
+   `output`, its citations and its `0007` ledger rows, and builds one prompt. If the assembled
+   context is empty the turn refuses rather than answering from the model's own memory.
+3. **A cited chunk ID that the run did not retrieve fails the turn**, reusing the existing guard.
+4. **Budget.** A conversation carries its own cap, defaulting to `chat_max_usd = 0.10` per turn and
+   `chat_max_turns = 20`, both **UNCALIBRATED placeholders** in the sense CLAUDE.md uses.
+5. **Model.** `claude-haiku-5-5` by default: the hard reasoning happened during the run. The owner
+   can pin a different model, as with every other route.
+
+**Done-check.** `pytest tests/chat -q` passes, with a mocked LLM; one test asserts a question whose
+evidence the run does not hold is **refused**, not answered.
+
+### 21.4 Ticket C2 - query routing
+
+**Goal.** Given a researcher's question, decide whether it needs the full reviewed report, one
+agent's work, or a follow-up on a run that already exists - and say why, before anything is spent.
+
+**Files.** New `src/bioagents/router/` (`classify.py`, `models.py`), tests in `tests/router/`.
+
+**Design choices:**
+
+1. **The router proposes; it never silently escalates.** It returns a choice, a reason and an
+   estimated cost. A caller that wants the expensive path asks for it. The failure this prevents is
+   a one-line question quietly costing $0.44.
+2. **Routing is by the question, not by keyword soup.** A single model call with a strict schema
+   returning one of `follow_up | single_agent | full_report`, plus the agent name when
+   `single_agent`. The agent name is validated against `REQUEST_MODELS`, never trusted from the
+   model (rule 4).
+3. **Ambiguity routes down, not up.** When the classifier is unsure, it returns the *cheaper*
+   option with its reason, because a researcher who wanted more can ask for more, while a surprise
+   bill cannot be un-charged.
+4. **It is honest about not knowing.** No confidence score is invented; the reason is prose the
+   caller can show the user.
+
+**Done-check.** `pytest tests/router -q`, including a test that an unknown agent name from the model
+is rejected rather than dispatched, and one that an ambiguous question routes to the cheaper option.
+
+### 21.5 What this is not, yet
+
+No HTTP endpoint (needs `api/`, held by another session), no UI, no streaming. Those are separate
+tickets once C1 and C2 are green and the other session's PR #3 has landed.
