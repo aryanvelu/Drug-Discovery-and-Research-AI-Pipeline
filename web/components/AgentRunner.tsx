@@ -21,7 +21,7 @@ import { ResultView } from "./ResultView";
 import { RunProgress } from "./RunProgress";
 import { AgentRail } from "./workbench/AgentRail";
 import { EmptyState } from "./workbench/EmptyState";
-import { agentNumbers, agentPurpose, groupIdFor, groupLabel } from "./workbench/catalogue";
+import { agentNumbers, groupIdFor, groupLabel } from "./workbench/catalogue";
 import { examplesFor, type FormExample } from "./workbench/examples";
 
 /**
@@ -43,9 +43,21 @@ import { examplesFor, type FormExample } from "./workbench/examples";
  * warning is replaced by what is actually happening, and the sample's notice is rendered directly
  * above the result where someone reading a chart is actually looking.
  *
+ * **The demo serves fewer samples than the API lists agents, and the UI now says so up front.** The
+ * demo agent list is the real published list; the recorded samples cover only some of it. Until
+ * 2026-12-30 the page opened on the alphabetically first agent, offered a primary button reading
+ * "Show the sample output for <agent>", and answered the click with "there is no sample for that
+ * agent" — the first thing a visitor did was watch it fail. Two changes, both driven by the
+ * `sampleRuns` the server already passes down and neither of them a hardcoded name: the opening
+ * selection is the first listed agent that *has* a sample, and an agent that has none is marked in
+ * the catalogue and explained above the button instead of after it. The agents with no sample stay
+ * listed, selectable, described and schema-formed — hiding them would misrepresent the fleet, and
+ * the generated form is worth reading whether or not this deployment can answer it.
+ *
  * **No number on this page is one the API did not send.** The agent count is the length of the list
- * it returned, the input count is the size of the schema it published, and there is no "papers
- * analysed" anywhere: a figure nobody measured has no place beside figures that were.
+ * it returned, the input count is the size of the schema it published, the agents named as having a
+ * sample are the ones the fixtures actually hold, and there is no "papers analysed" anywhere: a
+ * figure nobody measured has no place beside figures that were.
  */
 
 type Phase =
@@ -62,6 +74,12 @@ function readAgents(result: unknown): AgentDescriptor[] {
       ? result["agents"]
       : [];
   return list.filter(isAgentDescriptor).sort((left, right) => left.name.localeCompare(right.name));
+}
+
+/** The descriptor's own `path`, when it published one. Never constructed from the name. */
+function publishedPath(agent: AgentDescriptor | undefined): string {
+  const value = agent?.["path"];
+  return typeof value === "string" ? value.trim() : "";
 }
 
 export function AgentRunner({
@@ -92,9 +110,7 @@ export function AgentRunner({
       const result = await fetchAgents(controller.signal);
       if (controller.signal.aborted) return;
       if (result.ok) {
-        const list = readAgents(result.envelope.result);
-        setAgents(list);
-        setSelected((current) => (current.length > 0 ? current : (list[0]?.name ?? "")));
+        setAgents(readAgents(result.envelope.result));
         setListError(null);
       } else {
         setListError(result.error);
@@ -103,6 +119,31 @@ export function AgentRunner({
     })();
     return () => controller.abort();
   }, []);
+
+  /** The agents this deployment holds a sample for. Empty outside demo mode. */
+  const sampleAgents = useMemo(
+    () => new Set(sampleRuns.map((sample) => sample.agent).filter((name) => name.length > 0)),
+    [sampleRuns],
+  );
+  /** Those names, for the sentence that tells someone where to go instead. Read from the fixtures. */
+  const sampledNames = useMemo(() => [...sampleAgents].sort(), [sampleAgents]);
+
+  /**
+   * Which agent the page opens on, once the list has arrived.
+   *
+   * In demo mode this is the first listed agent that has a recorded sample, so the first thing a
+   * visitor sees is an agent whose button works. It is a *preference*, not a filter: if no listed
+   * agent has a sample (or this is not a demo), it falls back to the first of the list exactly as
+   * before. A `selected` already chosen — by the caller's `initialAgent`, or by a click — wins.
+   */
+  useEffect(() => {
+    if (agents.length === 0) return;
+    setSelected((current) => {
+      if (current.length > 0) return current;
+      const sampled = demo ? agents.find((candidate) => sampleAgents.has(candidate.name)) : undefined;
+      return sampled?.name ?? agents[0]?.name ?? "";
+    });
+  }, [agents, demo, sampleAgents]);
 
   const agent = useMemo(
     () => agents.find((candidate) => candidate.name === selected),
@@ -117,6 +158,15 @@ export function AgentRunner({
     [agent],
   );
   const blocked = !availability.available;
+
+  /**
+   * True when this is the demo, the fixtures are known, and this agent is not among them.
+   *
+   * Guarded on `sampleAgents.size > 0` so a demo that somehow shipped no fixtures at all does not
+   * mark every agent unsampled and disable the whole page: with nothing known, the request is left
+   * to the API to answer, which is what happened before.
+   */
+  const noSample = demo && sampleAgents.size > 0 && agent !== undefined && !sampleAgents.has(agent.name);
 
   // A new agent means a new form: start from the schema's defaults, not the last agent's answers.
   useEffect(() => {
@@ -152,13 +202,21 @@ export function AgentRunner({
     [fields],
   );
 
+  /** The rail's extra marker: the demo's own "no sample here", in words, on the row itself. */
+  const railMarker = useCallback(
+    (candidate: AgentDescriptor): string =>
+      demo && sampleAgents.size > 0 && !sampleAgents.has(candidate.name) ? "No sample here" : "",
+    [demo, sampleAgents],
+  );
+
   const examples = useMemo(() => examplesFor(fields), [fields]);
 
   async function submit(event: React.FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    // `blocked` is checked here as well as on the button: a form can also be submitted by pressing
-    // Enter in a field, and the API would only refuse this with a 503 after the round trip.
-    if (!agent || phase.state === "running" || blocked) return;
+    // `blocked` and `noSample` are checked here as well as on the button: a form can also be
+    // submitted by pressing Enter in a field, and the API would only refuse this after the round
+    // trip — with a 503 for the first and a 404 for the second.
+    if (!agent || phase.state === "running" || blocked || noSample) return;
 
     const built = buildBody(fields, values);
     if (Object.keys(built.errors).length > 0) {
@@ -187,18 +245,40 @@ export function AgentRunner({
     setPhase({ state: "idle" });
   }
 
-  const describedBy = blocked ? "agent-description agent-unavailable" : "agent-description";
+  const describedBy = ["agent-description"]
+    .concat(blocked ? ["agent-unavailable"] : [])
+    .concat(noSample ? ["agent-no-sample"] : [])
+    .join(" ");
   const description = agent?.description ?? "";
-  const purpose = agentPurpose(description);
-  // Only an agent whose own description declares its number gets a group pill; otherwise the pill
-  // would assert a grouping this UI inferred from nothing.
+  // Only an agent whose own description declares its number gets a group line; otherwise it would
+  // assert a grouping this UI inferred from nothing.
   const declaresNumber = agentNumbers(description).length > 0;
-  const groupPill = agent !== undefined && declaresNumber ? groupLabel(groupIdFor(agent)) : "";
+  const group = agent !== undefined && declaresNumber ? groupLabel(groupIdFor(agent)) : "";
+  const endpoint = publishedPath(agent);
 
-  const pills: string[] = [];
-  if (groupPill.length > 0) pills.push(groupPill);
-  if (fields.length > 0) pills.push(`${fields.length} ${fields.length === 1 ? "input" : "inputs"}`);
-  if (blocked) pills.push("Not configured here");
+  /**
+   * The header's metadata row. Every entry is a fact the service published about this agent — the
+   * group its own declared number falls in, the size of its own schema, its own route — or a state
+   * of this deployment, said in words. Nothing is inferred and nothing is decorative.
+   */
+  const metadata: { term: string; value: React.ReactNode }[] = [];
+  if (group.length > 0) metadata.push({ term: "Catalogue", value: group });
+  if (agent !== undefined) {
+    metadata.push({
+      term: "Inputs",
+      value: `${fields.length} ${fields.length === 1 ? "input" : "inputs"}`,
+    });
+  }
+  if (endpoint.length > 0) {
+    metadata.push({
+      term: "Endpoint",
+      value: <span className="font-mono text-xs break-all">{endpoint}</span>,
+    });
+  }
+  if (blocked) metadata.push({ term: "Availability", value: "Not configured here" });
+  else if (noSample) metadata.push({ term: "Sample output", value: "None recorded here" });
+
+  const runDisabled = phase.state === "running" || !agent || blocked || noSample;
 
   return (
     <div className="mx-auto grid max-w-[84rem] grid-cols-1 gap-8 px-5 py-8 lg:grid-cols-[17rem_1fr] lg:gap-10">
@@ -209,6 +289,7 @@ export function AgentRunner({
           selected={selected}
           disabled={phase.state === "running"}
           describedBy={describedBy}
+          marker={railMarker}
           onSelect={setSelected}
         />
       ) : (
@@ -226,14 +307,26 @@ export function AgentRunner({
 
       {/* ------------------------------------------------------------------------- right canvas */}
       <div className="flex min-w-0 flex-col gap-6">
-        <header>
-          <p className="eyebrow m-0">Workbench</p>
-          <h1 className="m-0 mt-1.5 text-3xl font-semibold tracking-tight text-ink">
-            {agent ? agent.name : "Run a research agent"}
+        <header className="min-w-0">
+          <p className="eyebrow m-0">{agent ? "Selected agent" : "Workbench"}</p>
+
+          {/* The slug, as the slug. It is the identifier `python -m bioagents <name>` and the API's
+              own route use, so it is set in monospace at display size rather than prettified into a
+              title this UI invented. The sentence under it is the agent's own description. */}
+          <h1 className="m-0 mt-2 text-[1.75rem] leading-[1.15] font-semibold tracking-tight text-ink sm:text-4xl">
+            {agent ? (
+              <span className="font-mono break-words text-brand-700">{agent.name}</span>
+            ) : (
+              "Run a research agent"
+            )}
           </h1>
+
           {/* Verbatim, header and all: the rail shows the shortened form, this shows what the
               service actually published. */}
-          <p id="agent-description" className="m-0 mt-2.5 max-w-3xl text-[0.9375rem] text-muted">
+          <p
+            id="agent-description"
+            className="m-0 mt-3.5 max-w-3xl text-lg leading-relaxed text-pretty text-ink"
+          >
             {agent
               ? description.length > 0
                 ? description
@@ -241,25 +334,16 @@ export function AgentRunner({
               : "Pick an agent from the catalogue. Its form is built from the input schema the service publishes, so this page never guesses what an agent takes."}
           </p>
 
-          <ul className="m-0 mt-4 flex list-none flex-wrap gap-2 p-0">
-            {pills.length > 0 ? (
-              pills.map((pill) => (
-                <li key={pill}>
-                  <span className="pill border-[color:var(--color-line-strong)] bg-page text-muted">
-                    {pill}
-                  </span>
-                </li>
-              ))
-            ) : (
-              // `SiteHeader` already carries this pill in the chrome, so it appears here only when
-              // the row would otherwise be empty and the alignment would break.
-              <li>
-                <span className="pill border-[color:var(--color-line-strong)] bg-page text-muted">
-                  Research use only
-                </span>
-              </li>
-            )}
-          </ul>
+          {metadata.length > 0 ? (
+            <dl className="m-0 mt-6 flex flex-wrap gap-x-8 gap-y-4 border-t border-[color:var(--color-line)] pt-4">
+              {metadata.map((item) => (
+                <div key={item.term} className="min-w-0">
+                  <dt className="eyebrow m-0 text-muted">{item.term}</dt>
+                  <dd className="m-0 mt-1 text-sm text-ink">{item.value}</dd>
+                </div>
+              ))}
+            </dl>
+          ) : null}
         </header>
 
         {blocked ? (
@@ -270,55 +354,94 @@ export function AgentRunner({
           </p>
         ) : null}
 
-        {listError ? <ErrorPanel error={listError} title="The agent list could not be loaded" /> : null}
+        {noSample ? (
+          // Not a warning and not an error: the agent is real, the form below is its real schema,
+          // and this deployment simply recorded no output for it. Said before the click, with the
+          // agents that do have one named from the fixtures rather than from a sentence.
+          <p id="agent-no-sample" role="status" className="notice notice-info m-0">
+            <strong className="font-semibold">
+              No sample output was recorded for {agent?.name} here.
+            </strong>{" "}
+            This demonstration runs nothing, so it can only show outputs that were generated in
+            advance, and this agent is not one of them. The form below is still this agent&apos;s own
+            published schema. The agents with a sample are:{" "}
+            {sampledNames.map((name, index) => (
+              <span key={name}>
+                {index > 0 ? ", " : ""}
+                <button
+                  type="button"
+                  onClick={() => setSelected(name)}
+                  className="link font-mono text-[0.8125rem]"
+                >
+                  {name}
+                </button>
+              </span>
+            ))}
+            .
+          </p>
+        ) : null}
+
+        {listError ? (
+          <ErrorPanel error={listError} title="The agent list could not be loaded" />
+        ) : null}
 
         {agents.length > 0 ? (
           <form onSubmit={(event) => void submit(event)} className="flex flex-col gap-6">
-            <section aria-labelledby="inputs-heading" className="card p-6 sm:p-7">
-              <h2 id="inputs-heading" className="m-0 text-base font-semibold text-ink">
-                Inputs
-              </h2>
-              <p className="m-0 mt-1 text-sm text-muted">
-                Generated from this agent&apos;s published schema and checked here before anything is
-                sent.
-              </p>
-              <div className="mt-5">
-                <AgentForm
-                  fields={fields}
-                  values={values}
-                  errors={errors}
-                  disabled={phase.state === "running" || blocked}
-                  onChange={setValue}
-                />
+            <section aria-labelledby="inputs-heading" className="card overflow-hidden">
+              <div className="p-6 sm:p-7">
+                <h2 id="inputs-heading" className="m-0 text-base font-semibold text-ink">
+                  Inputs
+                </h2>
+                <p className="m-0 mt-1 text-sm text-muted">
+                  Generated from this agent&apos;s published schema and checked here before anything
+                  is sent.
+                </p>
+                <div className="mt-5">
+                  <AgentForm
+                    fields={fields}
+                    values={values}
+                    errors={errors}
+                    disabled={phase.state === "running" || blocked}
+                    onChange={setValue}
+                  />
+                </div>
+              </div>
+
+              {/* The action bar sits inside the form's own card, on the page tint, so the button
+                  that sends the form is attached to the form rather than floating under it. */}
+              <div className="flex flex-col gap-3 border-t border-[color:var(--color-line)] bg-page px-6 py-5 sm:flex-row sm:items-center sm:justify-between sm:gap-6 sm:px-7">
+                <button
+                  type="submit"
+                  disabled={runDisabled}
+                  aria-describedby={
+                    blocked ? "agent-unavailable" : noSample ? "agent-no-sample" : undefined
+                  }
+                  className="btn btn-primary w-full sm:w-auto"
+                >
+                  {phase.state === "running"
+                    ? demo
+                      ? "Loading the sample…"
+                      : "Running…"
+                    : blocked
+                      ? `${agent?.name ?? "This agent"} cannot run here`
+                      : noSample
+                        ? `No sample for ${agent?.name ?? "this agent"}`
+                        : demo
+                          ? `Show the sample output for ${agent?.name ?? "agent"}`
+                          : `Run ${agent?.name ?? "agent"}`}
+                </button>
+                <span className="text-sm leading-relaxed text-muted sm:max-w-md sm:text-right">
+                  {blocked
+                    ? "Pick another agent, or ask whoever runs this deployment to configure this one."
+                    : noSample
+                      ? "Pick one of the agents named above, or open a sample by permalink further down this page."
+                      : demo
+                        ? "No agent is run here and nothing is charged: this returns a committed sample " +
+                          "output."
+                        : "A run takes 30 seconds to 4 minutes and costs real money. The cost is shown with the result."}
+                </span>
               </div>
             </section>
-
-            <div className="flex flex-wrap items-center gap-x-5 gap-y-3">
-              <button
-                type="submit"
-                disabled={phase.state === "running" || !agent || blocked}
-                aria-describedby={blocked ? "agent-unavailable" : undefined}
-                className="btn btn-primary"
-              >
-                {phase.state === "running"
-                  ? demo
-                    ? "Loading the sample…"
-                    : "Running…"
-                  : blocked
-                    ? `${agent?.name ?? "This agent"} cannot run here`
-                    : demo
-                      ? `Show the sample output for ${agent?.name ?? "agent"}`
-                      : `Run ${agent?.name ?? "agent"}`}
-              </button>
-              <span className="max-w-xl text-sm text-muted">
-                {blocked
-                  ? "Pick another agent, or ask whoever runs this deployment to configure this one."
-                  : demo
-                    ? "No agent is run here and nothing is charged: this returns a committed sample " +
-                      "output. Agents with no sample say so instead of pretending."
-                    : "A run takes 30 seconds to 4 minutes and costs real money. The cost is shown with the result."}
-              </span>
-            </div>
           </form>
         ) : null}
 
@@ -329,7 +452,10 @@ export function AgentRunner({
         {phase.state === "failed" ? (
           <ErrorPanel
             error={phase.error}
-            title={demo ? "There is no sample for that agent" : "The run failed"}
+            // In the demo the "no sample" case is now caught before the click, so a failure here
+            // is something else — a network error, a route that refused — and the old title named
+            // the one cause this panel can no longer be showing.
+            title={demo ? "The sample could not be loaded" : "The run failed"}
           />
         ) : null}
 
@@ -343,9 +469,8 @@ export function AgentRunner({
         {phase.state === "idle" && agent ? (
           <EmptyState
             agentName={agent.name}
-            purpose={purpose}
             examples={examples}
-            disabled={blocked}
+            disabled={blocked || noSample}
             onApply={applyExample}
           />
         ) : null}
@@ -355,17 +480,24 @@ export function AgentRunner({
             <h2 id="samples-heading" className="m-0 text-base font-semibold text-ink">
               The sample outputs, by permalink
             </h2>
-            <p className="m-0 mt-1 text-sm text-muted">
+            <p className="m-0 mt-1 max-w-2xl text-sm text-muted">
               One per chart the pipeline can draw. Each opens the same page a real run&apos;s
               permalink would, with the same notice on it.
             </p>
-            <ul className="m-0 mt-3 list-none space-y-1.5 p-0 text-sm">
+            <ul className="m-0 mt-4 grid list-none gap-px overflow-hidden rounded-lg border border-[color:var(--color-line)] bg-[color:var(--color-line)] p-0 sm:grid-cols-2">
               {sampleRuns.map((sample) => (
-                <li key={sample.runId}>
-                  <Link href={`/runs/${sample.runId}`} className="link font-mono">
-                    {sample.runId}
-                  </Link>{" "}
-                  <span className="text-muted">— agent {sample.agent}</span>
+                <li key={sample.runId} className="bg-surface">
+                  <Link
+                    href={`/runs/${sample.runId}`}
+                    className="block px-4 py-3 no-underline hover:bg-brand-50"
+                  >
+                    <span className="block font-mono text-sm font-medium text-brand-700">
+                      {sample.agent}
+                    </span>
+                    <span className="mt-0.5 block font-mono text-xs text-muted">
+                      {sample.runId}
+                    </span>
+                  </Link>
                 </li>
               ))}
             </ul>
@@ -384,14 +516,14 @@ export function AgentRunner({
                 "pick up a run whose request timed out in the browser while the server kept going."}
           </p>
           <form
-            className="mt-4 flex flex-wrap items-end gap-3"
+            className="mt-4 flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end"
             onSubmit={(event) => {
               event.preventDefault();
               const id = lookupId.trim();
               if (id.length > 0) router.push(`/runs/${encodeURIComponent(id)}`);
             }}
           >
-            <div className="min-w-[14rem] flex-1">
+            <div className="min-w-0 sm:min-w-[14rem] sm:flex-1">
               <label htmlFor="run-id" className="block text-sm font-medium text-ink">
                 Run id
               </label>
@@ -404,7 +536,7 @@ export function AgentRunner({
                 className="field mt-1.5 font-mono"
               />
             </div>
-            <button type="submit" className="btn btn-secondary">
+            <button type="submit" className="btn btn-secondary w-full sm:w-auto">
               Open run
             </button>
           </form>
