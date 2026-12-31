@@ -28,11 +28,37 @@ const inter = Inter({
   variable: "--font-inter",
 });
 
+/**
+ * One description, used for the `<meta name="description">` and for the link preview, so the two
+ * cannot say different things. Every number in it was read out of this repository: seventeen agents
+ * are built (1-14 and 17-19; 15 and 16 were cut), which `/about` states and sources in the same words.
+ */
+const DESCRIPTION =
+  "Seventeen research agents over public biomedical data. Every claim carries the sources it " +
+  "cites, every fact its evidence tier, and every discarded claim the reason it was discarded.";
+
 export const metadata: Metadata = {
+  // No `title.template` here on purpose: `/about` and `/examples` already end their own titles with
+  // "— Evidence Engine", so a template would render "Examples — Evidence Engine · Evidence Engine".
+  // The pages append the product name themselves; this is only the default for pages that do not.
   title: "Evidence Engine — drug discovery agents",
-  description:
-    "Seventeen research agents over public biomedical data. Every claim carries the sources it " +
-    "cites, every fact its evidence tier, and every discarded claim the reason it was discarded.",
+  description: DESCRIPTION,
+  applicationName: "Evidence Engine",
+  // Without this a link pasted into a message renders as a bare URL. There is deliberately **no
+  // `images` entry**: this app ships no image asset, and a generated preview card would be the one
+  // picture in the product that nobody had looked at. Title and description alone are enough for a
+  // preview to say what the link is.
+  openGraph: {
+    type: "website",
+    siteName: "Evidence Engine",
+    title: "Evidence Engine — drug discovery agents",
+    description: DESCRIPTION,
+  },
+  twitter: {
+    card: "summary",
+    title: "Evidence Engine — drug discovery agents",
+    description: DESCRIPTION,
+  },
 };
 
 /** Whether the request carries a valid session. Read here so the header never guesses. */
