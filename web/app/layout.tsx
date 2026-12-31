@@ -41,7 +41,11 @@ async function signedIn(): Promise<boolean> {
   if (!config.ok) return false;
   const token = (await cookies()).get(SESSION_COOKIE)?.value;
   if (!token) return false;
-  const checked = await verifyToken(token, config.secret);
+  // (secret, token), in that order. Both parameters are strings, so passing them the wrong way
+  // round type-checks cleanly and fails silently: a real secret contains no ".", so the token
+  // split yields one part, every session reads as invalid, and the sign-out button never appears
+  // for anyone who is in fact signed in.
+  const checked = await verifyToken(config.secret, token);
   return checked.ok;
 }
 
