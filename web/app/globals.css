@@ -53,6 +53,22 @@
 html {
   background: var(--color-page);
   -webkit-font-smoothing: antialiased;
+
+  /*
+   * Anchor targets must clear the sticky header, which is two rows below 768px (the wordmark, then
+   * the nav links, which do not disappear on a phone) and one row above it. `scroll-padding-top` is
+   * the scroll container's own property, so every in-page link — the `[1]` citation markers, the
+   * jumps to #claims, #dropped and #references — clears the header without each target having to
+   * remember a matching `scroll-mt-*`. The per-element ones that already exist are then belt and
+   * braces rather than the only thing holding it up.
+   */
+  scroll-padding-top: 7.5rem;
+}
+
+@media (min-width: 48rem) {
+  html {
+    scroll-padding-top: 5.5rem;
+  }
 }
 
 body {
