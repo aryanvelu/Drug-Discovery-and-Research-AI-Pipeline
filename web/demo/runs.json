@@ -1,14 +1,14 @@
 {
-  "notice": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. They were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). No agent ran, no model was called and no database was read.",
+  "notice": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. The samples that carry a figure were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py); the agents that produce no figure have samples written by hand and validated against each agent's own result model. No agent ran, no model was called and no database was read.",
   "generated_by": "PYTHONPATH=src:. python -m bioagents.bench.demo_fixtures",
-  "generated_from": "tests/viz/samples.py + src/bioagents/viz builders; no network, no database, no model call",
+  "generated_from": "figures: tests/viz/samples.py + src/bioagents/viz builders; the chart-less agents' samples: hand-written, validated against each agent's own result model; no network, no database, no model call",
   "runs": {
     "demo-genomics-volcano": {
       "api_version": "1",
       "status": "ok",
       "result": {
         "agent": "genomics",
-        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. They were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). No agent ran, no model was called and no database was read.",
+        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. The samples that carry a figure were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py); the agents that produce no figure have samples written by hand and validated against each agent's own result model. No agent ran, no model was called and no database was read.",
         "question": "Is APOE differentially expressed in Alzheimer's disease in GSE5281?",
         "differential_expression": {
           "dataset_id": "GSE5281",
@@ -207,7 +207,7 @@
       "status": "ok",
       "result": {
         "agent": "singlecell",
-        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. They were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). No agent ran, no model was called and no database was read.",
+        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. The samples that carry a figure were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py); the agents that produce no figure have samples written by hand and validated against each agent's own result model. No agent ran, no model was called and no database was read.",
         "question": "Which cell types express APOE in the middle temporal gyrus?",
         "results": [
           {
@@ -381,7 +381,7 @@
       "status": "ok",
       "result": {
         "agent": "dock",
-        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. They were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). No agent ran, no model was called and no database was read.",
+        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. The samples that carry a figure were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py); the agents that produce no figure have samples written by hand and validated against each agent's own result model. No agent ran, no model was called and no database was read.",
         "question": "How do two reference compounds score against receptor 7XYZ?",
         "docking": {
           "evidence_tier": "computational_prediction",
@@ -538,7 +538,7 @@
       "status": "ok",
       "result": {
         "agent": "targets",
-        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. They were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). No agent ran, no model was called and no database was read.",
+        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. The samples that carry a figure were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py); the agents that produce no figure have samples written by hand and validated against each agent's own result model. No agent ran, no model was called and no database was read.",
         "question": "How does the evidence behind APP and APOE break down for Alzheimer disease?",
         "ranking": {
           "disease_name": "Alzheimer disease",
@@ -734,7 +734,7 @@
       "status": "ok",
       "result": {
         "agent": "pathways",
-        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. They were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). No agent ran, no model was called and no database was read.",
+        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. The samples that carry a figure were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py); the agents that produce no figure have samples written by hand and validated against each agent's own result model. No agent ran, no model was called and no database was read.",
         "question": "Which Reactome pathways are over-represented in this gene list?",
         "enrichment": {
           "source": "Reactome",
@@ -919,7 +919,7 @@
       "status": "ok",
       "result": {
         "agent": "trials",
-        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. They were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). No agent ran, no model was called and no database was read.",
+        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. The samples that carry a figure were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py); the agents that produce no figure have samples written by hand and validated against each agent's own result model. No agent ran, no model was called and no database was read.",
         "question": "What does the registry landscape look like for this condition?",
         "landscape": {
           "evidence_tier": "database",
@@ -1177,7 +1177,7 @@
       "status": "ok",
       "result": {
         "agent": "ask",
-        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. They were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). No agent ran, no model was called and no database was read.",
+        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. The samples that carry a figure were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py); the agents that produce no figure have samples written by hand and validated against each agent's own result model. No agent ran, no model was called and no database was read.",
         "run_id": "demo-ask-trem2",
         "question": "Does the TREM2 R47H variant increase Alzheimer's disease risk, and by how much?",
         "answer": {
@@ -1257,7 +1257,7 @@
       "status": "ok",
       "result": {
         "agent": "variant",
-        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. They were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). No agent ran, no model was called and no database was read.",
+        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. The samples that carry a figure were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py); the agents that produce no figure have samples written by hand and validated against each agent's own result model. No agent ran, no model was called and no database was read.",
         "question": "What evidence is recorded for GBA1 p.Asn409Ser, and how is it classified?",
         "status": "ok",
         "evidence": {
@@ -1283,14 +1283,30 @@
               "This sample records one normaliser only; a live run reconciles several and reports disagreement between them."
             ]
           },
-          "clinvar": [],
+          "clinvar": [
+            {
+              "variation_id": "4288",
+              "accession": "VCV000004288",
+              "title": "NM_000157.4(GBA1):c.1226A>G (p.Asn409Ser)",
+              "classification": "Pathogenic",
+              "review_status": "criteria provided, multiple submitters, no conflicts",
+              "stars": 2,
+              "conflicting": false,
+              "conditions": [
+                "Gaucher disease"
+              ],
+              "last_evaluated": null,
+              "submitter_count": null,
+              "release": ""
+            }
+          ],
           "frequency": null,
           "vep": null,
           "items": [
             {
               "source": "ClinVar",
               "tier": "database",
-              "statement": "ClinVar's own submitted classification for this variant is quoted here verbatim; this pipeline never substitutes a pathogenic or benign label of its own, and never applies ACMG codes as a verdict.",
+              "statement": "ClinVar classification: \"Pathogenic\" -- quoted verbatim and attributed to the submitting database. This pipeline reports the database's own label and never substitutes a label of its own, and never applies ACMG codes as a verdict.",
               "value": null,
               "licence": "public domain (NCBI)",
               "commercial_use_ok": true
@@ -1313,21 +1329,7 @@
           ],
           "disclaimer": "An evidence summary only. Classifications belong to the submitting databases and are quoted, not reinterpreted. Research use only; not for clinical decisions."
         },
-        "claims": [
-          {
-            "statement": "In this sample, GBA1 p.Asn409Ser is recorded in ClinVar with the submitters' own classification quoted; no classification is asserted here.",
-            "citations": [
-              {
-                "kind": "metadata",
-                "chunk_id": null,
-                "quote": null,
-                "document_id": 53,
-                "field": "pub_year",
-                "value": "2022"
-              }
-            ]
-          }
-        ],
+        "claims": [],
         "findings": [],
         "message": "",
         "charts_excluded": "a variant evidence summary carries no numeric series to plot"
@@ -1340,7 +1342,7 @@
       "status": "ok",
       "result": {
         "agent": "transcripts",
-        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. They were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). No agent ran, no model was called and no database was read.",
+        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. The samples that carry a figure were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py); the agents that produce no figure have samples written by hand and validated against each agent's own result model. No agent ran, no model was called and no database was read.",
         "question": "Which MAPT transcripts are annotated, and what are the MANE UTR lengths?",
         "status": "ok",
         "message": "",
@@ -1349,13 +1351,13 @@
           {
             "tool": "list_transcripts",
             "target": "HGNC:6893",
-            "statement": "This sample records 9 annotated transcripts for MAPT. A count read directly from database records is filed to the gene dossier as a database fact.",
+            "statement": "In this sample result the transcript list holds 9 entries -- a fixture value, not a reading of Ensembl. What the tier records is the KIND of fact this is: a count taken straight from database records, which is what agent 8 files to the gene dossier as a database fact.",
             "evidence_tier": "database"
           },
           {
             "tool": "get_transcript_regions",
             "target": "ENST00000262410",
-            "statement": "The MANE Select transcript's 5' UTR is 142 nt and its 3' UTR is 4,138 nt as recorded. Lengths read from the record are database facts.",
+            "statement": "In this sample result the MANE Select 5' UTR is 142 nt and the 3' UTR is 4,138 nt. These are fixture values standing in for lengths read from the record; a length read from a record is a database fact, which is why the tier says so.",
             "evidence_tier": "database"
           },
           {
@@ -1365,21 +1367,7 @@
             "evidence_tier": "computational_prediction"
           }
         ],
-        "claims": [
-          {
-            "statement": "In this sample the 3R and 4R tau isoforms differ by the inclusion of exon 10; the transcript counts above are read from records, and the folding energy is a prediction, labelled as one.",
-            "citations": [
-              {
-                "kind": "metadata",
-                "chunk_id": null,
-                "quote": null,
-                "document_id": 53,
-                "field": "pub_year",
-                "value": "2021"
-              }
-            ]
-          }
-        ],
+        "claims": [],
         "findings": [],
         "literature_status": "searched",
         "literature_unavailable_reason": null,
@@ -1393,35 +1381,35 @@
       "status": "refused",
       "result": {
         "agent": "structure",
-        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. They were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). No agent ran, no model was called and no database was read.",
+        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. The samples that carry a figure were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py); the agents that produce no figure have samples written by hand and validated against each agent's own result model. No agent ran, no model was called and no database was read.",
         "status": "refused",
-        "message": "Stopped before measuring: the residue named in the claim is not that residue at that position in the reference sequence.",
-        "question": "A paper states that APP p.Ala673Thr sits within 5 A of the beta-secretase cleavage site. Is that consistent with the reference structure?",
+        "message": "Refused before measuring: the residue named in the claim is not that residue at that position in the reference sequence. Legacy numbering is the usual cause -- here the signal peptide accounts for the offset -- and a distance measured in the wrong frame would describe a different residue from the one the paper is about.",
+        "question": "A paper reports the GBA1 N370S substitution. Before measuring anything, is that residue N at position 370 of the reference sequence?",
         "sites": [
           {
-            "uniprot_id": "P05067",
-            "wild_type": "A",
-            "position": 673,
-            "numbering_frame": "uniprot_canonical",
+            "uniprot_id": "P04062",
+            "wild_type": "N",
+            "position": 370,
+            "numbering_frame": "as given in the paper",
             "legacy_name": null,
             "frame_source": null
           }
         ],
         "numbering_checks": [
           {
-            "uniprot_id": "P05067",
-            "wild_type": "A",
-            "position": 673,
-            "numbering_frame": "uniprot_canonical",
+            "uniprot_id": "P04062",
+            "wild_type": "N",
+            "position": 370,
+            "numbering_frame": "as given in the paper",
             "ok": false,
-            "reason": "The paper's wild-type residue does not match the reference sequence at this position under the frame given, so no distance was measured and the run stopped here. A mismatch usually means the paper numbers from a different isoform or from the mature peptide rather than the canonical sequence; until the frame is resolved, any measured distance would describe a different residue from the one the paper is about.",
-            "expected": "A",
-            "found": "T",
+            "reason": "mismatch",
+            "expected": "N370",
+            "found": "F370",
             "candidate_frames": [
-              "mature_peptide",
-              "isoform_APP695"
+              "as given, against the sequence we hold (536 aa): position 370 is F, not N",
+              "mature-protein numbering (add the 39-residue signal peptide): position 409 is N"
             ],
-            "isoform_used": "P05067-1",
+            "isoform_used": "P04062",
             "sequence_version": 0,
             "release": "",
             "checked": "before_measurement",
@@ -1433,7 +1421,8 @@
         "claims": [],
         "findings": [],
         "warnings": [
-          "No structural verdict is reported, because the numbering check did not pass. The pipeline reports no verdict rather than a low-confidence one."
+          "No structural verdict is reported, because the numbering check did not pass. After a mismatch every structure lookup and every measurement is refused, and only a refused report can be submitted.",
+          "The candidate frames above are what the run offers instead of a measurement: the paper's own numbering statement has to be cited before it can continue."
         ],
         "literature_searched": true,
         "predicted_instead_of_experimental_because": "",
@@ -1447,44 +1436,33 @@
       "status": "ok",
       "result": {
         "agent": "compound",
-        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. They were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). No agent ran, no model was called and no database was read.",
+        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. The samples that carry a figure were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py); the agents that produce no figure have samples written by hand and validated against each agent's own result model. No agent ran, no model was called and no database was read.",
         "question": "What are the computed CNS-relevant properties of this LRRK2 inhibitor?",
         "status": "ok",
         "message": "",
-        "claims": [
+        "claims": [],
+        "compound_claims": [],
+        "results": [
           {
-            "statement": "In this sample the compound's computed properties fall within the ranges commonly cited for central-nervous-system exposure; this is a statement about calculated descriptors, not about what the compound does in a brain.",
-            "citations": [
-              {
-                "kind": "metadata",
-                "chunk_id": null,
-                "quote": null,
-                "document_id": 53,
-                "field": "pub_year",
-                "value": "2023"
-              }
-            ]
-          },
-          {
-            "statement": "No measured brain-to-plasma ratio was retrieved, so none is reported. A descriptor-based expectation is not a measurement and is not presented as one.",
-            "citations": [
-              {
-                "kind": "metadata",
-                "chunk_id": null,
-                "quote": null,
-                "document_id": 53,
-                "field": "pub_year",
-                "value": "2023"
-              }
-            ]
+            "tool": "compute_properties",
+            "status": "ok",
+            "inchikey": "BSYNRYMUTXBXSQ-UHFFFAOYSA-N",
+            "release": "",
+            "result": {
+              "molecular_weight": 180.16,
+              "tpsa": 63.6,
+              "clogp": 1.19,
+              "hbd": 1,
+              "hba": 3,
+              "rotatable_bonds": 2,
+              "note": "Fixture values for a placeholder structure, standing in for descriptors computed from a public record. Calculated descriptors, not measurements."
+            }
           }
         ],
-        "compound_claims": [],
-        "results": [],
         "findings": [],
         "run_id": "demo-compound-lrrk2-cns",
         "notes": [
-          "Every number here is a calculated descriptor from a public record, tiered as database or computational_prediction accordingly -- never as an observed result.",
+          "Every number here is a calculated descriptor, never an observed result: no measured brain-to-plasma ratio was retrieved, so none is reported.",
           "The wording guard on this agent refuses promotional language, so this report states measured ranges and their sources instead of characterising the molecule."
         ],
         "pair_check": null,
@@ -1498,7 +1476,7 @@
       "status": "ok",
       "result": {
         "agent": "design",
-        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. They were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). No agent ran, no model was called and no database was read.",
+        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. The samples that carry a figure were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py); the agents that produce no figure have samples written by hand and validated against each agent's own result model. No agent ran, no model was called and no database was read.",
         "status": "ok",
         "message": "",
         "question": "Design an experiment to test whether TREM2 knockdown reduces phagocytosis in iPSC-derived microglia.",
@@ -1518,12 +1496,12 @@
           "sample_size_result_id": "ss001",
           "sample_size_tool": "two_sample_power",
           "effect_size": {
-            "basis": "literature",
+            "basis": "assumed",
             "value": 0.45,
-            "label": "standardised mean difference",
-            "statement": "The effect size used in the calculation is taken from a retrieved source and quoted, not chosen to make the arithmetic work.",
-            "source_chunk_id": 25,
-            "quote": "a reduction in phagocytic index was observed",
+            "label": "assumed, no source",
+            "statement": "The effect size is assumed, no source: no retrieved source supplied one, so the calculation uses an assumed value and the sensitivity row records what happens if it is optimistic.",
+            "source_chunk_id": null,
+            "quote": null,
             "effect_size_result_id": "es001"
           },
           "sensitivity": [
@@ -1552,7 +1530,7 @@
           "analysis_plan": "Linear mixed model with batch as a random effect, fixed before any data is collected.",
           "analysis_fixed_before_data": true,
           "assumptions": [
-            "The effect size is carried from one retrieved source and may not transfer to this cell model.",
+            "The effect size is assumed rather than sourced, so the sample size rests on that assumption; the sensitivity row is the check on it.",
             "Power is calculated for the biological replicate count, treating technical replicates as repeated measures rather than independent samples."
           ],
           "statements": [
@@ -1562,7 +1540,7 @@
             },
             {
               "result_ref": "es001",
-              "statement": "The 0.45 standardised mean difference is the quoted figure from the source above."
+              "statement": "The 0.45 standardised mean difference is assumed, no source, not a published figure; ss002 records the sample size at a smaller assumed effect."
             },
             {
               "result_ref": "pl001",
@@ -1592,12 +1570,12 @@
       "status": "ok",
       "result": {
         "agent": "critique",
-        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. They were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). No agent ran, no model was called and no database was read.",
+        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. The samples that carry a figure were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py); the agents that produce no figure have samples written by hand and validated against each agent's own result model. No agent ran, no model was called and no database was read.",
         "question": "Does the evidence support the proposed mechanism for this gene?",
         "status": "ok",
         "message": "Blocked: a cited source is retracted. In this sample the critic refuses the statement outright rather than reporting it with a caveat.",
         "verdict": "blocked",
-        "mode": "claim",
+        "mode": "report",
         "items": [
           {
             "statement_index": 0,
@@ -1616,7 +1594,7 @@
             "finding": "With the retracted source set aside, the remaining support for this statement is a computational prediction, which cannot carry a claim phrased as an observed association.",
             "required_fix": "Rephrase as a prediction, or cite a literature-tier source.",
             "evidence": [],
-            "origin": "code",
+            "origin": "model",
             "severity_raised_from": null
           }
         ],
@@ -1640,10 +1618,19 @@
         "checks": [
           {
             "index": 0,
-            "documents": [],
-            "citation_failures": [
-              "A cited work is recorded as retracted; this is a blocking failure, not a warning."
+            "documents": [
+              {
+                "document_id": 53,
+                "doi": "10.0000/sample.retracted",
+                "pmid": null,
+                "retraction_status": "retracted",
+                "cite_as": [
+                  "Crossref",
+                  "Europe PMC"
+                ]
+              }
             ],
+            "citation_failures": [],
             "numbers_found_in_citations": null,
             "missing_numbers": [],
             "evidence_texts": [],
@@ -1653,7 +1640,7 @@
           }
         ],
         "contradiction_searches": [],
-        "evidence_tier": "literature",
+        "evidence_tier": "computational_prediction",
         "writes_dossier_findings": false,
         "run_id": "demo-critique-retracted",
         "charts_excluded": "a critique carries verdicts and citation checks, not a series"
@@ -1666,11 +1653,11 @@
       "status": "budget_stopped",
       "result": {
         "agent": "report",
-        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. They were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). No agent ran, no model was called and no database was read.",
+        "sample_output": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. The samples that carry a figure were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py); the agents that produce no figure have samples written by hand and validated against each agent's own result model. No agent ran, no model was called and no database was read.",
         "run_id": "demo-report-apoe",
         "question": "What is known about APOE in Alzheimer's disease?",
         "status": "budget_stopped",
-        "message": "Partial report. Every sentence it did write carries a [L<id>] marker tying it to an entry in the evidence ledger; an unfinalised report is reported as unfinalised rather than presented as complete.",
+        "message": "Partial report, reported as partial. A finalised report carries a [L<id>] marker on every traced sentence, tying it to an entry in the evidence ledger (migration 0007); this run was stopped before finalising, so it is marked unfinalised rather than presented as complete, and the ledger ids above are the entries it had opened.",
         "route": "orchestrated",
         "markdown_path": null,
         "finalised": false,
@@ -1682,14 +1669,16 @@
         ],
         "specialist_results": [],
         "cost_usd": 0.41,
-        "cost_note": "Stopped before the critic's final pass because the next call's projected cost would have crossed the $1 cap. The budget guard refuses a call it cannot afford rather than finishing the report and billing past the ceiling, so this run reports what it had written and marks itself unfinalised.",
+        "cost_note": "Estimated from measured token usage at Settings.model_prices_usd_per_mtok (prices from CLAUDE.md, check against current pricing); cache tokens at Anthropic's documented cache rates (contract 19.10).",
         "steps_used": 27,
-        "specialist_calls": 5,
+        "specialist_calls": 0,
         "cache_hits": 0,
-        "not_completed": [],
+        "not_completed": [
+          "The critic's review pass did not run, so no sentence in this report has been challenged by agent 18."
+        ],
         "blockers": [],
         "removed_sentences": [],
-        "budget_stop_reason": null,
+        "budget_stop_reason": "The next call's projected cost would have crossed the $1 cap, so the budget guard refused it. The guard declines a call it cannot afford rather than finishing the report and billing past the ceiling.",
         "review_items": [],
         "charts_excluded": "a written report carries traced sentences; its specialists' own runs carry the charts"
       },

@@ -53,16 +53,22 @@ from bioagents.viz import ChartSpec
 #: `web/lib/demo.ts` holds the copy a visitor reads; this is the copy a reader of the JSON sees.
 NOTICE: str = (
     "Sample output. These are fixture-derived examples of the real pipeline's output shape, not "
-    "results of a live run. They were produced by calling this repository's own chart builders "
-    "(src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). No agent ran, no "
-    "model was called and no database was read."
+    "results of a live run. The samples that carry a figure were produced by calling this "
+    "repository's own chart builders (src/bioagents/viz/) over its own test sample data "
+    "(tests/viz/samples.py); the agents that produce no figure have samples written by hand and "
+    "validated against each agent's own result model. No agent ran, no model was called and no "
+    "database was read."
 )
 
 #: How to regenerate, written into the files so nobody has to guess.
 COMMAND: str = "PYTHONPATH=src:. python -m bioagents.bench.demo_fixtures"
 
 #: Where the samples come from, named in the files for the same reason.
-PROVENANCE: str = "tests/viz/samples.py + src/bioagents/viz builders; no network, no database, no model call"
+PROVENANCE: str = (
+    "figures: tests/viz/samples.py + src/bioagents/viz builders; the chart-less agents' samples: "
+    "hand-written, validated against each agent's own result model; "
+    "no network, no database, no model call"
+)
 
 
 def _api_version() -> str:
@@ -454,9 +460,12 @@ def build_runs(api_version: str) -> dict[str, dict[str, Any]]:
     # stops on budget (`report`). That ratio is deliberate.
     #
     # Every report below is built by constructing the agent's own result model and dumping
-    # it, exactly as `_spec` calls the real chart builders: if a model's fields change, this
-    # file stops importing or stops validating, rather than quietly shipping a shape the
-    # pipeline no longer produces. `charts_excluded` carries the runner's own wording for
+    # it, exactly as `_spec` calls the real chart builders. That catches a renamed field, a
+    # wrong type and a value outside a Literal -- it caught nine such errors while this was
+    # written, including a tool name that does not exist. It does NOT check that the values
+    # MEAN what a live run would mean by them: a shape-valid payload can still describe a
+    # state the pipeline never produces, so each fixture below is also checked against the
+    # guard it depicts. `charts_excluded` carries the runner's own wording for
     # that agent, imported from `_NO_CHART_REASON` so the two cannot drift apart.
     # =====================================================================================
 
@@ -553,7 +562,7 @@ def build_runs(api_version: str) -> dict[str, dict[str, Any]]:
     # --- agent 7, variant interpretation: ClinVar's label is quoted, never ours --------------
     from bioagents.agents.variant_interpreter import VariantReport
     from bioagents.variants.evidence import EvidenceItem, VariantEvidence
-    from bioagents.variants.models import NormalisedVariant
+    from bioagents.variants.models import ClinVarRecord, NormalisedVariant
 
     gba1_variant = NormalisedVariant(
         clingen_ca_id=None,
@@ -574,17 +583,37 @@ def build_runs(api_version: str) -> dict[str, dict[str, Any]]:
     )
     variant_evidence = VariantEvidence(
         variant=gba1_variant,
-        clinvar=[],
+        clinvar=[
+            ClinVarRecord(
+                variation_id="4288",
+                accession="VCV000004288",
+                title="NM_000157.4(GBA1):c.1226A>G (p.Asn409Ser)",
+                classification="Pathogenic",
+                review_status="criteria provided, multiple submitters, no conflicts",
+                stars=2,
+                conflicting=False,
+                conditions=["Gaucher disease"],
+                last_evaluated=None,
+                submitter_count=None,
+                # Left empty rather than carrying an invented ClinVar release string: a fabricated
+                # release date would be a database fact this sample did not read.
+                release="",
+            )
+        ],
         frequency=None,
         vep=None,
         items=[
             EvidenceItem(
                 source="ClinVar",
                 tier="database",
+                # The attributed-quote form `ClinVar classification: "..."` is the ONE span exempt
+                # from this package's banned-word check (variants/models.py `_ATTRIBUTED_QUOTE_RE`).
+                # Describing the rule in prose would have used the banned words themselves, which the
+                # live agent cannot emit -- so the rule is demonstrated instead of described.
                 statement=(
-                    "ClinVar's own submitted classification for this variant is quoted here verbatim; "
-                    "this pipeline never substitutes a pathogenic or benign label of its own, and never "
-                    "applies ACMG codes as a verdict."
+                    'ClinVar classification: "Pathogenic" -- quoted verbatim and attributed to the '
+                    "submitting database. This pipeline reports the database's own label and never "
+                    "substitutes a label of its own, and never applies ACMG codes as a verdict."
                 ),
                 value=None,
                 licence="public domain (NCBI)",
@@ -629,15 +658,12 @@ def build_runs(api_version: str) -> dict[str, dict[str, Any]]:
             **VariantReport(
                 status="ok",
                 evidence=variant_evidence,
-                claims=[
-                    Claim(
-                        statement=(
-                            "In this sample, GBA1 p.Asn409Ser is recorded in ClinVar with the "
-                            "submitters' own classification quoted; no classification is asserted here."
-                        ),
-                        citations=[Citation(kind="metadata", document_id=53, field="pub_year", value="2022")],
-                    )
-                ],
+                # No claims: a `Claim` needs a citation that survives the shared citation check,
+                # and a pub_year metadata citation is evidence for a publication year and nothing
+                # else -- `metadata_only_reason` drops any metadata-only claim whose statement does
+                # not state that field alone. An empty list is what this run honestly produces; the
+                # evidence items above carry the content.
+                claims=[],
                 findings=[],
                 message="",
             ).model_dump(mode="json"),
@@ -666,8 +692,10 @@ def build_runs(api_version: str) -> dict[str, dict[str, Any]]:
                         tool="list_transcripts",
                         target="HGNC:6893",
                         statement=(
-                            "This sample records 9 annotated transcripts for MAPT. A count read directly "
-                            "from database records is filed to the gene dossier as a database fact."
+                            "In this sample result the transcript list holds 9 entries -- a fixture "
+                            "value, not a reading of Ensembl. What the tier records is the KIND of "
+                            "fact this is: a count taken straight from database records, which is "
+                            "what agent 8 files to the gene dossier as a database fact."
                         ),
                         evidence_tier="database",
                     ),
@@ -675,8 +703,10 @@ def build_runs(api_version: str) -> dict[str, dict[str, Any]]:
                         tool="get_transcript_regions",
                         target="ENST00000262410",
                         statement=(
-                            "The MANE Select transcript's 5' UTR is 142 nt and its 3' UTR is 4,138 nt "
-                            "as recorded. Lengths read from the record are database facts."
+                            "In this sample result the MANE Select 5' UTR is 142 nt and the 3' UTR is "
+                            "4,138 nt. These are fixture values standing in for lengths read from the "
+                            "record; a length read from a record is a database fact, which is why the "
+                            "tier says so."
                         ),
                         evidence_tier="database",
                     ),
@@ -691,16 +721,10 @@ def build_runs(api_version: str) -> dict[str, dict[str, Any]]:
                         evidence_tier="computational_prediction",
                     ),
                 ],
-                claims=[
-                    Claim(
-                        statement=(
-                            "In this sample the 3R and 4R tau isoforms differ by the inclusion of exon 10; "
-                            "the transcript counts above are read from records, and the folding energy is "
-                            "a prediction, labelled as one."
-                        ),
-                        citations=[Citation(kind="metadata", document_id=53, field="pub_year", value="2021")],
-                    )
-                ],
+                # No claims, for the reason given in the variant fixture above: a pub_year citation
+                # cannot carry a biological statement past the shared citation check. The tool
+                # statements above carry the content, each with its own evidence tier.
+                claims=[],
                 literature_status="searched",
             ).model_dump(mode="json"),
             **_chartless("transcripts"),
@@ -712,6 +736,15 @@ def build_runs(api_version: str) -> dict[str, dict[str, Any]]:
     # residue is not that residue at that position in the reference sequence, the run stops. This
     # is the most important fixture of the eight -- it is the difference between a pipeline that
     # checks a claim and one that measures a distance on the wrong protein and reports it.
+    #
+    # The case is GBA1 legacy "N370S", which is one of the three mismatches this repository has
+    # actually verified against live UniProt (see the docstring of bioagents.structure.numbering:
+    # P04062 carries a 39-residue signal peptide, so UniProt 370 is F and the residue the paper
+    # means is N409). Using a verified mismatch matters: an invented one would state a false fact
+    # about a real reference sequence, in a record tiered `database`, on a page a researcher reads.
+    # The record's fields are shaped as `check_residue_numbering` really returns them -- a short
+    # `reason` code, `expected`/`found` as letter+position, and candidate frames as the sentences
+    # `_candidate_frames` writes -- rather than as prose in the wrong fields.
     from bioagents.agents.structure_validator import ClaimSite, NumberingRecord, StructureReport
 
     runs["demo-structure-numbering-stop"] = _envelope(
@@ -723,48 +756,50 @@ def build_runs(api_version: str) -> dict[str, dict[str, Any]]:
             **StructureReport(
                 status="refused",
                 question=(
-                    "A paper states that APP p.Ala673Thr sits within 5 A of the beta-secretase cleavage "
-                    "site. Is that consistent with the reference structure?"
+                    "A paper reports the GBA1 N370S substitution. Before measuring anything, is that "
+                    "residue N at position 370 of the reference sequence?"
                 ),
                 sites=[
                     ClaimSite(
-                        uniprot_id="P05067",
-                        wild_type="A",
-                        position=673,
-                        numbering_frame="uniprot_canonical",
+                        uniprot_id="P04062",
+                        wild_type="N",
+                        position=370,
+                        numbering_frame="as given in the paper",
                     )
                 ],
                 numbering_checks=[
                     NumberingRecord(
-                        uniprot_id="P05067",
-                        wild_type="A",
-                        position=673,
-                        numbering_frame="uniprot_canonical",
+                        uniprot_id="P04062",
+                        wild_type="N",
+                        position=370,
+                        numbering_frame="as given in the paper",
                         ok=False,
-                        reason=(
-                            "The paper's wild-type residue does not match the reference sequence at this "
-                            "position under the frame given, so no distance was measured and the run "
-                            "stopped here. A mismatch usually means the paper numbers from a different "
-                            "isoform or from the mature peptide rather than the canonical sequence; until "
-                            "the frame is resolved, any measured distance would describe a different "
-                            "residue from the one the paper is about."
-                        ),
-                        expected="A",
-                        found="T",
-                        candidate_frames=["mature_peptide", "isoform_APP695"],
-                        isoform_used="P05067-1",
+                        reason="mismatch",
+                        expected="N370",
+                        found="F370",
+                        candidate_frames=[
+                            "as given, against the sequence we hold (536 aa): position 370 is F, "
+                            "not N",
+                            "mature-protein numbering (add the 39-residue signal peptide): "
+                            "position 409 is N",
+                        ],
+                        isoform_used="P04062",
                         checked="before_measurement",
-                        evidence_tier="database",
                     )
                 ],
                 verdicts=[],
                 warnings=[
-                    "No structural verdict is reported, because the numbering check did not pass. The "
-                    "pipeline reports no verdict rather than a low-confidence one.",
+                    "No structural verdict is reported, because the numbering check did not pass. "
+                    "After a mismatch every structure lookup and every measurement is refused, and "
+                    "only a refused report can be submitted.",
+                    "The candidate frames above are what the run offers instead of a measurement: "
+                    "the paper's own numbering statement has to be cited before it can continue.",
                 ],
                 message=(
-                    "Stopped before measuring: the residue named in the claim is not that residue at that "
-                    "position in the reference sequence."
+                    "Refused before measuring: the residue named in the claim is not that residue at "
+                    "that position in the reference sequence. Legacy numbering is the usual cause -- "
+                    "here the signal peptide accounts for the offset -- and a distance measured in the "
+                    "wrong frame would describe a different residue from the one the paper is about."
                 ),
                 literature_searched=True,
             ).model_dump(mode="json"),
@@ -787,26 +822,34 @@ def build_runs(api_version: str) -> dict[str, dict[str, Any]]:
             **MedchemReport(
                 status="ok",
                 run_id="demo-compound-lrrk2-cns",
-                claims=[
-                    Claim(
-                        statement=(
-                            "In this sample the compound's computed properties fall within the ranges "
-                            "commonly cited for central-nervous-system exposure; this is a statement "
-                            "about calculated descriptors, not about what the compound does in a brain."
-                        ),
-                        citations=[Citation(kind="metadata", document_id=53, field="pub_year", value="2023")],
-                    ),
-                    Claim(
-                        statement=(
-                            "No measured brain-to-plasma ratio was retrieved, so none is reported. A "
-                            "descriptor-based expectation is not a measurement and is not presented as one."
-                        ),
-                        citations=[Citation(kind="metadata", document_id=53, field="pub_year", value="2023")],
-                    ),
+                # No claims, same reason. The tool results below carry the numbers and their tiers.
+                claims=[],
+                # One tool result, so the sample actually carries the numbers its question asks about.
+                # `results` is `list[dict]` on this model, shaped as a ToolOutcome dump.
+                results=[
+                    {
+                        "tool": "compute_properties",
+                        "status": "ok",
+                        "inchikey": "BSYNRYMUTXBXSQ-UHFFFAOYSA-N",
+                        "release": "",
+                        "result": {
+                            "molecular_weight": 180.16,
+                            "tpsa": 63.6,
+                            "clogp": 1.19,
+                            "hbd": 1,
+                            "hba": 3,
+                            "rotatable_bonds": 2,
+                            "note": (
+                                "Fixture values for a placeholder structure, standing in for "
+                                "descriptors computed from a public record. Calculated descriptors, "
+                                "not measurements."
+                            ),
+                        },
+                    }
                 ],
                 notes=[
-                    "Every number here is a calculated descriptor from a public record, tiered as database "
-                    "or computational_prediction accordingly -- never as an observed result.",
+                    "Every number here is a calculated descriptor, never an observed result: no "
+                    "measured brain-to-plasma ratio was retrieved, so none is reported.",
                     "The wording guard on this agent refuses promotional language, so this report states "
                     "measured ranges and their sources instead of characterising the molecule.",
                 ],
@@ -818,6 +861,7 @@ def build_runs(api_version: str) -> dict[str, dict[str, Any]]:
 
     # --- agent 17, experiment designer: every number ties back to a calculation -------------
     from bioagents.agents.experiment_designer import (
+        ASSUMED_LABEL,
         AssayChoice,
         ExperimentDesignReport,
         PlannedControl,
@@ -837,16 +881,21 @@ def build_runs(api_version: str) -> dict[str, dict[str, Any]]:
         n_technical=3,
         sample_size_result_id="ss001",
         sample_size_tool="two_sample_power",
+        # Deliberately the ASSUMED branch, not the literature one. A literature basis would need a
+        # retrieved quote containing the number itself, and inventing "a standardised mean difference
+        # of 0.45" as a published figure is exactly the kind of sentence a reader would carry away as
+        # a real citable finding. An assumed effect size is the honest option here, and it shows more
+        # of what this agent is for: the assumption is labelled, and the sensitivity row below says
+        # what the sample size does if the assumption is wrong.
         effect_size=ProposedEffectSize(
-            basis="literature",
+            basis="assumed",
             value=0.45,
-            label="standardised mean difference",
+            label=ASSUMED_LABEL,
             statement=(
-                "The effect size used in the calculation is taken from a retrieved source and quoted, "
-                "not chosen to make the arithmetic work."
+                f"The effect size is {ASSUMED_LABEL}: no retrieved source supplied one, so the "
+                "calculation uses an assumed value and the sensitivity row records what happens if "
+                "it is optimistic."
             ),
-            source_chunk_id=25,
-            quote="a reduction in phagocytic index was observed",
             effect_size_result_id="es001",
         ),
         sensitivity=[
@@ -879,7 +928,8 @@ def build_runs(api_version: str) -> dict[str, dict[str, Any]]:
             "Linear mixed model with batch as a random effect, fixed before any data is collected."
         ),
         assumptions=[
-            "The effect size is carried from one retrieved source and may not transfer to this cell model.",
+            "The effect size is assumed rather than sourced, so the sample size rests on that "
+            "assumption; the sensitivity row is the check on it.",
             "Power is calculated for the biological replicate count, treating technical replicates as "
             "repeated measures rather than independent samples.",
         ],
@@ -893,7 +943,10 @@ def build_runs(api_version: str) -> dict[str, dict[str, Any]]:
             ),
             ResultStatement(
                 result_ref="es001",
-                statement="The 0.45 standardised mean difference is the quoted figure from the source above.",
+                statement=(
+                    f"The 0.45 standardised mean difference is {ASSUMED_LABEL}, not a published "
+                    "figure; ss002 records the sample size at a smaller assumed effect."
+                ),
             ),
             ResultStatement(
                 result_ref="pl001",
@@ -930,6 +983,7 @@ def build_runs(api_version: str) -> dict[str, dict[str, Any]]:
     # The headline guard of this agent. A claim resting on a retracted paper is not softened or
     # footnoted -- the critique returns `blocked`, and the report that cited it cannot proceed.
     from bioagents.agents.hypothesis_critic import (
+        CitedDocument,
         CritiqueItem,
         CritiqueResult,
         StatementFacts,
@@ -948,7 +1002,10 @@ def build_runs(api_version: str) -> dict[str, dict[str, Any]]:
             **CritiqueResult(
                 status="ok",
                 verdict="blocked",
-                mode="claim",
+                # "report", not "claim": `parse_target` builds a claim-mode statement from a bare
+                # string with no citations, so a claim-mode critique that cites documents cannot
+                # occur in a live run.
+                mode="report",
                 run_id="demo-critique-retracted",
                 statements=[
                     TargetStatement(
@@ -987,20 +1044,36 @@ def build_runs(api_version: str) -> dict[str, dict[str, Any]]:
                             "observed association."
                         ),
                         required_fix="Rephrase as a prediction, or cite a literature-tier source.",
-                        origin="code",
+                        # Code writes only `retraction` and `citation` items; a tier/wording item
+                        # is the model's own reading, so its origin is "model".
+                        origin="model",
                     ),
                 ],
                 checks=[
                     StatementFacts(
                         index=0,
-                        citation_failures=[
-                            "A cited work is recorded as retracted; this is a blocking failure, not a warning."
+                        # The retraction lives on the cited DOCUMENT, which is where `code_blockers`
+                        # reads it (`doc.retraction_status == "retracted"`). It is deliberately NOT
+                        # in `citation_failures`: a retraction is not a failure of the citation
+                        # check, and putting it there would record the one fact this fixture exists
+                        # to show in a field no consumer reads for it.
+                        documents=[
+                            CitedDocument(
+                                document_id=53,
+                                doi="10.0000/sample.retracted",
+                                retraction_status="retracted",
+                                cite_as=["Crossref", "Europe PMC"],
+                            )
                         ],
+                        citation_failures=[],
                         missing_numbers=[],
                         cited_tiers=["computational_prediction"],
                     )
                 ],
-                evidence_tier="literature",
+                # No evidence_tier= argument: CritiqueResult defaults to the prediction tier,
+                # because a critique is the model's own judgement. Overriding it to "literature"
+                # would present a prediction as published evidence -- the exact thing this
+                # fixture exists to show the pipeline refusing.
                 writes_dossier_findings=False,
                 message=(
                     "Blocked: a cited source is retracted. In this sample the critic refuses the statement "
@@ -1028,18 +1101,31 @@ def build_runs(api_version: str) -> dict[str, dict[str, Any]]:
                 finalised=False,
                 ledger_ids=[1, 2, 3, 4],
                 cost_usd=0.41,
-                cost_note=(
-                    "Stopped before the critic's final pass because the next call's projected cost would "
-                    "have crossed the $1 cap. The budget guard refuses a call it cannot afford rather than "
-                    "finishing the report and billing past the ceiling, so this run reports what it had "
-                    "written and marks itself unfinalised."
+                # The stop narrative belongs in `budget_stop_reason`, which is the field `_Run.report()`
+                # fills from `self.budget.stop_reason`. `cost_note` is left at its default on purpose:
+                # a live run never writes a budget story there, so putting one there would teach a
+                # reader to look in the wrong place.
+                budget_stop_reason=(
+                    "The next call's projected cost would have crossed the $1 cap, so the budget guard "
+                    "refused it. The guard declines a call it cannot afford rather than finishing the "
+                    "report and billing past the ceiling."
                 ),
+                not_completed=[
+                    "The critic's review pass did not run, so no sentence in this report has been "
+                    "challenged by agent 18.",
+                ],
                 steps_used=27,
-                specialist_calls=5,
+                # Zero, and `specialist_results` is empty, because this sample records the STOP and
+                # not the specialists' own output. Their output is not missing from the gallery: the
+                # other thirteen samples here are exactly those specialist runs.
+                specialist_calls=0,
+                # No markdown_path: `report_path` names a file only once one is written, and nothing
+                # ran here. A path would imply a file a reader could open.
                 message=(
-                    "Partial report. Every sentence it did write carries a [L<id>] marker tying it to an "
-                    "entry in the evidence ledger; an unfinalised report is reported as unfinalised rather "
-                    "than presented as complete."
+                    "Partial report, reported as partial. A finalised report carries a [L<id>] marker on "
+                    "every traced sentence, tying it to an entry in the evidence ledger (migration 0007); "
+                    "this run was stopped before finalising, so it is marked unfinalised rather than "
+                    "presented as complete, and the ledger ids above are the entries it had opened."
                 ),
             ).model_dump(mode="json"),
             **_chartless("report"),

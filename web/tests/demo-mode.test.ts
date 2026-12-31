@@ -136,6 +136,12 @@ describe("the honesty notice says what these outputs are and are not", () => {
     assert.match(DEMO_PROVENANCE, /src\/bioagents\/viz/);
     assert.match(DEMO_PROVENANCE, /tests\/viz\/samples\.py/);
     assert.match(DEMO_PROVENANCE, /No agent ran/);
+    // Both halves, because the gallery has two kinds of sample and the sentence used to claim the
+    // builder provenance for all of them. Eight of the fourteen agents have no chart builder, so
+    // for those the honest statement is that the sample was written by hand against the agent's
+    // own result model. A notice that covers only the six with figures is wrong about the majority.
+    assert.match(DEMO_PROVENANCE, /written by hand/);
+    assert.match(DEMO_PROVENANCE, /result\s+model/);
   });
 
   it("never claims a recording was made of anything", () => {
@@ -372,6 +378,56 @@ describe("demoGalleryEntries: what a visitor is told before opening a sample", (
         entry.charts.length > 0 && hasReason,
         false,
         `${entry.runId} claims both a chart and a reason for having none`,
+      );
+    }
+  });
+
+  it("counts agent 2's claims where the pipeline really puts them, under `answer`", () => {
+    // PipelineResult nests its CitedAnswer, so `result.claims` is absent and the card would read
+    // "Kept 0 / Dropped 0" on the one sample built around two kept claims and one dropped one.
+    // Pinned in both directions: the nested read must find them, and a card whose claims sit at
+    // the top level must still be counted the ordinary way.
+    const ask = entries.find((entry) => entry.agent === "ask");
+    assert.notEqual(ask, undefined, "no sample for agent 2");
+    assert.equal(ask?.claims, 2, `expected 2 kept claims on the ask card, got ${ask?.claims}`);
+    assert.equal(ask?.dropped, 1, `expected 1 dropped claim on the ask card, got ${ask?.dropped}`);
+
+    // ACCEPTED TWIN: a top-level `claims` list is still read directly, so the nested lookup did
+    // not replace the ordinary one.
+    const plotted = entries.find((entry) => entry.charts.length > 0);
+    assert.notEqual(plotted, undefined);
+    assert.equal((plotted?.claims ?? 0) > 0, true, "a top-level claims list stopped being counted");
+  });
+
+  it("a run with no chart still carries something to read", () => {
+    // Without this, a fixture holding only `agent`, `question` and `charts_excluded` would pass
+    // every other gallery check — a card that says why it has no figure and then shows nothing.
+    // Each chart-less agent carries its evidence under its own model's field name, so the check
+    // is "at least one of these is non-empty" rather than a single key.
+    const bearers = [
+      "claims",
+      "results",
+      "items",
+      "statements",
+      "numbering_checks",
+      "evidence",
+      "plan",
+      "answer",
+      "ledger_ids",
+    ];
+    const chartless = entries.filter((entry) => entry.charts.length === 0);
+    assert.equal(chartless.length > 0, true, "no chart-less run; this check would be vacuous");
+    for (const entry of chartless) {
+      const result = (demoRunById(runsFile, entry.runId)?.result ?? {}) as Record<string, unknown>;
+      const carried = bearers.filter((key) => {
+        const value = result[key];
+        if (Array.isArray(value)) return value.length > 0;
+        return value !== null && value !== undefined && typeof value === "object";
+      });
+      assert.equal(
+        carried.length > 0,
+        true,
+        `${entry.runId} states why it has no chart but carries nothing to read`,
       );
     }
   });
