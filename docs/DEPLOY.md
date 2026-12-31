@@ -160,9 +160,14 @@ Notes:
   vector;`), so the connecting role needs permission to do that. On most managed providers the default
   owner role can; on some you must enable the extension in a dashboard first (Supabase) or run
   `CREATE EXTENSION` as the provider's admin role.
-* **`0008_run_cost.sql` has never been applied anywhere.** It is additive only — five NULLable columns on
-  `runs`, `ADD COLUMN IF NOT EXISTS` — and the first deploy is where it first runs. Nothing writes those
-  columns yet.
+* **`0008_run_cost.sql` was applied to the local development database on 2026-12-30**, and all five
+  columns were verified present; a second run reported no pending migrations, so it is idempotent. It has
+  not run on any deployed database, because none exists yet. It is additive only — five NULLable columns
+  on `runs`, `ADD COLUMN IF NOT EXISTS`. `AgentRunner._record_cost` writes all five after `finish_run`
+  commits; `cost_usd` stays NULL for a model with no price rather than being recorded as 0.0, so a run
+  that cost nothing to meter is never confused with a free one. (This bullet said "has never been applied
+  anywhere" and "nothing writes those columns yet" until 2026-12-30; both were true when written and
+  neither is now. See CONTRACT 20.4.)
 * `db.connect()` sets `statement_timeout=30000` (30 s). That is ample on an empty database; if you ever
   migrate a database with a large populated `chunks` table, run the migration with a longer timeout
   instead of retrying it.
