@@ -76,3 +76,37 @@ jobs:
 
       - name: Run the suite
         run: pytest -q --maxfail=5
+
+  # The UI's own suite. Until now nothing ran it in CI, so `web/`'s guards -- the ones that walk
+  # `app/api/` on disk and fail when a paid route loses its session check -- could only break locally,
+  # which is the one place a broken guard is least likely to be noticed. They are the checks that keep a
+  # stranger from spending the owner's model budget, so they belong on every pull request.
+  #
+  # A separate job, not a step of `pytest`: it shares nothing with the Python suite (no database, no
+  # Python) and there is no reason for a UI type error to wait forty minutes behind torch.
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install
+        run: npm ci
+
+      - name: Types
+        # Strict mode is a hard requirement for this app, so a type error fails the build rather than
+        # being left for whoever next opens the file.
+        run: npm run typecheck
+
+      - name: Run the UI suite
+        run: npm test
