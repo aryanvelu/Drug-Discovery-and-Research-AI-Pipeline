@@ -98,6 +98,52 @@ across a sleep, but the waits overlap, so nothing is lost.
 
 **No change made.** Reproducer kept at `/private/tmp/.../bench/bench_lock.py` (scratch).
 
+> ### CORRECTION (2026-12-30): the verdict above was WRONG, and the experiment could not have found the bug
+>
+> The hypothesis was right. "Disproven by measurement" was wrong, and the measurement was worthless.
+>
+> **Why the experiment could not fail.** It used 7 hosts on an *identical* 0.30 s interval, all asked
+> *simultaneously*, each for the **first** time. On a host's first call `last is None`, so
+> `wait_for_slot` returns without sleeping at all. There was never a sleep inside the lock to
+> contend for. The flat 0.345 s across 2, 4 and 7 hosts was not parallelism; it was the cost of
+> starting threads that all did nothing. I measured a code path that never waits and concluded that
+> waiting was harmless. The explanatory sentence above — "the first thread's sleep covers the
+> wall-clock wait for every other host" — describes behaviour that only holds when every deadline
+> coincides, which was an artifact of choosing one interval for all 7 hosts.
+>
+> **What the bug actually does, measured 2026-12-30** with both hosts primed (so the sleep really
+> happens), two *different* intervals, staggered arrivals:
+>
+> | Host | Interval | Asked at | Proceeded at | Entitled to proceed at |
+> |---|---|---|---|---|
+> | `slow.example.org` | 2.0 s | 0.00 s | 2.01 s | 2.00 s |
+> | `fast.example.org` | 0.1 s | 0.06 s | **2.01 s** | ~0.10 s |
+>
+> The fast host was delayed **1.91 s by a host it never touched**. With gnomAD at 6.5 s
+> (`config.py`) and agent 19 dispatching specialists concurrently, one specialist doing k gnomAD
+> lookups stalled every other specialist's HTTP for roughly 6.5 s × k.
+>
+> **After the fix** (reserve the slot under the lock, sleep outside it): fast host **0.11 s**, slow
+> host still 2.01 s. Per-host spacing is unchanged; only *who* waits changed.
+>
+> | | fast host proceeds at | slow host proceeds at |
+> |---|---|---|
+> | before | 2.01 s | 2.01 s |
+> | after | **0.11 s** | 2.01 s |
+>
+> Found by the UI-redesign session's performance auditor and confirmed here independently before
+> any code changed. Pinned by `tests/genomics/test_throttle_does_not_block_other_hosts.py`, which
+> fails against the old implementation (*"the fast host proceeded at 0.81s; it was entitled to
+> proceed at ~0.05s"*) and carries an accepted twin asserting per-host spacing still holds, so the
+> fix cannot degenerate into no throttling at all.
+>
+> **The lesson, which is the point of keeping this section rather than deleting it:** an experiment
+> that cannot distinguish the two hypotheses is not evidence for either. Seven hosts on one shared
+> interval looked like a *stronger* test than two hosts on different intervals — more hosts, more
+> contention — and it was strictly weaker, because identical deadlines hid the very interleaving
+> the hypothesis was about. Before recording a negative result, ask what the measurement would have
+> looked like if the bug *were* real.
+
 ### 2.3 "External API responses are not cached, so every run re-fetches"
 
 **Disproven by reading the wiring.** An on-disk response cache is in place and broadly wired:
