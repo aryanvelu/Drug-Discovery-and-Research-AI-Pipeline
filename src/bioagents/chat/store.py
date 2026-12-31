@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import datetime
+from collections.abc import Sequence
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -41,6 +42,7 @@ _TURNS_SQL = (
     "cache_read_tokens, cache_write_tokens, cost_usd, created_at FROM conversation_turns "
     "WHERE run_id = %s::uuid ORDER BY turn_index"
 )
+_CHUNK_TEXT_SQL = "SELECT id, text FROM chunks WHERE id = ANY(%s)"
 _NEXT_INDEX_SQL = (
     "SELECT coalesce(max(turn_index) + 1, 0) AS next FROM conversation_turns WHERE run_id = %s::uuid"
 )
@@ -192,6 +194,38 @@ def retrieved_chunk_ids(citations: list[CitationRecord], ledger: list[LedgerEntr
         if entry.kind == "chunk_ref" and match is not None:
             ids.add(int(match.group(1)))
     return sorted(ids)
+
+
+def chunk_texts(conn: Any, chunk_ids: Sequence[int]) -> dict[int, str]:
+    """The full body of each named chunk, keyed by chunk id (owner approved 2026-12-30).
+
+    A follow-up previously saw only the run's verified *quotes* -- at most 40 words each, by agent 3's
+    rule -- which is enough to re-state a claim and too little to expand on it. This reads the bodies of
+    chunks **the run already retrieved**, so it widens what the model may *read* without widening what it
+    may *cite*: the citable id sets in `RunContext` are still built from the evidence items, and the
+    citation guard still refuses any id outside them. CONTRACT 21.2's rule is intact -- no new vector
+    search, no new fetch, nothing the run did not already earn.
+
+    Ids are coerced to `int` before they reach SQL, so a caller cannot smuggle anything else into the
+    query, and an empty list short-circuits rather than issuing `= ANY('{}')`.
+    """
+    wanted = sorted({int(chunk_id) for chunk_id in chunk_ids})
+    if not wanted:
+        return {}
+    rows = conn.execute(_CHUNK_TEXT_SQL, (wanted,)).fetchall()
+    texts: dict[int, str] = {}
+    for row in rows:
+        record = dict(row)
+        text = record.get("text")
+        if isinstance(text, str) and text.strip():
+            texts[int(record["id"])] = text
+    missing = [chunk_id for chunk_id in wanted if chunk_id not in texts]
+    if missing:
+        # Not an error: a chunk can be deleted with its document long after a run cited it. The follow-up
+        # simply falls back to the stored quote for that id, which is what it had before this existed.
+        logger.warning("chat: %d of %d cited chunks have no readable body (ids %s)",
+                       len(missing), len(wanted), missing[:10])
+    return texts
 
 
 def turns_for_run(conn: Any, run_id: str) -> list[ConversationTurn]:

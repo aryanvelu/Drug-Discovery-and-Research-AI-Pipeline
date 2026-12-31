@@ -58,6 +58,11 @@ class EvidenceItem(BaseModel):
     source_ref: str | None = None
     claim: str = ""
     quote: str | None = None
+    #: The full body of the retrieved chunk this item quotes, when the run retrieved one (owner approved
+    #: 2026-12-30). The quote stays alongside it: the quote is what agent 3 verified verbatim and what the
+    #: run stands behind, while the body is context for expanding on it. Showing a body never makes a new
+    #: id citable -- the citable sets are built from the items' ids, exactly as before.
+    chunk_text: str | None = None
     evidence_tier: str | None = None
     produced_by: str | None = None
 
@@ -73,7 +78,8 @@ class EvidenceItem(BaseModel):
 
     def char_cost(self) -> int:
         """Roughly how much of the context budget this item takes (its text, which is nearly all of it)."""
-        return len(self.claim) + len(self.quote or "") + len(self.source_ref or "")
+        return (len(self.claim) + len(self.quote or "") + len(self.source_ref or "")
+                + len(self.chunk_text or ""))
 
     def as_prompt_dict(self) -> dict[str, Any]:
         """The item as it goes into the prompt JSON, with the id the model must cite it by."""
@@ -90,6 +96,11 @@ class EvidenceItem(BaseModel):
             item["claim"] = self.claim
         if self.quote:
             item["quote"] = self.quote
+        if self.chunk_text:
+            # Named `chunk_text`, distinct from `quote`, so the model can tell the two apart: the quote is
+            # the verbatim span agent 3 verified, the body is the passage it came from. The system prompt
+            # says the same thing in words.
+            item["chunk_text"] = self.chunk_text
         if self.evidence_tier:
             item["evidence_tier"] = self.evidence_tier
         if self.produced_by:
@@ -247,6 +258,7 @@ def build_context(
     max_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
     history_turns: int = DEFAULT_HISTORY_TURNS,
     unverified_ledger_rows: int = 0,
+    chunk_texts: Mapping[int, str] | None = None,
 ) -> RunContext:
     """Assemble one run's evidence into the context a follow-up turn may use. Pure: no database, no network.
 
@@ -263,6 +275,15 @@ def build_context(
     omitted = 0
     candidates = [_citation_item(c) for c in citations]
     candidates += [_ledger_item(e) for e in ledger if e.verified]
+    # Attach the retrieved chunk bodies, if the caller read them. Only to items that already carry that
+    # chunk id, so a body can never introduce an id the run did not retrieve: the citable sets below are
+    # still built from the items, and the citation guard still checks against those sets.
+    if chunk_texts:
+        for item in candidates:
+            if item.chunk_id is not None:
+                body = chunk_texts.get(item.chunk_id)
+                if body:
+                    item.chunk_text = body
     skipped_unverified = sum(1 for e in ledger if not e.verified)
     for item in candidates:
         cost = item.char_cost()
@@ -311,7 +332,13 @@ def load_context(
     verified = [entry for entry in all_rows if entry.verified]
     unverified = len(all_rows) - len(verified)
     turns = store.turns_for_run(conn, run_id)
-    logger.info("run %s: %d citations, %d verified ledger rows (%d unverified), %d earlier turns",
-                run.run_id, len(citations), len(verified), unverified, len(turns))
+    # The bodies of the chunks this run retrieved, for the ids it is on record as having retrieved and
+    # nothing else (owner approved 2026-12-30). `retrieved_chunk_ids` is the same function the citation
+    # guard's allowed set is derived from, so reading can never reach past citing.
+    bodies = store.chunk_texts(conn, store.retrieved_chunk_ids(citations, verified))
+    logger.info("run %s: %d citations, %d verified ledger rows (%d unverified), %d earlier turns, "
+                "%d chunk bodies", run.run_id, len(citations), len(verified), unverified, len(turns),
+                len(bodies))
     return build_context(run, citations, verified, turns, max_chars=max_chars,
-                         history_turns=history_turns, unverified_ledger_rows=unverified)
+                         history_turns=history_turns, unverified_ledger_rows=unverified,
+                         chunk_texts=bodies)
