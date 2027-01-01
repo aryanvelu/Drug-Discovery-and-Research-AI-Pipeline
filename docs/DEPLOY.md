@@ -191,9 +191,23 @@ Notes:
 
 ## 5. The database
 
-**pgvector is non-negotiable and version 0.5+ is required**, because `0001_init.sql` and
-`0005_embedding_dim.sql` build an HNSW index (`USING hnsw (embedding vector_cosine_ops)`), which pgvector
-only gained in 0.5.0. The column is `vector(1024)` (migration 0005, `BAAI/bge-large-en-v1.5`).
+**pgvector is non-negotiable and version 0.8+ is required.** Two separate reasons, and the stricter one
+decides:
+
+* The migrations build an HNSW index (`USING hnsw (embedding vector_cosine_ops)`), which pgvector gained
+  in **0.5.0**.
+* `retrieval/search.py` runs `SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true)` before
+  every vector search, and that setting exists only from **0.8.0**. On an older pgvector the statement
+  fails with *unrecognized configuration parameter*, so **every vector search errors** -- the index
+  builds, the migrations pass, and retrieval is broken. There is no version check in code.
+
+Confirm it on the provisioned database before deploying, rather than after:
+
+```sql
+SELECT extversion FROM pg_extension WHERE extname = 'vector';   -- must be 0.8.0 or newer
+```
+
+The column is `vector(1536)` (migration 0010, OpenAI `text-embedding-3-small`).
 
 Managed Postgres options that provide the `vector` extension (verify against each provider's current
 extension list before you commit — this is from documentation read previously, not checked live today):
