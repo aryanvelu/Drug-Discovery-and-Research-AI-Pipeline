@@ -99,9 +99,12 @@ Two consequences worth knowing before you scale:
   database cannot be reached, requests are refused with a 429 rather than allowed through, because a
   limiter that fails open during an outage would allow unlimited paid runs. `/health` is unaffected — it
   is unauthenticated and touches no database.
-* **A slot is reclaimed after `BIOAGENTS_RUN_TIMEOUT_S`** (600 s). That is what makes a crashed worker
-  survivable: its slot row would otherwise hold a caller's allowance for ever. The trade is that a run
-  legitimately longer than the timeout loses its slot, so that caller can briefly exceed the cap.
+* **A slot is reclaimed after `BIOAGENTS_RUN_SLOT_TTL_S`** (3600 s), which is deliberately a separate
+  variable from `BIOAGENTS_RUN_TIMEOUT_S` (600 s). The request timeout is how long a *client* waits: at
+  it the request answers 504 and the run keeps going. If the slot expired then, the slot of a run that is
+  still costing money would be freed, and a caller could hold unlimited concurrent paid runs by letting
+  every request time out. The expiry therefore has to exceed how long a *run* can live. Erring long only
+  means a crashed worker's slot is held until it expires, which refuses work rather than allowing it.
 
 Outside production mode the in-memory limiter is used and is per process, as before.
 
