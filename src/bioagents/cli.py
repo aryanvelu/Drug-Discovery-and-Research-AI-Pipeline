@@ -1766,11 +1766,24 @@ def cmd_reembed(args: argparse.Namespace, deps: Deps) -> int:
         with conn.cursor() as cur:
             total, pending = _chunk_counts(cur)
         stored = total - pending
+        with conn.cursor() as cur:
+            column_dim = _chunk_embedding_column_dim(cur)
+        # A stored vector is only worthless when the column is about to change size. If the column is
+        # already the target dimension, the vectors in it are valid and clearing them would pay to embed
+        # the same text a second time.
+        clearing = column_dim != settings.embedding_dim
+        to_embed = total if clearing else pending
         print(f"embedder {settings.embedder}, {settings.embedding_dim} dims")
         print(f"chunks: {total} in total, {stored} with an embedding, {pending} without")
         if not args.yes:
-            print(f"\nwould clear {stored} embedding(s), apply any pending migration and embed all {total} "
-                  f"chunk(s) again in batches of {batch_size}.")
+            if clearing:
+                print(f"\nchunks.embedding is vector({column_dim}), not vector({settings.embedding_dim}): "
+                      f"would clear {stored} embedding(s), apply any pending migration and embed all "
+                      f"{total} chunk(s) again in batches of {batch_size}.")
+            else:
+                print(f"\nchunks.embedding is already vector({column_dim}): would keep the {stored} stored "
+                      f"embedding(s) and embed only the {pending} chunk(s) without one, in batches of "
+                      f"{batch_size}.")
             print("nothing was changed. re-run with --yes to do it.")
             return 2
 
@@ -1788,10 +1801,13 @@ def cmd_reembed(args: argparse.Namespace, deps: Deps) -> int:
                   "nothing was changed.", file=sys.stderr)
             return 2
 
-        with conn.cursor() as cur:
-            cur.execute("UPDATE chunks SET embedding = NULL WHERE embedding IS NOT NULL")
-        conn.commit()
-        print(f"cleared {stored} embedding(s)")
+        if clearing:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE chunks SET embedding = NULL WHERE embedding IS NOT NULL")
+            conn.commit()
+            print(f"cleared {stored} embedding(s)")
+        else:
+            print(f"keeping {stored} stored embedding(s); only the {pending} without one are embedded")
 
         try:
             applied = apply_migrations(conn)
@@ -1806,7 +1822,7 @@ def cmd_reembed(args: argparse.Namespace, deps: Deps) -> int:
         print(f"migrations applied now: {', '.join(applied) if applied else 'none (already up to date)'}")
 
         try:
-            written = _embed_pending(conn, embedder, settings.embedding_dim, batch_size, total)
+            written = _embed_pending(conn, embedder, settings.embedding_dim, batch_size, to_embed)
         except Exception as exc:  # noqa: BLE001 - report what is left unembedded rather than a traceback
             conn.rollback()
             with conn.cursor() as cur:
