@@ -388,10 +388,11 @@ of calling anything. Follow it and nothing in this repository costs money.
 
 ### 11.1 What the owner enters in the Vercel dashboard
 
-Five settings. Nothing else.
+Six settings. Nothing else.
 
 | Setting | Where | Value |
 |---|---|---|
+| **Connected Git repository** | Settings → Git | **`aryanvelu/Drug-Discovery-and-Research-AI-Pipeline`** — the public repo, the one this document lives in |
 | **Root Directory** | Settings → Build and Deployment | **`web`** |
 | Framework Preset | same page | **Next.js** (auto-detected; `web/vercel.json` also states it) |
 | Build / Install command | same page | leave on the defaults — `web/vercel.json` sets them |
@@ -407,6 +408,24 @@ Python side out of the build — Vercel installs and builds only inside the root
 `web/vercel.json` lives **inside** `web/`, which is where Vercel reads it from once the Root Directory
 is set (the monorepo docs' own examples use `apps/web/vercel.json`). It pins the framework and makes the
 install `npm ci`, so the lockfile is honoured exactly rather than resolved afresh on the build machine.
+
+**Which repository, and why it is stated here.** The project was first connected to a *second*,
+private repository, `aryanvelu/drug-discovery-agents`. That repo received one commit
+(`29d7a46 "Initial commit"`, 2026-12-31) and was never updated again, so every later merge —
+PRs #1 through #5 — landed on the public repo and reached the deployed site not at all. The site
+served that single initial commit for a day while `main` moved five times. A blob-SHA comparison of
+both repositories' `web/` trees found all 14 entries byte-identical, so repointing the project at the
+public repo lost no content; it was repointed on 2026-12-31.
+
+Two facts worth keeping, because neither is in Vercel's own docs where you would look for it:
+
+* **Disconnect comes before reconnect.** Settings → Git offers no "change repository" control. The
+  **Disconnect** button at the foot of the *Connected Git Repository* box has to be used first; only
+  then does the box become a repository picker.
+* **Reconnecting does not deploy.** Linking a repository fires no build. The site keeps serving the
+  previous deployment until a *new commit* arrives on the production branch (or a Deploy Hook is
+  triggered). Redeploying an existing deployment rebuilds that deployment's own commit, which after a
+  repoint is the stale one — it will appear to do nothing.
 
 ### 11.2 `DEMO_MODE=1` is the only variable, and the password is deliberately not set
 
@@ -492,13 +511,27 @@ Against a real `next build` output served by `next start` on this machine, Next.
 * The four security headers set in `web/next.config.ts` are present on both a dynamic and a static
   route.
 
+**On Vercel itself, 2026-12-30 — a deployment was made.** Supersedes this section's earlier claim that
+the dashboard was never touched, which stood for one day and was wrong the moment the owner deployed:
+
+* The site is live and was checked by request, not by reading: `/` returns **200** and carries the
+  "Sample output… not results of a live run" label; `/api/health` returns
+  `{"reachable":false,"status":0,"demo":true,...}`; `POST /api/agents/pathways/run` returns a full
+  labelled sample result. **Nothing on it can spend money**, as 11.2 argues it cannot.
+* **Two builds failed first, and both were dashboard settings, not code.** `FASTAPI_ENTRYPOINT_NOT_FOUND`
+  — Root Directory was not `web`, exactly the failure 11.1 predicts. Then `proxy_runtime_mismatch`
+  ("the middleware 'middleware.ts' uses the node runtime, but the app uses the python runtime") — the
+  Framework Preset was still Python/FastAPI after the Root Directory was corrected. **Fixing the Root
+  Directory does not reset the Preset**; both have to be set, and the second error names
+  `middleware.ts` in a way that reads like a code problem when it is not. 11.4 is unaffected: the
+  deprecation warning and this error are unrelated, and `middleware.ts` stays.
+
 **Not verified, and only the owner can:**
 
-* **No deployment was made.** `vercel login`, `vercel deploy` and the dashboard were never touched. Every
-  dashboard setting in 11.1 is from the documentation, not from a deploy that happened.
 * That Vercel reads `web/vercel.json` rather than a repository-root one. The docs do not state the rule
-  outright; the monorepo examples imply it. If the first build ignores the file, move it to the
-  repository root and redeploy.
+  outright; the monorepo examples imply it. **The live deploy does not settle this**: it succeeded
+  before `web/vercel.json` existed (that file arrived with PR #3). If a build ignores the file, move it
+  to the repository root and redeploy.
 * The Node 22.x build image. The local build ran on Node 24.16.0 and CI runs the suite and the build on
   Node 22; Vercel's published majors are 22.x, 24.x and 26.x, and its default for a new project is 26.x
   — which is why `engines.node` pins 22.x rather than leaving the default to a major nothing has tested.
