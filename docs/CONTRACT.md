@@ -2307,3 +2307,70 @@ is rejected rather than dispatched, and one that an ambiguous question routes to
 
 No HTTP endpoint (needs `api/`, held by another session), no UI, no streaming. Those are separate
 tickets once C1 and C2 are green and the other session's PR #3 has landed.
+
+## 22. Hosted embeddings and a shared rate limiter (owner 2027-01-01)
+
+### 22.1 The embedder
+
+Default: OpenAI `text-embedding-3-small` at its native **1536** dims. `Settings.embedder` still selects
+`local` or `openai`, `local` still loads `BAAI/bge-large-en-v1.5` at 1024 dims, and the `Embedder`
+interface is unchanged. `OPENAI_API_KEY` is required unless `EMBEDDER=local`.
+
+The container carries no embedding model, so `EMBEDDER=local` cannot work inside it: `local_embedder.py`
+loads with `local_files_only=True` against an empty cache. Running it in a container again needs a build
+that warms the cache.
+
+Chunking is unaffected in behaviour: `_resolve_counter` uses an embedder's own tokenizer when it has one
+and the word estimate otherwise, which is safe here only because OpenAI's window is 8,191 tokens against
+`DEFAULT_MAX_TOKENS = 512`. Chunks are therefore still sized for a 512-token window.
+
+### 22.2 Migration 0010 and `reembed`
+
+`0010_embedding_dim_1536.sql` moves `chunks.embedding` to `vector(1536)` and rebuilds the HNSW index. Like
+0005 it **refuses to run** while any chunk holds an embedding: a 1024-dim vector has no correct conversion
+to 1536, so the only path is to clear and re-embed. `chunks.embedding` is the schema's only vector column.
+
+`python -m bioagents reembed` does that in one command. `--yes` is required before anything is cleared;
+without it the command reports counts and exits 2. It validates `--batch-size` (1..512) before connecting,
+opens its connection with no statement timeout, builds the embedder and checks its dimension **before**
+clearing, commits per batch so an interrupted run keeps finished batches, and returns 0 only when no chunk
+is left without an embedding.
+
+It clears only when `chunks.embedding` is not already the target dimension, since that is the only case in
+which a stored vector is worthless. When the column already matches it keeps the stored vectors and
+embeds only the rows without one, which is what makes re-running after a failure a genuine resume rather
+than paying to embed the whole corpus again. A column whose dimension cannot be read is treated as
+changing, preferring cost over a corrupted index.
+
+### 22.3 Rate limits in Postgres
+
+`0011_rate_limit.sql` adds `rate_limit_buckets` (one row per caller) and `rate_limit_run_slots` (one row
+per in-flight run). Both are mutable by design and carry no `forbid_change()`: they are counters, not
+evidence. `caller` is the API key's **name**, never the key — `auth.caller_for` returns the label and the
+presented key stops at the auth layer.
+
+`PostgresRateLimiter` has the same interface as `RateLimiter` (`check_request`, `start_run`, `finish_run`,
+`running`, `limits`) and raises the same `RateLimitExceeded` with the same `limit` strings, so the 429
+bodies are unchanged. `start_run` returns a slot handle; `finish_run` takes it as an optional second
+argument. Both limiters satisfy one `Limiter` protocol. Production mode selects the Postgres one.
+
+* The bucket refills and spends in one `INSERT ... ON CONFLICT DO UPDATE`, so two workers cannot both
+  spend the same token.
+* `start_run` takes a per-caller `pg_advisory_xact_lock`, reclaims that caller's stale slots, then inserts
+  only if the live count is under the limit, all in one transaction.
+* **Fail closed.** Any database failure in `check_request` or `start_run` refuses the request; only the
+  exception type is logged, because a driver error carries the DSN and therefore the password.
+  `finish_run` never raises (it runs in a completion callback) and `running()` raises rather than invent a
+  count.
+* `BIOAGENTS_RUN_SLOT_TTL_S` (default 3600) is how long a slot may sit before it is abandoned. It is
+  deliberately **not** `BIOAGENTS_RUN_TIMEOUT_S`: a run outlives its request, which answers 504 while the
+  run continues, so expiring a slot at the request timeout would free the slot of a run still being paid
+  for and let a caller hold unlimited concurrent runs by timing out on purpose.
+
+### 22.4 Not settled
+
+`Settings.retrieval_min_score` keeps its measured 0.68, which was measured against `bge-large` and has
+**not** been measured against `text-embedding-3-small`. It is unvalidated for the default embedder and is
+to be measured on the live index after re-embedding. Deployment needs **pgvector 0.8+**, not 0.5+:
+`retrieval/search.py` sets `hnsw.iterative_scan` before every vector search, and nothing checks the
+version in code.
