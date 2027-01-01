@@ -24,7 +24,8 @@ steps as JSON lines to `--log-file` when asked.
 
 Exit codes, so a scripted run can tell what happened: 0 when the agent answered (including an honest
 "nothing relevant found"), 1 when the run did not deliver -- refused by a guard, outside the vetted
-menu, out of steps, or failed -- 2 for a configuration or argument problem, and 130 on Ctrl-C. The
+menu, out of steps, or failed -- 2 for a configuration or argument problem (and for `reembed` without
+`--yes`, which reports what it would change and writes nothing), and 130 on Ctrl-C. The
 classification lives in `_exit_code` below. The agent's status alone decides it: curation rejections
 and a failed curation are printed, never fatal, and never turn a failed run into a success.
 """
@@ -106,7 +107,7 @@ def _conn_factory(settings: Settings) -> Callable[[], Any]:
 
 
 def _embedder(settings: Settings) -> Any:
-    """The embedder `Settings.embedder` selects: local bge by default, OpenAI if asked."""
+    """The embedder `Settings.embedder` selects: OpenAI by default, the local model if asked."""
     from bioagents.retrieval.embedder import make_embedder
 
     return make_embedder(settings)
@@ -1639,7 +1640,8 @@ def cmd_doctor(args: argparse.Namespace, deps: Deps) -> int:
             column_dim = _chunk_embedding_column_dim(cur)
             line("embedding column", column_dim == settings.embedding_dim,
                  f"chunks.embedding is vector({column_dim}), EMBEDDING_DIM is {settings.embedding_dim}"
-                 + ("" if column_dim == settings.embedding_dim else "; they must match (no migration changes it)"))
+                 + ("" if column_dim == settings.embedding_dim
+                    else "; they must match (`reembed --yes` clears the index, migrates the column and embeds again)"))
             for table in ("documents", "chunks", "genes", "dossier_findings", "runs"):
                 cur.execute(f"SELECT count(*) AS n FROM {table}")  # noqa: S608 - fixed names, not input
                 row = cur.fetchone()
@@ -1673,6 +1675,141 @@ def cmd_doctor(args: argparse.Namespace, deps: Deps) -> int:
     return 0 if ok else 1
 
 
+# `reembed` batches: one embedding call and one commit per batch. The ceiling keeps one failed call from
+# throwing away a large amount of paid-for work, and keeps the request under the provider's batch limits.
+REEMBED_DEFAULT_BATCH_SIZE = 64
+REEMBED_MAX_BATCH_SIZE = 512
+
+
+def _scalar(row: Any) -> Any:
+    """The single value of a one-column row, whether the row arrived as a dict or a tuple."""
+    if row is None:
+        return None
+    return next(iter(row.values())) if isinstance(row, dict) else row[0]
+
+
+def _chunk_counts(cur: Any) -> tuple[int, int]:
+    """(chunks in total, chunks whose embedding is NULL)."""
+    cur.execute("SELECT count(*) AS n FROM chunks")
+    total = int(_scalar(cur.fetchone()) or 0)
+    cur.execute("SELECT count(*) AS n FROM chunks WHERE embedding IS NULL")
+    return total, int(_scalar(cur.fetchone()) or 0)
+
+
+def _pending_chunks(cur: Any, batch_size: int) -> list[tuple[int, str]]:
+    """The next batch of chunks that still need an embedding, oldest id first."""
+    cur.execute(
+        "SELECT id, text FROM chunks WHERE embedding IS NULL ORDER BY id LIMIT %s", (batch_size,)
+    )
+    rows = cur.fetchall()
+    return [(row["id"], row["text"]) if isinstance(row, dict) else (row[0], row[1]) for row in rows]
+
+
+def _embed_pending(conn: Any, embedder: Any, dim: int, batch_size: int, pending: int) -> int:
+    """Embed every chunk with a NULL embedding, one batch per commit; returns how many rows were written.
+
+    Committing per batch is what makes an interrupted run resumable: the rows already written keep their
+    vectors and the next run picks up the remaining NULLs. A batch whose vectors are the wrong length is an
+    error, not something to store -- Postgres would refuse them anyway, and a silent skip would leave the
+    index looking finished.
+    """
+    from pgvector import Vector
+
+    done = 0
+    while True:
+        with conn.cursor() as cur:
+            batch = _pending_chunks(cur, batch_size)
+        conn.commit()  # do not hold a transaction open across the embedding call
+        if not batch:
+            return done
+        vectors = embedder.embed([text for _, text in batch])
+        if len(vectors) != len(batch):
+            raise RuntimeError(f"embedder returned {len(vectors)} vectors for {len(batch)} chunks")
+        with conn.cursor() as cur:
+            for (chunk_id, _), vector in zip(batch, vectors, strict=True):
+                if len(vector) != dim:
+                    raise RuntimeError(f"embedding for chunk {chunk_id} has {len(vector)} dimensions, expected {dim}")
+                cur.execute(
+                    "UPDATE chunks SET embedding = %s WHERE id = %s",
+                    (Vector([float(x) for x in vector]), chunk_id),
+                )
+        conn.commit()
+        done += len(batch)
+        print(f"  embedded {done}/{pending} chunk(s), batch size {batch_size}")
+
+
+def cmd_reembed(args: argparse.Namespace, deps: Deps) -> int:
+    """Clear every stored embedding, apply pending migrations, then embed every chunk again in batches.
+
+    Clearing is destructive and irreversible (an embedding is only recoverable by paying to compute it
+    again), so it happens only with `--yes`. Without it the command reports the counts it would change and
+    exits non-zero, having written nothing.
+    """
+    settings = deps.settings
+    batch_size = args.batch_size
+    if not isinstance(batch_size, int) or isinstance(batch_size, bool) or not 1 <= batch_size <= REEMBED_MAX_BATCH_SIZE:
+        print(f"--batch-size must be a whole number between 1 and {REEMBED_MAX_BATCH_SIZE}.", file=sys.stderr)
+        return 2
+
+    from bioagents.db.connection import connect
+    from bioagents.db.migrate import apply_migrations
+
+    # No server-side statement timeout: rebuilding the HNSW index and clearing a large table both run
+    # longer than the 30 s default, and being cancelled halfway through a migration helps nobody.
+    try:
+        conn = connect(settings=settings, statement_timeout_ms=None)
+    except Exception as exc:  # noqa: BLE001 - the connection string can carry the password
+        print(f"cannot reach Postgres: {type(exc).__name__}: {_safe_detail(exc)}", file=sys.stderr)
+        return 2
+
+    try:
+        with conn.cursor() as cur:
+            total, pending = _chunk_counts(cur)
+        stored = total - pending
+        print(f"embedder {settings.embedder}, {settings.embedding_dim} dims")
+        print(f"chunks: {total} in total, {stored} with an embedding, {pending} without")
+        if not args.yes:
+            print(f"\nwould clear {stored} embedding(s), apply any pending migration and embed all {total} "
+                  f"chunk(s) again in batches of {batch_size}.")
+            print("nothing was changed. re-run with --yes to do it.")
+            return 2
+
+        # Built before anything is cleared: a missing key or a dimension mismatch must stop the run while
+        # the existing vectors are still there.
+        embedder = _embedder(settings)
+        dim = getattr(embedder, "dim", None)
+        if dim != settings.embedding_dim:
+            print(f"embedder dim {dim} does not match EMBEDDING_DIM {settings.embedding_dim}; "
+                  "nothing was changed.", file=sys.stderr)
+            return 2
+
+        with conn.cursor() as cur:
+            cur.execute("UPDATE chunks SET embedding = NULL WHERE embedding IS NOT NULL")
+        conn.commit()
+        print(f"cleared {stored} embedding(s)")
+
+        applied = apply_migrations(conn)
+        print(f"migrations applied now: {', '.join(applied) if applied else 'none (already up to date)'}")
+
+        try:
+            written = _embed_pending(conn, embedder, settings.embedding_dim, batch_size, total)
+        except Exception as exc:  # noqa: BLE001 - report what is left unembedded rather than a traceback
+            conn.rollback()
+            with conn.cursor() as cur:
+                _, still_null = _chunk_counts(cur)
+            print(f"\nembedding failed: {type(exc).__name__}: {_safe_detail(exc)}", file=sys.stderr)
+            print(f"{still_null} chunk(s) still have no embedding; re-run `reembed --yes` to continue "
+                  "(only the NULL rows are embedded).", file=sys.stderr)
+            return 1
+
+        with conn.cursor() as cur:
+            _, still_null = _chunk_counts(cur)
+        print(f"re-embedded {written} chunk(s); {still_null} still without an embedding")
+        return 0 if still_null == 0 else 1
+    finally:
+        conn.close()
+
+
 # --------------------------------------------------------------------------------- argument parsing
 
 
@@ -1701,6 +1838,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     doctor = subs.add_parser("doctor", help="check keys, database, migrations, embedder, Vina")
     doctor.set_defaults(func=cmd_doctor)
+
+    reembed = subs.add_parser("reembed",
+                              help="clear every stored embedding and embed every chunk again with the "
+                                   "configured embedder (needs --yes; use after an embedder change)")
+    reembed.add_argument("--yes", action="store_true",
+                         help="do it. Without this flag the counts it would change are printed, nothing is "
+                              "written, and the exit code is 2")
+    reembed.add_argument("--batch-size", type=int, default=REEMBED_DEFAULT_BATCH_SIZE,
+                         help=f"chunks per embedding call and per commit, 1-{REEMBED_MAX_BATCH_SIZE} "
+                              f"(default: {REEMBED_DEFAULT_BATCH_SIZE})")
+    reembed.set_defaults(func=cmd_reembed)
 
     tools = subs.add_parser("tools", help="call the data layers live (no database, no Claude call)")
     tools.add_argument("gene", help="a gene symbol, e.g. APOE")
