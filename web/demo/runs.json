@@ -35,7 +35,7 @@
               "measured": true
             },
             {
-              "symbol": "FDRWITHHELD",
+              "symbol": "Sample gene B",
               "log2_fold_change": 0.93,
               "p_value": 0.004,
               "fdr": null,
@@ -46,7 +46,7 @@
               ]
             },
             {
-              "symbol": "ABSENTGENE",
+              "symbol": "Sample gene C",
               "measured": false
             }
           ]
@@ -112,7 +112,7 @@
             ],
             "excluded": [
               {
-                "label": "FDRWITHHELD",
+                "label": "Sample gene B",
                 "value": null,
                 "x": 0.93,
                 "y": null,
@@ -123,7 +123,7 @@
                 "reason": "FDR withheld: DESeq2 withheld the FDR for this gene (independent filtering)"
               },
               {
-                "label": "ABSENTGENE",
+                "label": "Sample gene C",
                 "value": null,
                 "x": null,
                 "y": null,
@@ -244,7 +244,7 @@
                 },
                 {
                   "gene": "APOE",
-                  "cell_type": "ZZ nothing measured",
+                  "cell_type": "Cell type with no measurements",
                   "n_cells": 8,
                   "n_donors": 2,
                   "frac_expressing": null,
@@ -296,7 +296,7 @@
             "thresholds": [],
             "excluded": [
               {
-                "label": "ZZ nothing measured",
+                "label": "Cell type with no measurements",
                 "value": null,
                 "x": null,
                 "y": null,
@@ -404,7 +404,7 @@
               "evidence_tier": "computational_prediction"
             },
             {
-              "inchikey": "ZZZZZZZZZZZZZZ-UHFFFAOYSA-N",
+              "inchikey": "Sample compound, not scored",
               "receptor": "7XYZ",
               "score_kcal_mol": null,
               "vina_version": "AutoDock Vina 1.2.5",
@@ -455,7 +455,7 @@
             "thresholds": [],
             "excluded": [
               {
-                "label": "ZZZZZZZZZZZZZZ-UHFFFAOYSA-N",
+                "label": "Sample compound, not scored",
                 "value": null,
                 "x": null,
                 "y": null,
@@ -761,7 +761,7 @@
             },
             {
               "term_id": "R-HSA-000001",
-              "name": "ZZ term with no FDR",
+              "name": "Pathway term with no FDR",
               "p_value": 0.01,
               "fdr": null,
               "genes_found": 4,
@@ -769,7 +769,7 @@
             },
             {
               "term_id": "R-HSA-000002",
-              "name": "ZZ term with no counts",
+              "name": "Pathway term with no gene counts",
               "p_value": 0.01,
               "fdr": 0.01,
               "genes_found": 0,
@@ -827,7 +827,7 @@
             "thresholds": [],
             "excluded": [
               {
-                "label": "ZZ term with no FDR",
+                "label": "Pathway term with no FDR",
                 "value": null,
                 "x": null,
                 "y": null,
@@ -838,7 +838,7 @@
                 "reason": "no FDR was reported for this term"
               },
               {
-                "label": "ZZ term with no counts",
+                "label": "Pathway term with no gene counts",
                 "value": null,
                 "x": null,
                 "y": null,
@@ -937,7 +937,7 @@
               "n": 4
             },
             {
-              "key": "ZZ unreadable count",
+              "key": "Trial phase with an unreadable count",
               "n": null
             }
           ],
@@ -1039,7 +1039,7 @@
             "thresholds": [],
             "excluded": [
               {
-                "label": "ZZ unreadable count",
+                "label": "Trial phase with an unreadable count",
                 "value": null,
                 "x": null,
                 "y": null,
