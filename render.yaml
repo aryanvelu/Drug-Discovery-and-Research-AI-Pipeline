@@ -18,8 +18,8 @@ services:
     # under-sized instance dies on the first agent run, not at boot, which is the worst way to find out.
     # Verify the current plan name and its memory in Render's pricing page before the first deploy.
     plan: pro
-    # ONE instance. ratelimit.py counts per process, and the Dockerfile runs one uvicorn worker: with
-    # numInstances: 2 every configured limit doubles silently. Scale by raising the limits, not the count.
+    # One instance by default. The limiter keeps its counters in Postgres, so extra instances share one
+    # allowance rather than multiplying it; raise this deliberately, knowing each instance costs money.
     numInstances: 1
     healthCheckPath: /health   # unauthenticated, no database, no model call
     autoDeploy: false          # the owner deploys deliberately; see docs/DEPLOY.md "Rolling back"
@@ -47,11 +47,14 @@ services:
       - key: BIOAGENTS_MAX_BODY_BYTES
         value: "262144"
       - key: EMBEDDER
-        value: local
+        value: openai
       # ---- secrets: set in the Render dashboard, never here -----------------------------------------
       # `sync: false` = Render asks for the value when the blueprint is applied and keeps it in its own
       # store. Do not replace any of these with a literal value.
       - key: ANTHROPIC_API_KEY
+        sync: false
+      # Embeddings are an OpenAI call now, so this key is required, not optional.
+      - key: OPENAI_API_KEY
         sync: false
       - key: BIOAGENTS_API_KEYS
         sync: false

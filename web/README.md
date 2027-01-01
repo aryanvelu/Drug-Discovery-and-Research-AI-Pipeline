@@ -150,9 +150,12 @@ writes `web/demo/agents.json` and `web/demo/runs.json`:
 PYTHONPATH=src:. python -m bioagents.bench.demo_fixtures
 ```
 
-Nothing in those files is hand-written. Every coordinate, caption, excluded row and exclusion reason
-is what `bioagents.viz` produced; the agent list is built from `bioagents.api.schemas`' own request
-models, so the demo's forms are generated from the same JSON schemas a live API publishes.
+In the samples that carry a figure, nothing is hand-written: every coordinate, caption, excluded row
+and exclusion reason is what `bioagents.viz` produced, and the agent list is built from
+`bioagents.api.schemas`' own request models, so the demo's forms are generated from the same JSON
+schemas a live API publishes. The eight agents that build no chart are the exception: those samples
+are written by hand and validated against each agent's own result model, which is what the notice
+shipped in every file and shown on every demo page already says.
 
 This is said **in the UI**, not only here. Where it is said changed on 2026-12-30: it used to be a
 band across the top of every page, which on a live deployment was simply false. It is now the

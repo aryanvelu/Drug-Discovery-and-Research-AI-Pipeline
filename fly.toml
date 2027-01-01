@@ -30,26 +30,26 @@ primary_region = "iad"         # PLACEHOLDER: a region near the owner and near t
   # needs one; `https://<project>-*.vercel.app` wildcards are NOT supported by this API.
   BIOAGENTS_CORS_ORIGINS = "https://REPLACE-ME.vercel.app"
 
-  # Per-key limits. THESE ARE PER PROCESS (ratelimit.py). This deployment runs one uvicorn worker on one
-  # machine, so the numbers below are the true numbers. If the owner scales to N machines or N workers,
-  # the effective allowance becomes N x these values -- raise the numbers deliberately instead, or put a
-  # shared store in front, which this project does not have.
+  # Per-key limits, shared across every worker and every machine: the limiter keeps its counters in
+  # Postgres (ratelimit.py), so these are the true numbers whatever WEB_CONCURRENCY and the machine count
+  # are. They are what protects the model bill, so raise them deliberately.
   BIOAGENTS_RATE_PER_MINUTE = "20"
   BIOAGENTS_MAX_CONCURRENT_RUNS = "2"
 
   BIOAGENTS_RUN_TIMEOUT_S = "600"
   BIOAGENTS_MAX_BODY_BYTES = "262144"
 
-  # Local embeddings (BAAI/bge-large-en-v1.5, baked into the image). Set to "openai" only with an
-  # OPENAI_API_KEY secret, and only after reading the embedding-dimension note in docs/DEPLOY.md.
-  EMBEDDER = "local"
+  # Embeddings come from the OpenAI API (text-embedding-3-small, 1536 dims). This REQUIRES an
+  # OPENAI_API_KEY secret; without it the first embedding call fails with an auth error. No embedding
+  # model ships in the image, so "local" cannot work here -- see docs/DEPLOY.md.
+  EMBEDDER = "openai"
 
 [http_service]
   internal_port = 8080
   force_https = true
   auto_start_machines = true
-  # Never suspend: a cold machine would reload a 1.3 GB model on the next run, and the project's own
-  # concurrency accounting assumes a single long-lived process.
+  # Never suspend: an agent run takes minutes and keeps costing money after the client stops waiting, so
+  # a machine must not be stopped out from under one in flight.
   auto_stop_machines = "off"
   min_machines_running = 1
   processes = ["app"]
