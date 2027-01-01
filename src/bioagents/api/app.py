@@ -31,7 +31,9 @@ caller could start unlimited paid runs by abandoning each one.
 
 Deployment notes
 ----------------
-`BIOAGENTS_API_ENV=production` makes a missing `BIOAGENTS_API_KEYS` fatal at start-up. CORS allows only
+`BIOAGENTS_API_ENV=production` makes a missing `BIOAGENTS_API_KEYS` fatal at start-up, and puts the rate
+limiter's counters in Postgres (`ratelimit.PostgresRateLimiter`) so that the per-key limits hold across
+every worker and every machine rather than per process. CORS allows only
 the origins named in `BIOAGENTS_CORS_ORIGINS` and never `*`, because these requests carry an
 `Authorization` header. The request body is capped and so is the run time. Errors come back as
 `ProblemDetail`; every `detail` on this API is a sentence written here, never an exception's message or
@@ -67,8 +69,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from bioagents.api.auth import ApiKeyStore, CallerName, api_mode, require_keys_or_fail
-from bioagents.api.ratelimit import RateLimiter, RateLimitExceeded, RateLimits
+from bioagents.api.auth import PRODUCTION_MODE, ApiKeyStore, CallerName, api_mode, require_keys_or_fail
+from bioagents.api.ratelimit import (
+    Limiter,
+    PostgresRateLimiter,
+    RateLimiter,
+    RateLimitExceeded,
+    RateLimits,
+)
 from bioagents.api.runner import AgentRunner, AgentUnavailable, RunNotRecorded, Runner, RunOutcome
 from bioagents.api.schemas import (
     AGENT_DESCRIPTIONS,
@@ -495,7 +503,7 @@ def create_app(
     runner: Runner | None = None,
     conn_factory: Callable[[], Any] | None = None,
     api_keys: ApiKeyStore | None = None,
-    limiter: RateLimiter | None = None,
+    limiter: Limiter | None = None,
     limits: RateLimits | None = None,
     environ: Mapping[str, str] | None = None,
     run_timeout_s: float | None = None,
@@ -526,13 +534,14 @@ def create_app(
     require_keys_or_fail(store, mode)
 
     rate_limits = limits if limits is not None else RateLimits.from_env(env)
-    rate_limiter = limiter if limiter is not None else RateLimiter(rate_limits, clock=clock)
     origins = cors_origins if cors_origins is not None else _origins_from_env(env)
     timeout_s = run_timeout_s if run_timeout_s is not None else _float_from_env(
         env, ENV_RUN_TIMEOUT_S, DEFAULT_RUN_TIMEOUT_S)
     body_cap = int(max_body_bytes if max_body_bytes is not None else _float_from_env(
         env, ENV_MAX_BODY_BYTES, DEFAULT_MAX_BODY_BYTES))
     connections = conn_factory if conn_factory is not None else _default_conn_factory(resolved)
+    rate_limiter = limiter if limiter is not None else _build_limiter(
+        mode, rate_limits, connections, timeout_s, clock)
     agent_runner: Runner = runner if runner is not None else AgentRunner(
         resolved, conn_factory=connections)
     threads = max_run_threads if max_run_threads is not None else max(
@@ -601,6 +610,26 @@ def create_app(
     )
     _add_routes(app)
     return app
+
+
+def _build_limiter(mode: str, limits: RateLimits, conn_factory: Callable[[], Any],
+                   run_timeout_s: float, clock: Callable[[], float]) -> Limiter:
+    """The shared Postgres limiter for a real deployment, the in-memory one for dev and tests.
+
+    Production mode is the signal, because it is already what says "this process is serving real traffic"
+    (it is what makes a missing key list fatal). There the limits have to hold across every uvicorn worker
+    and every machine, which an in-memory counter cannot do; locally there is one process, no migration to
+    have applied and a clock the tests drive, so memory is both enough and easier.
+
+    The run timeout becomes the slot expiry: a slot still held long after the run it belongs to could have
+    finished is a slot whose worker is gone.
+    """
+    if mode == PRODUCTION_MODE:
+        _log.info("rate limits are enforced in Postgres (migration 0011): %d req/min and %d concurrent "
+                  "run(s) per key across every worker, slots expiring after %gs",
+                  limits.requests_per_minute, limits.max_concurrent_runs, run_timeout_s)
+        return PostgresRateLimiter(conn_factory, limits, slot_ttl_s=run_timeout_s)
+    return RateLimiter(limits, clock=clock)
 
 
 def _load_settings(env: Mapping[str, str], *, from_dotenv: bool = True) -> Settings:
@@ -734,7 +763,7 @@ def _make_run_endpoint(agent: str, model: type[StrictModel]) -> Callable[..., Re
     return run_agent
 
 
-def _meter(request: Request, caller: str) -> RateLimiter:
+def _meter(request: Request, caller: str) -> Limiter:
     """Charge this caller one request token and hand back the limiter, or refuse.
 
     The one place an authenticated request is metered, called by every authenticated endpoint -- so
@@ -742,13 +771,21 @@ def _meter(request: Request, caller: str) -> RateLimiter:
     Raises `RateLimitExceeded` (answered as 429 with a `Retry-After`) when the bucket is empty, and
     refuses with 503 when the app has no limiter at all: a misassembled app must not serve unmetered.
     """
-    limiter: RateLimiter | None = getattr(request.app.state, "rate_limiter", None)
+    limiter: Limiter | None = getattr(request.app.state, "rate_limiter", None)
     if limiter is None:
         _log.error("the app has no rate limiter; refusing rather than serving unmetered requests")
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
                             detail="the server is not ready to accept requests")
     limiter.check_request(caller)
     return limiter
+
+
+def _release_slot(limiter: Limiter, caller: str, slot: str | None) -> None:
+    """Give back the concurrency slot, naming it when `start_run` issued a handle for it."""
+    if slot is None:
+        limiter.finish_run(caller)
+    else:
+        limiter.finish_run(caller, slot)
 
 
 def _execute_run(request: Request, agent: str, payload: StrictModel, caller: str) -> Response:
@@ -761,7 +798,10 @@ def _execute_run(request: Request, agent: str, payload: StrictModel, caller: str
                             detail="the server is not ready to accept runs")
 
     limiter = _meter(request, caller)
-    limiter.start_run(caller)
+    # A shared limiter stores the slot as a row and hands back its handle, so the release deletes that
+    # run's own row rather than any row of this caller's; the in-memory limiter holds a count and returns
+    # None, and is told the caller alone.
+    slot = limiter.start_run(caller)
     seen: dict[str, str] = {}
     future: Future[RunOutcome] | None = None
     try:
@@ -769,10 +809,10 @@ def _execute_run(request: Request, agent: str, payload: StrictModel, caller: str
                                  on_run_id=lambda run_id: seen.__setitem__("run_id", run_id))
     finally:
         if future is None:
-            limiter.finish_run(caller)  # nothing was started, so nothing holds the slot
+            _release_slot(limiter, caller, slot)  # nothing was started, so nothing holds the slot
         else:
             # The slot is held until the run really ends, even if this request has already given up.
-            future.add_done_callback(lambda _f: limiter.finish_run(caller))
+            future.add_done_callback(lambda _f: _release_slot(limiter, caller, slot))
 
     _log.info("caller %s started agent %s", caller, agent)
     try:

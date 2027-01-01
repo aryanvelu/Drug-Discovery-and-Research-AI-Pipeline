@@ -13,11 +13,22 @@ Two independent limits, because requests are cheap and runs are not:
    agent returns, including when the HTTP request has already timed out, because the run goes on costing
    money after the client has stopped waiting.
 
-**This limiter is per process.** It keeps its counters in memory, so two workers (or two Fly.io machines)
-each allow the configured limits on their own: four concurrent runs across two processes with a limit of
-two. Enforcing one global limit would need a shared backend such as Redis, which this project does not
-have and which is deliberately not added here. Run a single worker if the configured numbers must be the
-true numbers, and treat the limits as per-process otherwise.
+**Two limiters, one interface.** `RateLimiter` holds its counters in this process's memory; it is what the
+tests and a local `uvicorn` run use, and two workers running it each allow the configured limits on their
+own (four concurrent runs across two processes with a limit of two). `PostgresRateLimiter` holds the same
+counters in the two tables of migration 0011, so every worker and every machine spends from one bucket and
+one set of concurrency slots per caller. `create_app` builds the Postgres one when the API is in production
+mode (`BIOAGENTS_API_ENV=production`) and the in-memory one otherwise.
+
+The shared limiter **fails closed**: when Postgres cannot be reached, `check_request` and `start_run` refuse
+the request rather than allow it, because what is being protected is the model bill and an unmetered run
+costs money whether or not the database is up. `finish_run` is the exception -- it never raises, and a slot
+it could not delete is reclaimed by age instead. A slot row older than the run timeout belongs to a worker
+that is gone, and the next `start_run` for that caller deletes it before it counts slots; the in-memory
+limiter needed nothing like this, because a restart cleared its counters.
+
+The caller a limiter is keyed on is the API key's **name** (`auth.require_api_key` returns the label from
+`BIOAGENTS_API_KEYS`, never the presented key), which is what makes it safe to write into a database row.
 
 Limits come from the environment:
 
@@ -29,14 +40,17 @@ default, because the one failure mode worth preventing is a deployment that beli
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import os
 import threading
 import time
-from collections.abc import Callable, Mapping
+import uuid
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final, Protocol
 
 _log = logging.getLogger(__name__)
 
@@ -47,6 +61,17 @@ DEFAULT_MAX_CONCURRENT_RUNS: Final = 2
 # A concurrency refusal cannot know when a slot frees: an agent run takes minutes. This is the hint sent
 # in Retry-After, not a promise.
 CONCURRENCY_RETRY_AFTER_S: Final = 60
+# How long a `PostgresRateLimiter` slot may sit before it is treated as abandoned. The caller of the API
+# passes the deployment's own `BIOAGENTS_RUN_TIMEOUT_S`; this is the same default that variable has.
+DEFAULT_SLOT_TTL_S: Final = 600.0
+# Every statement the shared limiter sends is a single-row read or write on an indexed key, so a few
+# seconds is already a database in trouble (project rule 3: every call gets a timeout).
+DEFAULT_LIMITER_TIMEOUT_MS: Final = 5_000
+# What a caller is told to wait when the limiter itself could not be consulted.
+UNAVAILABLE_RETRY_AFTER_S: Final = 5
+# First key of the per-caller advisory lock, so `start_run`'s lock cannot collide with another use of
+# Postgres advisory locks in this database.
+ADVISORY_LOCK_NAMESPACE: Final = 0x52544C54  # "RTLT"
 
 
 class RateLimitConfigError(RuntimeError):
@@ -94,6 +119,35 @@ class RateLimits:
             requests_per_minute=read(ENV_RATE_PER_MINUTE, DEFAULT_RATE_PER_MINUTE),
             max_concurrent_runs=read(ENV_MAX_CONCURRENT_RUNS, DEFAULT_MAX_CONCURRENT_RUNS),
         )
+
+
+class Limiter(Protocol):
+    """What the API needs of a rate limiter, implemented by `RateLimiter` and `PostgresRateLimiter`.
+
+    `start_run` returns a handle naming the slot it took, or None from a limiter that has no rows to
+    name; `finish_run` gives the slot back, taking that handle when there was one.
+    """
+
+    @property
+    def limits(self) -> RateLimits:
+        """The limits in force."""
+        ...
+
+    def check_request(self, caller: str) -> None:
+        """Spend one request token, or raise RateLimitExceeded."""
+        ...
+
+    def start_run(self, caller: str) -> str | None:
+        """Take one concurrent-run slot, or raise RateLimitExceeded."""
+        ...
+
+    def finish_run(self, caller: str, slot: str | None = None) -> None:
+        """Give a concurrent-run slot back."""
+        ...
+
+    def running(self, caller: str) -> int:
+        """How many runs this caller has in flight."""
+        ...
 
 
 class RateLimiter:
@@ -151,6 +205,9 @@ class RateLimiter:
         Every successful call must be paired with `finish_run`, in a `finally` or a completion callback --
         a slot released when the HTTP request gives up, rather than when the run ends, would let a caller
         start an unbounded number of paid runs by timing out on purpose.
+
+        Returns None: this limiter counts slots rather than storing them, so there is no handle to hand
+        back (see `Limiter`).
         """
         with self._lock:
             running = self._running.get(caller, 0)
@@ -164,8 +221,11 @@ class RateLimiter:
                 )
             self._running[caller] = running + 1
 
-    def finish_run(self, caller: str) -> None:
-        """Give back a concurrent-run slot. Never raises, and never counts below zero."""
+    def finish_run(self, caller: str, slot: str | None = None) -> None:
+        """Give back a concurrent-run slot. Never raises, and never counts below zero.
+
+        `slot` is accepted for the `Limiter` interface and ignored: this limiter holds a count, not rows.
+        """
         with self._lock:
             running = self._running.get(caller, 0)
             if running <= 1:
@@ -179,12 +239,306 @@ class RateLimiter:
             return self._running.get(caller, 0)
 
 
+# --------------------------------------------------------------------------- the shared limiter's SQL
+
+# One statement does the whole token-bucket decision, and that is what makes it safe for several workers.
+# The refill is arithmetic on the stored row rather than a value read into Python, so there is no window
+# between reading the tokens and spending one. Two workers hitting the same caller at the same instant
+# both reach `ON CONFLICT DO UPDATE`, which takes a row lock: the second waits, and under READ COMMITTED
+# its SET and WHERE are then re-evaluated against the first one's committed row, so it refills from the
+# decremented value instead of the value it would have read a moment earlier. The WHERE is the decision:
+# no row comes back when the refilled bucket holds less than one token, and nothing was written.
+_SPEND_TOKEN_SQL: Final = """
+INSERT INTO rate_limit_buckets (caller, tokens, checked_at)
+VALUES (%(caller)s, %(capacity)s - 1, now())
+ON CONFLICT (caller) DO UPDATE
+   SET tokens = LEAST(%(capacity)s,
+                      rate_limit_buckets.tokens
+                      + EXTRACT(EPOCH FROM (now() - rate_limit_buckets.checked_at)) * %(per_second)s) - 1,
+       checked_at = now()
+ WHERE LEAST(%(capacity)s,
+             rate_limit_buckets.tokens
+             + EXTRACT(EPOCH FROM (now() - rate_limit_buckets.checked_at)) * %(per_second)s) >= 1
+RETURNING tokens
+"""
+
+# Only on the refusal path, to say how long to wait. Same expression, same transaction, so `now()` is the
+# same instant as the statement that refused: the number in Retry-After is the one that was refused on.
+_REFILLED_TOKENS_SQL: Final = """
+SELECT LEAST(%(capacity)s,
+             tokens + EXTRACT(EPOCH FROM (now() - checked_at)) * %(per_second)s) AS tokens
+  FROM rate_limit_buckets
+ WHERE caller = %(caller)s
+"""
+
+# Counting rows takes no lock, so "count the slots, then insert if there is room" is not atomic on its
+# own: two workers could both count one less than the limit and both insert. This lock serialises that
+# sequence per caller and is released when the transaction ends, including when the worker dies.
+_LOCK_CALLER_SQL: Final = "SELECT pg_advisory_xact_lock(%(namespace)s::int, %(lock)s::int)"
+
+# Reclaim: a slot this old belongs to a worker that is gone (see the module docstring).
+_RECLAIM_STALE_SQL: Final = """
+DELETE FROM rate_limit_run_slots
+ WHERE caller = %(caller)s
+   AND started_at <= now() - make_interval(secs => %(ttl)s)
+"""
+
+# The decision and the write in one statement: the row is inserted only if the caller's live slots are
+# under the limit, and `RETURNING` is empty when they are not.
+_TAKE_SLOT_SQL: Final = """
+INSERT INTO rate_limit_run_slots (slot_id, caller, started_at)
+SELECT %(slot)s::uuid, %(caller)s, now()
+ WHERE (SELECT count(*) FROM rate_limit_run_slots
+         WHERE caller = %(caller)s
+           AND started_at > now() - make_interval(secs => %(ttl)s)) < %(max_runs)s
+RETURNING slot_id::text AS slot_id
+"""
+
+_COUNT_LIVE_SLOTS_SQL: Final = """
+SELECT count(*) AS n
+  FROM rate_limit_run_slots
+ WHERE caller = %(caller)s
+   AND started_at > now() - make_interval(secs => %(ttl)s)
+"""
+
+_RELEASE_SLOT_SQL: Final = """
+DELETE FROM rate_limit_run_slots
+ WHERE slot_id = %(slot)s::uuid
+   AND caller = %(caller)s
+"""
+
+# Used when `finish_run` was given no handle. Under the same per-caller lock, so two releases cannot both
+# pick the same oldest row and leave one slot held until it goes stale.
+_RELEASE_OLDEST_SQL: Final = """
+DELETE FROM rate_limit_run_slots
+ WHERE slot_id = (SELECT slot_id FROM rate_limit_run_slots
+                   WHERE caller = %(caller)s
+                   ORDER BY started_at
+                   LIMIT 1)
+"""
+
+
+def _validated_caller(caller: str) -> str:
+    """The caller key, checked to be a non-empty string before it reaches a query (project rule 4)."""
+    if not isinstance(caller, str) or not caller.strip():
+        raise ValueError("a rate-limit caller must be a non-empty string")
+    return caller
+
+
+def _advisory_lock_key(caller: str) -> int:
+    """A signed 32-bit key derived from the caller name, for `pg_advisory_xact_lock`."""
+    digest = hashlib.sha256(caller.encode("utf-8")).digest()
+    return int.from_bytes(digest[:4], "big", signed=True)
+
+
+class PostgresRateLimiter:
+    """The `Limiter` interface over migration 0011's tables, so every worker shares one allowance.
+
+    Each call runs in its own short transaction on a connection from `conn_factory` (the app's own
+    factory, so there is one place that knows how to reach Postgres) and closes it again. A bucket check
+    is one round trip, a run start is three, which is the price of a limit that several machines obey.
+    """
+
+    def __init__(
+        self,
+        conn_factory: Callable[[], Any],
+        limits: RateLimits | None = None,
+        *,
+        slot_ttl_s: float = DEFAULT_SLOT_TTL_S,
+        statement_timeout_ms: int = DEFAULT_LIMITER_TIMEOUT_MS,
+        new_slot_id: Callable[[], str] = lambda: str(uuid.uuid4()),
+    ) -> None:
+        self._conn_factory = conn_factory
+        self._limits = limits if limits is not None else RateLimits()
+        if not isinstance(slot_ttl_s, (int, float)) or slot_ttl_s <= 0:
+            raise RateLimitConfigError(f"slot_ttl_s must be a positive number of seconds, not {slot_ttl_s!r}")
+        self._slot_ttl_s = float(slot_ttl_s)
+        if not isinstance(statement_timeout_ms, int) or statement_timeout_ms <= 0:
+            raise RateLimitConfigError(
+                f"statement_timeout_ms must be a positive whole number, not {statement_timeout_ms!r}")
+        # Built once from a checked integer, because it is sent without parameters: `SET LOCAL` does not
+        # take one. It bounds every statement in the transaction that follows it, whatever timeout the
+        # injected connection factory set (project rule 3).
+        self._timeout_sql = f"SET LOCAL statement_timeout = {int(statement_timeout_ms)}"
+        self._new_slot_id = new_slot_id
+
+    @property
+    def limits(self) -> RateLimits:
+        """The limits in force, shared by every worker that talks to this database."""
+        return self._limits
+
+    @contextmanager
+    def _transaction(self) -> Iterator[Any]:
+        """A connection with the limiter's statement timeout set, closed however the block ends."""
+        conn = self._conn_factory()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(self._timeout_sql)
+                yield cur
+        finally:
+            try:
+                conn.close()  # psycopg rolls back anything uncommitted as it closes
+            except Exception as exc:  # noqa: BLE001 - the type only, so the DSN cannot leak
+                _log.warning("closing a rate-limiter connection failed: %s", type(exc).__name__)
+
+    def _refused_for_outage(self, limit: str, exc: BaseException) -> RateLimitExceeded:
+        """The refusal a database failure produces: fail closed, and log the exception's type only.
+
+        An unreachable limiter cannot say how much allowance is left, and allowing the request would
+        mean an unmetered paid run, so the request is refused. Only the type is logged: a driver error
+        carries the DSN, and the DSN carries the Postgres password.
+        """
+        _log.error("the shared rate limiter could not be consulted for %s (%s); refusing the request",
+                   limit, type(exc).__name__)
+        return RateLimitExceeded(
+            UNAVAILABLE_RETRY_AFTER_S,
+            "the rate limiter could not be consulted, so this request was refused; try again shortly",
+            limit,
+        )
+
+    def check_request(self, caller: str) -> None:
+        """Spend one request token from this caller's shared bucket; raise when it is empty or unreachable."""
+        key = _validated_caller(caller)
+        capacity = float(self._limits.requests_per_minute)
+        params = {"caller": key, "capacity": capacity, "per_second": capacity / 60.0}
+        try:
+            with self._transaction() as cur:
+                cur.execute(_SPEND_TOKEN_SQL, params)
+                spent = cur.fetchone()
+                shortfall: float | None = None
+                if spent is None:
+                    cur.execute(_REFILLED_TOKENS_SQL, params)
+                    row = cur.fetchone()
+                    available = float(row["tokens"]) if row is not None else 0.0
+                    shortfall = max(0.0, 1.0 - available)
+                cur.connection.commit()
+        except Exception as exc:  # noqa: BLE001 - every database failure is one refusal
+            raise self._refused_for_outage("requests_per_minute", exc) from None
+        if shortfall is None:
+            return
+        wait = math.ceil(shortfall / (capacity / 60.0))
+        _log.warning("caller %s is over %d requests/minute", key, self._limits.requests_per_minute)
+        raise RateLimitExceeded(
+            wait,
+            f"at most {self._limits.requests_per_minute} requests a minute are allowed; "
+            f"wait {wait} second(s)",
+            "requests_per_minute",
+        )
+
+    def start_run(self, caller: str) -> str:
+        """Take one shared concurrent-run slot and return its handle; raise when they are all in use.
+
+        Stale slots are reclaimed first: a row older than the run timeout was left behind by a worker
+        that died mid-run, and counting it would cost that caller a slot for ever.
+
+        The returned handle must be given back to `finish_run`, so the row this call inserted is the row
+        that is deleted -- releasing "any slot of this caller" would, with several runs in flight, free
+        one that is still running.
+        """
+        key = _validated_caller(caller)
+        slot_id = self._new_slot_id()
+        params = {
+            "caller": key,
+            "slot": slot_id,
+            "ttl": self._slot_ttl_s,
+            "max_runs": self._limits.max_concurrent_runs,
+            "namespace": ADVISORY_LOCK_NAMESPACE,
+            "lock": _advisory_lock_key(key),
+        }
+        try:
+            with self._transaction() as cur:
+                cur.execute(_LOCK_CALLER_SQL, params)
+                cur.execute(_RECLAIM_STALE_SQL, params)
+                reclaimed = cur.rowcount
+                cur.execute(_TAKE_SLOT_SQL, params)
+                taken = cur.fetchone()
+                running: int | None = None
+                if taken is None:
+                    cur.execute(_COUNT_LIVE_SLOTS_SQL, params)
+                    row = cur.fetchone()
+                    running = int(row["n"]) if row is not None else self._limits.max_concurrent_runs
+                cur.connection.commit()
+        except Exception as exc:  # noqa: BLE001 - every database failure is one refusal
+            raise self._refused_for_outage("concurrent_runs", exc) from None
+        if reclaimed:
+            _log.warning("reclaimed %d abandoned run slot(s) for caller %s, older than %gs",
+                         reclaimed, key, self._slot_ttl_s)
+        if running is not None:
+            _log.warning("caller %s already has %d run(s) in flight", key, running)
+            raise RateLimitExceeded(
+                CONCURRENCY_RETRY_AFTER_S,
+                f"at most {self._limits.max_concurrent_runs} agent run(s) may be in flight per API key; "
+                f"{running} are running now",
+                "concurrent_runs",
+            )
+        _log.info("caller %s took run slot %s", key, slot_id)
+        return slot_id
+
+    def finish_run(self, caller: str, slot: str | None = None) -> None:
+        """Delete this caller's slot row. Never raises: a row left behind is reclaimed once it is stale.
+
+        With a handle, the row that call inserted is deleted. Without one, the caller's oldest slot is,
+        which is the best a count-shaped caller can ask for. Nothing here raises, including the argument
+        check, because this runs in a run's completion callback where there is nobody left to answer.
+        """
+        key = str(caller)
+        try:
+            _validated_caller(caller)
+            handle = self._validated_slot(slot)
+            with self._transaction() as cur:
+                if handle is None:
+                    cur.execute(_LOCK_CALLER_SQL,
+                                {"namespace": ADVISORY_LOCK_NAMESPACE, "lock": _advisory_lock_key(key)})
+                    cur.execute(_RELEASE_OLDEST_SQL, {"caller": key})
+                else:
+                    cur.execute(_RELEASE_SLOT_SQL, {"caller": key, "slot": handle})
+                deleted = cur.rowcount
+                cur.connection.commit()
+        except Exception as exc:  # noqa: BLE001 - a release must not turn into a failed response
+            _log.error("could not release a run slot for caller %s (%s); it will be reclaimed after %gs",
+                       key, type(exc).__name__, self._slot_ttl_s)
+            return
+        if not deleted:
+            _log.warning("caller %s had no run slot to release", key)
+
+    def _validated_slot(self, slot: str | None) -> str | None:
+        """The handle as a UUID string, or None when there is none to use (project rule 4)."""
+        if slot is None:
+            return None
+        try:
+            return str(uuid.UUID(str(slot)))
+        except ValueError:
+            # Every handle this class issues is a UUID, so this is a wiring mistake rather than input.
+            # Releasing the caller's oldest slot is better than leaving one held until it goes stale.
+            _log.error("a run-slot handle was not a UUID; releasing the caller's oldest slot instead")
+            return None
+
+    def running(self, caller: str) -> int:
+        """How many live slots this caller holds across every worker. Raises if the database cannot answer.
+
+        Diagnostics, and the one method that does not fail closed: there is no honest number to return
+        when the table cannot be read, and inventing one would be worse than the error.
+        """
+        key = _validated_caller(caller)
+        with self._transaction() as cur:
+            cur.execute(_COUNT_LIVE_SLOTS_SQL, {"caller": key, "ttl": self._slot_ttl_s})
+            row = cur.fetchone()
+            cur.connection.rollback()  # a read needs no transaction left open
+        return int(row["n"]) if row is not None else 0
+
+
 __all__ = [
+    "ADVISORY_LOCK_NAMESPACE",
     "CONCURRENCY_RETRY_AFTER_S",
+    "DEFAULT_LIMITER_TIMEOUT_MS",
     "DEFAULT_MAX_CONCURRENT_RUNS",
     "DEFAULT_RATE_PER_MINUTE",
+    "DEFAULT_SLOT_TTL_S",
     "ENV_MAX_CONCURRENT_RUNS",
     "ENV_RATE_PER_MINUTE",
+    "UNAVAILABLE_RETRY_AFTER_S",
+    "Limiter",
+    "PostgresRateLimiter",
     "RateLimitConfigError",
     "RateLimitExceeded",
     "RateLimiter",
