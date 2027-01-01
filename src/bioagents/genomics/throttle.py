@@ -51,20 +51,34 @@ class HostThrottle:
     ) -> None:
         """Sleep so that consecutive requests to `host` are at least `interval_s` apart.
 
-        The lock is held across the sleep: the next caller must see the slot this one has taken,
-        otherwise two threads would both read the same `last` and both decide they may go now.
-        Holding it does not serialise different hosts, because each host's wait is timed from its
-        own last request and the waits overlap (measured, `docs/BENCHMARKS.md` section 2.2).
+        The slot is **reserved** under the lock and then slept for outside it. Both halves matter:
+
+        * Reserving under the lock is what keeps two threads from reading the same `last` and both
+          deciding they may go now. The reservation is written before the lock is released, so the
+          next caller for this host sees it and queues behind it.
+        * Sleeping outside the lock is what keeps one host's wait off every other host's back. Until
+          2026-12-30 the sleep happened *inside* the lock, so a thread waiting 6.5 s for gnomAD held
+          the only lock in the process and a Reactome request entitled to proceed immediately waited
+          6.5 s behind it. Measured: a host on a 0.1 s interval went at 2.01 s instead of ~0.1 s,
+          delayed 1.91 s by a host it never touched.
+
+        This changes *who* waits, not how long each host waits: per-host spacing is still exactly
+        `interval_s`, because each reservation is timed from the previous reservation for that host.
+
+        `docs/BENCHMARKS.md` section 2.2 previously recorded this as measured-and-fine. It was not:
+        that experiment used several hosts on an identical interval asked simultaneously, and since
+        a host's first call has no previous request to wait for, nothing in it ever slept. See
+        section 2.2's correction.
         """
         with self._lock:
             now = self._clock()
             last = self._last_request_at.get(host)
-            if last is not None:
-                remaining = last + interval_s - now
-                if remaining > 0:
-                    sleep(remaining)
-                    now += remaining  # the slot is exactly last + interval; do not re-read the clock
-            self._last_request_at[host] = now
+            # The slot is exactly `last + interval_s`; do not re-read the clock after sleeping.
+            start_at = now if last is None else max(now, last + interval_s)
+            self._last_request_at[host] = start_at
+        remaining = start_at - now
+        if remaining > 0:
+            sleep(remaining)
 
     def last_request_at(self, host: str) -> float | None:
         """When this host was last requested on this throttle's clock, or None if never."""

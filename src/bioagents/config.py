@@ -65,6 +65,10 @@ class Settings(BaseModel):
     # Agent 18, the hypothesis critic, everywhere it runs (standalone and inside reports): contract 19.12, owner
     # 2026-11-07: "Put the crtici on Sonnet".
     critic_model: str = "claude-sonnet-5-6"
+    # A follow-up turn over a finished run (contract 21.3 item 5): Haiku by default, because the hard reasoning
+    # already happened during the run and the turn only expands on what the run retrieved. Pinned with CHAT_MODEL,
+    # as every other route is pinned; it is read here and never chosen in chat logic.
+    chat_model: str = "claude-haiku-5-5"
 
     # Reasoning effort per routing role (env AGENT_EFFORT / REASONING_EFFORT / REPORT_EFFORT / CRITIC_EFFORT).
     # `None` means "send no `output_config`", so the model runs at its own default effort and the request is
@@ -118,6 +122,16 @@ class Settings(BaseModel):
     # specialist does not start once the steps used, plus the most any specialist of this report has used, would
     # pass report_max_steps minus this (set from run 0a93da76, which hit 40 steps before drafting started).
     report_review_reserve_steps: int = Field(default=12, ge=0)
+    # Conversation over a finished run (contract 21.3, ticket C1). A follow-up re-reads what the run already
+    # earned -- its output, its citations and its ledger rows -- so one turn is one model call over a context
+    # the run paid for, and these caps are an order of magnitude below a report's.
+    # UNCALIBRATED placeholder: $0.10 is the coordinator's per-turn ceiling, not a measured figure; no
+    # follow-up turn has been run live. A turn whose projected cost passes it is refused before anything is sent.
+    chat_max_usd: float = Field(default=0.10, gt=0)
+    # UNCALIBRATED placeholder: 20 turns per run is a stop so one conversation cannot cost twenty reports;
+    # nobody has measured how many follow-ups a researcher actually asks.
+    chat_max_turns: int = Field(default=20, gt=0)
+
     # USD per million tokens, keyed by model id; each value is a `ModelPrice` (flat pair, or tiered by prompt
     # size). FROM CLAUDE.md AND ANTHROPIC'S MODEL DOCS, CHECK AGAINST CURRENT PRICING before relying on a dollar
     # figure. A model id missing here makes the cost unknown, and agent 19 treats an unknown cost as the budget
@@ -249,6 +263,9 @@ def load_settings(env_file: str | os.PathLike[str] | None = ".env", environ: dic
         ("reasoning_model", "REASONING_MODEL"),
         ("report_model", "REPORT_MODEL"),
         ("critic_model", "CRITIC_MODEL"),
+        ("chat_model", "CHAT_MODEL"),       # follow-up turns over a finished run (contract 21.3)
+        ("chat_max_usd", "CHAT_MAX_USD"),
+        ("chat_max_turns", "CHAT_MAX_TURNS"),
         # Per-role effort; unset (the default) sends no output_config at all. Listed from EFFORT_ENV_VARS so a
         # role cannot gain a setting without its override.
         *EFFORT_ENV_VARS.items(),
