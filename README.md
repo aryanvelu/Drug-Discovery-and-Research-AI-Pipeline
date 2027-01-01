@@ -53,7 +53,7 @@ python -m bioagents doctor                  # checks keys, database and embedder
 
 On **Linux**, run `pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu` before the `requirements.txt` line: the default Linux build of torch adds several GB of GPU libraries this project never uses.
 
-Docker runs only the database; the Python code runs directly on your machine. The first `doctor` run downloads the local embedding model (`BAAI/bge-large-en-v1.5`). Everything is configured through `.env`, with no machine-specific paths. `doctor` shows `[XX] VINA_BINARY` until you set it up, which only matters for `dock`: to use it, install the [AutoDock Vina](https://github.com/ccsb-scripps/AutoDock-Vina/releases) binary and set `VINA_BINARY` in `.env`.
+Docker runs only the database; the Python code runs directly on your machine. Embeddings are an OpenAI API call (`text-embedding-3-small`), so `OPENAI_API_KEY` must be set in `.env`; nothing is downloaded for them. Setting `EMBEDDER=local` instead uses `BAAI/bge-large-en-v1.5`, which the first run then downloads (about 1.3 GB). Everything is configured through `.env`, with no machine-specific paths. `doctor` shows `[XX] VINA_BINARY` until you set it up, which only matters for `dock`: to use it, install the [AutoDock Vina](https://github.com/ccsb-scripps/AutoDock-Vina/releases) binary and set `VINA_BINARY` in `.env`.
 
 ## Usage
 

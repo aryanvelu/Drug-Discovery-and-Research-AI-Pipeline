@@ -57,8 +57,9 @@ PYTHONPATH=src .venv/bin/python -m bioagents doctor
 binary, and **reports rather than raises** — a failure in one check does not hide the others. Run it
 before anything else; it is faster than finding the same problem through a 401 in a browser.
 
-The first run after a fresh install downloads `BAAI/bge-large-en-v1.5` (about 1.3 GB) into the
-HuggingFace cache. That is a one-off, and it is why a deployed backend would need a ~4 GB instance.
+Embeddings are an OpenAI API call (`text-embedding-3-small`, 1536 dims), so a fresh install downloads
+nothing for them and needs `OPENAI_API_KEY` in `.env`. Setting `EMBEDDER=local` instead downloads
+`BAAI/bge-large-en-v1.5` (about 1.3 GB) into the HuggingFace cache on first run.
 
 ## 4. The API
 

@@ -141,7 +141,7 @@ def insert_chunks(
     """Store chunks as `literature` tier with their embeddings and gene tags; returns chunk ids. Does not commit.
 
     Every embedding must have `embedding_dim` values (the embedder's `dim`). Postgres still refuses a vector that
-    does not fit the chunks.embedding column (vector(1024), migration 0005), so a mismatch there is never silent.
+    does not fit the chunks.embedding column (vector(1536), migration 0010), so a mismatch there is never silent.
     """
     _check_chunk_inputs(drafts, embeddings, gene_ids_per_chunk, embedding_dim)
     chunk_ids: list[int] = []

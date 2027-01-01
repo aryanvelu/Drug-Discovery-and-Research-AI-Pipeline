@@ -8,7 +8,7 @@ Source of truth for file paths, names, signatures, errors and the DB schema. Bui
 - `from __future__ import annotations` in every module. Type hints everywhere. pydantic v2 for data models. Standard `logging` for diagnostics (never `print`).
 - **Synchronous code**, not async. Tradeoff: simpler to test and reason about; FastAPI runs sync endpoints in a thread pool; revisit only if throughput demands it.
 - Time, sleep and randomness are injectable parameters with defaults (`sleep=time.sleep`, `clock=time.monotonic`, `rng=random.random`).
-- No network or DB access at import time. No secrets in code or logs. Settings come from `bioagents.config.load_settings()` (already written: `Settings`, `EMBEDDING_DIM` (1536 originally, **1024 since 18.12**), `MIN_PUB_YEAR = 2020`).
+- No network or DB access at import time. No secrets in code or logs. Settings come from `bioagents.config.load_settings()` (already written: `Settings`, `EMBEDDING_DIM` (**1536**; 1024 while the local embedder was the default), `MIN_PUB_YEAR = 2020`).
 - Each piece owns exactly one directory (section 3). No piece edits another's files.
 - Dependencies are fixed by `pyproject.toml`. HTTP client for our own calls is `httpx` (tests use `httpx.MockTransport`).
 - DB tests are marked `@pytest.mark.db` and skipped unless `RUN_DB_TESTS=1` (set only in the main checkout, which has `.env`). Everything else must run with no DB, no network and no API keys.
@@ -19,7 +19,7 @@ Source of truth for file paths, names, signatures, errors and the DB schema. Bui
 |---|---|---|
 | Agent loops, bulk steps | `claude-haiku-5-5` | `Settings.agent_model` |
 | Hard reasoning | `claude-opus-5-6` | `Settings.reasoning_model` |
-| Embeddings | **BAAI/bge-large-en-v1.5 locally, 1024 dims, since 18.12** (was OpenAI `text-embedding-3-large` at 1536) | `Settings.embedder` selects `local` or `openai`, behind the `Embedder` interface |
+| Embeddings | **OpenAI `text-embedding-3-small`, 1536 dims** (BAAI/bge-large-en-v1.5 locally at 1024 dims while `local` was the default) | `Settings.embedder` selects `local` or `openai`, behind the `Embedder` interface |
 
 ## 3. Layout and ownership
 
@@ -236,7 +236,7 @@ CREATE TABLE chunks (
   text          TEXT NOT NULL,
   evidence_tier TEXT NOT NULL CHECK (evidence_tier IN ('literature','database','computational_prediction')),
   gene_ids      TEXT[] NOT NULL DEFAULT '{}',
-  embedding     vector(1536),   -- changed to vector(1024) by migration 0005 (contract 18.12)
+  embedding     vector(1536),   -- set to vector(1024) by migration 0005, back to vector(1536) by 0010
   token_count   INT,
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
   UNIQUE (document_id, chunk_index)
@@ -304,8 +304,8 @@ Files: `embedder.py`, `search.py`, `session.py`, `guard.py`, `tools.py`, `__init
 class Embedder(Protocol):
     dim: int
     def embed(self, texts: list[str]) -> list[list[float]]: ...      # same order as input; every vector has len == dim
-class OpenAIEmbedder:        # model from Settings.embedding_model, dimensions=Settings.embedding_dim (1024 since 18.12)
-    def __init__(self, api_key: str | None = None, client: Any | None = None, model: str = "text-embedding-3-large",
+class OpenAIEmbedder:        # model from Settings.embedding_model, dimensions=Settings.embedding_dim (1536)
+    def __init__(self, api_key: str | None = None, client: Any | None = None, model: str = "text-embedding-3-small",
                  dim: int = EMBEDDING_DIM, batch_size: int = 64, timeout_s: float = 60.0,
                  retry: RetryPolicy = RetryPolicy(), sleep=time.sleep, rng=random.random): ...
 class FakeEmbedder:          # deterministic: same text -> same unit vector; different texts -> different vectors; no network
@@ -325,9 +325,9 @@ def vector_search(conn, query_embedding: list[float], *, k: int = 5, evidence_ti
 def keyword_search(conn, query: str, *, k: int = 5, (same filters, no min_score)) -> list[RetrievedChunk]    # Postgres full-text (plainto_tsquery), ts_rank
 def hybrid_search(conn, embedder: Embedder, query: str, *, k: int = 5, (same filters), min_score: float | None = None) -> list[RetrievedChunk]
 ```
-`min_score` is a relevance floor (project rule 5: "nothing relevant found" must be possible). In `vector_search` it drops hits whose similarity is below it. In `hybrid_search` it applies to the vector leg only, before fusion; keyword hits are not affected (ts_rank is not a similarity). `None` means no floor; otherwise it must be a number in `[-1, 1]` (else `ValueError`). `Settings.retrieval_min_score` is the value the tools use. **Its default is 0.68, not the 0.25 this line carried until 2026-11-07, and it is no longer UNCALIBRATED — see 18.43 item 1 and 18.46.** Owner, verbatim, 2026-11-07, to session fa: "regarding the retirvial floor calcualtion keep it at 0.68". The value is measured and specific to `BAAI/bge-large-en-v1.5`; re-measure after a large ingest or an embedder change.
+`min_score` is a relevance floor (project rule 5: "nothing relevant found" must be possible). In `vector_search` it drops hits whose similarity is below it. In `hybrid_search` it applies to the vector leg only, before fusion; keyword hits are not affected (ts_rank is not a similarity). `None` means no floor; otherwise it must be a number in `[-1, 1]` (else `ValueError`). `Settings.retrieval_min_score` is the value the tools use. **Its default is 0.68, not the 0.25 this line carried until 2026-11-07, and it is no longer UNCALIBRATED — see 18.43 item 1 and 18.46.** Owner, verbatim, 2026-11-07, to session fa: "regarding the retirvial floor calcualtion keep it at 0.68". The value is measured and specific to `BAAI/bge-large-en-v1.5`. **The default embedder is now OpenAI `text-embedding-3-small`, against which 0.68 has NOT been measured, so the floor is once again unvalidated** -- it is kept unchanged rather than guessed at, and is one of the thresholds the accuracy harness is to calibrate.
 
-Validate: `1 <= k <= 20`, `len(query_embedding) == EMBEDDING_DIM` (1024 since 18.12, read from the embedder rather than hardcoded), tiers subset of the three allowed values, `min_year >= 2020`. Parameterised SQL only. Because pgvector's HNSW index filters after the index scan, `vector_search` must first run `SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true)` (transaction-local; pgvector >= 0.8) so filtered queries still return up to `k` hits. Hybrid = reciprocal rank fusion (constant 60) of the top `3*k` of each, then top `k`. Similarity = `1 - (embedding <=> q)`. Chunks with a NULL embedding are never returned by vector search.
+Validate: `1 <= k <= 20`, `len(query_embedding) == EMBEDDING_DIM` (1536, read from the embedder rather than hardcoded), tiers subset of the three allowed values, `min_year >= 2020`. Parameterised SQL only. Because pgvector's HNSW index filters after the index scan, `vector_search` must first run `SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true)` (transaction-local; pgvector >= 0.8) so filtered queries still return up to `k` hits. Hybrid = reciprocal rank fusion (constant 60) of the top `3*k` of each, then top `k`. Similarity = `1 - (embedding <=> q)`. Chunks with a NULL embedding are never returned by vector search.
 
 ```python
 # session.py
