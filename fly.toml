@@ -71,9 +71,13 @@ primary_region = "iad"         # PLACEHOLDER: a region near the owner and near t
     path = "/health"
 
 # `cpu_kind`/`cpus`/`memory` rather than `size`: Fly rejects a [[vm]] block that gives both. The
-# equivalent preset is "shared-cpu-2x" with 4 GB of memory.
+# equivalent preset is "shared-cpu-2x" with 1 GB of memory.
 [[vm]]
   cpu_kind = "shared"
   cpus = 2
-  memory = "4gb"            # torch + the 1.3 GB model + scanpy/pydeseq2; 1 GB (the Fly default) OOMs
+  # Measured, not estimated: a 3.03 GB image whose process peaks at 423 MiB after importing the API plus
+  # genomics, single-cell and compounds. torch is never imported on this path -- it is reached only
+  # through sentence_transformers in retrieval/local_embedder.py, lazily, and EMBEDDER=openai never calls
+  # it. That leaves roughly 600 MiB for an agent run's own data; raise this if a single-cell run is killed.
+  memory = "1gb"
   processes = ["app"]

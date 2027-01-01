@@ -62,26 +62,28 @@ docker run --rm -p 8080:8080 \
   bioagents-api:local
 ```
 
-### Why the weights are in the image
+### Why there are no weights in the image
 
-`BAAI/bge-large-en-v1.5` (about 1.3 GB) is downloaded **at build time** into `HF_HOME=/opt/hf` and copied
-into the runtime image. The alternative — an empty image plus a mounted volume filled on first boot — was
-rejected:
+Embeddings are an OpenAI API call (`text-embedding-3-small`, 1536 dims), so nothing in the image embeds
+text locally. `BAAI/bge-large-en-v1.5` is no longer downloaded at build time, `/opt/hf` is gone, and so
+are `HF_HUB_OFFLINE` and `TRANSFORMERS_OFFLINE`, which existed only to make a cache miss on those baked
+weights fail loudly.
 
-* **The application never downloads weights.** `retrieval/local_embedder.py` loads the model with
-  `local_files_only=True`, on purpose ("a tool call must never trigger a multi-gigabyte download
-  mid-run"). An empty volume therefore does not self-heal: every run fails with *"the embedding model is
-  not in the local HuggingFace cache"* until something warms it. A volume design needs a boot script that
-  re-implements the download, and the first boot of every new machine depends on huggingface.co being up.
-* **Cost of baking:** a slower image build, a slower first deploy of each new version, and roughly 1.3 GB
-  of extra registry storage and transfer per version.
-* **Benefit of baking:** no cold-start download, no runtime dependency on HuggingFace (the image also
-  sets `HF_HUB_OFFLINE=1`, so a cache miss fails loudly instead of reaching out), nothing to provision,
-  and no per-machine volume to keep in step when a second machine is added.
+What this costs and buys:
 
-The model is still loaded lazily *within* the process (`api/runner.py` builds the embedder on first use),
-so `/health` and `/v1/agents` answer immediately and only the first agent run pays the few seconds of
-loading. This is also why the health check is honest: it does not pretend to prove the model works.
+* **Buys:** roughly 1.3 GB less image, registry storage and transfer per version; a faster build and a
+  faster first deploy; a smaller machine (see the `[[vm]]` block in `fly.toml`).
+* **Costs:** embedding now needs the network and an `OPENAI_API_KEY`, and it is billed per token. An
+  OpenAI outage stops ingestion and retrieval; previously only an Anthropic outage could.
+
+`EMBEDDER=local` is still a supported setting, but **it cannot work in this image**: the cache is empty
+and `retrieval/local_embedder.py` loads with `local_files_only=True` on purpose, so every run would fail
+with *"the embedding model is not in the local HuggingFace cache"*. Using it in a container again means a
+build that warms the cache.
+
+The embedder is still built lazily within the process (`api/runner.py`, on first use), so `/health` and
+`/v1/agents` answer immediately. The health check remains honest: it does not prove the embedder works,
+and now it does not prove the OpenAI key is valid either.
 
 ### Worker count, and why it is 1
 
@@ -111,6 +113,7 @@ as the rate-limiter bucket, the key is the secret and must be at least 32 charac
 ```bash
 fly secrets set \
   ANTHROPIC_API_KEY='sk-ant-...' \
+  OPENAI_API_KEY='sk-...' \
   BIOAGENTS_API_KEYS='vercel-ui:<key-1>,owner-cli:<key-2>' \
   DATABASE_URL='postgresql://USER:PASSWORD@HOST:5432/bioagents?sslmode=require' \
   NCBI_EMAIL='<the contact address>'
