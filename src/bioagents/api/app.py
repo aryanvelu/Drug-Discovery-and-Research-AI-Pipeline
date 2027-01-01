@@ -782,10 +782,7 @@ def _meter(request: Request, caller: str) -> Limiter:
 
 def _release_slot(limiter: Limiter, caller: str, slot: str | None) -> None:
     """Give back the concurrency slot, naming it when `start_run` issued a handle for it."""
-    if slot is None:
-        limiter.finish_run(caller)
-    else:
-        limiter.finish_run(caller, slot)
+    limiter.finish_run(caller, slot)
 
 
 def _execute_run(request: Request, agent: str, payload: StrictModel, caller: str) -> Response:

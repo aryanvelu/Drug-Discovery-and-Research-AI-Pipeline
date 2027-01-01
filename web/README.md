@@ -9,8 +9,7 @@ It has **two modes**, and which one a deployment is in is decided by its environ
 * **Live** — the default. It calls the Python service, requires a sign-in, and every run spends money.
 * **Demo, $0** — the three proxy routes answer from committed
   [sample outputs](#demo-mode-the-0-deployment) and call nothing: no Postgres, no embedding model, no
-  Anthropic spend, no sign-in. This is what the public portfolio deployment runs, because a live
-  backend needs a ~4 GB instance (about $85 a month) just to hold the local embedding model.
+  Anthropic spend, no sign-in.
 
 Three pages are the same in both modes: **`/examples`**, the sample gallery; **`/about`**, which
 explains what the pipeline does; and each example's own permalink. All three render committed JSON

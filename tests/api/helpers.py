@@ -128,8 +128,8 @@ class RecordingLimiter(RateLimiter):
         self.released = threading.Event()
         self.finished: list[str] = []
 
-    def finish_run(self, caller: str) -> None:
-        super().finish_run(caller)
+    def finish_run(self, caller: str, slot: str | None = None) -> None:
+        super().finish_run(caller, slot)
         self.finished.append(caller)
         self.released.set()
 
