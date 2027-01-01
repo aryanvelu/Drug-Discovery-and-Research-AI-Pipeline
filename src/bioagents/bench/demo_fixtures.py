@@ -478,13 +478,116 @@ def _check_every_builder_is_demoed(runs: Mapping[str, Mapping[str, Any]]) -> Non
         )
 
 
+# --------------------------------------------------------------------------- employer-facing labels
+
+#: `tests/viz/samples.py` names its excluded rows with deliberately unnatural strings -- `FDRWITHHELD`,
+#: `ZZ nothing measured` -- and its own comment says why: they are "short and distinctive, so [they] can
+#: also be looked for in rendered SVG text". They are **leak sentinels**: the honesty tests search for
+#: them in rendered output to prove an excluded row never reached a series. Renaming them at the source
+#: would buy prettier demo pages by blunting the test that protects the invariant, so they stay.
+#:
+#: They do, however, reach the page. Two of them render as visible body text in the demo's excluded-rows
+#: list, which is the part of the demo most worth showing -- the pipeline declining to plot what it could
+#: not measure, and saying why. The behaviour is right; only the wording is wrong. So the sentinels are
+#: swapped for readable equivalents **here, on the way out**, and nowhere else.
+#:
+#: Each replacement must describe the same thing the sentinel described. This map may make a label
+#: readable; it may not make an excluded row look measured, or a withheld number look reported.
+DISPLAY_NAMES: dict[str, str] = {
+    "ZZZZZZZZZZZZZZ-UHFFFAOYSA-N": "Sample compound, not scored",
+    "ZZ term with no counts": "Pathway term with no gene counts",
+    "ZZ term with no FDR": "Pathway term with no FDR",
+    "ZZ unreadable count": "Trial phase with an unreadable count",
+    "ZZ nothing measured": "Cell type with no measurements",
+    "FDRWITHHELD": "Sample gene B",
+    "ABSENTGENE": "Sample gene C",
+}
+
+#: Sample constants that are shown to the reader unchanged, each with the reason it is not a sentinel.
+#: An exemption list is a place defects hide, so this one is short, explicit and checked: every
+#: upper-case string constant in `tests.viz.samples` must appear either here or in `DISPLAY_NAMES`.
+LITERAL_SAMPLE_LABELS: dict[str, str] = {
+    "ASPIRIN_INCHIKEY": "a real InChIKey for a real compound; it is an identifier, not a placeholder",
+    "DONEPEZIL_INCHIKEY": "likewise -- donepezil is a real CNS drug and the key is its real one",
+}
+
+
+def _check_every_sample_label_is_classified() -> None:
+    """Fail when `samples.py` grows a label this module has never been told about.
+
+    Enumerated from the module rather than hand-listed, for the reason CLAUDE.md gives: a green run
+    over a hand-written list says nothing about what the list forgot. A new sentinel added to
+    `samples.py` must be either renamed for display or explicitly declared literal -- it cannot
+    default into the demo unnoticed.
+    """
+    from tests.viz import samples as s
+
+    unclassified: list[str] = []
+    for name in dir(s):
+        if not name.isupper():
+            continue
+        value = getattr(s, name)
+        if not isinstance(value, str):
+            continue
+        if value in DISPLAY_NAMES or name in LITERAL_SAMPLE_LABELS:
+            continue
+        unclassified.append(f"{name} = {value!r}")
+    if unclassified:
+        raise SystemExit(
+            "tests/viz/samples.py has label constants this module does not classify: "
+            + "; ".join(sorted(unclassified))
+            + ". Add each to DISPLAY_NAMES (if it is a sentinel that would read badly on the page) "
+            "or to LITERAL_SAMPLE_LABELS (if it is a real identifier), in "
+            "src/bioagents/bench/demo_fixtures.py."
+        )
+
+
+def _relabel(value: Any) -> Any:
+    """Replace every sentinel with its readable form, everywhere in the structure.
+
+    Substring replacement, not whole-string: the builders embed these labels in sentences, so the
+    excluded-row reason reads "no FDR was reported for this term -- ZZ term with no FDR". Longest
+    first, so no replacement can eat the prefix of another.
+    """
+    if isinstance(value, str):
+        text = value
+        for sentinel in sorted(DISPLAY_NAMES, key=len, reverse=True):
+            if sentinel in text:
+                text = text.replace(sentinel, DISPLAY_NAMES[sentinel])
+        return text
+    if isinstance(value, Mapping):
+        return {key: _relabel(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_relabel(item) for item in value]
+    return value
+
+
+def _check_no_sentinel_survives(text: str, path: Path) -> None:
+    """Refuse to ship a fixture that still contains a sentinel.
+
+    Without this the map rots in silence: a builder starts emitting a label in a field `_relabel`
+    does not reach, or a sentinel is spelled differently, and the demo quietly shows `ZZ ...` again.
+    The check reads the serialised bytes, so it cannot be fooled by where in the structure the
+    string sits.
+    """
+    found = sorted({sentinel for sentinel in DISPLAY_NAMES if sentinel in text})
+    if found:
+        raise SystemExit(
+            f"{path} still contains test sentinels after relabelling: "
+            + ", ".join(repr(sentinel) for sentinel in found)
+            + ". _relabel() did not reach them -- fix the traversal, do not rename them in "
+            "tests/viz/samples.py, where they are deliberate leak detectors."
+        )
+
+
 # ------------------------------------------------------------------------------------- writing
 
 
 def _write(path: Path, payload: Mapping[str, Any]) -> int:
     """Write one fixture file, newline-terminated and stably ordered, and return its byte size."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(payload, indent=2, sort_keys=False, ensure_ascii=False) + "\n"
+    text = json.dumps(_relabel(payload), indent=2, sort_keys=False, ensure_ascii=False) + "\n"
+    _check_no_sentinel_survives(text, path)
     path.write_text(text, encoding="utf-8")
     return len(text.encode("utf-8"))
 
@@ -503,6 +606,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    _check_every_sample_label_is_classified()
     api_version = _api_version()
     agents = build_agents()
     runs = build_runs(api_version)
