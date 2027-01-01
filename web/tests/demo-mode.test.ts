@@ -136,6 +136,12 @@ describe("the honesty notice says what these outputs are and are not", () => {
     assert.match(DEMO_PROVENANCE, /src\/bioagents\/viz/);
     assert.match(DEMO_PROVENANCE, /tests\/viz\/samples\.py/);
     assert.match(DEMO_PROVENANCE, /No agent ran/);
+    // Both halves, because the gallery has two kinds of sample and the sentence used to claim the
+    // builder provenance for all of them. Eight of the fourteen agents have no chart builder, so
+    // for those the honest statement is that the sample was written by hand against the agent's
+    // own result model. A notice that covers only the six with figures is wrong about the majority.
+    assert.match(DEMO_PROVENANCE, /written by hand/);
+    assert.match(DEMO_PROVENANCE, /result\s+model/);
   });
 
   it("never claims a recording was made of anything", () => {
@@ -325,15 +331,22 @@ describe("web/demo/runs.json holds real chart specs, with the honesty invariants
  * The gallery cards, which is where the honesty problem moved to.
  *
  * `/examples` is the one page whose whole purpose is to say truthfully what these outputs are, so a
- * wrong count on it is worse than a wrong count anywhere else. It is **six runs carrying seven
- * charts** — `demo-trials-landscape` holds two, by phase and by status — and the page derives both
- * numbers from the file rather than printing them, so this checks the derivation.
+ * wrong count on it is worse than a wrong count anywhere else. It is **one run per published
+ * agent**, of which seven carry charts — `demo-trials-landscape` holds two, by phase and by status —
+ * and the remaining eight state why they have none. The page derives every number from the file
+ * rather than printing them, so this checks the derivation, and the agent list is enumerated from
+ * `agents.json` so a new agent cannot arrive without a sample.
  */
 describe("demoGalleryEntries: what a visitor is told before opening a sample", () => {
   const entries = demoGalleryEntries(runsFile);
 
-  it("is six runs carrying seven charts, derived from the file and not from a sentence", () => {
-    assert.equal(entries.length, 6, `expected 6 sample runs, found ${entries.length}`);
+  it("carries one run per published agent, enumerated rather than counted by hand", () => {
+    // Enumerated from agents.json, not pinned to a number: a fifteenth agent added later must
+    // arrive with a sample, and this fails if it does not. A hardcoded count would have to be
+    // edited to stay green, which is the one thing a coverage check must never allow.
+    const published = agentsFile.agents.map((agent) => agent.name).sort();
+    const sampled = entries.map((entry) => entry.agent).sort();
+    assert.deepEqual(sampled, published, "every published agent needs exactly one sample run");
     const charts = entries.reduce((total, entry) => total + entry.charts.length, 0);
     assert.equal(charts, 7, `expected 7 charts across the runs, found ${charts}`);
     assert.equal(
@@ -343,12 +356,89 @@ describe("demoGalleryEntries: what a visitor is told before opening a sample", (
     );
   });
 
-  it("gives every card an agent, a question and at least one chart", () => {
+  it("gives every card an agent and a question, and either a chart or a stated reason", () => {
+    // Stronger than the old "every card has a chart", which was only true while six of fourteen
+    // agents had samples. Eight agents have no chart builder at all; for them the honest
+    // invariant is that the run SAYS why, so a visitor is never shown a blank panel. A card may
+    // have neither a chart nor a reason only if no such case exists -- which is what this checks.
     for (const entry of entries) {
       assert.equal(entry.agent.length > 0, true, `${entry.runId} names no agent`);
       assert.equal(entry.question.length > 0, true, `${entry.runId} carries no question`);
-      assert.equal(entry.charts.length > 0, true, `${entry.runId} has no chart to show`);
-      assert.equal(entry.claims > 0, true, `${entry.runId} claims nothing`);
+      const envelope = demoRunById(runsFile, entry.runId);
+      assert.notEqual(envelope, undefined, `${entry.runId} is in the gallery but not in the file`);
+      const result = (envelope?.result ?? {}) as Record<string, unknown>;
+      const reason = result["charts_excluded"];
+      const hasReason = typeof reason === "string" && reason.length > 0;
+      assert.equal(
+        entry.charts.length > 0 || hasReason,
+        true,
+        `${entry.runId} has neither a chart nor a recorded reason for having none`,
+      );
+      assert.equal(
+        entry.charts.length > 0 && hasReason,
+        false,
+        `${entry.runId} claims both a chart and a reason for having none`,
+      );
+    }
+  });
+
+  it("counts agent 2's claims where the pipeline really puts them, under `answer`", () => {
+    // PipelineResult nests its CitedAnswer, so `result.claims` is absent and the card would read
+    // "Kept 0 / Dropped 0" on the one sample built around two kept claims and one dropped one.
+    // Pinned in both directions: the nested read must find them, and a card whose claims sit at
+    // the top level must still be counted the ordinary way.
+    const ask = entries.find((entry) => entry.agent === "ask");
+    assert.notEqual(ask, undefined, "no sample for agent 2");
+    assert.equal(ask?.claims, 2, `expected 2 kept claims on the ask card, got ${ask?.claims}`);
+    assert.equal(ask?.dropped, 1, `expected 1 dropped claim on the ask card, got ${ask?.dropped}`);
+
+    // ACCEPTED TWIN: a top-level `claims` list is still read directly, so the nested lookup did
+    // not replace the ordinary one.
+    const plotted = entries.find((entry) => entry.charts.length > 0);
+    assert.notEqual(plotted, undefined);
+    assert.equal((plotted?.claims ?? 0) > 0, true, "a top-level claims list stopped being counted");
+  });
+
+  it("a run with no chart still carries something to read", () => {
+    // Without this, a fixture holding only `agent`, `question` and `charts_excluded` would pass
+    // every other gallery check — a card that says why it has no figure and then shows nothing.
+    // Each chart-less agent carries its evidence under its own model's field name, so the check
+    // is "at least one of these is non-empty" rather than a single key.
+    const bearers = [
+      "claims",
+      "results",
+      "items",
+      "statements",
+      "numbering_checks",
+      "evidence",
+      "plan",
+      "answer",
+      "ledger_ids",
+    ];
+    const chartless = entries.filter((entry) => entry.charts.length === 0);
+    assert.equal(chartless.length > 0, true, "no chart-less run; this check would be vacuous");
+    for (const entry of chartless) {
+      const result = (demoRunById(runsFile, entry.runId)?.result ?? {}) as Record<string, unknown>;
+      const carried = bearers.filter((key) => {
+        const value = result[key];
+        if (Array.isArray(value)) return value.length > 0;
+        return value !== null && value !== undefined && typeof value === "object";
+      });
+      assert.equal(
+        carried.length > 0,
+        true,
+        `${entry.runId} states why it has no chart but carries nothing to read`,
+      );
+    }
+  });
+
+  it("every run that does carry a chart also carries the claims behind it", () => {
+    // The original assertion, kept where it still applies. A plotted figure with no claim beside
+    // it would be a number with nothing accountable for it.
+    const plotted = entries.filter((entry) => entry.charts.length > 0);
+    assert.equal(plotted.length > 0, true, "no run carries a chart; this check would be vacuous");
+    for (const entry of plotted) {
+      assert.equal(entry.claims > 0, true, `${entry.runId} plots a chart but claims nothing`);
     }
   });
 
@@ -408,7 +498,13 @@ describe("looking a sample up", () => {
     assert.equal(demoRunById(runsFile, "demo"), undefined);
     assert.equal(demoRunById(runsFile, "constructor"), undefined);
     assert.equal(demoRunById(runsFile, "toString"), undefined);
-    assert.equal(demoRunByAgent(runsFile, "report"), undefined);
+    // Was "report", which had no sample until every agent got one. Use a name that is not an
+    // agent at all, so the check keeps testing near-match guessing rather than coverage.
+    assert.equal(demoRunByAgent(runsFile, "repor"), undefined);
+    assert.equal(demoRunByAgent(runsFile, "notanagent"), undefined);
+    // ACCEPTED TWIN: a real agent name must still resolve, or the four refusals above would pass
+    // for a lookup that simply never finds anything.
+    assert.notEqual(demoRunByAgent(runsFile, "report"), undefined);
   });
 });
 

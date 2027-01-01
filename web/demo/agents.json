@@ -1,7 +1,7 @@
 {
-  "notice": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. They were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). No agent ran, no model was called and no database was read.",
+  "notice": "Sample output. These are fixture-derived examples of the real pipeline's output shape, not results of a live run. The samples that carry a figure were produced by calling this repository's own chart builders (src/bioagents/viz/) over its own test sample data (tests/viz/samples.py); the agents that produce no figure have samples written by hand and validated against each agent's own result model. No agent ran, no model was called and no database was read.",
   "generated_by": "PYTHONPATH=src:. python -m bioagents.bench.demo_fixtures",
-  "generated_from": "tests/viz/samples.py + src/bioagents/viz builders; no network, no database, no model call",
+  "generated_from": "figures: tests/viz/samples.py + src/bioagents/viz builders; the chart-less agents' samples: hand-written, validated against each agent's own result model; no network, no database, no model call",
   "api_version": "1",
   "agents": [
     {

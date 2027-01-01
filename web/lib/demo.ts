@@ -54,9 +54,11 @@ export const DEMO_NOTICE: string =
 
 /** The second sentence, for the places with room for it: where the samples came from. */
 export const DEMO_PROVENANCE: string =
-  "They were produced by calling this project's own chart builders (src/bioagents/viz/) over its own " +
-  "test sample data (tests/viz/samples.py). No agent ran, no model was called, no database was read " +
-  "and nothing here cost anything.";
+  "The samples that carry a figure were produced by calling this project's own chart builders " +
+  "(src/bioagents/viz/) over its own test sample data (tests/viz/samples.py). The agents that " +
+  "produce no figure have samples written by hand and validated against each agent's own result " +
+  "model, so the shape is the pipeline's even though the wording is not a recording of one. " +
+  "No agent ran, no model was called, no database was read and nothing here cost anything.";
 
 /** What a visitor is told when they ask the demo to run an agent it has no sample for. */
 export function noSampleMessage(agent: string, available: readonly string[]): string {
@@ -235,10 +237,25 @@ function plottedPoints(spec: { series?: readonly { points: readonly unknown[] }[
   return (spec.series ?? []).reduce((total, series) => total + series.points.length, 0);
 }
 
-/** The length of `result[key]` when it is an array, and 0 when the agent did not send one. */
+/**
+ * The length of `result[key]` when it is an array, and 0 when the agent did not send one.
+ *
+ * One nested case, and only one: agent 2's result is a `PipelineResult`, which carries its
+ * `CitedAnswer` under `answer` — so its claims live at `result.answer.claims`, not at
+ * `result.claims`. That is the shape the real pipeline returns, so the count follows it rather
+ * than asking the fixture to flatten itself and misreport what a live run looks like. Only
+ * `answer` is followed; this is not a general walk of the payload, because a walk would happily
+ * count claim-shaped objects out of a chart spec or a nested sub-report.
+ */
 function countOf(result: Record<string, unknown>, key: string): number {
-  const value = result[key];
-  return isArray(value) ? value.length : 0;
+  const direct = result[key];
+  if (isArray(direct)) return direct.length;
+  const answer = result["answer"];
+  if (answer !== null && typeof answer === "object" && !isArray(answer)) {
+    const nested = (answer as Record<string, unknown>)[key];
+    if (isArray(nested)) return nested.length;
+  }
+  return 0;
 }
 
 /**
@@ -276,7 +293,10 @@ export function demoGalleryEntries(file: DemoRunsFile): DemoGalleryEntry[] {
       question: typeof question === "string" ? question : "",
       charts,
       claims: countOf(result, "claims"),
-      dropped: countOf(result, "dropped_claims"),
+      // Two names for one thing: most reports call it `dropped_claims`, while `CitedAnswer`
+      // (agent 2, nested under `answer`) calls it `dropped`. Both are the real field name on
+      // their own model, so both are read rather than renaming either in the fixture.
+      dropped: countOf(result, "dropped_claims") || countOf(result, "dropped"),
     });
   }
   return entries;
