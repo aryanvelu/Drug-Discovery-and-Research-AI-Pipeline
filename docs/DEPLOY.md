@@ -85,16 +85,25 @@ The embedder is still built lazily within the process (`api/runner.py`, on first
 `/v1/agents` answer immediately. The health check remains honest: it does not prove the embedder works,
 and now it does not prove the OpenAI key is valid either.
 
-### Worker count, and why it is 1
+### Worker count
 
-`api/ratelimit.py` keeps its counters in memory, **per process**: "two workers (or two Fly.io machines)
-each allow the configured limits on their own". The Dockerfile therefore runs `uvicorn --workers 1`, and
-both platform configs pin a single instance (`min_machines_running = 1`, `numInstances: 1`). With that,
-`BIOAGENTS_RATE_PER_MINUTE=20` and `BIOAGENTS_MAX_CONCURRENT_RUNS=2` are the true numbers.
+In production mode `api/ratelimit.py` keeps the token bucket and the concurrency slots in Postgres
+(migration `0011_rate_limit.sql`), so every worker and every machine spends from one allowance:
+`BIOAGENTS_RATE_PER_MINUTE=20` and `BIOAGENTS_MAX_CONCURRENT_RUNS=2` stay the true numbers as you scale
+out. The worker count comes from `WEB_CONCURRENCY` and defaults to 1; raise it knowing each worker holds
+its own database connections and its own agent-run threads.
 
-**If you scale out, the limits multiply.** Two machines means 40 requests a minute and 4 concurrent paid
-agent runs per key. There is no shared store (Redis) in this project and one is deliberately not being
-added. Raise capacity by raising the configured numbers on one process, not by adding processes.
+Two consequences worth knowing before you scale:
+
+* **The limiter now depends on Postgres on every authenticated request.** It fails **closed**: if the
+  database cannot be reached, requests are refused with a 429 rather than allowed through, because a
+  limiter that fails open during an outage would allow unlimited paid runs. `/health` is unaffected — it
+  is unauthenticated and touches no database.
+* **A slot is reclaimed after `BIOAGENTS_RUN_TIMEOUT_S`** (600 s). That is what makes a crashed worker
+  survivable: its slot row would otherwise hold a caller's allowance for ever. The trade is that a run
+  legitimately longer than the timeout loses its slot, so that caller can briefly exceed the cap.
+
+Outside production mode the in-memory limiter is used and is per process, as before.
 
 ## 3. Secrets
 

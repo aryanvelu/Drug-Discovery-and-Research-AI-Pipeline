@@ -15,7 +15,9 @@ primary_region = "iad"         # PLACEHOLDER: a region near the owner and near t
 # must succeed before the new version goes live, so a database the code cannot migrate blocks the deploy
 # instead of producing a half-working API. This is the repo's own runner (src/bioagents/db/migrate.py) via
 # the command README.md documents -- no second copy of the migration logic.
-# NOTE: `0008_run_cost.sql` has never been applied anywhere; this is where it first runs.
+# NOTE: `0010_embedding_dim_1536.sql` and `0011_rate_limit.sql` have never been applied anywhere; this is
+# where they first run. 0010 REFUSES to run while any chunk still holds a 1024-dim embedding, so a
+# database carrying the old vectors fails the deploy until `python -m bioagents reembed --yes` has run.
 [deploy]
   release_command = "python -c \"from bioagents.db import connect, apply_migrations; print(apply_migrations(connect()))\""
 
