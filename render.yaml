@@ -28,8 +28,10 @@ services:
     # Migrations, once per deploy, before the new instance takes traffic. Same runner the README documents
     # (src/bioagents/db/migrate.py). A failure here stops the deploy. NOTE: preDeployCommand needs a paid
     # instance type; on a free instance, run the same command manually (docs/DEPLOY.md, step 4).
+    # statement_timeout_ms=None: 0010 rewrites chunks and rebuilds the HNSW index, which connect()'s 30 s
+    # default would cancel and roll back, failing the deploy for a reason nothing names.
     preDeployCommand: >-
-      python -c "from bioagents.db import connect, apply_migrations; print(apply_migrations(connect()))"
+      python -c "from bioagents.db import connect, apply_migrations; print(apply_migrations(connect(statement_timeout_ms=None)))"
     envVars:
       # ---- public configuration -------------------------------------------------------------------
       # Requirement 2: without this the API starts unauthenticated-but-401-ing; with it, a missing
@@ -39,13 +41,18 @@ services:
       # Requirement 3: the Vercel origin, exactly. "*" is refused at start-up (app.py).
       - key: BIOAGENTS_CORS_ORIGINS
         value: https://REPLACE-ME.vercel.app     # PLACEHOLDER
-      # Per-process limits -- true numbers only because numInstances is 1 and there is one worker.
+      # Shared across every instance and worker: the counters live in Postgres (migration 0011).
       - key: BIOAGENTS_RATE_PER_MINUTE
         value: "20"
       - key: BIOAGENTS_MAX_CONCURRENT_RUNS
         value: "2"
       - key: BIOAGENTS_RUN_TIMEOUT_S
         value: "600"
+      # How long a concurrency slot may sit before it is treated as abandoned. Must exceed how long a RUN
+      # can live, NOT how long a client waits: a run outlives its request, which answers 504 at
+      # BIOAGENTS_RUN_TIMEOUT_S while the run continues.
+      - key: BIOAGENTS_RUN_SLOT_TTL_S
+        value: "3600"
       - key: BIOAGENTS_MAX_BODY_BYTES
         value: "262144"
       - key: EMBEDDER

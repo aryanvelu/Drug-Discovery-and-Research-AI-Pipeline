@@ -61,9 +61,14 @@ DEFAULT_MAX_CONCURRENT_RUNS: Final = 2
 # A concurrency refusal cannot know when a slot frees: an agent run takes minutes. This is the hint sent
 # in Retry-After, not a promise.
 CONCURRENCY_RETRY_AFTER_S: Final = 60
-# How long a `PostgresRateLimiter` slot may sit before it is treated as abandoned. The caller of the API
-# passes the deployment's own `BIOAGENTS_RUN_TIMEOUT_S`; this is the same default that variable has.
-DEFAULT_SLOT_TTL_S: Final = 600.0
+# How long a `PostgresRateLimiter` slot may sit before it is treated as abandoned. This must bound how
+# long a RUN can live, not how long a client waits for one: a run deliberately outlives its HTTP request
+# (the request answers 504 and the run keeps going), so an expiry set to the request timeout would reclaim
+# the slot of a run that is still costing money, and a caller could hold unlimited paid runs by letting
+# each request time out. Too long instead only means a crashed worker's slot is held until it expires,
+# which refuses work rather than allowing it -- the safe direction.
+DEFAULT_SLOT_TTL_S: Final = 3_600.0
+ENV_RUN_SLOT_TTL_S: Final = "BIOAGENTS_RUN_SLOT_TTL_S"
 # Every statement the shared limiter sends is a single-row read or write on an indexed key, so a few
 # seconds is already a database in trouble (project rule 3: every call gets a timeout).
 DEFAULT_LIMITER_TIMEOUT_MS: Final = 5_000
@@ -534,6 +539,7 @@ __all__ = [
     "DEFAULT_MAX_CONCURRENT_RUNS",
     "DEFAULT_RATE_PER_MINUTE",
     "DEFAULT_SLOT_TTL_S",
+    "ENV_RUN_SLOT_TTL_S",
     "ENV_MAX_CONCURRENT_RUNS",
     "ENV_RATE_PER_MINUTE",
     "UNAVAILABLE_RETRY_AFTER_S",

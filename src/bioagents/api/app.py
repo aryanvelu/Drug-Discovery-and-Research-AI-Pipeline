@@ -71,6 +71,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from bioagents.api.auth import PRODUCTION_MODE, ApiKeyStore, CallerName, api_mode, require_keys_or_fail
 from bioagents.api.ratelimit import (
+    DEFAULT_SLOT_TTL_S,
+    ENV_RUN_SLOT_TTL_S,
     Limiter,
     PostgresRateLimiter,
     RateLimiter,
@@ -540,8 +542,9 @@ def create_app(
     body_cap = int(max_body_bytes if max_body_bytes is not None else _float_from_env(
         env, ENV_MAX_BODY_BYTES, DEFAULT_MAX_BODY_BYTES))
     connections = conn_factory if conn_factory is not None else _default_conn_factory(resolved)
+    slot_ttl_s = _float_from_env(env, ENV_RUN_SLOT_TTL_S, DEFAULT_SLOT_TTL_S)
     rate_limiter = limiter if limiter is not None else _build_limiter(
-        mode, rate_limits, connections, timeout_s, clock)
+        mode, rate_limits, connections, slot_ttl_s, clock)
     agent_runner: Runner = runner if runner is not None else AgentRunner(
         resolved, conn_factory=connections)
     threads = max_run_threads if max_run_threads is not None else max(
@@ -613,7 +616,7 @@ def create_app(
 
 
 def _build_limiter(mode: str, limits: RateLimits, conn_factory: Callable[[], Any],
-                   run_timeout_s: float, clock: Callable[[], float]) -> Limiter:
+                   slot_ttl_s: float, clock: Callable[[], float]) -> Limiter:
     """The shared Postgres limiter for a real deployment, the in-memory one for dev and tests.
 
     Production mode is the signal, because it is already what says "this process is serving real traffic"
@@ -621,14 +624,16 @@ def _build_limiter(mode: str, limits: RateLimits, conn_factory: Callable[[], Any
     and every machine, which an in-memory counter cannot do; locally there is one process, no migration to
     have applied and a clock the tests drive, so memory is both enough and easier.
 
-    The run timeout becomes the slot expiry: a slot still held long after the run it belongs to could have
-    finished is a slot whose worker is gone.
+    `slot_ttl_s` (BIOAGENTS_RUN_SLOT_TTL_S) is how long a slot may sit before it is treated as abandoned.
+    It is deliberately NOT the request timeout: a run outlives the request that started it, so expiring a
+    slot when the client gives up would free the slot of a run that is still running and still being paid
+    for.
     """
     if mode == PRODUCTION_MODE:
         _log.info("rate limits are enforced in Postgres (migration 0011): %d req/min and %d concurrent "
                   "run(s) per key across every worker, slots expiring after %gs",
-                  limits.requests_per_minute, limits.max_concurrent_runs, run_timeout_s)
-        return PostgresRateLimiter(conn_factory, limits, slot_ttl_s=run_timeout_s)
+                  limits.requests_per_minute, limits.max_concurrent_runs, slot_ttl_s)
+        return PostgresRateLimiter(conn_factory, limits, slot_ttl_s=slot_ttl_s)
     return RateLimiter(limits, clock=clock)
 
 

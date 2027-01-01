@@ -1776,7 +1776,12 @@ def cmd_reembed(args: argparse.Namespace, deps: Deps) -> int:
 
         # Built before anything is cleared: a missing key or a dimension mismatch must stop the run while
         # the existing vectors are still there.
-        embedder = _embedder(settings)
+        try:
+            embedder = _embedder(settings)
+        except Exception as exc:  # noqa: BLE001 - an auth error's text can carry part of the key
+            print(f"cannot build the embedder: {type(exc).__name__}: {_safe_detail(exc)}", file=sys.stderr)
+            print("nothing was changed.", file=sys.stderr)
+            return 2
         dim = getattr(embedder, "dim", None)
         if dim != settings.embedding_dim:
             print(f"embedder dim {dim} does not match EMBEDDING_DIM {settings.embedding_dim}; "
@@ -1788,7 +1793,16 @@ def cmd_reembed(args: argparse.Namespace, deps: Deps) -> int:
         conn.commit()
         print(f"cleared {stored} embedding(s)")
 
-        applied = apply_migrations(conn)
+        try:
+            applied = apply_migrations(conn)
+        except Exception as exc:  # noqa: BLE001 - the operator needs the recovery line, not a traceback
+            conn.rollback()
+            with conn.cursor() as cur:
+                _, still_null = _chunk_counts(cur)
+            print(f"\nmigration failed: {type(exc).__name__}: {_safe_detail(exc)}", file=sys.stderr)
+            print(f"the embeddings were already cleared, so {still_null} chunk(s) now have none. Fix the "
+                  "migration, then re-run `reembed --yes` to embed them.", file=sys.stderr)
+            return 1
         print(f"migrations applied now: {', '.join(applied) if applied else 'none (already up to date)'}")
 
         try:

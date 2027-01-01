@@ -19,7 +19,10 @@ primary_region = "iad"         # PLACEHOLDER: a region near the owner and near t
 # where they first run. 0010 REFUSES to run while any chunk still holds a 1024-dim embedding, so a
 # database carrying the old vectors fails the deploy until `python -m bioagents reembed --yes` has run.
 [deploy]
-  release_command = "python -c \"from bioagents.db import connect, apply_migrations; print(apply_migrations(connect()))\""
+  # statement_timeout_ms=None on purpose: 0010 rewrites the whole chunks table and rebuilds the HNSW
+  # index, which `connect()`'s 30 s default would cancel, rolling the migration back and failing the
+  # deploy with no obvious cause. `reembed` opens its connection the same way, for the same reason.
+  release_command = "python -c \"from bioagents.db import connect, apply_migrations; print(apply_migrations(connect(statement_timeout_ms=None)))\""
 
 [env]
   # Requirement 2. Without it the API would start with no keys and 401 everything; with it, an empty
@@ -39,6 +42,12 @@ primary_region = "iad"         # PLACEHOLDER: a region near the owner and near t
   BIOAGENTS_MAX_CONCURRENT_RUNS = "2"
 
   BIOAGENTS_RUN_TIMEOUT_S = "600"
+
+  # How long a concurrency slot may sit before `start_run` treats it as abandoned. This bounds how long a
+  # RUN can live, not how long a client waits for one: at BIOAGENTS_RUN_TIMEOUT_S the request answers 504
+  # and the run keeps going, so setting this to that value would free the slot of a run still being paid
+  # for. Too large only costs a crashed worker's slot until it expires, which refuses work, not allows it.
+  BIOAGENTS_RUN_SLOT_TTL_S = "3600"
   BIOAGENTS_MAX_BODY_BYTES = "262144"
 
   # Embeddings come from the OpenAI API (text-embedding-3-small, 1536 dims). This REQUIRES an
