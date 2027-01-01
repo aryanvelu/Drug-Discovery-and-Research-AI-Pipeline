@@ -10,12 +10,13 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, SecretStr, ValidationInfo, field_validator
 
-# Wave 7 (owner approved 2026-11-05): embeddings moved from OpenAI text-embedding-3-large (shortened to
-# 1536) to the local BAAI/bge-large-en-v1.5, which is 1024-dimensional. Must match vector(1024) in the
-# schema (migration 0005). Per-run overrides go through Settings.embedding_dim (env EMBEDDING_DIM).
-EMBEDDING_DIM = 1024
+# The length of every vector in the index: 1536, the native size of OpenAI text-embedding-3-small, the
+# default embedder. Must match vector(1536) in the schema (migration 0010). Per-run overrides go through
+# Settings.embedding_dim (env EMBEDDING_DIM), which the embedder and the column both have to agree with.
+EMBEDDING_DIM = 1536
 MIN_PUB_YEAR = 2020   # literature scope: 2020-01-01 onwards
-DEFAULT_RETRIEVAL_MIN_SCORE = 0.68  # measured 2026-11-07 for BAAI/bge-large-en-v1.5; see Settings.retrieval_min_score
+# Measured for BAAI/bge-large-en-v1.5; NOT re-measured for text-embedding-3-small. See Settings.retrieval_min_score.
+DEFAULT_RETRIEVAL_MIN_SCORE = 0.68
 
 # One model's price in USD per million tokens, in either of two shapes:
 #   (input, output)                                              - one rate whatever the prompt size;
@@ -82,8 +83,10 @@ class Settings(BaseModel):
     report_effort: EffortLevel | None = None     # agent 19's planner and writer (report_model)
     critic_effort: EffortLevel | None = None     # agent 18, standalone and inside reports (critic_model)
 
-    embedder: Literal["local", "openai"] = "local"  # 'local' = BAAI/bge-large-en-v1.5 on this machine
-    embedding_model: str = "text-embedding-3-large"  # only used when embedder == 'openai'
+    # 'openai' calls the hosted embedding API; 'local' runs BAAI/bge-large-en-v1.5 on this machine (still
+    # supported, and then EMBEDDING_DIM has to be set to that model's 1024 dims).
+    embedder: Literal["local", "openai"] = "openai"
+    embedding_model: str = "text-embedding-3-small"  # only used when embedder == 'openai'
     # gt=0 because without it EMBEDDING_DIM=0 or -1024 loaded happily and only failed much later, at an
     # embedder's own dim check or at Postgres rejecting the vector -- far from the setting that caused it.
     embedding_dim: int = Field(default=EMBEDDING_DIM, gt=0)
@@ -98,10 +101,11 @@ class Settings(BaseModel):
     min_literature_documents: int = Field(default=10, gt=0)
     min_literature_chunks: int = Field(default=50, gt=0)
 
-    # Relevance floor for vector hits (cosine similarity), contract 18.43 item 1. Measured 2026-11-07 against
-    # the live index, n=45 questions, one labeller: 0% of 900 junk/question pairs pass, 7 of 10 unanswerable
-    # in-domain questions return empty, 100% of 139 labelled relevant hits are kept (lowest seen 0.711).
-    # The value is specific to BAAI/bge-large-en-v1.5: re-measure after a large ingest or an embedder change.
+    # Relevance floor for vector hits (cosine similarity), contract 18.43 item 1. The 0.68 was measured
+    # against the live index built with BAAI/bge-large-en-v1.5 (n=45 questions, one labeller: 0% of 900
+    # junk/question pairs pass, 7 of 10 unanswerable in-domain questions return empty, 100% of 139 labelled
+    # relevant hits kept, lowest seen 0.711). It has NOT been re-measured for text-embedding-3-small, whose
+    # similarity scale is its own, so on the default embedder this figure is unvalidated: re-measure it.
     # Keyword hits in hybrid_search bypass this floor (unchanged, recorded).
     retrieval_min_score: float = DEFAULT_RETRIEVAL_MIN_SCORE
 

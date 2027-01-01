@@ -106,13 +106,13 @@ def _translate_error(exc: Exception) -> LLMError | None:
 
 
 class OpenAIEmbedder:
-    """Embeds texts with OpenAI (text-embedding-3-large shortened to `dim`), with timeout and backoff retries."""
+    """Embeds texts with OpenAI (text-embedding-3-small at `dim`), with timeout and backoff retries."""
 
     def __init__(
         self,
         api_key: str | None = None,
         client: Any | None = None,
-        model: str = "text-embedding-3-large",
+        model: str = "text-embedding-3-small",
         dim: int = EMBEDDING_DIM,
         batch_size: int = 64,
         timeout_s: float = 60.0,
@@ -207,7 +207,7 @@ class OpenAIEmbedder:
 
 
 def make_embedder(settings: Settings | None = None) -> Embedder:
-    """Build the embedder `Settings.embedder` selects: `local` (bge-large-en-v1.5, the default) or `openai`.
+    """Build the embedder `Settings.embedder` selects: `openai` (the default) or `local` (bge-large-en-v1.5).
 
     The single place that choice is made, so no call site can quietly go back to hard-coding a provider. The
     local embedder loads its model here, which takes seconds and needs the warmed HuggingFace cache: a missing
