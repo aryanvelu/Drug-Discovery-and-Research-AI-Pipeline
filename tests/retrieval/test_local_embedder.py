@@ -12,8 +12,10 @@ The three dangerous properties of this model, and what is tested here:
    vector (contract 18.12, rule 5).
 2. **bge is asymmetric.** Queries carry an instruction prefix, documents carry none; mixing them degrades
    retrieval with no visible symptom. The prefix also costs tokens, so it counts towards the limit.
-3. **1024 dims, not 1536.** The `chunks.embedding` column fixes the dimension, so a model whose output size
-   disagrees must be refused at construction rather than halfway through an ingest.
+3. **1024 dims.** pgvector fixes the dimension in the column type, so a model whose output size disagrees
+   with `LOCAL_EMBEDDING_DIM` must be refused at construction rather than halfway through an ingest. This
+   is the model's own size and no longer `EMBEDDING_DIM`, which follows the default (OpenAI) embedder: a
+   run that selects this embedder has to set EMBEDDING_DIM, the column and the index to 1024 as well.
 
 The fake returns UNNORMALISED vectors unless `normalize_embeddings=True` is passed, exactly as
 sentence-transformers does, so "the vectors are unit length" really tests that the code asks for it.
@@ -162,8 +164,10 @@ def embedder(model: FakeModel) -> LocalEmbedder:
 # ======================================================================= construction and model checks
 
 class TestConstruction:
-    def test_the_dimension_is_1024_and_matches_config(self, embedder: LocalEmbedder) -> None:
-        assert embedder.dim == LOCAL_EMBEDDING_DIM == EMBEDDING_DIM == 1024
+    def test_the_dimension_is_the_models_own_1024(self, embedder: LocalEmbedder) -> None:
+        # The model's size, not config's: EMBEDDING_DIM follows the default (OpenAI) embedder, so a run
+        # that selects this embedder sets EMBEDDING_DIM to 1024 itself.
+        assert embedder.dim == LOCAL_EMBEDDING_DIM == 1024
 
     def test_the_model_name_is_the_approved_mit_licensed_bge_model(self) -> None:
         assert MODEL_NAME == "BAAI/bge-large-en-v1.5"
@@ -740,11 +744,11 @@ class TestLoadModel:
 # ================================================================================= config (Settings, 18.12)
 
 class TestSettings:
-    def test_the_default_embedder_is_local(self) -> None:
-        assert Settings().embedder == "local"
+    def test_the_default_is_openai_and_local_is_still_selectable(self) -> None:
+        assert Settings().embedder == "openai"
+        assert Settings(embedder="local").embedder == "local"
 
-    def test_the_default_dimension_is_1024(self) -> None:
-        assert EMBEDDING_DIM == 1024
+    def test_settings_takes_its_dimension_from_config(self) -> None:
         assert Settings().embedding_dim == EMBEDDING_DIM
 
     @pytest.mark.parametrize("value", ["local", "openai"])

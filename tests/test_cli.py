@@ -36,7 +36,9 @@ from bioagents.config import Settings
 # ------------------------------------------------------------------ enumerating what the CLI exposes
 
 #: Subcommands that run no agent, so they have no report and no report-driven exit code.
-NON_AGENT_SUBCOMMANDS = {"doctor", "tools"}
+#: `reembed` is a maintenance command (clear every embedding, migrate, embed again); its own exit codes
+#: are covered in tests/test_cli_reembed.py.
+NON_AGENT_SUBCOMMANDS = {"doctor", "tools", "reembed"}
 
 
 def _subparsers() -> dict[str, Any]:

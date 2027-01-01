@@ -6,6 +6,11 @@ the refusal: a stored 1536-dim vector cannot be re-projected to 1024, so a migra
 or dropped them would leave an index full of vectors that no longer mean anything while every row still looked
 embedded. 0005 therefore refuses to run while any chunk holds an embedding and tells the owner to re-embed.
 
+0005's 1024 is no longer the dimension in force: 0010 moves the column on to EMBEDDING_DIM for the default
+OpenAI embedder. These tests still cover what 0005 does, and because `migrated_conn` applies every shipped
+migration they also show where a fully migrated database ends up; 0010's own file is pinned in
+tests/db/test_migration_0010.py.
+
 Every test works in its own throw-away database (`temp_db_dsn`), so nothing here touches `bioagents` or any
 data in `bioagents_test`.
 """
@@ -23,15 +28,20 @@ from psycopg import errors
 from bioagents.config import EMBEDDING_DIM
 from bioagents.db import applied_versions, apply_migrations, connect
 from bioagents.db.migrate import DEFAULT_MIGRATIONS_DIR
+from bioagents.retrieval.local_embedder import LOCAL_EMBEDDING_DIM
 from tests.db.helpers import count, insert_chunk, insert_document
 # The one place that spells out the dimension 0001 created: it is history, so it lives in a single file.
 from tests.db.test_init_sql import INIT_SQL_HISTORICAL_DIM as PREVIOUS_DIM
+from tests.db.test_migration_0010 import VERSION as NEXT_DIM_VERSION
 
 # The `db` marks are applied per class, not per module: the last class needs no database.
 
 VERSION = "0005_embedding_dim"
+# The dimension 0005 moved the column to: bge-large-en-v1.5's own size. It is history -- 0010 moved the
+# column on to EMBEDDING_DIM -- so it is taken from the model it was chosen for, not from config.
+DIM_0005 = LOCAL_EMBEDDING_DIM
 # Migrations shipped after 0005 (0006_pathway_kind onwards). An upgrade from 0004 applies 0005 and then these;
-# none of them touches chunks.embedding, which TestWithoutADatabase pins.
+# only 0010 touches chunks.embedding again, which TestWithoutADatabase pins.
 LATER_VERSIONS = sorted(path.stem for path in DEFAULT_MIGRATIONS_DIR.glob("*.sql") if path.stem > VERSION)
 INDEX = "chunks_embedding_hnsw"
 
@@ -102,9 +112,10 @@ class TestWhatTheMigrationChanges:
     def test_the_migration_is_applied_and_recorded(self, migrated_conn: psycopg.Connection) -> None:
         assert VERSION in applied_versions(migrated_conn)
 
-    def test_the_column_becomes_vector_1024(self, migrated_conn: psycopg.Connection) -> None:
-        # EMBEDDING_DIM is pinned to 1024 in tests/test_embedding_dim_not_hardcoded.py; here the point is
-        # that the column and config agree, because a mismatch breaks every insert.
+    def test_the_column_ends_up_at_the_configured_dimension(self, migrated_conn: psycopg.Connection) -> None:
+        # EMBEDDING_DIM is pinned in tests/test_embedding_dim_not_hardcoded.py; here the point is that the
+        # column and config agree, because a mismatch breaks every insert. `migrated_conn` has run every
+        # migration, so the dimension it lands on is 0010's, not 0005's.
         assert column_type(migrated_conn) == f"vector({EMBEDDING_DIM})"
 
     def test_the_new_dimension_is_accepted_and_round_trips(self, migrated_conn: psycopg.Connection) -> None:
@@ -116,10 +127,12 @@ class TestWhatTheMigrationChanges:
         assert len(stored) == EMBEDDING_DIM
         assert stored == pytest.approx(values, rel=1e-5, abs=1e-6)  # pgvector stores float32
 
-    def test_the_old_dimension_is_now_rejected(self, migrated_conn: psycopg.Connection) -> None:
+    def test_a_vector_of_the_wrong_dimension_is_rejected(self, migrated_conn: psycopg.Connection) -> None:
+        # 0005's own 1024 is the wrong length here: `migrated_conn` has also run 0010. (0001's 1536 cannot
+        # be used for this any more -- it is the dimension in force again.)
         document = insert_document(migrated_conn)
         with pytest.raises(psycopg.Error):
-            insert_chunk(migrated_conn, document, embedding=vector_of(PREVIOUS_DIM))
+            insert_chunk(migrated_conn, document, embedding=vector_of(DIM_0005))
 
     def test_a_null_embedding_is_still_allowed(self, migrated_conn: psycopg.Connection) -> None:
         document = insert_document(migrated_conn)
@@ -285,19 +298,22 @@ class TestWithoutADatabase:
         assert errors.RaiseException.sqlstate == "P0001"
         assert issubclass(errors.RaiseException, psycopg.Error)
 
-    def test_the_migration_ships_and_nothing_after_0005_touches_the_embedding_column(self) -> None:
-        # 0005 used to be pinned as the last migration; 0006_pathway_kind (contract 18.40 item 1) follows it.
-        # What the upgrade tests rely on is that no later migration changes the embedding column again.
+    def test_the_migration_ships_and_only_0010_touches_the_embedding_column_after_it(self) -> None:
+        # The upgrade tests above apply 0005 and then every later migration, so they rely on knowing which
+        # of those touch the embedding column. 0010 does (it moves the column on to EMBEDDING_DIM, and
+        # tests/db/test_migration_0010.py pins what it says); no other one may.
         versions = sorted(path.stem for path in DEFAULT_MIGRATIONS_DIR.glob("*.sql"))
         assert VERSION in versions
-        for later in LATER_VERSIONS:
-            text = (DEFAULT_MIGRATIONS_DIR / f"{later}.sql").read_text(encoding="utf-8")
-            assert "embedding" not in text.lower(), later
+        touching = [
+            later for later in LATER_VERSIONS
+            if "embedding" in (DEFAULT_MIGRATIONS_DIR / f"{later}.sql").read_text(encoding="utf-8").lower()
+        ]
+        assert touching == [NEXT_DIM_VERSION]
 
-    def test_the_file_states_the_refusal_the_recovery_and_the_new_dimension(self) -> None:
+    def test_the_file_states_the_refusal_the_recovery_and_the_dimension_it_moved_to(self) -> None:
         text = (DEFAULT_MIGRATIONS_DIR / f"{VERSION}.sql").read_text(encoding="utf-8")
         assert "refuses to run" in text.lower() and "re-embed" in text
-        assert f"vector({EMBEDDING_DIM})" in text
+        assert f"vector({DIM_0005})" in text  # 0005's own dimension, which is no longer the one in force
         assert "DROP INDEX chunks_embedding_hnsw" in text and "vector_cosine_ops" in text
 
     def test_the_partial_migration_directory_excludes_0005(self, tmp_path: Path) -> None:

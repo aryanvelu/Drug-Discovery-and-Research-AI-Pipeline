@@ -240,7 +240,7 @@ class TestOpenAIEmbedderRequest:
         embedder.embed(["x"])
         call = client.calls[0]
         assert embedder.dim == EMBEDDING_DIM
-        assert call["model"] == "text-embedding-3-large"
+        assert call["model"] == "text-embedding-3-small"
         assert call["dimensions"] == EMBEDDING_DIM
         assert call["timeout"] == 60.0
         assert call["encoding_format"] == "float"
