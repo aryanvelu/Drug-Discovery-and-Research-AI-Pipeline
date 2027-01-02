@@ -31,5 +31,7 @@ ml/checkpoints/
 
 # Agent 19 report files (contract 19.5): generated output, never committed
 reports/
+# `python -m bioagents figures` writes here by default: generated images and specs
+figures/
 # Editor/IDE leftovers
 .Rhistory

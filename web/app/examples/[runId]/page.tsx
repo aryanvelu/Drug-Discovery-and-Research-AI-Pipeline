@@ -12,7 +12,7 @@ import { isRecord } from "@/lib/types";
  * fixture or it does not, and that answer is the same in every deployment. It reaches no API and
  * attaches no key.
  *
- * The charts below are drawn by `components/Chart.tsx` from the spec in the fixture, so what a
+ * The charts below are drawn by `components/Figure.tsx` from the spec in the fixture, so what a
  * visitor sees is the production chart layer over real `src/bioagents/viz/` output — not a picture of
  * a chart. That is also why the `excluded[]` discipline is visible here as behaviour rather than as
  * pixels: a withheld row gets no position and no series, and is listed with its reason instead.

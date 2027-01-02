@@ -194,7 +194,7 @@ def _draw(spec: ChartSpec, figure: Figure) -> None:
     # rotated category labels reserve a band for them and for the axis label beneath.
     rotated = spec.kind in {"bar", "stacked_bar"} and spec.has_data
     bottom = min(0.46, 0.14 + 0.028 * len(footer)) + (0.13 if rotated else 0.0)
-    left = 0.30 if spec.kind in {"barh", "dot"} else 0.11
+    left = 0.30 if spec.kind in {"barh", "dot", "structure"} else 0.11
     axes = figure.add_subplot(1, 1, 1)
     figure.subplots_adjust(left=left, right=0.97, top=0.90, bottom=bottom)
     axes.set_title(_safe(spec.title, 120))
@@ -208,6 +208,8 @@ def _draw(spec: ChartSpec, figure: Figure) -> None:
             "stacked_bar": _draw_stacked_bar,
             "scatter": _draw_scatter,
             "dot": _draw_dot,
+            "lollipop": _draw_lollipop,
+            "structure": _draw_structure,
             "none": _draw_no_data,
         }[spec.kind]
         drawer(spec, axes)
@@ -384,6 +386,42 @@ def _draw_dot(spec: ChartSpec, axes: Axes) -> None:
     if mappable is not None:
         bar = axes.figure.colorbar(mappable, ax=axes, pad=0.02)
         bar.set_label(_safe(spec.colour_legend, 60) or "colour", fontsize=8)
+
+
+def _draw_lollipop(spec: ChartSpec, axes: Axes) -> None:
+    """A stem and a marker per point, at the point's own coordinate on x.
+
+    The stem is drawn from zero to the point's value, so its height is read against the axis rather
+    than against its neighbours, and the marker carries the series' shape as well as its colour.
+    """
+    for index, series in _populated(spec):
+        xs = [point.x for point in series.points]
+        ys = [point.value for point in series.points]
+        axes.vlines(xs, 0.0, ys, colors=_colour(index), linewidth=1.0, alpha=0.8)
+        axes.scatter(
+            xs, ys, label=_safe(series.name, 60), s=40, zorder=3,
+            marker=_MARKERS.get(series.marker, "o"),
+            facecolors=_colour(index) if series.filled else "none",
+            edgecolors=_colour(index), linewidths=0.8,
+        )
+    axes.set_ylim(bottom=0.0)
+
+
+def _draw_structure(spec: ChartSpec, axes: Axes) -> None:
+    """The distances measured on one structure, as horizontal bars.
+
+    A static image cannot show a molecule that can be turned, so the image shows the measurements:
+    the three-dimensional view is `ChartSpec.structure`, which an interactive client loads. The
+    confidence of each measurement is in its point note and in the footer, beside every distance.
+
+    One or two distances is the usual case here, and matplotlib fits the category axis to whatever it
+    is given, which turns a single distance into a bar the height of the panel. The axis is widened
+    instead, so one measurement looks like one measurement.
+    """
+    _draw_barh(spec, axes)
+    categories = len({point.label for _, series in _populated(spec) for point in series.points})
+    if categories < 3:
+        axes.set_ylim(-(categories - 1) - 2.0, 2.0)
 
 
 def _draw_thresholds(spec: ChartSpec, axes: Axes) -> None:

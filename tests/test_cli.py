@@ -37,8 +37,9 @@ from bioagents.config import Settings
 
 #: Subcommands that run no agent, so they have no report and no report-driven exit code.
 #: `reembed` is a maintenance command (clear every embedding, migrate, embed again); its own exit codes
-#: are covered in tests/test_cli_reembed.py.
-NON_AGENT_SUBCOMMANDS = {"doctor", "tools", "reembed"}
+#: are covered in tests/test_cli_reembed.py. `figures` calls the data layers and the chart builders
+#: directly, with no agent loop and no model call, and prints what it wrote.
+NON_AGENT_SUBCOMMANDS = {"doctor", "tools", "reembed", "figures"}
 
 
 def _subparsers() -> dict[str, Any]:

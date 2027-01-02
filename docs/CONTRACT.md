@@ -2399,11 +2399,46 @@ guarantee: composing first and verifying second would leave prose citing evidenc
 `CitedAnswer.message` is model-written on some paths and is deliberately not copied into the prose. An
 answer with no verified claims gets one code-written sentence saying so.
 
-### 23.3 `ChartSpec.supports_claim_ids`
+### 23.3 `ChartSpec`: the claims a figure supports, and four more figure kinds
 
 `ChartSpec` carries `supports_claim_ids: list[int]`, holding `VerifiedClaim.citation_ids` entries — the
 database `citations.id` values, not positions in `CitedAnswer.claims`, which shift. A figure names the
-claims it is evidence for. Nothing populates the field yet.
+claims it is evidence for.
+
+A builder sees numbers and no claims, so it cannot fill this in; only a caller holding both the figure
+and the run's verified claims can. `viz.with_supported_claims(spec, claims)` is that path, and
+`viz.claim_support_ids(claims)` reads the ids off the claims, de-duplicated and in the order the claims
+name them, raising on anything that is not a positive database id rather than dropping it. **Empty
+therefore means no claim was named for this figure, which is not a statement that no claim rests on
+these numbers.** Nothing in `api/runner` calls it yet: `chart_specs` holds a report and no verified
+claims.
+
+**Four figure kinds with their own builders.** `viz.data` builds four figures beyond the six agent
+charts, each from data an agent already returns:
+
+| Builder | `kind` | Input |
+|---|---|---|
+| `gtex_tissue_expression_spec` | `barh` | `genomics.gtex.GtexExpression`; medians per tissue, highest first, GTEx's healthy-donor sentence and attribution in the caption |
+| `variant_lollipop_spec` | `lollipop` | a mapping of agent 7 `VariantEvidence` records; one lollipop per ClinVar record at the residue its `hgvs_p` names, one series per classification **quoted from ClinVar** |
+| `structure_view_spec` | `structure` | agent 6's `ClaimEvaluation` or `GeometryReport` plus the `StructureHit` measured, whose `url` and `file_format` the viewer loads |
+| `publication_year_spec` | `bar` | a mapping of retrieved chunks or documents; counted per `document_id`, one bar per year |
+
+Two `ChartKind` values and one field are new. `lollipop` places a point by `x` and draws a stem of
+height `value` (for agent 7 that is ClinVar's review-status star count, which is how well reviewed the
+record is and not how strong the effect is). `structure` carries the distances measured on one
+structure, and `ChartSpec.structure: StructureView | None` says which coordinate file a
+three-dimensional viewer loads, with whichever of pLDDT, PAE, ipTM, resolution and method the source
+states. The URL is the structure source's own and must be `https://`, because the browser fetches it;
+it is never constructed from an accession, which for AlphaFold DB answers 404.
+
+`render.py` draws a lollipop as stems from the baseline and a `structure` figure as the measured
+distances, because a static image cannot hold a molecule that turns. The web side renders all four
+from the same spec: `web/components/Figure.tsx` (which replaced `Chart.tsx`) dispatches on `kind`, and
+`figure/StructureViewer.tsx` embeds Mol* 5.14.0 from a CDN — pinned, not `@latest`, and loaded only on
+a figure that has a structure.
+
+`python -m bioagents figures <GENE>` builds all four live (GTEx, ClinVar, PDB/AlphaFold DB, PubMed) and
+writes each as SVG and as its spec JSON. No database, no embedder and no model call.
 
 ### 23.4 `bioagents.export`
 
