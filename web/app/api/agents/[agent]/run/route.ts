@@ -6,7 +6,6 @@ import {
   noSampleMessage,
 } from "@/lib/demo";
 import { DEMO_RUNS } from "@/lib/demo-data";
-import { RUN_PROXY_TIMEOUT_MS } from "@/lib/limits";
 import { callApi, toResponse } from "@/lib/server-api";
 import { requireUser } from "@/lib/auth";
 import { isRecord } from "@/lib/types";
@@ -14,16 +13,26 @@ import { isRecord } from "@/lib/types";
 export const dynamic = "force-dynamic";
 
 /**
- * A run can take four minutes, so this handler asks for the longest execution Vercel will give it.
- * On a plan capped below this (Hobby's default is lower), a long run is cut off by the platform;
- * the UI then says so plainly and points at the run permalink rather than pretending.
+ * This handler submits a run; it does not wait for one. The agent API answers 202 with the run id as
+ * soon as the run row exists — about a second — and the run then lives on the API's own machine, not
+ * on this connection. A minute is therefore generous, and the four-minute execution this route used
+ * to ask the platform for is no longer needed by anything.
  */
-export const maxDuration = 300;
+export const maxDuration = 60;
+
+/** How long to wait for the run id. The agent API's own submission wait is the real bound. */
+const SUBMIT_TIMEOUT_MS = 45_000;
 
 /** Agent names are a path segment on the Python side: keep them to the CLI's own alphabet. */
 const AGENT_NAME = /^[a-z][a-z0-9_-]{0,63}$/;
 
-/** `POST /api/agents/{agent}/run` -> `POST /v1/agents/{agent}/run`. */
+/**
+ * `POST /api/agents/{agent}/run` -> `POST /v1/agents/{agent}/run?wait=false`.
+ *
+ * The answer is the run id, not the report. The browser then follows
+ * `GET /api/runs/{run_id}/events` for progress and reads the report from
+ * `GET /api/runs/{run_id}` when the run is done.
+ */
 export async function POST(
   request: Request,
   context: { params: Promise<{ agent: string }> },
@@ -77,11 +86,11 @@ export async function POST(
   return toResponse(
     await callApi({
       method: "POST",
-      path: `/v1/agents/${encodeURIComponent(agent)}/run`,
+      // `wait=false`: the API answers 202 with the run id and keeps the run going on its own side,
+      // so no gateway in front of either service has to carry a four-minute response.
+      path: `/v1/agents/${encodeURIComponent(agent)}/run?wait=false`,
       body,
-      // Four minutes plus slack, under `maxDuration` so our own message wins over a platform cut-off.
-      // `callApi` clamps this to `MAX_CALL_TIMEOUT_MS` as well, so no caller can ask for forever.
-      timeoutMs: RUN_PROXY_TIMEOUT_MS,
+      timeoutMs: SUBMIT_TIMEOUT_MS,
       // Whose run this is. The API verifies the token and writes the person's id on the run row, so
       // they can read it back and nobody else can.
       userToken: caller.token,

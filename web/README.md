@@ -285,21 +285,33 @@ against whoever started it. **Who may create an account is a Clerk dashboard set
 — an instance left open to self-service sign-up is open to anyone who finds the URL, and each new
 account brings its own allowance.
 
-## Limits on a run
+## A run outlives the request that started it
 
-A run takes 30 s to 4 minutes, and before this there was no ceiling anywhere in the UI path: the
-browser's `fetch` has no timeout, so a connection the platform stopped answering left "Running…" and
-a climbing clock on screen until the tab was closed. `lib/limits.ts` now holds three ordered bounds:
+A run takes 30 s to 4 minutes, and no HTTP connection in this path is asked to live that long.
+Submitting a run posts to `/api/agents/{agent}/run`, which asks the Python service for `wait=false`
+and comes back in about a second with the run id; the run carries on where it is. Everything after
+that is keyed on the id:
 
-| Constant | Value | What it bounds |
-| --- | --- | --- |
-| `RUN_PROXY_TIMEOUT_MS` | 280 s | What the route handler waits for the Python service |
-| `MAX_CALL_TIMEOUT_MS` | 290 s | The cap `callApi` clamps **every** caller's `timeoutMs` to |
-| `RUN_DEADLINE_MS` | 300 s | The browser's own deadline on one run thread |
+| Step | Where |
+| --- | --- |
+| Submit, get a run id | `POST /api/agents/{agent}/run` -> `POST /v1/agents/{agent}/run?wait=false` |
+| Watch it work | `GET /api/runs/{id}/events` -> the API's own event stream over `run_steps` |
+| Read the answer | `GET /api/runs/{id}` -> the run row, which carries the agent's report |
 
-They are ordered so the innermost fires first and the message a person reads is always ours — "the
-server may have finished it anyway, open the permalink" — never a blank platform cut-off. A run
-thread always ends.
+The progress stream is server-sent events, and the steps in it are the ones the run recorded through
+its own step logger — the UI constructs no second account of what happened.
+
+**Vercel cuts a function at `maxDuration`, streamed responses included** (its docs say a stream "can
+end mid-answer"), and 300 s is the Hobby plan's ceiling. So the stream is not expected to outlast one
+connection: the API closes its own at `BIOAGENTS_SSE_MAX_S` (240 s) with an event naming the last
+step id it sent, and the browser's `EventSource` reconnects with `Last-Event-ID` and is given only
+what it has not seen. A four-minute run is followed across two connections, a ten-minute one across
+three, and losing every one of them costs the progress feed and nothing else — the answer is on the
+run row, at the permalink.
+
+`clampTimeout` in `lib/server-api.ts` still bounds each individual request at one minute, because
+`fetch` has no timeout of its own. It is not a ladder and does not have to dodge a gateway any more:
+every request through it is a submission or a row read.
 
 ## Tests
 

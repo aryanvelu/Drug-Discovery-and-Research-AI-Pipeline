@@ -12,7 +12,6 @@
  * token attributes it.
  */
 
-import { clampTimeout } from "./limits";
 import {
   isApiEnvelope,
   isProblemDetail,
@@ -24,6 +23,22 @@ import {
 
 /** A `detail` is one sentence. Mirrors `MAX_DETAIL_CHARS` in `src/bioagents/api/app.py`. */
 const MAX_DETAIL_CHARS = 500;
+
+/**
+ * The longest any single request through this module may wait.
+ *
+ * No request here holds a run open any more: submitting one answers with a run id in about a second,
+ * reading one back is a row lookup, and progress arrives on its own connection. A minute is therefore
+ * far beyond anything legitimate and exists only so that `fetch`, which has no timeout of its own,
+ * cannot wait forever on a service that stopped answering.
+ */
+export const MAX_CALL_TIMEOUT_MS = 60_000;
+
+/** Clamp a requested timeout into `[1 s, MAX_CALL_TIMEOUT_MS]`. A non-finite value becomes the cap. */
+export function clampTimeout(requestedMs: number, maxMs: number = MAX_CALL_TIMEOUT_MS): number {
+  if (!Number.isFinite(requestedMs)) return maxMs;
+  return Math.min(Math.max(Math.trunc(requestedMs), 1_000), maxMs);
+}
 
 function assertServer(): void {
   if (typeof window !== "undefined") {
@@ -242,6 +257,65 @@ export async function callApi<TResult = unknown>(
   } finally {
     clearTimeout(timer);
   }
+}
+
+interface StreamOptions {
+  /** The path on the Python service, e.g. `/v1/runs/<id>/events`. */
+  path: string;
+  /** The caller's Clerk session token, as `callApi` takes it. */
+  userToken?: string | null;
+  /** The step id an `EventSource` resent, forwarded so the stream resumes instead of replaying. */
+  lastEventId?: string | null;
+}
+
+/**
+ * Open a server-sent-event stream on the Python service and hand back its body to pass through.
+ *
+ * Deliberately not `callApi`: that function buffers a JSON body and has a deadline, and both are
+ * wrong here. A progress stream is read a frame at a time and is *meant* to stay open, so there is
+ * no `AbortController` — the connection ends when the upstream sends its last event, when the
+ * browser goes away, or when the platform cuts the function, and none of those is an error this
+ * module can improve on.
+ *
+ * It returns the upstream `Response` itself rather than a parsed envelope, so the route handler can
+ * return `response.body` untouched. The API key still never leaves this module.
+ */
+export async function streamApi(
+  options: StreamOptions,
+): Promise<{ ok: true; response: Response } | { ok: false; error: UiError }> {
+  assertServer();
+
+  const bad = configError();
+  if (bad) return { ok: false, error: bad };
+
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${apiKey()}`,
+    Accept: "text/event-stream",
+  };
+  if (options.userToken) headers[USER_TOKEN_HEADER] = options.userToken;
+  if (options.lastEventId) headers["Last-Event-ID"] = options.lastEventId;
+
+  let response: Response;
+  try {
+    response = await fetch(`${apiBaseUrl()}${options.path}`, {
+      method: "GET",
+      headers,
+      cache: "no-store",
+    });
+  } catch {
+    return {
+      ok: false,
+      error: {
+        message:
+          "Could not reach the agent API to follow this run. The run itself is unaffected: open " +
+          "its permalink to read the answer when it is done.",
+        status: 0,
+      },
+    };
+  }
+
+  if (!response.ok) return { ok: false, error: await readError(response, options.path) };
+  return { ok: true, response };
 }
 
 /**

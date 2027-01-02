@@ -11,8 +11,7 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
 
-import { callApi, oneLine } from "../lib/server-api.ts";
-import { MAX_CALL_TIMEOUT_MS, RUN_PROXY_TIMEOUT_MS, clampTimeout } from "../lib/limits.ts";
+import { MAX_CALL_TIMEOUT_MS, callApi, clampTimeout, oneLine } from "../lib/server-api.ts";
 
 const KEY = "not-a-real-key-only-a-test-fixture-0123456789";
 
@@ -198,7 +197,7 @@ describe("oneLine", () => {
   });
 });
 
-describe("clampTimeout: the hard ceiling on one request (job 3)", () => {
+describe("clampTimeout: no request through this module waits forever", () => {
   it("clamps a timeout longer than the maximum", () => {
     assert.equal(clampTimeout(60 * 60 * 1000), MAX_CALL_TIMEOUT_MS);
     assert.equal(clampTimeout(Number.POSITIVE_INFINITY), MAX_CALL_TIMEOUT_MS);
@@ -210,14 +209,10 @@ describe("clampTimeout: the hard ceiling on one request (job 3)", () => {
     assert.equal(clampTimeout(-5), 1_000);
   });
 
-  it("ACCEPTED TWIN: the run proxy's own 280 s is passed through untouched", () => {
-    assert.equal(clampTimeout(RUN_PROXY_TIMEOUT_MS), RUN_PROXY_TIMEOUT_MS);
+  it("ACCEPTED TWIN: the timeouts the route handlers ask for pass through untouched", () => {
+    assert.equal(clampTimeout(45_000), 45_000);
     assert.equal(clampTimeout(20_000), 20_000);
     assert.equal(clampTimeout(30_000), 30_000);
-  });
-
-  it("the ceilings are ordered so our own message always wins", () => {
-    assert.equal(RUN_PROXY_TIMEOUT_MS < MAX_CALL_TIMEOUT_MS, true);
   });
 });
 

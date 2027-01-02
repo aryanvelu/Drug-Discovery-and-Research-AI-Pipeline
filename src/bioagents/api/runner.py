@@ -52,6 +52,13 @@ _COST_SQL: Final = (
     "cache_read_tokens = %s, cache_write_tokens = %s WHERE id = %s::uuid"
 )
 
+# Merges the agent's own JSON report into the run row's `output`, under `result`. A merge rather than
+# an overwrite, because the row's summary -- counts, statuses, curation, chart specs -- is written by
+# `_finish_run_row` for most agents and by the pipeline itself for agents 1-4, and both are wanted.
+_RESULT_SQL: Final = (
+    "UPDATE runs SET output = coalesce(output, '{}'::jsonb) || %s WHERE id = %s::uuid"
+)
+
 #: At most this many chart specs are stored with one run. A spec is JSON on the run row, not an image,
 #: but an agent that returned thirty landscapes should not turn its run row into a document.
 MAX_CHART_SPECS: Final = 6
@@ -415,6 +422,9 @@ class AgentRunner:
         step_logger, memory, postgres = self._build_logger(run_id)
         status = "error"
         output: dict[str, Any] = {"status": "error", "message": "the agent did not return a report"}
+        # The agent's own report, stored on the row once the row is finished. None while there is
+        # none, so a run that crashed stores nothing rather than an empty report.
+        report: dict[str, Any] | None = None
         try:
             result = _HANDLERS[agent](self, payload, step_logger)
             final_status = self._final_status(result)
@@ -439,10 +449,11 @@ class AgentRunner:
             else:
                 output["curation"] = curation
             status = final_status
+            report = _payload_of(result)
             return RunOutcome(
                 agent=agent,
                 status=str(getattr(result, "status", "error")),
-                result=_payload_of(result),
+                result=report,
                 usage=usage_from_steps(memory.records, self._settings.model_prices_usd_per_mtok),
                 run_id=run_id,
             )
@@ -454,6 +465,8 @@ class AgentRunner:
                 # Whatever happened -- a clean finish, a crash, or a timeout the caller gave up on --
                 # what this run spent belongs on its row (migration 0008).
                 self._record_cost(run_id, memory.records)
+                # And the report itself, so a caller who did not wait for it can still read it.
+                self._record_result(run_id, report)
 
     # ------------------------------------------------------------------------------------- charts
 
@@ -531,12 +544,17 @@ class AgentRunner:
         if run_id is not None and seen.get("run_id") != str(run_id):
             announce(str(run_id))
             self._record_cost(str(run_id), memory.records)  # the `finally` above had no id to write to
+        report = _payload_of(result)
+        # The pipeline has already finished its own row with its own summary; this adds the report to
+        # it, so a caller who submitted without waiting reads the same answer back.
+        if run_id is not None:
+            self._record_result(str(run_id), report)
         _log.info("ask run %s finished for caller %s with status %s", run_id, caller,
                   getattr(result, "status", None))
         return RunOutcome(
             agent="ask",
             status=str(getattr(result, "status", "error")),
-            result=_payload_of(result),
+            result=report,
             usage=usage_from_steps(memory.records, self._settings.model_prices_usd_per_mtok),
             run_id=str(run_id) if run_id is not None else None,
         )
@@ -674,6 +692,37 @@ class AgentRunner:
         except Exception as exc:  # noqa: BLE001 - accounting must never cost a caller its result
             _log.warning("could not record what run %s spent (%s); migration 0008 may not be applied",
                          run_id, type(exc).__name__)
+
+    def _record_result(self, run_id: str, payload: dict[str, Any] | None) -> None:
+        """Store the agent's own JSON report on the run row, so the answer outlives the request.
+
+        A caller that submitted without waiting never receives the report over HTTP: by the time the
+        agent finishes, its request has long been answered with the run id. `GET /v1/runs/{run_id}`
+        reads the row back, so the report has to be on the row for that to be the same answer rather
+        than a summary of it.
+
+        Its own connection and its own transaction, run after the row has been finished, for the same
+        reason `_record_cost` is: a database that cannot take this must leave a finished run row
+        behind and a logged warning, not a rolled-back finish. Reported by exception type only -- a
+        driver message can carry the DSN, and so the Postgres password.
+        """
+        if payload is None:
+            return
+        from psycopg.types.json import Jsonb
+
+        from bioagents.steplog import redact_default
+
+        try:
+            conn = self._conn_factory()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(_RESULT_SQL, (Jsonb({"result": redact_default(payload)}), run_id))
+                conn.commit()
+            finally:
+                _close_quietly(conn)
+        except Exception as exc:  # noqa: BLE001 - the answer is already in hand; do not lose it
+            _log.warning("could not store the report of run %s (%s); it will not be readable at "
+                         "/v1/runs/%s", run_id, type(exc).__name__, run_id)
 
     def _finish_run_row(self, run_id: str, status: str, output: dict[str, Any]) -> None:
         """Finish the `runs` row on a fresh connection; a failure is logged by type, never raised over the result."""

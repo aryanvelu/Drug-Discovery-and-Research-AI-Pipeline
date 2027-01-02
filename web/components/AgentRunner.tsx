@@ -2,7 +2,13 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { fetchAgents, runAgent } from "@/lib/client-api";
+import {
+  ACCEPTED_STATUS,
+  fetchAgents,
+  fetchRun,
+  runAgent,
+  submittedRunId,
+} from "@/lib/client-api";
 import { useRouter } from "next/navigation";
 import { buildBody, fieldsFor, type FormField } from "@/lib/schema";
 import {
@@ -18,7 +24,7 @@ import { AgentForm } from "./AgentForm";
 import { DemoNotice } from "./DemoNotice";
 import { ErrorPanel } from "./ErrorPanel";
 import { ResultView } from "./ResultView";
-import { RunProgress } from "./RunProgress";
+import { RunProgress, useRunFeed } from "./RunProgress";
 import { AgentRail } from "./workbench/AgentRail";
 import { EmptyState } from "./workbench/EmptyState";
 import { agentNumbers, groupIdFor, groupLabel } from "./workbench/catalogue";
@@ -60,9 +66,14 @@ import { examplesFor, type FormExample } from "./workbench/examples";
  * figure nobody measured has no place beside figures that were.
  */
 
+/**
+ * A run is submitted, not awaited. `running` therefore carries the run id the API issued, which is
+ * what the progress feed and the final read are both keyed on; it is empty for the moment between
+ * the click and the submission coming back.
+ */
 type Phase =
   | { state: "idle" }
-  | { state: "running"; startedAt: number }
+  | { state: "running"; startedAt: number; runId: string }
   | { state: "done"; envelope: ApiEnvelope }
   | { state: "failed"; error: UiError };
 
@@ -273,6 +284,34 @@ export function AgentRunner({
 
   const examples = useMemo(() => examplesFor(fields), [fields]);
 
+  /** The run being followed, or an empty string when nothing is. Drives the progress subscription. */
+  const runningRunId = phase.state === "running" ? phase.runId : "";
+  const feed = useRunFeed(runningRunId);
+
+  /**
+   * When the stream says the run has finished, read its record and show it.
+   *
+   * The report is on the run row: the API writes the agent's own payload there when the run ends,
+   * precisely so a caller who did not hold a connection open for four minutes can still read the
+   * same answer. So this is one request for a row, not a second run.
+   */
+  useEffect(() => {
+    if (runningRunId.length === 0 || feed.finished.length === 0) return;
+    const controller = new AbortController();
+    void (async () => {
+      const result = await fetchRun(runningRunId, controller.signal);
+      if (controller.signal.aborted) return;
+      setPhase((current) => {
+        // A person who pressed "Stop watching", or started another run meanwhile, is not overruled.
+        if (current.state !== "running" || current.runId !== runningRunId) return current;
+        return result.ok
+          ? { state: "done", envelope: result.envelope }
+          : { state: "failed", error: result.error };
+      });
+    })();
+    return () => controller.abort();
+  }, [runningRunId, feed.finished]);
+
   async function submit(event: React.FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     // `blocked` and `noSample` are checked here as well as on the button: a form can also be
@@ -289,7 +328,7 @@ export function AgentRunner({
 
     const controller = new AbortController();
     abortRef.current = controller;
-    setPhase({ state: "running", startedAt: Date.now() });
+    setPhase({ state: "running", startedAt: Date.now(), runId: "" });
 
     const result = await runAgent(agent.name, built.body, controller.signal);
     abortRef.current = null;
@@ -297,8 +336,19 @@ export function AgentRunner({
       setPhase({ state: "idle" });
       return;
     }
-    if (result.ok) setPhase({ state: "done", envelope: result.envelope });
-    else setPhase({ state: "failed", error: result.error });
+    if (!result.ok) {
+      setPhase({ state: "failed", error: result.error });
+      return;
+    }
+    // `accepted` means the run was taken and is going: the answer comes from its permalink once the
+    // progress feed says it is finished. Any other status is a finished answer in hand already —
+    // which is what demo mode returns, since it runs nothing and has the sample to hand.
+    const runId = submittedRunId(result.envelope);
+    if (result.envelope.status === ACCEPTED_STATUS && runId.length > 0) {
+      setPhase({ state: "running", startedAt: Date.now(), runId });
+    } else {
+      setPhase({ state: "done", envelope: result.envelope });
+    }
   }
 
   function cancel(): void {
@@ -508,7 +558,13 @@ export function AgentRunner({
         ) : null}
 
         {phase.state === "running" ? (
-          <RunProgress agent={selected} startedAt={phase.startedAt} onCancel={cancel} />
+          <RunProgress
+            agent={selected}
+            startedAt={phase.startedAt}
+            runId={phase.runId}
+            feed={feed}
+            onCancel={cancel}
+          />
         ) : null}
 
         {phase.state === "failed" ? (
