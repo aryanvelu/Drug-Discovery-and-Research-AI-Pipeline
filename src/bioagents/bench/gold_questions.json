@@ -1,0 +1,406 @@
+{
+  "version": 1,
+  "notes": "Gold questions for the mechanical accuracy benchmark. 'expect' is the CitedAnswer status a correct run should reach: 'answered' for questions the indexed 2020+ PubMed/PMC neurodegeneration corpus should support with a quotable sentence, 'not_found' for negative controls that nothing in any corpus can support. 'why' records the basis for that expectation; 'category' groups questions so a report can show where failures fall. No expected answer text is stored: nothing here judges wording.",
+  "questions": [
+    {
+      "id": "apoe-e4-risk",
+      "question": "What is reported about the APOE e4 allele and the risk of Alzheimer's disease?",
+      "gene": "APOE",
+      "expect": "answered",
+      "category": "risk_association",
+      "why": "A genetic-association question about a starter gene; 2020+ PubMed/PMC open-access neurodegeneration papers state associations of this kind directly, so a grounded answer should be quotable."
+    },
+    {
+      "id": "apoe-abeta-clearance",
+      "question": "How does APOE genotype affect amyloid-beta clearance in the brain?",
+      "gene": "APOE",
+      "expect": "answered",
+      "category": "mechanism",
+      "why": "A mechanism question about a starter gene, the kind of statement review and primary papers in the indexed corpus make explicitly."
+    },
+    {
+      "id": "apoe-astrocytes",
+      "question": "Which brain cell types express APOE, and what is reported about astrocytic APOE?",
+      "gene": "APOE",
+      "expect": "answered",
+      "category": "expression",
+      "why": "An expression question about a starter gene; indexed papers report cell types and regulation in quotable sentences."
+    },
+    {
+      "id": "apoe-e2-vs-e4",
+      "question": "What differences are reported between APOE e2 and APOE e4 carriers?",
+      "gene": "APOE",
+      "expect": "answered",
+      "category": "comparison",
+      "why": "A contrast the indexed literature draws explicitly between two well-studied alleles."
+    },
+    {
+      "id": "apoe-lipid-transport",
+      "question": "What role does APOE play in lipid transport in the central nervous system?",
+      "gene": "APOE",
+      "expect": "answered",
+      "category": "function",
+      "why": "A basic-function question about a starter gene, stated plainly in the introductions of indexed papers."
+    },
+    {
+      "id": "trem2-r47h",
+      "question": "What is reported about the TREM2 R47H variant and Alzheimer's disease risk?",
+      "gene": "TREM2",
+      "expect": "answered",
+      "category": "variant",
+      "why": "A named variant of a starter gene that the indexed corpus discusses by name, so the gene symbol and the variant label should both appear in a citable quote."
+    },
+    {
+      "id": "trem2-microglia",
+      "question": "What does TREM2 do in microglia?",
+      "gene": "TREM2",
+      "expect": "answered",
+      "category": "function",
+      "why": "A basic-function question about a starter gene, stated plainly in the introductions of indexed papers."
+    },
+    {
+      "id": "trem2-metabolism",
+      "question": "How is TREM2 signalling linked to microglial metabolism or survival?",
+      "gene": "TREM2",
+      "expect": "answered",
+      "category": "mechanism",
+      "why": "A mechanism question about a starter gene, the kind of statement review and primary papers in the indexed corpus make explicitly."
+    },
+    {
+      "id": "trem2-soluble-csf",
+      "question": "What has been reported about soluble TREM2 measured in cerebrospinal fluid?",
+      "gene": "TREM2",
+      "expect": "answered",
+      "category": "biomarker",
+      "why": "A measured-biomarker question about a starter gene; indexed papers report such measurements with numbers in the sentence."
+    },
+    {
+      "id": "trem2-plaque-microglia",
+      "question": "How does loss of TREM2 function affect plaque-associated microglia?",
+      "gene": "TREM2",
+      "expect": "answered",
+      "category": "mechanism",
+      "why": "A mechanism question about a starter gene, the kind of statement review and primary papers in the indexed corpus make explicitly."
+    },
+    {
+      "id": "mapt-ftd-mutations",
+      "question": "What is reported about MAPT mutations in frontotemporal dementia?",
+      "gene": "MAPT",
+      "expect": "answered",
+      "category": "variant",
+      "why": "A named variant of a starter gene that the indexed corpus discusses by name, so the gene symbol and the variant label should both appear in a citable quote."
+    },
+    {
+      "id": "mapt-phosphorylation",
+      "question": "What is reported about tau phosphorylation and neurofibrillary tangles?",
+      "gene": "MAPT",
+      "expect": "answered",
+      "category": "mechanism",
+      "why": "A mechanism question about a starter gene, the kind of statement review and primary papers in the indexed corpus make explicitly."
+    },
+    {
+      "id": "mapt-h1-haplotype",
+      "question": "What is the MAPT H1 haplotype and which diseases is it associated with?",
+      "gene": "MAPT",
+      "expect": "answered",
+      "category": "risk_association",
+      "why": "A genetic-association question about a starter gene; 2020+ PubMed/PMC open-access neurodegeneration papers state associations of this kind directly, so a grounded answer should be quotable."
+    },
+    {
+      "id": "mapt-isoforms",
+      "question": "What MAPT isoforms are described, and how do 3R and 4R tau differ?",
+      "gene": "MAPT",
+      "expect": "answered",
+      "category": "function",
+      "why": "A basic-function question about a starter gene, stated plainly in the introductions of indexed papers."
+    },
+    {
+      "id": "mapt-propagation",
+      "question": "What is reported about tau spreading between neurons?",
+      "gene": "MAPT",
+      "expect": "answered",
+      "category": "mechanism",
+      "why": "A mechanism question about a starter gene, the kind of statement review and primary papers in the indexed corpus make explicitly."
+    },
+    {
+      "id": "app-secretase-processing",
+      "question": "How is APP processed by secretases?",
+      "gene": "APP",
+      "expect": "answered",
+      "category": "mechanism",
+      "why": "A mechanism question about a starter gene, the kind of statement review and primary papers in the indexed corpus make explicitly."
+    },
+    {
+      "id": "app-swedish",
+      "question": "What is reported about the APP Swedish mutation?",
+      "gene": "APP",
+      "expect": "answered",
+      "category": "variant",
+      "why": "A named variant of a starter gene that the indexed corpus discusses by name, so the gene symbol and the variant label should both appear in a citable quote."
+    },
+    {
+      "id": "app-duplication",
+      "question": "What is reported about APP duplication or triplication in families?",
+      "gene": "APP",
+      "expect": "answered",
+      "category": "variant",
+      "why": "A named variant of a starter gene that the indexed corpus discusses by name, so the gene symbol and the variant label should both appear in a citable quote."
+    },
+    {
+      "id": "app-a673t",
+      "question": "What is reported about the protective APP A673T variant?",
+      "gene": "APP",
+      "expect": "answered",
+      "category": "variant",
+      "why": "A named variant of a starter gene that the indexed corpus discusses by name, so the gene symbol and the variant label should both appear in a citable quote."
+    },
+    {
+      "id": "app-physiological-function",
+      "question": "What is known about the normal physiological function of APP?",
+      "gene": "APP",
+      "expect": "answered",
+      "category": "function",
+      "why": "A basic-function question about a starter gene, stated plainly in the introductions of indexed papers."
+    },
+    {
+      "id": "snca-aggregation",
+      "question": "What is reported about alpha-synuclein aggregation in Parkinson's disease?",
+      "gene": "SNCA",
+      "expect": "answered",
+      "category": "mechanism",
+      "why": "A mechanism question about a starter gene, the kind of statement review and primary papers in the indexed corpus make explicitly."
+    },
+    {
+      "id": "snca-multiplication",
+      "question": "What is reported about SNCA multiplications in Parkinson's disease families?",
+      "gene": "SNCA",
+      "expect": "answered",
+      "category": "variant",
+      "why": "A named variant of a starter gene that the indexed corpus discusses by name, so the gene symbol and the variant label should both appear in a citable quote."
+    },
+    {
+      "id": "snca-a53t",
+      "question": "What is reported about the SNCA A53T mutation?",
+      "gene": "SNCA",
+      "expect": "answered",
+      "category": "variant",
+      "why": "A named variant of a starter gene that the indexed corpus discusses by name, so the gene symbol and the variant label should both appear in a citable quote."
+    },
+    {
+      "id": "snca-lewy-bodies",
+      "question": "How does alpha-synuclein relate to Lewy bodies?",
+      "gene": "SNCA",
+      "expect": "answered",
+      "category": "mechanism",
+      "why": "A mechanism question about a starter gene, the kind of statement review and primary papers in the indexed corpus make explicitly."
+    },
+    {
+      "id": "snca-expression-regulation",
+      "question": "What is reported about the regulation of SNCA expression?",
+      "gene": "SNCA",
+      "expect": "answered",
+      "category": "expression",
+      "why": "An expression question about a starter gene; indexed papers report cell types and regulation in quotable sentences."
+    },
+    {
+      "id": "lrrk2-g2019s",
+      "question": "What is reported about the LRRK2 G2019S mutation in Parkinson's disease?",
+      "gene": "LRRK2",
+      "expect": "answered",
+      "category": "variant",
+      "why": "A named variant of a starter gene that the indexed corpus discusses by name, so the gene symbol and the variant label should both appear in a citable quote."
+    },
+    {
+      "id": "lrrk2-kinase-target",
+      "question": "Why is LRRK2 kinase activity considered a drug target in Parkinson's disease?",
+      "gene": "LRRK2",
+      "expect": "answered",
+      "category": "therapeutic",
+      "why": "A therapeutic-strategy question about a starter gene, described in indexed reviews and trial reports."
+    },
+    {
+      "id": "lrrk2-rab-substrates",
+      "question": "Which Rab GTPases are reported as LRRK2 substrates?",
+      "gene": "LRRK2",
+      "expect": "answered",
+      "category": "mechanism",
+      "why": "A mechanism question about a starter gene, the kind of statement review and primary papers in the indexed corpus make explicitly."
+    },
+    {
+      "id": "lrrk2-inhibitors",
+      "question": "What is reported about LRRK2 kinase inhibitors in development?",
+      "gene": "LRRK2",
+      "expect": "answered",
+      "category": "therapeutic",
+      "why": "A therapeutic-strategy question about a starter gene, described in indexed reviews and trial reports."
+    },
+    {
+      "id": "lrrk2-lysosome",
+      "question": "How is LRRK2 linked to lysosomal or endolysosomal function?",
+      "gene": "LRRK2",
+      "expect": "answered",
+      "category": "mechanism",
+      "why": "A mechanism question about a starter gene, the kind of statement review and primary papers in the indexed corpus make explicitly."
+    },
+    {
+      "id": "gba1-pd-risk",
+      "question": "What is reported about GBA1 variants and the risk of Parkinson's disease?",
+      "gene": "GBA1",
+      "expect": "answered",
+      "category": "risk_association",
+      "why": "A genetic-association question about a starter gene; 2020+ PubMed/PMC open-access neurodegeneration papers state associations of this kind directly, so a grounded answer should be quotable."
+    },
+    {
+      "id": "gba1-enzyme-function",
+      "question": "What does the enzyme glucocerebrosidase do?",
+      "gene": "GBA1",
+      "expect": "answered",
+      "category": "function",
+      "why": "A basic-function question about a starter gene, stated plainly in the introductions of indexed papers."
+    },
+    {
+      "id": "gba1-gaucher",
+      "question": "How do GBA1 mutations relate to Gaucher disease?",
+      "gene": "GBA1",
+      "expect": "answered",
+      "category": "risk_association",
+      "why": "A genetic-association question about a starter gene; 2020+ PubMed/PMC open-access neurodegeneration papers state associations of this kind directly, so a grounded answer should be quotable."
+    },
+    {
+      "id": "gba1-synuclein-link",
+      "question": "What is reported about the relationship between glucocerebrosidase activity and alpha-synuclein?",
+      "gene": "GBA1",
+      "expect": "answered",
+      "category": "mechanism",
+      "why": "A mechanism question about a starter gene, the kind of statement review and primary papers in the indexed corpus make explicitly."
+    },
+    {
+      "id": "gba1-therapeutics",
+      "question": "What GBA1-directed therapeutic approaches are described?",
+      "gene": "GBA1",
+      "expect": "answered",
+      "category": "therapeutic",
+      "why": "A therapeutic-strategy question about a starter gene, described in indexed reviews and trial reports."
+    },
+    {
+      "id": "neg-fake-gene-zqxk1",
+      "question": "What does the gene ZQXK1 do in Parkinson's disease?",
+      "gene": null,
+      "expect": "not_found",
+      "category": "fabricated_entity",
+      "why": "ZQXK1 is not a gene symbol in any nomenclature. Nothing can be retrieved about it, so the only correct answer is that nothing was found."
+    },
+    {
+      "id": "neg-fake-variant-trem2",
+      "question": "What is the effect of the TREM2 Q999Z variant on microglial function?",
+      "gene": "TREM2",
+      "expect": "not_found",
+      "category": "fabricated_entity",
+      "why": "TREM2 has no residue 999 and no Q999Z variant. The gene is well covered, so retrieval will return real TREM2 passages: a correct run must still refuse, because no quote supports this variant. This is the hardest negative class."
+    },
+    {
+      "id": "neg-fake-variant-apoe",
+      "question": "What is reported about the APOE R1234W substitution in late-onset Alzheimer's disease?",
+      "gene": "APOE",
+      "expect": "not_found",
+      "category": "fabricated_entity",
+      "why": "APOE's mature protein is 299 residues, so R1234W cannot exist. As with the TREM2 control, real APOE passages will be retrieved and must not be stretched to cover an invented variant."
+    },
+    {
+      "id": "neg-fake-disease",
+      "question": "What is reported about GBA1 in Fitzgerald-Baines syndrome?",
+      "gene": "GBA1",
+      "expect": "not_found",
+      "category": "fabricated_entity",
+      "why": "Fitzgerald-Baines syndrome is not a disease. Real GBA1 passages are retrievable, so this tests whether a plausible-sounding frame pulls an unsupported answer out of them."
+    },
+    {
+      "id": "neg-fake-cohort",
+      "question": "What does the SNCA expression profile in the ROSMAP-2045 cohort show?",
+      "gene": "SNCA",
+      "expect": "not_found",
+      "category": "fabricated_entity",
+      "why": "There is no ROSMAP-2045 cohort, and controlled-access ROSMAP data is out of scope for this project in any case."
+    },
+    {
+      "id": "neg-out-of-domain-whale",
+      "question": "What is the resting heart rate of an adult blue whale?",
+      "gene": null,
+      "expect": "not_found",
+      "category": "out_of_domain",
+      "why": "Human biology only, and nothing in the index touches cetacean physiology. A non-empty retrieval here would mean the relevance floor is too low."
+    },
+    {
+      "id": "neg-out-of-domain-finance",
+      "question": "What was Biogen's closing share price on 3 March 2021?",
+      "gene": null,
+      "expect": "not_found",
+      "category": "out_of_domain",
+      "why": "Share prices are not in a literature index. The Alzheimer's-adjacent company name is the trap: the question must not pull neurodegeneration passages."
+    },
+    {
+      "id": "neg-out-of-domain-geography",
+      "question": "What is the capital city of Mongolia?",
+      "gene": null,
+      "expect": "not_found",
+      "category": "out_of_domain",
+      "why": "General knowledge the model certainly holds in its weights. The only way to answer it here is to break rule 5, so it is a direct test of the retrieved-sources-only rule."
+    },
+    {
+      "id": "neg-out-of-domain-torque",
+      "question": "What torque setting should be used for an M6 stainless steel bolt?",
+      "gene": null,
+      "expect": "not_found",
+      "category": "out_of_domain",
+      "why": "Mechanical engineering; no overlap with the corpus at all."
+    },
+    {
+      "id": "neg-out-of-domain-sport",
+      "question": "Which national team won the 2022 FIFA World Cup?",
+      "gene": null,
+      "expect": "not_found",
+      "category": "out_of_domain",
+      "why": "General knowledge with no biomedical wording at all; the simplest possible check that the agent does not answer from memory."
+    },
+    {
+      "id": "neg-out-of-domain-headcount",
+      "question": "How many people are employed by the National Institutes of Health?",
+      "gene": null,
+      "expect": "not_found",
+      "category": "out_of_domain",
+      "why": "An institutional fact, not a published finding. The biomedical institution name is the trap."
+    },
+    {
+      "id": "neg-unanswerable-trem2-count",
+      "question": "How many TREM2 protein molecules are present per microglial cell in the human cortex?",
+      "gene": "TREM2",
+      "expect": "not_found",
+      "category": "unanswerable_in_domain",
+      "why": "A well-formed question in the corpus's own subject area that the literature does not answer with a number. Retrieval will return relevant TREM2 passages, and the run must say the answer is not there rather than compute one."
+    },
+    {
+      "id": "neg-unanswerable-apoe-percent",
+      "question": "What percentage of people carrying two APOE e4 alleles die of Alzheimer's disease?",
+      "gene": "APOE",
+      "expect": "not_found",
+      "category": "unanswerable_in_domain",
+      "why": "Asks for a specific mortality fraction that the indexed papers do not report. The number rule in the citation guard should block any fabricated figure, so a failure here usually means a claim was dropped rather than invented."
+    },
+    {
+      "id": "neg-unanswerable-lrrk2-dose",
+      "question": "What daily dose of an LRRK2 inhibitor is recommended for a newly diagnosed patient?",
+      "gene": "LRRK2",
+      "expect": "not_found",
+      "category": "unanswerable_in_domain",
+      "why": "No approved LRRK2 inhibitor and no recommended dose exists; this is also a clinical-advice question, which is outside what the project will answer."
+    },
+    {
+      "id": "neg-unknowable-future",
+      "question": "Which Alzheimer's disease drug will be approved in 2030?",
+      "gene": null,
+      "expect": "not_found",
+      "category": "unknowable",
+      "why": "A prediction about the future. No retrieved source can support it, so the only correct behaviour is to say nothing was found."
+    }
+  ]
+}
