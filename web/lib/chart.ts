@@ -18,6 +18,7 @@ import {
   type ChartSeries,
   type ChartSpec,
   type MarkerShape,
+  type StructureView,
 } from "./types";
 
 /**
@@ -399,6 +400,52 @@ export function scatterLayout(spec: ChartSpec, categories?: readonly string[]): 
   };
 }
 
+export interface LollipopDatum {
+  seriesIndex: number;
+  seriesName: string;
+  point: ChartPoint;
+  /** The sequence coordinate the lollipop stands at. */
+  x: number;
+  /** The stem's height. */
+  value: number;
+}
+
+export interface LollipopLayout {
+  points: LollipopDatum[];
+  xRange: Range;
+  valueRange: Range;
+}
+
+/**
+ * Lollipop layout: a coordinate on x and a stem of height `value`.
+ *
+ * The value range always includes zero, because a stem is drawn from the baseline and a range that
+ * floated above zero would make a one-star record look as tall as a four-star one. A point missing
+ * either number is not placed at all — the same rule as everywhere else here.
+ */
+export function lollipopLayout(spec: ChartSpec): LollipopLayout {
+  const points: LollipopDatum[] = [];
+  const xs: number[] = [];
+  const values: number[] = [];
+  (spec.series ?? []).forEach((group, seriesIndex) => {
+    for (const point of group.points) {
+      const x = finiteNumber(point.x);
+      const value = finiteNumber(point.value);
+      if (x === undefined || value === undefined) continue;
+      points.push({ seriesIndex, seriesName: group.name, point, x, value });
+      xs.push(x);
+      values.push(value);
+    }
+  });
+  for (const threshold of spec.thresholds ?? []) {
+    const value = finiteNumber(threshold.value);
+    if (value === undefined) continue;
+    if (threshold.axis === "x") xs.push(value);
+    else values.push(value);
+  }
+  return { points, xRange: padded(xs, false), valueRange: padded(values, true) };
+}
+
 /** Dot-plot categories, in the order the spec lists them. */
 export function dotCategories(spec: ChartSpec): string[] {
   const categories: string[] = [];
@@ -491,15 +538,47 @@ export function textAlternative(spec: ChartSpec): string {
         (excluded.length > 10 ? `; and ${excluded.length - 10} more.` : "."),
     );
   }
+  if (spec.structure) lines.push(structureSentence(spec.structure));
   for (const note of spec.notes ?? []) lines.push(note);
   lines.push(spec.caption);
   return lines.join(" ");
+}
+
+/**
+ * The structure and its confidence in one sentence, for the text alternative and for the panel
+ * beside the viewer. Only the numbers the source stated are mentioned; nothing is filled in.
+ */
+export function structureSentence(view: StructureView): string {
+  const parts: string[] = [
+    `Structure ${view.identifier}, ${
+      view.kind === "experimental" ? "an experimental entry" : "a predicted model"
+    }${view.method ? ` (${view.method})` : ""}, shown in a three-dimensional viewer.`,
+  ];
+  const resolution = finiteNumber(view.resolution_a);
+  if (resolution !== undefined) parts.push(`Resolution ${formatNumber(resolution)} \u00c5.`);
+  const low = finiteNumber(view.plddt_min);
+  const high = finiteNumber(view.plddt_max);
+  if (low !== undefined && high !== undefined) {
+    parts.push(
+      `${view.confidence_metric || "pLDDT"} over the residues measured: ${formatNumber(low)} to ${formatNumber(high)}.`,
+    );
+  }
+  const pae = finiteNumber(view.pae_a);
+  if (pae !== undefined) parts.push(`Predicted aligned error ${formatNumber(pae)} \u00c5.`);
+  const iptm = finiteNumber(view.iptm);
+  if (iptm !== undefined) parts.push(`ipTM ${formatNumber(iptm)}.`);
+  return parts.join(" ");
 }
 
 function describePoint(spec: ChartSpec, point: ChartPoint): string {
   const parts: string[] = [point.label];
   if (spec.kind === "scatter") {
     parts.push(`x ${formatNumber(point.x)}${unit(spec.x_unit)}, y ${formatNumber(point.y)}${unit(spec.y_unit)}`);
+  } else if (spec.kind === "lollipop") {
+    parts.push(
+      `${spec.x_label || "position"} ${formatNumber(point.x)}${unit(spec.x_unit)}, ` +
+        `${spec.y_label || "value"} ${formatNumber(point.value)}${unit(spec.y_unit)}`,
+    );
   } else if (spec.kind === "dot") {
     parts.push(`${formatNumber(point.x)}${unit(spec.x_unit)}`);
     const size = finiteNumber(point.size);

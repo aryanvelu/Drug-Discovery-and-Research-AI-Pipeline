@@ -1576,6 +1576,169 @@ def cmd_tools(args: argparse.Namespace, deps: Deps) -> int:
     return 0
 
 
+def _figure_gtex(deps: Deps, identity: Any, args: argparse.Namespace) -> Any:
+    """GTEx medians per tissue for this gene, as a chart spec."""
+    from bioagents.genomics.gtex import median_gene_expression
+    from bioagents.genomics.ids import gtex_gencode_id
+    from bioagents.viz import gtex_tissue_expression_spec
+
+    http = _genomics_http(deps)
+    gencode_id = gtex_gencode_id(http, identity.ensembl_id, args.gtex_dataset)
+    if gencode_id is None:
+        raise LookupError(f"GTEx {args.gtex_dataset} does not list {identity.ensembl_id}")
+    expression = median_gene_expression(http, gencode_id, dataset_id=args.gtex_dataset)
+    return gtex_tissue_expression_spec(expression, top_n=args.tissues)
+
+
+def _figure_variants(deps: Deps, identity: Any, args: argparse.Namespace) -> Any:
+    """The ClinVar records of the variants named on the command line, as a lollipop spec."""
+    from bioagents.variants.clinvar import clinvar_lookup
+    from bioagents.variants.models import DISCLAIMER, VariantQuery
+    from bioagents.variants.normalise import normalise_variant, variant_http_client
+    from bioagents.viz import variant_lollipop_spec
+
+    http = _shared(deps, "variants",
+                   lambda: variant_http_client(deps.settings, _http_cache(deps, "variants")))
+    records: list[dict[str, Any]] = []
+    transcript = ""
+    for text in args.variant:
+        variant = normalise_variant(
+            http, VariantQuery(text=text, gene=identity.symbol, numbering=args.numbering),
+            structure_http=_structure_http(deps),
+        )
+        if variant is None:
+            print(f"    {text}: not found by the normalisers, so it has no allele to place")
+            continue
+        found, _release, _checked = clinvar_lookup(http, variant)
+        transcript = transcript or (variant.transcript or "")
+        records.append({
+            "variant": variant.model_dump(mode="json"),
+            "clinvar": [record.model_dump(mode="json") for record in found],
+        })
+    return variant_lollipop_spec({
+        "gene": identity.symbol,
+        "transcript": transcript,
+        # ClinVar's own records, quoted: a curated external record is the `database` tier.
+        "evidence_tier": "database",
+        "disclaimer": DISCLAIMER,
+        "evidence": records,
+    })
+
+
+def _figure_structure(deps: Deps, identity: Any, args: argparse.Namespace) -> Any:
+    """The best structure this protein has, with a distance measured on it when two residues are named."""
+    from bioagents.structure.geometry import ResidueTarget, StructureFileStore, measure_geometry
+    from bioagents.structure.sources import find_structures
+    from bioagents.viz import structure_view_spec
+
+    if not identity.uniprot_ids:
+        raise LookupError(f"HGNC lists no UniProt accession for {identity.symbol}")
+    accession = identity.uniprot_ids[0]
+    http = _structure_http(deps)
+    hits = find_structures(http, accession)
+    if not hits:
+        raise LookupError(f"neither the PDB nor AlphaFold DB has a structure for {accession}")
+    # Experimental entries come first, and many of them are a fragment: a residue the whole protein
+    # has can be absent from the crystal, which stops the measurement rather than faking it.
+    # `--predicted` asks for the AlphaFold model, which covers the sequence UniProt holds.
+    wanted = "predicted" if args.predicted else "experimental"
+    hit = next((candidate for candidate in hits if candidate.kind == wanted), hits[0])
+    store = StructureFileStore(http, deps.cache_dir / "structures")
+    if not args.residues:
+        resolved, _path = store.resolve(hit.kind, hit.identifier, uniprot_id=accession)
+        return structure_view_spec({"structure": resolved.model_dump(mode="json")})
+    targets = [_residue_target(ResidueTarget, text) for text in args.residues[:2]]
+    if len(targets) != 2:
+        raise ValueError("--residues needs two residues, e.g. --residues R176 --residues C130")
+    report = measure_geometry(
+        http, store, uniprot_id=accession, kind=hit.kind, identifier=hit.identifier,
+        target_a=targets[0], target_b=targets[1],
+    )
+    payload = report.model_dump(mode="json")
+    payload["structure"] = store.resolve(
+        hit.kind, hit.identifier, uniprot_id=accession)[0].model_dump(mode="json")
+    return structure_view_spec(payload)
+
+
+def _residue_target(target_type: Any, text: str) -> Any:
+    """`R176` as the residue target agent 6's numbering guard checks (letter, then UniProt position)."""
+    cleaned = (text or "").strip().upper()
+    if len(cleaned) < 2 or not cleaned[1:].isdigit():
+        raise ValueError(f"not a residue: {text!r} (expected a letter then a position, e.g. R176)")
+    return target_type(wild_type=cleaned[0], uniprot_position=int(cleaned[1:]))
+
+
+def _figure_publications(deps: Deps, identity: Any, args: argparse.Namespace) -> Any:
+    """Publication years of the PubMed records this gene's query returns, as a timeline spec."""
+    from bioagents.literature.ncbi import NCBIClient
+    from bioagents.literature.pubmed import fetch_articles, search_pubmed
+    from bioagents.viz import publication_year_spec
+
+    key = deps.settings.ncbi_api_key
+    client = NCBIClient(deps.settings.ncbi_email, key.get_secret_value() if key else None)
+    query = args.query or f"{identity.symbol}[Title/Abstract]"
+    pmids = search_pubmed(client, query, max_results=args.papers, min_year=args.min_year)
+    articles = fetch_articles(client, pmids, min_year=args.min_year)
+    return publication_year_spec({
+        "evidence_tier": "literature",
+        "source": f"PubMed, {query}, {args.min_year} onwards ({len(articles)} record(s) read)",
+        "documents": [
+            {"pub_year": article.pub_year, "title": article.title, "pmid": article.pmid}
+            for article in articles
+        ],
+    })
+
+
+def cmd_figures(args: argparse.Namespace, deps: Deps) -> int:
+    """Build the four figure kinds from the live sources and write each as SVG and as its spec.
+
+    No database, no embedder and no Claude call: every number comes from a source this project
+    already reads. One figure per source -- GTEx medians by tissue, the ClinVar records of the
+    variants named on the command line, the structure this protein has with a distance measured on
+    it, and the publication years of the PubMed records the query returns.
+
+    Each figure is written twice: `<name>.svg` is what a report embeds and `<name>.json` is the spec
+    a browser draws, so the picture and the interactive figure provably carry the same numbers. A
+    source that cannot be read loses its own figure and no other, and the exit code is 0 only when
+    all four carry data.
+    """
+    from bioagents.genomics.ids import resolve_gene_identity
+    from bioagents.viz import render_svg
+
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    identity = resolve_gene_identity(_genomics_http(deps), args.gene)
+    if identity is None:
+        print(f"{args.gene} is not a symbol HGNC resolves, so no figure can name a gene.")
+        return 1
+    print(f"gene: {identity.symbol}  HGNC {identity.hgnc_id}  Ensembl {identity.ensembl_id}")
+    print(f"writing to {out_dir}\n")
+
+    builders = (
+        ("gtex-tissue-expression", _figure_gtex),
+        ("variant-lollipop", _figure_variants),
+        ("structure-view", _figure_structure),
+        ("publications-per-year", _figure_publications),
+    )
+    with_data = 0
+    for name, build in builders:
+        try:
+            spec = build(deps, identity, args)
+        except Exception as exc:  # noqa: BLE001 - one source being down must not lose the others
+            print(f"  {name}: not built ({type(exc).__name__}: {_safe_detail(exc)})")
+            continue
+        (out_dir / f"{name}.json").write_text(spec.model_dump_json(indent=2), encoding="utf-8")
+        (out_dir / f"{name}.svg").write_bytes(render_svg(spec))
+        drawn = sum(len(series.points) for series in spec.series)
+        if spec.has_data and not spec.empty_reason:
+            with_data += 1
+            print(f"  {name}: {spec.kind}, {drawn} point(s) drawn, {len(spec.excluded)} excluded")
+        else:
+            print(f"  {name}: nothing to draw -- {spec.empty_reason}")
+    print(f"\n{with_data} of {len(builders)} figures carry data.")
+    return 0 if with_data == len(builders) else 1
+
+
 def _safe_detail(exc: BaseException, limit: int = 90) -> str:
     """One short line about a failure, with anything secret-shaped masked first.
 
@@ -1850,6 +2013,8 @@ def _add_no_curate(parser: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from bioagents.genomics.ids import DEFAULT_GTEX_DATASET
+
     parser = argparse.ArgumentParser(
         prog="python -m bioagents",
         description="Run one agent of the Drug Discovery and Research AI Pipeline.",
@@ -1888,6 +2053,33 @@ def build_parser() -> argparse.ArgumentParser:
     tools.add_argument("--condition", default=None, help="disease name for --trials (full name, not an abbreviation)")
     tools.add_argument("--limit", type=int, default=5)
     tools.set_defaults(func=cmd_tools)
+
+    figures = subs.add_parser(
+        "figures",
+        help="build the four figure kinds from the live sources and write them as SVG and JSON "
+             "(no database, no Claude call)",
+    )
+    figures.add_argument("gene", help="a gene symbol, e.g. APOE")
+    figures.add_argument("--out", default="figures", help="directory to write into (default: figures)")
+    figures.add_argument("--variant", action="append", default=[],
+                         help="a variant for the lollipop, e.g. 'NM_000041.4:c.526C>T'; repeat it")
+    figures.add_argument("--numbering", default="hgvs", choices=["hgvs", "genomic", "rsid", "legacy_protein"],
+                         help="how --variant is written (default: hgvs)")
+    figures.add_argument("--residues", action="append", default=[],
+                         help="two residues to measure between, e.g. --residues R176 --residues C130")
+    figures.add_argument("--predicted", action="store_true",
+                         help="measure on the AlphaFold model rather than an experimental entry, which "
+                              "is often a fragment that does not contain the residues asked for")
+    figures.add_argument("--gtex-dataset", default=DEFAULT_GTEX_DATASET,
+                         help=f"GTEx dataset id (default: {DEFAULT_GTEX_DATASET})")
+    figures.add_argument("--tissues", type=int, default=25, help="how many tissues to draw (default: 25)")
+    figures.add_argument("--query", default=None,
+                         help="PubMed query for the timeline (default: the gene in title or abstract)")
+    figures.add_argument("--papers", type=int, default=100,
+                         help="how many PubMed records to read for the timeline (default: 100)")
+    figures.add_argument("--min-year", type=int, default=2020,
+                         help="earliest publication year to read (default: 2020)")
+    figures.set_defaults(func=cmd_figures)
 
     ask = subs.add_parser("ask", help="agents 1-4: answer a question from the literature, with citations")
     ask.add_argument("question")

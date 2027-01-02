@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Final, Literal
 
@@ -35,7 +36,12 @@ logger = logging.getLogger(__name__)
 # ------------------------------------------------------------------------------------- vocabulary
 
 #: What the renderer should draw. `none` is an explicitly empty chart (see `no_data_spec`).
-ChartKind = Literal["bar", "barh", "stacked_bar", "scatter", "dot", "none"]
+#:
+#: `lollipop` places each point at a sequence coordinate on x with a stem whose height is `value`.
+#: `structure` is a set of measurements taken on one structure, which a viewer shows in three
+#: dimensions and a static renderer draws as the measured distances; `ChartSpec.structure` says
+#: which coordinate file the viewer loads.
+ChartKind = Literal["bar", "barh", "stacked_bar", "scatter", "dot", "lollipop", "structure", "none"]
 
 #: Shapes, so a series is distinguishable without colour (accessibility).
 MarkerShape = Literal["circle", "square", "triangle", "diamond", "cross"]
@@ -120,6 +126,34 @@ class ThresholdLine(BaseModel):
     label: str = Field(default="", max_length=120)
 
 
+class StructureView(BaseModel):
+    """Which coordinate file a three-dimensional viewer should load, and the source's confidence in it.
+
+    `url` is the URL the structure source itself returned, never one built here: an AlphaFold DB
+    URL assembled from an accession answers 404 (see `bioagents.structure.sources`). `file_format`
+    is that source's own format name (`mmcif`, `pdb`, `bcif`), which is also what a viewer is told.
+
+    The confidence fields are whichever of pLDDT, PAE and ipTM the source states, and the resolution
+    and method of an experimental entry. They travel with the structure so that a measurement taken
+    on it is never shown without the confidence that qualifies it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    identifier: str = Field(min_length=1, max_length=120)
+    kind: Literal["experimental", "predicted"]
+    url: str = Field(min_length=1, max_length=2000)
+    file_format: str = Field(min_length=1, max_length=24)
+    version: str = Field(default="", max_length=64)
+    method: str = Field(default="", max_length=120)
+    resolution_a: float | None = Field(default=None, ge=0.0)
+    confidence_metric: str = Field(default="", max_length=64)
+    plddt_min: float | None = None
+    plddt_max: float | None = None
+    pae_a: float | None = None
+    iptm: float | None = None
+
+
 class ChartSpec(BaseModel):
     """Everything needed to draw one chart, and nothing about how it is drawn.
 
@@ -146,9 +180,16 @@ class ChartSpec(BaseModel):
     y_unit: str = Field(default="", max_length=64)
     size_legend: str = Field(default="", max_length=200)
     colour_legend: str = Field(default="", max_length=200)
-    #: The verified claims this chart is evidence for, by `VerifiedClaim.citation_ids` entry. Empty means
-    #: no claim in the answer rests on these numbers.
+    #: The verified claims this figure was named as evidence for, by `VerifiedClaim.citation_ids`
+    #: entry: database `citations.id` values, never positions in `CitedAnswer.claims`, which shift.
+    #: Only a caller holding both the figure and the verified claims can say which claims rest on
+    #: which numbers, so this is set by that caller (`with_supported_claims`) rather than by a
+    #: builder, which sees numbers and no claims. **Empty therefore means no claim was named for this
+    #: figure, which is not the same as no claim resting on these numbers.**
     supports_claim_ids: list[int] = Field(default_factory=list)
+    #: Which coordinate file a three-dimensional viewer loads for a `structure` chart, and the
+    #: confidence the structure's source states. None on every other kind.
+    structure: StructureView | None = None
     #: Non-empty means there is nothing to draw and this text says why.
     empty_reason: str = Field(default="", max_length=400)
 
@@ -167,6 +208,10 @@ class ChartSpec(BaseModel):
             "stacked_bar": ("value",),
             "scatter": ("x", "y"),
             "dot": ("x",),
+            # A lollipop is placed by its coordinate and drawn as a stem of height `value`.
+            "lollipop": ("x", "value"),
+            # A structure chart's points are the distances measured on it.
+            "structure": ("value",),
             "none": (),
         }[self.kind]
         for series in self.series:
@@ -226,6 +271,37 @@ def build_caption(source: str, tier: str, extra: Iterable[str] = ()) -> str:
     parts = [f"Source: {source or 'not stated by the source'}.", f"Evidence tier: {tier_wording(tier)}."]
     parts.extend(part.strip() for part in extra if part and part.strip())
     return " ".join(parts)
+
+
+def claim_support_ids(claims: Iterable[Any]) -> list[int]:
+    """The `citations.id` values the given verified claims rest on, de-duplicated, first seen first.
+
+    Takes `VerifiedClaim`s or their dict views and reads `citation_ids` off each. Those are database
+    ids: a figure that carries them still names the same evidence after the claim list is reordered,
+    which a position could not do. An id that is not a positive integer is a reading this function
+    will not guess at, so it raises rather than dropping it quietly.
+    """
+    found: list[int] = []
+    for claim in claims:
+        row = _as_mapping(claim)
+        ids = row.get("citation_ids")
+        if isinstance(ids, (str, bytes)) or not isinstance(ids, Sequence):
+            raise TypeError(f"citation_ids must be a sequence of database ids, got {type(ids).__name__}")
+        for value in ids:
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"not a citations.id: {value!r}")
+            if value not in found:
+                found.append(value)
+    return found
+
+
+def with_supported_claims(spec: ChartSpec, claims: Iterable[Any]) -> ChartSpec:
+    """`spec` again, naming the verified claims it is evidence for in `supports_claim_ids`.
+
+    A builder sees numbers and no claims, so it cannot fill this in; the caller that holds both the
+    figure and the run's verified claims can, and this is how. The spec itself is not modified.
+    """
+    return spec.model_copy(update={"supports_claim_ids": claim_support_ids(claims)})
 
 
 def _notes_from(data: Mapping[str, Any], *keys: str, limit: int = MAX_NOTES) -> list[str]:
@@ -1039,4 +1115,524 @@ def trials_landscape_spec(
         data_source=_text(source, 400),
         evidence_tier=tier,
         y_unit="trials",
+    )
+
+
+# ------------------------------------------------------------- 7. GTEx tissue expression (agent 5)
+
+#: How many tissues one panel draws. GTEx lists about fifty; beyond this the bars stop being legible,
+#: and the ones not drawn are counted in a note rather than dropped without trace.
+MAX_TISSUES: Final = 25
+
+
+def gtex_tissue_expression_spec(
+    expression: Any, *, top_n: int = MAX_TISSUES, title: str | None = None
+) -> ChartSpec:
+    """Median expression of one gene in each GTEx tissue, highest first.
+
+    Takes a `bioagents.genomics.gtex.GtexExpression` or its mapping: `tissues` are `TissueMedian`
+    rows (`tissue_site_detail_id`, `median`, `unit`), while `dataset_id`, `gencode_version`,
+    `gencode_id` and `gtex_symbol` say what was looked up. GTEx's own `donors` sentence and its
+    required `attribution` go into the caption, so the healthy-donor reading travels with the
+    picture: these medians describe baseline expression and are never evidence about a disease.
+
+    Tissue names are GTEx's own ids with their underscores written as spaces, which is what makes a
+    forty-character name readable sideways; no character is dropped. `found: false` means this
+    dataset does not list the id asked for, which is not evidence that the gene is unexpressed, so
+    the source's own sentence about that becomes the empty chart's reason.
+    """
+    data = _as_mapping(expression)
+    tier = str(data.get("evidence_tier") or "")
+    dataset = _text(data.get("dataset_id"), 48)
+    gencode_version = _text(data.get("gencode_version"), 24)
+    source = ", ".join(
+        part for part in ("GTEx Portal", dataset,
+                          f"GENCODE {gencode_version}" if gencode_version else "") if part
+    )
+    symbol = _text(data.get("gtex_symbol"), 32) or _text(data.get("gencode_id"), 40)
+    heading = title or (
+        f"{symbol} median expression by tissue" if symbol else "Median expression by tissue"
+    )
+    # GTEx requires its attribution beside its numbers, and the healthy-donor sentence is the one
+    # thing that stops a reader taking a tissue median for a disease result. Both are mandatory.
+    caveats = _notes_from(data, "donors", "attribution")
+    rows = _rows(data.get("tissues"))
+    if not rows:
+        stated = _text(data.get("note"), 200) if not data.get("found") else ""
+        return no_data_spec(
+            "barh", heading, stated or "this GTEx result lists no tissue median",
+            source=source, tier=tier, x_label="median expression", y_label="tissue",
+            notes=caveats + _notes_from(data, "note", limit=MAX_MANDATORY_NOTES),
+        )
+
+    points: list[ChartPoint] = []
+    excluded: list[ChartPoint] = []
+    unit = ""
+    for row in rows:
+        label = _text(str(row.get("tissue_site_detail_id") or "").replace("_", " "), 48)
+        label = label or "unnamed tissue"
+        median = _number(row.get("median"))
+        if median is None:
+            excluded.append(
+                ChartPoint(label=label, reason="GTEx reported no median for this tissue")
+            )
+            continue
+        unit = unit or _text(row.get("unit"), 16)
+        points.append(ChartPoint(label=label, value=median))
+    ordered = sorted(points, key=lambda point: (-(point.value or 0.0), point.label))
+    drawn = ordered[:top_n]
+    notes: list[str] = []
+    if len(ordered) > len(drawn):
+        notes.append(
+            f"{len(ordered) - len(drawn)} further tissue(s) were measured and are not drawn; the "
+            f"{len(drawn)} with the highest median are."
+        )
+    notes.extend(_notes_from(data, "note", limit=MAX_MANDATORY_NOTES))
+    kept_excluded, cut_notes = _clip_excluded(excluded)
+    notes.extend(cut_notes)
+    return ChartSpec(
+        kind="barh",
+        title=heading,
+        caption=build_caption(source, tier, caveats),
+        x_label="median expression",
+        y_label="tissue (GTEx tissue id)",
+        series=[ChartSeries(name=symbol or "median expression", points=_deduplicate_labels(drawn))],
+        excluded=kept_excluded,
+        notes=_capped_notes(notes),
+        data_source=_text(source, 400),
+        evidence_tier=tier,
+        x_unit=unit,
+    )
+
+
+# ---------------------------------------------------------------- 8. variant lollipop (agent 7)
+
+#: The residue number inside an HGVS protein name: "p.Arg176Cys", "p.(Arg176Cys)" and "p.R176C" all
+#: give 176. Anything this does not match has no position to place a lollipop at.
+_PROTEIN_POSITION_RE: Final = re.compile(r"p\.\(?(?:[A-Za-z]{3}|[A-Za-z*])(\d{1,6})")
+
+
+def _protein_position(hgvs_p: str) -> int | None:
+    """The residue number an HGVS protein name changes, or None when it states none."""
+    match = _PROTEIN_POSITION_RE.search(hgvs_p or "")
+    return int(match.group(1)) if match is not None else None
+
+
+def _protein_change(hgvs_p: str) -> str:
+    """The `p.` part of an HGVS protein name, without the accession in front of it."""
+    text = (hgvs_p or "").strip()
+    _, separator, change = text.rpartition(":")
+    return _text(change if separator else text, 48)
+
+
+def _evidence_rows(value: Any) -> list[Mapping[str, Any]]:
+    """One or many evidence records as mappings; anything that is neither raises, never vanishes."""
+    if value is None:
+        return []
+    if isinstance(value, (Mapping, BaseModel)):
+        return [_as_mapping(value)]
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return [_as_mapping(item) for item in value]
+    raise TypeError(f"expected variant evidence records, got {type(value).__name__}")
+
+
+def variant_lollipop_spec(report: Any, *, title: str | None = None) -> ChartSpec:
+    """One lollipop per ClinVar record, at the residue it changes, coloured by ClinVar's own label.
+
+    Takes a mapping carrying `evidence`: agent 7's `VariantEvidence` records (one, or the list a run
+    holds). Each carries its `variant` (a `NormalisedVariant`, whose `hgvs_p` gives the residue
+    number) and its `clinvar` records. `gene` and `transcript` name the protein the positions are on.
+
+    **The classification shown is ClinVar's, quoted.** A series is named with the label ClinVar
+    published, character for character; nothing here computes, assigns or re-words a pathogenicity,
+    which is agent 7's rule and this figure's. The stem height is ClinVar's review-status star count,
+    so how well reviewed a record is can be read beside what it says -- it is not a measure of
+    effect, and the note says so. An allele ClinVar lists no record for is excluded with that reason,
+    because a missing record is a gap in the evidence and never a benign call.
+    """
+    data = _as_mapping(report)
+    tier = str(data.get("evidence_tier") or "")
+    gene = _text(data.get("gene"), 32)
+    transcript = _text(data.get("transcript"), 48)
+    heading = title or (
+        f"{gene} variants by ClinVar clinical significance" if gene
+        else "Variants by ClinVar clinical significance"
+    )
+    rows = _evidence_rows(data.get("evidence"))
+    by_classification: dict[str, list[ChartPoint]] = {}
+    excluded: list[ChartPoint] = []
+    release = ""
+    conflicting = 0
+    for entry in rows:
+        variant = entry.get("variant")
+        variant_row: Mapping[str, Any] = variant if isinstance(variant, Mapping) else {}
+        hgvs_p = str(variant_row.get("hgvs_p") or "")
+        name = (
+            _protein_change(hgvs_p)
+            or _text(variant_row.get("hgvs_c"), 48)
+            or _text(variant_row.get("hgvs_g"), 48)
+            or "unnamed allele"
+        )
+        position = _protein_position(hgvs_p)
+        if position is None:
+            excluded.append(ChartPoint(label=name, reason=(
+                "no residue number could be read from this allele's HGVS protein name, so it has no "
+                "position on the protein axis"
+            )))
+            continue
+        records = _rows(entry.get("clinvar"))
+        if not records:
+            excluded.append(ChartPoint(label=name, reason=(
+                "ClinVar lists no record for this allele in this run: a gap in the evidence, not a "
+                "classification"
+            )))
+            continue
+        for record in records:
+            stars = _number(record.get("stars"))
+            if stars is None:
+                excluded.append(ChartPoint(label=name, reason=(
+                    "ClinVar's review status for this record carries no star count, so the record has "
+                    "no stem height"
+                )))
+                continue
+            classification = (
+                _text(record.get("classification"), 64) or "no classification stated by ClinVar"
+            )
+            release = release or _text(record.get("release"), 64)
+            if record.get("conflicting"):
+                conflicting += 1
+            variation_id = _text(record.get("variation_id"), 24)
+            detail = ", ".join(part for part in (
+                f"ClinVar variation {variation_id}" if variation_id else "",
+                _text(record.get("review_status"), 64),
+                f"{int(stars)} star(s)",
+            ) if part)
+            by_classification.setdefault(classification, []).append(
+                ChartPoint(label=name, x=float(position), value=stars, note=detail)
+            )
+    source = ", ".join(part for part in (
+        "ClinVar", f"release {release}" if release else "",
+        f"positions on {transcript}" if transcript else "",
+    ) if part)
+    kept_excluded, cut_notes = _clip_excluded(excluded)
+    if not by_classification:
+        return no_data_spec(
+            "lollipop", heading,
+            "no allele in this result has both a residue number and a ClinVar record",
+            source=source, tier=tier,
+            x_label="residue position in the protein", y_label="ClinVar review status",
+            notes=_notes_from(data, "disclaimer", "caveats", limit=MAX_MANDATORY_NOTES) + cut_notes,
+            excluded=kept_excluded,
+        )
+
+    notes = [
+        "Clinical significance is ClinVar's own label, quoted; this pipeline does not classify a "
+        "variant.",
+        "A stem's height is ClinVar's review-status star count (0-4): how well reviewed the record "
+        "is, not how strong the effect is.",
+    ]
+    if conflicting:
+        notes.append(
+            f"ClinVar flags {conflicting} of these record(s) as having conflicting interpretations."
+        )
+    notes.extend(_notes_from(data, "disclaimer", "caveats", limit=MAX_MANDATORY_NOTES))
+    notes.extend(cut_notes)
+    series = [
+        ChartSeries(
+            name=classification,
+            points=_deduplicate_labels(sorted(points, key=lambda point: (point.x or 0.0, point.label))),
+        )
+        for classification, points in sorted(by_classification.items())
+    ]
+    return ChartSpec(
+        kind="lollipop",
+        title=heading,
+        caption=build_caption(source, tier),
+        x_label="residue position in the protein",
+        y_label="ClinVar review status",
+        series=series,
+        excluded=kept_excluded,
+        notes=_capped_notes(notes),
+        data_source=_text(source, 400),
+        evidence_tier=tier,
+        x_unit="residue",
+        y_unit="stars",
+    )
+
+
+# ----------------------------------------------------------------- 9. structure view (agent 6)
+
+
+def _measurement_label(row: Mapping[str, Any], index: int) -> str:
+    """One measurement named by the two residues it was taken between, in the model it came from.
+
+    `label_a` and `label_b` are the geometry step's own names for the residues and already carry the
+    chain ("A:R176"), so the chain is not prefixed again here.
+    """
+    ends = " - ".join(
+        part for part in (_text(row.get("label_a"), 32), _text(row.get("label_b"), 32)) if part
+    )
+    model = _number(row.get("model_num"))
+    prefix = f"model {int(model)} " if model is not None else ""
+    return _text(f"{prefix}{ends}", 64) if ends else f"measurement {index}"
+
+
+def _measurement_confidence(row: Mapping[str, Any]) -> str:
+    """The confidence numbers this measurement carries, written out beside the distance."""
+    metric = _text(row.get("confidence_metric"), 24) or "confidence"
+    ends = [number for number in (_number(row.get("confidence_a")), _number(row.get("confidence_b")))
+            if number is not None]
+    parts = [f"{metric} {' and '.join(f'{value:g}' for value in ends)}"] if ends else [
+        f"{metric} not stated for these residues"
+    ]
+    pae = _number(row.get("pae_a"))
+    if pae is not None:
+        parts.append(f"PAE {pae:g} \u00c5")
+    iptm = _number(row.get("iptm"))
+    if iptm is not None:
+        parts.append(f"ipTM {iptm:g}")
+    return _text("; ".join(parts), MAX_NOTE_CHARS)
+
+
+def _confidence_notes(conf: Mapping[str, Any]) -> list[str]:
+    """What the structure's source says about its own confidence, as mandatory notes."""
+    notes: list[str] = []
+    metric = _text(conf.get("metric"), 24)
+    low, high = _number(conf.get("min_value")), _number(conf.get("max_value"))
+    if conf.get("plddt_available") and low is not None and high is not None:
+        notes.append(f"{metric or 'pLDDT'} over the residues measured: {low:g} to {high:g}.")
+    pae = _number(conf.get("pae_a"))
+    if pae is not None:
+        notes.append(f"Predicted aligned error between the measured residues: {pae:g} \u00c5.")
+    iptm = _number(conf.get("iptm"))
+    if iptm is not None:
+        notes.append(f"ipTM for this model: {iptm:g}.")
+    resolution = _number(conf.get("resolution_a"))
+    if resolution is not None:
+        notes.append(f"Experimental resolution: {resolution:g} \u00c5.")
+    notes.extend(_notes_from(conf, "notes", limit=MAX_MANDATORY_NOTES))
+    return notes
+
+
+def _structure_view(
+    hit: Mapping[str, Any], conf: Mapping[str, Any], *, identifier: str, kind: str
+) -> StructureView | None:
+    """The viewer's half of the spec, or None when the source gave no file a viewer could load.
+
+    The URL is the structure source's own and must be `https://`, because it is handed to a browser
+    to fetch. Nothing is constructed from the identifier: an AlphaFold DB URL built that way answers
+    404 (`bioagents.structure.sources`), so a missing URL is reported, never guessed at.
+    """
+    url = str(hit.get("url") or "")
+    file_format = _text(hit.get("file_format"), 24)
+    if not identifier or kind not in ("experimental", "predicted"):
+        return None
+    if not url.startswith("https://") or len(url) > 2000 or not file_format:
+        return None
+    resolution = _number(hit.get("resolution_a"))
+    if resolution is None:
+        resolution = _number(conf.get("resolution_a"))
+    plddt = conf.get("plddt_available")
+    return StructureView(
+        identifier=identifier,
+        kind=kind,
+        url=url,
+        file_format=file_format,
+        version=_text(hit.get("version"), 64),
+        method=_text(hit.get("method") or conf.get("method"), 120),
+        resolution_a=resolution if resolution is not None and resolution >= 0 else None,
+        confidence_metric=_text(conf.get("metric"), 64),
+        plddt_min=_number(conf.get("min_value")) if plddt else None,
+        plddt_max=_number(conf.get("max_value")) if plddt else None,
+        pae_a=_number(conf.get("pae_a")),
+        iptm=_number(conf.get("iptm")),
+    )
+
+
+def structure_view_spec(evaluation: Any, *, title: str | None = None) -> ChartSpec:
+    """A structure a viewer can load, with the distances measured on it and their confidence.
+
+    Takes a mapping carrying agent 6's `ClaimEvaluation` fields -- `structure_identifier`,
+    `structure_kind`, `measurements`, `structure_confidence`, `wording`, `warnings` and
+    `evidence_tier` -- plus `structure`, the `StructureHit` the measurement was taken on. That hit's
+    `url` and `file_format` are what the viewer loads; neither is built here. A `GeometryReport`,
+    which is where those measurements come from, names the same things `identifier`, `kind`,
+    `confidence` and `status`, and is read here as well.
+
+    A measurement the geometry step did not count is excluded with the step's own reasons rather than
+    drawn beside the ones that counted, and every drawn distance carries the confidence of the two
+    residues it was taken between, so a distance read off a predicted model is never presented as a
+    measurement of the real molecule.
+    """
+    data = _as_mapping(evaluation)
+    tier = str(data.get("evidence_tier") or "")
+    hit = data.get("structure")
+    hit_row: Mapping[str, Any] = hit if isinstance(hit, Mapping) else {}
+    confidence = data.get("structure_confidence") or data.get("confidence")
+    conf: Mapping[str, Any] = confidence if isinstance(confidence, Mapping) else {}
+    identifier = _text(
+        hit_row.get("identifier") or data.get("structure_identifier") or data.get("identifier"), 64
+    )
+    kind = str(hit_row.get("kind") or data.get("structure_kind") or data.get("kind") or "")
+    heading = title or (
+        f"{identifier}: distances measured on this structure" if identifier
+        else "Distances measured on this structure"
+    )
+    source = ", ".join(part for part in (
+        identifier,
+        {"experimental": "experimental structure", "predicted": "predicted model"}.get(kind, ""),
+        _text(hit_row.get("method") or conf.get("method"), 64),
+    ) if part)
+    view = _structure_view(hit_row, conf, identifier=identifier, kind=kind)
+    notes = _confidence_notes(conf)
+    if view is None and identifier:
+        notes.append(
+            "No coordinate file URL came with this structure, so a viewer cannot load it; the "
+            "measured distances are all this figure shows."
+        )
+    points: list[ChartPoint] = []
+    excluded: list[ChartPoint] = []
+    for index, row in enumerate(_rows(data.get("measurements")), start=1):
+        label = _measurement_label(row, index)
+        distance = _number(row.get("distance_a"))
+        if distance is None:
+            excluded.append(
+                ChartPoint(label=label, reason="this measurement carries no distance")
+            )
+            continue
+        if not row.get("counts"):
+            stated = "; ".join(_notes_from(row, "excluded_because", limit=MAX_MANDATORY_NOTES))
+            excluded.append(ChartPoint(label=label, reason=_text(
+                stated or "the geometry step did not count this measurement", MAX_NOTE_CHARS
+            )))
+            continue
+        points.append(
+            ChartPoint(label=label, value=distance, note=_measurement_confidence(row))
+        )
+    notes.extend(_notes_from(data, "warnings", limit=MAX_MANDATORY_NOTES))
+    kept_excluded, cut_notes = _clip_excluded(excluded)
+    notes.extend(cut_notes)
+    # The confidence summary and the report's warnings both carry the source's "this is a prediction"
+    # sentence, and a caveat printed twice reads as two caveats.
+    notes = list(dict.fromkeys(notes))
+    if not points:
+        status = _text(data.get("geometry_status") or data.get("status"), 120)
+        spec = no_data_spec(
+            "structure", heading,
+            f"no measurement on this structure counted ({status})" if status
+            else "this result carries no measurement that counted",
+            source=source or "structure source not stated", tier=tier,
+            x_label="distance between the residues", y_label="measurement",
+            notes=notes, excluded=kept_excluded,
+        )
+        return spec if view is None else spec.model_copy(update={"structure": view})
+    return ChartSpec(
+        kind="structure",
+        title=heading,
+        caption=build_caption(source or "structure source not stated", tier,
+                              _notes_from(data, "wording")),
+        x_label="distance between the residues",
+        y_label="measurement",
+        series=[ChartSeries(name="counted measurement", points=_deduplicate_labels(points))],
+        excluded=kept_excluded,
+        notes=_capped_notes(notes),
+        data_source=_text(source, 400),
+        evidence_tier=tier,
+        x_unit="\u00c5",
+        structure=view,
+    )
+
+
+# ------------------------------------------------------- 10. publications per year (agents 1-3)
+
+#: Beyond this span the year axis stops being one bar per year and draws only the years present.
+MAX_TIMELINE_YEARS: Final = 80
+
+
+def publication_year_spec(retrieved: Any, *, title: str | None = None) -> ChartSpec:
+    """How many of the documents this run retrieved were published in each year.
+
+    Takes a mapping carrying `documents` or `chunks`: the rows a retrieval returned, each with a
+    `pub_year` and, where it has one, a `document_id`. Rows are counted **per document**, so a paper
+    that contributed six chunks counts once rather than six times. `source` names the index or search
+    the rows came from and `evidence_tier` is the tier of the retrieved set.
+
+    A year inside the span that no retrieved document falls in is drawn as a real zero: the count is
+    of what this run retrieved, and zero is what it retrieved from that year. A note says exactly
+    that, so the bar is not read as "nothing was published then". A record whose year cannot be read
+    is excluded with that reason rather than counted into a neighbouring year.
+    """
+    data = _as_mapping(retrieved)
+    tier = str(data.get("evidence_tier") or "")
+    source = _text(data.get("source"), 200) or "the documents this run retrieved"
+    heading = title or "Retrieved documents by publication year"
+    rows = _rows(data.get("documents")) or _rows(data.get("chunks"))
+    per_year: dict[int, int] = {}
+    excluded: list[ChartPoint] = []
+    seen: set[int] = set()
+    for index, row in enumerate(rows, start=1):
+        document_id = row.get("document_id")
+        key = document_id if isinstance(document_id, int) and not isinstance(document_id, bool) else None
+        if key is not None:
+            if key in seen:
+                continue
+            seen.add(key)
+        label = (
+            _text(row.get("title"), 48)
+            or (f"document {key}" if key is not None else f"retrieved record {index}")
+        )
+        year = _number(row.get("pub_year"))
+        if year is None or year != int(year) or not 1000 <= year <= 2999:
+            excluded.append(ChartPoint(label=label, reason=(
+                "this document record carries no four-digit publication year, so it cannot be placed "
+                "in a year"
+            )))
+            continue
+        per_year[int(year)] = per_year.get(int(year), 0) + 1
+
+    kept_excluded, cut_notes = _clip_excluded(excluded)
+    if not per_year:
+        return no_data_spec(
+            "bar", heading,
+            "no retrieved document carries a readable publication year" if rows
+            else "this run retrieved no document",
+            source=source, tier=tier, x_label="publication year", y_label="retrieved documents",
+            notes=_notes_from(data, "caveats", limit=MAX_MANDATORY_NOTES) + cut_notes,
+            excluded=kept_excluded,
+        )
+
+    first, last = min(per_year), max(per_year)
+    notes: list[str] = []
+    if last - first + 1 <= MAX_TIMELINE_YEARS:
+        years = list(range(first, last + 1))
+        if len(years) > len(per_year):
+            notes.append(
+                "A year drawn at zero is a year none of the retrieved documents was published in, "
+                "not a year in which nothing was published."
+            )
+    else:
+        years = sorted(per_year)
+        notes.append(
+            f"These records span {last - first + 1} years, so only the years with a retrieved "
+            "document are drawn and the axis is not continuous."
+        )
+    notes.append(
+        "Counts are the documents this run retrieved, not everything published in that year."
+    )
+    notes.extend(_notes_from(data, "caveats", limit=MAX_MANDATORY_NOTES))
+    notes.extend(cut_notes)
+    return ChartSpec(
+        kind="bar",
+        title=heading,
+        caption=build_caption(source, tier),
+        x_label="publication year",
+        y_label="retrieved documents",
+        series=[ChartSeries(name="retrieved documents", points=[
+            ChartPoint(label=str(year), value=float(per_year.get(year, 0))) for year in years
+        ])],
+        excluded=kept_excluded,
+        notes=_capped_notes(notes),
+        data_source=_text(source, 400),
+        evidence_tier=tier,
+        y_unit="documents",
     )
