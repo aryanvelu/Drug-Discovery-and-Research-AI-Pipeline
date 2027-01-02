@@ -684,15 +684,19 @@ def make_submit_plan_tool(sink: list[list[PlannedTask]], allowed: frozenset[str]
         failures: list[str] = []
         planned: list[PlannedTask] = []
         for index, item in enumerate(args.tasks):
-            if allowed is not None and item.agent not in allowed:
-                failures.append(f"task {index} ({item.agent}): this question needs "
-                                f"{', '.join(sorted(allowed))}; plan tasks only for those specialists")
-                continue
             task, problem = check_plan_task(item)
             if problem is not None:
                 failures.append(f"task {index} ({item.agent}): {problem}")
-            elif task is not None:
-                planned.append(task)
+                continue
+            if task is None:
+                continue
+            # A refused task (it needs a cloud GPU) starts nothing, and the prompt asks for it to be listed
+            # so the report says so, so the shortlist does not apply to it -- only to work that would run.
+            if allowed is not None and task.refusal is None and item.agent not in allowed:
+                failures.append(f"task {index} ({item.agent}): this question needs "
+                                f"{', '.join(sorted(allowed))}; plan tasks only for those specialists")
+                continue
+            planned.append(task)
         if failures:
             return {"accepted": False, "failures": failures[:20], "note": "Nothing was stored. Fix and submit again."}
         sink.append(planned)
@@ -1284,6 +1288,7 @@ class _Run:
     review_verdict: str | None = None  # set only when agent 18's review completed (status ok)
     review_items: list[dict[str, Any]] = field(default_factory=list)
     shortlist: SpecialistShortlist | None = None
+    source_db: Any = None  # the Postgres source cache this run installed, if it installed one
     # Wall clock, in seconds: the whole run against `clock`, and one entry per phase (see `phase`).
     clock: Callable[[], float] = time.monotonic
     started_at: float = 0.0
@@ -1839,9 +1844,24 @@ def _install_source_cache(run: _Run) -> Any:
         return None
     # `installed_now` is empty for the second report of one process: the first one filled those slots, and
     # the clients in them already read through this cache.
+    run.source_db = db
     run.log.log("guard", "source_cache", {"slots": len(slots)},
                 output={"installed_now": list(slots), "available": db.available, "ttl_s": db.ttl_s})
     return db
+
+
+def _purge_source_cache(run: _Run) -> None:
+    """Delete the source-cache rows past their lifetime, once, when the run is over (rule 6 logs it).
+
+    Nothing else deletes a row -- the lifetime only hides one from a read -- so without a caller the table
+    keeps every body ever fetched. The run that filled it is that caller: one indexed DELETE at the end,
+    after the report is saved, and `purge_expired` answers 0 rather than raising when the database is off.
+    """
+    db = run.source_db
+    if db is None:
+        return
+    deleted = db.purge_expired()
+    run.log.log("guard", "source_cache_purge", {"ttl_s": db.ttl_s}, output={"rows_deleted": deleted})
 
 
 def _start_prefetch(run: _Run, db: Any) -> GenePrefetch | None:
@@ -1880,6 +1900,14 @@ def _shortlist(run: _Run) -> SpecialistShortlist:
     run.log.log("guard", "shortlist", {"question": run.question},
                 output={"agents": list(shortlist.agents), "decided_by": shortlist.decided_by,
                         "reason": shortlist.reason, "rejected": shortlist.rejected})
+    if shortlist.narrowed:
+        # The reader of the saved report has to know the fleet was narrowed: a specialist that was never
+        # planned produces no findings and no "not started" line of its own, so without this the report
+        # reads as the whole fleet's answer. Listed by name, with the reason the narrowing was made on.
+        rest = [name for name in SPECIALIST_CATALOGUE if name not in shortlist.agents]
+        run.not_completed.append(
+            f"Not planned ({', '.join(rest)}): this report was narrowed to "
+            f"{', '.join(shortlist.agents)} before planning. {_clip(shortlist.reason, 300)}")
     return shortlist
 
 
@@ -2026,6 +2054,7 @@ def write_report(
                              "wall_clock_s": outcome.wall_clock_s, "phase_seconds": outcome.phase_seconds,
                              "shortlist": outcome.specialist_shortlist,
                              "path": str(outcome.markdown_path) if outcome.markdown_path else None})
+        _purge_source_cache(run)
         return outcome
     except Exception as exc:  # noqa: BLE001 - last-resort net: the type only, so a DSN cannot leak
         _log.exception("agent 19 failed unexpectedly")

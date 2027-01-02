@@ -12,6 +12,7 @@ import pytest
 
 from bioagents.config import Settings
 from bioagents.llm.fake import FakeLLMClient, text_response, tool_call_response
+from bioagents.llm.retry import RetryPolicy
 from bioagents.llm.types import LLMResponse, ToolCall
 from bioagents.router import SHORTLIST_TOOL_NAME, select_specialists
 from bioagents.steplog import MemorySink, StepLogger
@@ -45,9 +46,13 @@ def test_the_named_specialists_come_back_in_the_order_they_were_named() -> None:
     assert shortlist.reason == "These cover the question."
 
 
-def test_a_name_the_model_invented_is_dropped_and_the_rest_are_kept() -> None:
-    shortlist = ask([reply(["variant", "proteomics", "pathways"])])
-    assert shortlist.agents == ("variant", "pathways")
+def test_one_invented_name_leaves_the_whole_plan_unnarrowed() -> None:
+    """A reply code has judged partly wrong does not get to narrow a plan with what is left of it."""
+    shortlist = ask([reply(["proteomics", "variant", "pathways"])])
+    assert shortlist.agents == () and not shortlist.narrowed and shortlist.decided_by == "code"
+    assert "proteomics" in (shortlist.rejected or "")
+    # The accepted twin: the same three names, all real, narrow the plan exactly as asked.
+    assert ask([reply(["trials", "variant", "pathways"])]).agents == ("trials", "variant", "pathways")
 
 
 def test_a_repeated_name_is_named_once() -> None:
@@ -59,8 +64,8 @@ def test_more_specialists_than_fit_are_trimmed_to_the_limit() -> None:
     assert shortlist.agents == ("variant", "pathways")
 
 
-def test_only_invented_names_leaves_the_plan_unnarrowed() -> None:
-    shortlist = ask([reply(["proteomics"])])
+def test_naming_nobody_at_all_leaves_the_plan_unnarrowed() -> None:
+    shortlist = ask([reply([])])
     assert shortlist.agents == () and not shortlist.narrowed
     assert shortlist.decided_by == "code" and "no specialist this report can plan" in (shortlist.rejected or "")
 
@@ -74,6 +79,23 @@ def test_only_invented_names_leaves_the_plan_unnarrowed() -> None:
 def test_a_reply_code_cannot_use_leaves_the_plan_unnarrowed(response: LLMResponse) -> None:
     shortlist = ask([response])
     assert shortlist.agents == () and shortlist.decided_by == "code" and shortlist.rejected
+
+
+def test_a_client_that_already_retries_is_not_wrapped_in_a_second_retry_layer() -> None:
+    """Two retry layers multiply their waits, and agent 19's client has one inside it already."""
+    from bioagents.llm.retry import RetryingClient
+    from bioagents.router.classify import _retrying
+
+    class Wrapper:  # how BudgetedLLM holds the report's retrying client
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+    fake = FakeLLMClient([])
+    retrying = RetryingClient(fake)
+    assert _retrying(Wrapper(retrying), RetryPolicy(), lambda _s: None, lambda: 0.5) is not retrying
+    assert isinstance(_retrying(Wrapper(retrying), RetryPolicy(), lambda _s: None, lambda: 0.5), Wrapper)
+    # The accepted twin: a client with no retries of its own is still wrapped, so rule 3 still holds.
+    assert isinstance(_retrying(Wrapper(fake), RetryPolicy(), lambda _s: None, lambda: 0.5), RetryingClient)
 
 
 def test_a_failed_call_leaves_the_plan_unnarrowed_and_does_not_raise() -> None:
@@ -109,7 +131,15 @@ def test_the_call_is_one_triage_call_carrying_the_candidates_and_the_limit() -> 
 
 def test_the_call_is_logged_with_what_code_accepted() -> None:
     sink = MemorySink()
-    ask([reply(["variant", "proteomics"])], logger=StepLogger(RUN, [sink]))
+    ask([reply(["variant", "trials"])], logger=StepLogger(RUN, [sink]))
     (record,) = [r for r in sink.records if r.kind == "llm"]
     assert record.name.startswith(f"{SHORTLIST_TOOL_NAME}:")
-    assert record.output["agents"] == ["variant"] and record.inputs["max_specialists"] == 3
+    assert record.output["agents"] == ["variant", "trials"] and record.inputs["max_specialists"] == 3
+    assert record.output["rejected"] is None
+
+
+def test_a_rejected_reply_is_logged_with_the_reason_code_refused_it() -> None:
+    sink = MemorySink()
+    ask([reply(["variant", "proteomics"])], logger=StepLogger(RUN, [sink]))
+    (record,) = [r for r in sink.records if r.kind == "llm"]
+    assert record.output["agents"] == [] and "proteomics" in record.output["rejected"]

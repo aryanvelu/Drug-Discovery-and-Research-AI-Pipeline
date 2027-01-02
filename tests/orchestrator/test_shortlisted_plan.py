@@ -72,6 +72,78 @@ def test_an_unnarrowed_shortlist_leaves_every_specialist_plannable(tmp_path, mon
     assert report.specialist_shortlist == []
 
 
+def test_a_narrowed_report_says_which_specialists_were_never_planned(tmp_path, monkeypatch) -> None:
+    """A specialist that was never planned produces no findings and no line of its own, so it says so."""
+    w = shortlisted_world(tmp_path, monkeypatch, "literature_qa", tasks=[ptask()])
+    report = w.run()
+    assert report.status == "ok" and report.markdown_path is not None
+    saved = report.markdown_path.read_text(encoding="utf-8")
+    line = next(item for item in report.not_completed if item.startswith("Not planned ("))
+    assert "narrowed to literature_qa before planning" in line
+    assert "These specialists cover the question." in line  # the router's own reason, as it gave it
+    for never_planned in ("trials", "targets", "genomics"):
+        assert never_planned in line
+    assert "literature_qa" not in line.split("):")[0]      # the one that did run is not in the list
+    assert line in saved                                    # and the reader of the file sees it
+
+
+def test_an_unnarrowed_report_says_nothing_about_narrowing(tmp_path, monkeypatch) -> None:
+    """The accepted twin: no shortlist, no disclosure -- the fleet was not narrowed, so nothing is owed."""
+    script = [plan(ptask()), end(), HAPPY_DRAFT, end()]
+    w = World(tmp_path, monkeypatch, script, shortlisted=end(), ids={"literature_qa": [1, 2, 5]})
+    report = w.run()
+    assert report.status == "ok"
+    assert not [item for item in report.not_completed if item.startswith("Not planned (")]
+
+
+def test_a_cloud_gpu_task_is_still_listed_when_its_specialist_was_not_shortlisted(
+        tmp_path, monkeypatch) -> None:
+    """The planner is told to list GPU work so the report discloses it; the shortlist must not hide it."""
+    script = [plan(ptask(), ptask("structure", "Model the TREM2-DAP12 complex", topic="Structure",
+                                  gpu=True)),
+              end(), HAPPY_DRAFT, end()]
+    w = World(tmp_path, monkeypatch, script, shortlisted=shortlist("literature_qa"),
+              ids={"literature_qa": [1, 2, 5]})
+    report = w.run()
+    assert report.status == "ok"                      # the plan was accepted first time, not sent back
+    assert w.agents_called == ["literature_qa", "critique"]   # and nothing was run on a GPU that is absent
+    assert any("needs a cloud GPU" in item for item in report.not_completed)
+    failures = [r for r in w.sink.records if r.kind == "tool" and r.name == "submit_plan"]
+    assert not any("plan tasks only for those specialists" in json.dumps(r.output) for r in failures)
+
+
+def test_a_report_purges_the_source_cache_rows_past_their_lifetime(tmp_path, monkeypatch) -> None:
+    """Nothing else deletes a row: the lifetime only hides one from a read."""
+    class Cache:
+        ttl_s = 60.0
+        available = True
+
+        def __init__(self) -> None:
+            self.purges = 0
+
+        def purge_expired(self) -> int:
+            self.purges += 1
+            return 2
+
+    cache = Cache()
+    monkeypatch.setattr(orch, "pooled_source_cache", lambda *a, **k: cache)
+    monkeypatch.setattr(orch, "install_source_caches", lambda deps, db: ())
+    monkeypatch.setattr(orch.GenePrefetch, "start", lambda self, genes, **kw: ())
+    w = shortlisted_world(tmp_path, monkeypatch, "literature_qa", tasks=[ptask()])
+    report = w.run()
+    assert report.status == "ok" and cache.purges == 1
+    record = next(r for r in w.sink.records if r.kind == "guard" and r.name == "source_cache_purge")
+    assert record.output["rows_deleted"] == 2 and record.inputs["ttl_s"] == 60.0
+
+
+def test_a_run_with_no_source_cache_purges_nothing(tmp_path, monkeypatch) -> None:
+    """The accepted twin: a run that installed no cache (no pool) has nothing to purge and says nothing."""
+    w = shortlisted_world(tmp_path, monkeypatch, "literature_qa", tasks=[ptask()])
+    report = w.run()
+    assert report.status == "ok"
+    assert not [r for r in w.sink.records if r.name == "source_cache_purge"]
+
+
 def test_a_report_carries_its_wall_clock_and_the_phases_inside_it(tmp_path, monkeypatch) -> None:
     w = shortlisted_world(tmp_path, monkeypatch, "literature_qa",
                           tasks=[ptask()])

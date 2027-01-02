@@ -164,3 +164,19 @@ def test_a_stored_body_is_attributed_to_the_gene_being_prefetched(
 def test_clients_that_cannot_be_built_start_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(pf, "_build_clients", lambda deps: (_ for _ in ()).throw(RuntimeError("no pool")))
     assert pf.GenePrefetch(object()).start(["TREM2"]) == ()
+
+
+def test_no_test_can_build_the_real_clients_and_fetch_a_gene(sources: dict[str, list[Any]]) -> None:
+    """The suite-wide fixture in tests/conftest.py, asserted where it can be seen.
+
+    Nothing is patched here: a prefetch given no clients of its own cannot build any, so even a test that
+    hands agent 19 a real client pool -- the production configuration -- reaches no source.
+    """
+    assert pf.GenePrefetch(object()).start(["TREM2"]) == ()
+    assert sources["identity"] == []
+    # The accepted twin: the prefetch still runs for a caller that brings its own clients. Waited for,
+    # so its thread cannot outlive the fixture that replaced the data layers it calls.
+    twin = pf.GenePrefetch(object(), clients=Clients())
+    assert twin.start(["TREM2"]) == ("TREM2",)
+    twin.wait(5.0)
+    assert sources["identity"] == [(Clients.identity, "TREM2")]

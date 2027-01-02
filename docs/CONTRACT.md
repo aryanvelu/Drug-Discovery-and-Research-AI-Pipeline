@@ -2585,9 +2585,21 @@ on-disk `HttpCache`; it sits behind it.
 * `install_source_caches` fills the HTTP client pool's slots with tiered-cached clients before the first
   specialist asks for one. The pool builds each client once, so a slot an earlier command already filled
   keeps its own client: the cache underneath a live client is never swapped.
-* A run with no pool, and a run whose database cannot be reached, keep the disk cache alone. A database
-  failure switches the cache off for the process after one logged warning, rather than paying the connect
-  timeout again on every request.
+* A run with no pool keeps the disk cache alone, and so does a run whose database cannot be reached: a
+  **connect** that fails switches the cache off for the process after one logged warning, rather than
+  paying the connect timeout again on every request.
+* A failing **statement** is not the same thing, because this object outlives a run -- on the API it lives
+  as long as the process, and the ordinary reason a statement fails is a connection that died while the
+  machine idled. So a statement is retried once on a fresh connection, and only a second failure pauses
+  the cache, for `FAILURE_PAUSE_S` (60 s), after which it tries again by itself. A cache that gave up on
+  the first dead connection would be off for the life of the machine with nothing but `available: false`
+  in a step log to say so.
+* The connection is opened outside the data lock, and a caller that finds another thread already opening
+  one takes a cache miss instead of queueing behind it: a connect is a network round trip, and a report
+  with several specialists in flight must not have them all waiting on one.
+* `purge_expired()` is called once by every report, after it is saved: the lifetime only hides a row from
+  a read, so without a caller the table keeps every body ever fetched. A body over `MAX_CACHED_BODY_BYTES`
+  (8 MiB) is not stored at all.
 
 ### 25.2 Per-gene prefetch
 
@@ -2615,12 +2627,18 @@ specialists the question needs, from the planner's **own** catalogue (`SPECIALIS
 `PLAN_SYSTEM` so a specialist cannot be described one way to the model that chooses it and another way to
 the model that plans it).
 
-* Every name is checked against the candidates the caller offered; an invented name is dropped, a repeat
-  is named once, and a list longer than the limit is trimmed in code.
+* Every name is checked against the candidates the caller offered. **One invented name makes the whole
+  reply unusable** and the plan is not narrowed: keeping the rest would narrow a plan on the strength of
+  an answer code has already judged wrong, with the model's own ranking disturbed. A repeat is named once,
+  and a list longer than the limit is trimmed in code.
 * The limit is `specialist_calls_that_fit(settings)` -- 3 at the default budget.
 * A shortlist is both given to the planner (`specialists_you_may_use`) and enforced by `submit_plan`,
   which returns a task naming anyone else as a failure to fix. It also caps `max_tasks` at the shortlist's
-  length: planning more would ask one specialist twice.
+  length: planning more would ask one specialist twice. A task that needs a cloud GPU is exempt: it starts
+  nothing, and the prompt asks for it to be listed so the report discloses it.
+* A narrowed report **says so in the report**: the specialists that were never planned are listed under
+  Not completed with the router's reason. A specialist that was never planned produces no findings and no
+  line of its own, so without that the file reads as the whole fleet's answer.
 * **Code never narrows on its own.** A refusal, a missing tool call, only invented names or a failed call
   all leave the plan unnarrowed -- every plannable specialist, exactly as before -- because narrowing is
   the direction that can drop the specialist that mattered.

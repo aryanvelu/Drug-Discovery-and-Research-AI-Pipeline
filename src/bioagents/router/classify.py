@@ -217,6 +217,25 @@ def fallback_decision(query: RoutingQuery, settings: Settings, problem: str) -> 
                           agent=agent, decided_by="code", rejected=problem)
 
 
+def _retrying(llm: Any, policy: RetryPolicy, sleep: Callable[[float], None],
+              rng: Callable[[], float]) -> Any:
+    """`llm` itself when it already retries inside, else `llm` wrapped in a `RetryingClient`.
+
+    A routing call is made with whatever client the caller has, and agent 19's is a `BudgetedLLM` around
+    the retrying client `cli._llm` builds. Wrapping that again would nest two backoffs on the report's
+    critical path, where the waits of the outer layer multiply those of the inner: this looks one layer
+    down the `_inner` chain the wrappers share, so the retries stay exactly one deep.
+    """
+    inner: Any = llm
+    for _ in range(8):  # a short chain: BudgetedLLM -> RetryingClient -> the API client
+        if isinstance(inner, RetryingClient):
+            return llm
+        inner = getattr(inner, "_inner", None)
+        if inner is None:
+            break
+    return RetryingClient(llm, policy, sleep=sleep, rng=rng)
+
+
 def classify_query(
     query: RoutingQuery,
     llm: LLMClient,
@@ -249,7 +268,7 @@ def classify_query(
         effort=settings.agent_effort,
         timeout_s=settings.llm_timeout_s,
     )
-    client = llm if isinstance(llm, RetryingClient) else RetryingClient(llm, retry_policy, sleep=sleep, rng=rng)
+    client = _retrying(llm, retry_policy, sleep, rng)
     step_name = f"{ROUTE_TOOL_NAME}:{settings.agent_model}"
     step_inputs = {"model": settings.agent_model, "finished_run_in_scope": query.has_run,
                    "agents_offered": len(agents)}
@@ -363,8 +382,11 @@ def _read_shortlist(response: LLMResponse, candidates: Sequence[str],
     for raw in named:
         name = raw.strip() if isinstance(raw, str) else ""
         if name not in allowed:
-            logger.info("the shortlist model named %r, which is not a specialist this report can plan", raw)
-            continue
+            # One invented name makes the whole reply unusable, rather than a narrowing built from what is
+            # left of it: code that dropped the name and kept the rest would be narrowing a plan on the
+            # strength of an answer it has already judged wrong, with the model's own ranking disturbed.
+            return (), "", (f"the shortlist model named {raw!r}, which is not a specialist this report "
+                            "can plan")
         if name not in chosen:
             chosen.append(name)
     if not chosen:
@@ -425,7 +447,7 @@ def select_specialists(
         effort=settings.agent_effort,
         timeout_s=settings.llm_timeout_s,
     )
-    client = llm if isinstance(llm, RetryingClient) else RetryingClient(llm, retry_policy, sleep=sleep, rng=rng)
+    client = _retrying(llm, retry_policy, sleep, rng)
     step_name = f"{SHORTLIST_TOOL_NAME}:{settings.agent_model}"
     step_inputs = {"model": settings.agent_model, "candidates": len(candidates), "max_specialists": limit}
     try:

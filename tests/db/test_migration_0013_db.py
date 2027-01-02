@@ -68,6 +68,31 @@ def test_a_second_fetch_replaces_the_body_and_keeps_the_gene(temp_db_dsn: str, m
         "SELECT count(*) AS n FROM source_cache").fetchone()["n"] == 1
 
 
+def test_a_real_connection_killed_under_the_cache_is_reopened(temp_db_dsn: str, migrated_conn: Any) -> None:
+    """The deployment case, against a real server: the connection dies, the next read still answers.
+
+    A machine that idles has its connection dropped -- a suspended serverless compute, a TCP timeout. The
+    server ends the connection here with `pg_terminate_backend`, from the other connection this test
+    already holds, which is the same thing from the cache's side: its next statement raises, and the one
+    after that must come back on a new connection.
+    """
+    from bioagents.db import connect
+
+    cache = SourceCache(lambda: connect(dsn=temp_db_dsn))
+    try:
+        cache.write("ctgov", KEY, b"body")
+        assert cache.read("ctgov", KEY) == b"body"
+        pid = cache._conn.execute("SELECT pg_backend_pid() AS pid").fetchone()["pid"]
+        migrated_conn.execute("SELECT pg_terminate_backend(%s)", (pid,))  # the drop, with no warning
+        migrated_conn.commit()
+        assert cache.read("ctgov", KEY) == b"body"
+        assert cache.available                   # and it is still on for every request after this one
+        cache.write("ctgov", OTHER, b"second")   # including writes
+        assert cache.read("ctgov", OTHER) == b"second"
+    finally:
+        cache.close()
+
+
 def test_a_body_past_the_lifetime_is_a_miss_and_is_purged(temp_db_dsn: str, migrated_conn: Any) -> None:
     from bioagents.db import connect
 

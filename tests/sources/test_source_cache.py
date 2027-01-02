@@ -14,6 +14,8 @@ import pytest
 from bioagents.genomics.cache import HttpCache, cache_key
 from bioagents.http.pool import HttpClientPool
 from bioagents.sources.cache import (
+    FAILURE_PAUSE_S,
+    MAX_CACHED_BODY_BYTES,
     SOURCE_CACHE_SLOT,
     SOURCE_CACHE_TTL_S,
     SOURCE_SLOTS,
@@ -37,11 +39,18 @@ class FakeCursor:
 
 
 class FakeConn:
-    """Answers every statement with `row`, recording what it was asked."""
+    """Answers every statement with `row`, recording what it was asked.
 
-    def __init__(self, row: Any = None, *, fail_on: str | None = None) -> None:
+    `fail_on` makes every matching statement raise, and `dies_after` makes it raise once the connection has
+    been used that many times -- which is what a connection dropped by an idle database does: it worked,
+    and then the next statement on it does not.
+    """
+
+    def __init__(self, row: Any = None, *, fail_on: str | None = None,
+                 dies_after: int | None = None) -> None:
         self.row = row
         self.fail_on = fail_on
+        self.dies_after = dies_after
         self.statements: list[tuple[str, tuple[Any, ...]]] = []
         self.commits = 0
         self.closed = 0
@@ -50,6 +59,8 @@ class FakeConn:
         self.statements.append((sql, params))
         if self.fail_on is not None and self.fail_on in sql:
             raise RuntimeError("statement failed")
+        if self.dies_after is not None and len(self.statements) > self.dies_after:
+            raise RuntimeError("server closed the connection unexpectedly")
         return FakeCursor(self.row, rowcount=3)
 
     def commit(self) -> None:
@@ -114,11 +125,84 @@ def test_no_database_switches_the_cache_off_instead_of_retrying_every_read() -> 
     assert len(attempts) == 1 and not cache.available
 
 
-def test_a_failing_statement_switches_the_cache_off_and_closes_its_connection() -> None:
-    conn = FakeConn({"body": b"{}"}, fail_on="SELECT body")
+def test_a_dropped_connection_is_reopened_and_the_read_still_answers() -> None:
+    """The long-lived deployment's case: the cache works, the connection dies, the next read recovers."""
+    opened: list[FakeConn] = []
+
+    def factory() -> FakeConn:
+        # The first connection answers once and then behaves like one an idle database has dropped.
+        conn = FakeConn({"body": b"{}"}, dies_after=1 if not opened else None)
+        opened.append(conn)
+        return conn
+
+    cache = SourceCache(factory)
+    assert cache.read("ctgov", KEY) == b"{}"         # on the first connection
+    assert cache.read("ctgov", KEY) == b"{}"         # its death is absorbed: reconnected inside this call
+    assert len(opened) == 2 and opened[0].closed == 1
+    assert cache.available                           # and the cache is still on for the next request
+
+
+def test_a_statement_that_fails_twice_pauses_the_cache_and_the_pause_ends() -> None:
+    now = [1000.0]
+    conns: list[FakeConn] = []
+
+    def factory() -> FakeConn:
+        conns.append(FakeConn({"body": b"{}"}, fail_on="SELECT body" if len(conns) < 2 else None))
+        return conns[-1]
+
+    cache = SourceCache(factory, clock=lambda: now[0])
+    assert cache.read("ctgov", KEY) is None          # failed, reconnected, failed again
+    assert len(conns) == 2 and not cache.available   # paused, not off for good
+    assert cache.read("ctgov", KEY) is None and len(conns) == 2   # the pause asks nothing
+    now[0] += FAILURE_PAUSE_S
+    assert cache.read("ctgov", KEY) == b"{}"         # the pause ended and a fresh connection answers
+    assert cache.available
+
+
+def test_a_connect_that_fails_is_final_but_a_statement_failure_is_not() -> None:
+    def refuses() -> Any:
+        raise RuntimeError("could not connect")
+
+    cache = SourceCache(refuses)
+    assert cache.read("ctgov", KEY) is None and not cache.available
+
+    statement_only = SourceCache(lambda: FakeConn({"body": b"{}"}, dies_after=1))
+    assert statement_only.read("ctgov", KEY) == b"{}"
+    assert statement_only.available  # the accepted twin: a live cache is not switched off by a bad statement
+
+
+def test_a_body_past_the_row_limit_is_not_stored_and_one_at_the_limit_is() -> None:
+    conn = FakeConn(None)
     cache = SourceCache(lambda: conn)
-    assert cache.read("ctgov", KEY) is None
-    assert not cache.available and conn.closed == 1
+    cache.write("genomics", KEY, b"x" * (MAX_CACHED_BODY_BYTES + 1))
+    assert conn.statements == []                     # nothing was sent: the disk keeps it, this table does not
+    cache.write("genomics", KEY, b"x" * MAX_CACHED_BODY_BYTES)
+    assert len(conn.statements) == 1                 # the accepted twin: a body at the limit is stored
+
+
+def test_closing_the_cache_stops_a_late_thread_opening_another_connection() -> None:
+    opened: list[FakeConn] = []
+
+    def factory() -> FakeConn:
+        opened.append(FakeConn(None))
+        return opened[-1]
+
+    cache = SourceCache(factory)
+    cache.write("ctgov", KEY, b"body")
+    cache.close()
+    cache.write("ctgov", KEY, b"late")               # a prefetch thread still finishing its last job
+    assert len(opened) == 1 and opened[0].closed == 1 and not cache.available
+
+
+def test_a_reader_does_not_queue_behind_another_thread_s_connect() -> None:
+    """A connect is a network round trip: a thread that finds one in progress takes a miss instead."""
+    cache = SourceCache(lambda: FakeConn({"body": b"{}"}))
+    cache._connect_lock.acquire()                    # stand in for a thread that is opening the connection
+    try:
+        assert cache.read("ctgov", KEY) is None      # answered at once, not after the connect
+    finally:
+        cache._connect_lock.release()
+    assert cache.read("ctgov", KEY) == b"{}"         # the accepted twin: once it is free, the read answers
 
 
 def test_purge_deletes_past_the_lifetime_and_reports_how_many() -> None:
