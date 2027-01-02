@@ -2545,6 +2545,23 @@ run may still be going, because no Python thread can be stopped. `AgentUnavailab
 `Runner.unavailable_reason` *before* submitting, since the waiting path catches it from the run and
 this path has already answered by then.
 
+**A run is refused outright when no thread is free.** `ThreadPoolExecutor`'s queue is unbounded, so a
+run submitted with every thread busy used to *wait* to start — and a run that has not started has no
+`runs` row and no id to report, so the submitting request gave up with a 503 while the run then began
+anyway and billed a model for an answer its caller was told did not exist. `_start_run` now claims one
+of `max_run_threads` permits before submitting, non-blockingly, and answers 503 with
+`NO_RUN_THREAD_DETAIL` when there is none. The permit and the concurrency slot are given back by one
+completion callback, with the permit in its `finally`: a slot left behind is reclaimed once it goes
+stale, while a `BoundedSemaphore` permit is only ever given back there, so losing one is permanent and
+every loss shrinks the pool for the process's life.
+
+That thread pool is `max(2, max_concurrent_runs * 4)` **capped at `MAX_DERIVED_RUN_THREADS` (16)**. A
+`?wait=true` request blocks in anyio's forty-token threadpool for the whole run, `/health` draws on the
+same forty, and without the cap `BIOAGENTS_MAX_CONCURRENT_RUNS=10` alone would let forty ten-minute
+requests queue the health check behind them — the same incident the stream change fixes, by another
+door. `max_run_threads` still overrides it explicitly. `announce` also logs the run id the moment the row exists, so even a run nobody
+is left waiting for can be found by id.
+
 ### 25.2 The answer is on the run row
 
 `AgentRunner._record_result` merges the agent's own `model_dump(mode="json")` into `runs.output` under
@@ -2565,8 +2582,58 @@ and a quote is at most forty words — but the two are not guaranteed byte-ident
 ### 25.3 `GET /v1/runs/{run_id}/events`
 
 Server-sent events over `run_steps` and the run row — the step log every agent already writes (rule 6),
-never a second account of the run. No new dependency: FastAPI's `StreamingResponse` over a synchronous
-generator, which Starlette iterates in its threadpool.
+never a second account of the run. No new dependency: FastAPI's `StreamingResponse` over an **async**
+generator, which Starlette iterates on the event loop.
+
+**Asynchronous is the whole safety property, not a style choice.** As a synchronous generator the
+stream waited *on a thread*: Starlette drives a sync body with `iterate_in_threadpool`, so every step
+including the sleep between polls held one of anyio's forty process-wide tokens for the stream's whole
+240 s life. `/health` is a non-async endpoint too, so it queued behind them — and Fly replaces a
+machine after three missed checks, killing every paid run on it. Measured over real uvicorn with 120
+open streams (`poll_s` 1.0): synchronous, 39 threads held and `GET /health` answering in 1.0-3.0 s
+against Fly's 5 s check timeout; asynchronous, `GET /health` in 0.3-0.4 ms. The waiting is
+`anyio.sleep` on the loop and only the two statements of a poll go to a worker thread, for the
+millisecond each takes. `sleep`, `offload` and `clock` are injectable, so a test drives a stream with
+no thread, no clock and no database.
+
+**A cap on open streams (`events.StreamGate`).** A stream still holds a database connection for its
+whole life, and nothing stops many being opened on one run id. `BIOAGENTS_SSE_MAX_STREAMS` (24) and
+`BIOAGENTS_SSE_MAX_STREAMS_PER_CALLER` (4) bound both, and a refusal is a 429 with
+`TOO_MANY_STREAMS_DETAIL`. Counted **in this process** on purpose: what is rationed is this process's
+worker threads and connections, and a per-machine bound is the honest shape for a per-machine
+resource. It is not the run limiter and does not protect the model bill — a stream runs no agent.
+
+A place is taken in the handler and released in the generator's `finally`, and those are not the same
+scope: **closing an async generator that was never started does not run its body**, so a client that
+opens connections and drops them before the first frame would leave places nothing ever releases. A
+new place therefore lives `UNSTARTED_TTL_S` (10 s) only; `StreamGate.started`, called as the
+generator's body begins, promotes it to `BIOAGENTS_SSE_MAX_S + 30 s`. An abandoned connection costs
+its caller seconds, a stream that ends any ordinary way gives its place back at once, and the
+long-term expiry covers a stream that ended without unwinding.
+
+The connection is deposited into a cell rather than returned from `offload`, because
+`anyio.to_thread.run_sync` waits for its thread on cancellation and then raises `CancelledError`,
+discarding the return value: a client that leaves mid-connect would otherwise strand the one resource
+this gate exists to ration.
+
+**A full batch is drained before `done`.** A poll returns at most `MAX_STEPS_PER_POLL` (200) steps. A
+client follows the feed by the highest index it has seen, so ending the stream on a full batch would
+put the remaining steps beyond reach for good: the loop polls again at once while a batch comes back
+full, and only a batch that did not fill can end a finished run. `max_s` bounds the draining as well
+as the waiting.
+
+**Steps reach the log in index order.** `StepLogger._emit` holds its lock across the sink write, not
+only across the numbering. Agent 19 runs its specialists in parallel; two threads that took 6 and 7
+and wrote them the other way round would let a poll landing between the writes see 7, record 7 as
+seen, and never ask for 6 again — a step in the database and invisible for ever. `PostgresSink` already
+serialised every writer behind its own lock and already held it across the insert and the commit, so
+the only new cost is that memory and JSONL sinks now wait behind a slow insert too.
+
+The lock is an `RLock`, so a sink that logs a step of its own cannot deadlock the logger holding it —
+and that trade is paid for in ordering: a nested emit is numbered and written entirely inside the outer
+one, so its later index reaches the sinks first. No sink in this project logs a step; one that did
+would be choosing between a reordering and a hang. Re-entrancy is per thread, so a sink that hands its
+write to another thread and waits on it deadlocks either way.
 
 Events: `run` once (agent, model, status, start), `step` per recorded step, then `done` when the row
 has a `finished_at`. `stream_end` means this connection's time is up; `stream_error` means no such run
@@ -2581,7 +2648,11 @@ place both can see — the same reason the production limiter keeps its counters
 "which run may this caller see"; `app.read_run` builds its own SELECT on them, so the reader of a
 finished run and the follower of a running one cannot drift apart. A run that is not this caller's gets
 the same sentence an id that was never issued does. The stream is metered like every other
-authenticated endpoint, and holds no concurrency slot: it runs no agent.
+authenticated endpoint, and holds no concurrency slot: it runs no agent. Everything that can refuse a
+stream — metering, the id, the empty-`user_id` check, the stream cap — is settled in the handler, which
+stays a plain `def` so its limiter round trip runs on a worker thread; an async generator's body does
+not run until its first frame is asked for, by which time a 200 has already been sent and a refusal
+could only be an empty stream.
 
 **A stream is shorter than a run, on purpose.** `BIOAGENTS_SSE_MAX_S` (default 240) closes it with a
 `stream_end` naming the last step index sent; each `step` event carries its index as the SSE `id`, so
@@ -2612,12 +2683,24 @@ a run request under a gateway limit, and no request holds a run open any more: t
 reconnection interval). `clampTimeout` moved to `lib/server-api.ts` with one bound, 60 s, because
 `fetch` still has no timeout of its own.
 
-`streamApi` opens the upstream stream with no `AbortController` and hands back the body to pass
-through; the API key stays in that module. `components/RunProgress.tsx` renders the feed and
+`streamApi` opens the upstream stream with no deadline and hands back the body to pass through; the
+API key stays in that module. It forwards the browser request's own `signal`, so a closed tab closes
+the upstream stream instead of leaving the agent API polling for a reader that has gone — which, with
+a browser that reconnects as it is meant to, would be a place in the stream allowance per abandoned
+tab. Whether Vercel's Node runtime aborts that signal promptly on a disconnect is not documented; the
+stream's own `max_s` and the gate's expiry are what make it safe either way. `components/RunProgress.tsx` renders the feed and
 `useRunFeed` subscribes to it, de-duplicating by step index because a resumed stream may replay the
 last frame it sent. `AgentRunner` owns the state machine: submit, follow, then read the run row when
-`done` arrives. In demo mode the submission returns the whole recorded sample and the events route
+`done` arrives. "Stop watching" does not drop to `idle`; it keeps the run id on a `stopped` panel, and
+`RunProgress` renders the id as a link to `/runs/<id>`, because stopping the watching cannot stop the
+run and the id is the only way back to an answer that is still being paid for. "Stop watching" is
+disabled until an id exists, so it cannot be pressed in the one window where there is a run to lose and
+nothing to name it with. Every id in an href is `encodeURIComponent`-ed, as in `client-api.ts`. In demo mode the submission returns the whole recorded sample and the events route
 answers one `done` at once, so an `EventSource` cannot sit reconnecting against a 404.
+
+One copy of the empty-`user_id` check (`events.checked_user_id`) serves both `read_run` and the stream
+handler: they read the same rows under the same migration-0012 policies, and a check fixed in one place
+and left wrong in the other is this project's most repeated mistake (18.19, 18.27, 18.34).
 
 ### 25.6 Not settled
 
@@ -2626,3 +2709,8 @@ and nothing caps how large the second can be. `GET /v1/runs/{id}` still carries 
 read back from its permalink shows no cost even though migration 0008's columns hold one. Neither is
 new to this section; both are now more visible, because the permalink is the normal way to read an
 answer rather than the recovery path.
+
+`NO_RUN_THREAD_DETAIL`'s 503 is per process while the run limiter is cross-machine, so with more than
+one machine a caller can be refused by a busy one while another sits idle. It is retryable and nothing
+was started, and the wording says "this server" rather than "this service"; a front end that retried on
+it would close the gap, and none does.

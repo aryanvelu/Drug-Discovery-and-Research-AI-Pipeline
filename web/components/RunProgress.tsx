@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { runEventsPath } from "@/lib/client-api";
 import { isRecord } from "@/lib/types";
@@ -207,7 +208,19 @@ export function RunProgress({
             {statusLine(feed, runId)}
           </p>
           {runId.length > 0 ? (
-            <p className="m-0 mt-1.5 font-mono text-xs break-all text-faint">{runId}</p>
+            // A link, not plain text: the run outlives this page, so its id is the only way back to
+            // an answer that is still being paid for. Opened in a new tab so following it does not
+            // itself stop the watching.
+            <p className="m-0 mt-1.5 text-xs break-all text-faint">
+              <Link
+                href={`/runs/${encodeURIComponent(runId)}`}
+                target="_blank"
+                rel="noopener"
+                className="font-mono underline underline-offset-2"
+              >
+                {runId}
+              </Link>
+            </p>
           ) : null}
         </div>
 
@@ -249,7 +262,14 @@ export function RunProgress({
       ) : null}
 
       <div className="mt-5 flex flex-wrap items-center gap-4 border-t border-[color:var(--color-line)] pt-4">
-        <button type="button" onClick={onCancel} className="btn btn-secondary">
+        {/* Nothing to stop until the submission has come back: clicking in that window would drop a
+            run that may have been accepted a moment later, leaving its id only in the server log. */}
+        <button
+          type="button"
+          onClick={onCancel}
+          disabled={runId.length === 0}
+          className="btn btn-secondary"
+        >
           Stop watching
         </button>
         <span className="max-w-xl text-xs text-muted">

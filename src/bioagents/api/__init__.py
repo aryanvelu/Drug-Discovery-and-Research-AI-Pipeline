@@ -7,7 +7,8 @@ Serve it with `uvicorn bioagents.api.app:create_app --factory` (and `PYTHONPATH=
 variables it reads are documented in `auth.py` (`BIOAGENTS_API_KEYS`, `BIOAGENTS_API_ENV`),
 `ratelimit.py` (`BIOAGENTS_RATE_PER_MINUTE`, `BIOAGENTS_MAX_CONCURRENT_RUNS`), `app.py`
 (`BIOAGENTS_CORS_ORIGINS`, `BIOAGENTS_RUN_TIMEOUT_S`, `BIOAGENTS_MAX_BODY_BYTES`,
-`BIOAGENTS_SUBMIT_WAIT_S`) and `events.py` (`BIOAGENTS_SSE_MAX_S`, `BIOAGENTS_SSE_POLL_S`).
+`BIOAGENTS_SUBMIT_WAIT_S`) and `events.py` (`BIOAGENTS_SSE_MAX_S`, `BIOAGENTS_SSE_POLL_S`,
+`BIOAGENTS_SSE_MAX_STREAMS`, `BIOAGENTS_SSE_MAX_STREAMS_PER_CALLER`).
 """
 from __future__ import annotations
 

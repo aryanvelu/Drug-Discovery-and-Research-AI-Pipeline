@@ -49,7 +49,18 @@ have been handed.
 
 The one thing this request does wait for is the run **id**, which is one INSERT away and arrives in
 roughly a second. Without it there is nothing to poll, so a submission that never sees one answers 503
-rather than 202 with nothing in it.
+rather than 202 with nothing in it. For the id to arrive at all the run has to have *started*, so a run
+is only submitted when a thread is already free: `_start_run` claims one of the pool's permits first and
+refuses with 503 when there is none. A queued run would have no row, no id, and nobody able to find it.
+
+Why the progress stream is `async` and the rest of the module is not
+--------------------------------------------------------------------
+A stream spends its life waiting, and as a synchronous generator it waited on a *thread*: Starlette
+drives a sync body through its threadpool, so every open stream held one of anyio's forty process-wide
+tokens for its whole 240 s life -- and `/health`, also a plain `def`, queued behind them until the
+platform's health check gave up and replaced the machine, taking every paid run on it. So the generator
+in `events.py` is asynchronous and the handler below stays a plain `def`: the refusals it makes (the
+limiter round trip among them) belong on a worker thread, and the waiting does not.
 
 Deployment notes
 ----------------
@@ -103,14 +114,23 @@ from bioagents.api.auth import (
 )
 from bioagents.api.clerk import ClerkVerifier
 from bioagents.api.events import (
+    DEFAULT_MAX_STREAMS,
+    DEFAULT_MAX_STREAMS_PER_CALLER,
     DEFAULT_SSE_MAX_S,
     DEFAULT_SSE_POLL_S,
     ENV_SSE_MAX_S,
+    ENV_SSE_MAX_STREAMS,
+    ENV_SSE_MAX_STREAMS_PER_CALLER,
     ENV_SSE_POLL_S,
+    GATE_TTL_SLACK_S,
     RUN_SCOPE_BY_KEY,
     RUN_SCOPE_BY_USER,
     SCOPE_TO_USER_SQL,
     SSE_MEDIA_TYPE,
+    TOO_MANY_STREAMS_DETAIL,
+    StreamGate,
+    TooManyStreams,
+    checked_user_id,
     resume_after,
     run_event_stream,
 )
@@ -157,6 +177,12 @@ DEFAULT_SUBMIT_WAIT_S: Final = 30.0
 # How many agent runs this process will hold threads for. Bigger than the per-key concurrency cap on
 # purpose: a timed-out run keeps its thread until it finishes, and several keys may run at once.
 RUN_THREAD_MULTIPLIER: Final = 4
+# ...but never more than this. A `?wait=true` request blocks in anyio's threadpool for the whole run,
+# and that pool holds forty tokens for the entire process -- `/health` among them. Letting the run pool
+# grow to forty would let forty ten-minute requests queue the health check behind them until the
+# platform replaces the machine, taking every paid run on it. `BIOAGENTS_MAX_CONCURRENT_RUNS` therefore
+# cannot raise the thread count past this on its own; `max_run_threads` can, for a caller that knows.
+MAX_DERIVED_RUN_THREADS: Final = 16
 MAX_STEPS_RETURNED: Final = 200   # `/v1/runs` summarises; the full step log lives in `run_steps`
 
 MAX_DETAIL_CHARS: Final = 500   # a `detail` is one sentence; anything longer is a mistake, so it is cut
@@ -172,6 +198,7 @@ NOT_RECORDED_DETAIL: Final = "the run could not be recorded, so it was not start
 NO_RUN_ID_DETAIL: Final = (
     "the run was started but reported no run id in time, so it cannot be followed; it may still be running"
 )
+NO_RUN_THREAD_DETAIL: Final = "this server is running as many agents as it has threads for; try again shortly"
 
 
 class ApiConfigError(RuntimeError):
@@ -502,11 +529,10 @@ def read_run(conn_factory: Callable[[], Any], run_id: str, *, caller: str,
     and the point of this endpoint is to let a UI poll a run it started, not to replay the evidence.
     """
     # Validated here, at the boundary, rather than trusted from `clerk._check_claims` one module away
-    # (project rule 4). An empty string is the case that matters: migration 0012's service policy is
-    # written as `current_setting(...) = ''`, so scoping a transaction to `''` would re-open it to
-    # every row and leave the application's own WHERE as the only control.
-    if user_id is not None and not user_id.strip():
-        raise ValueError("read_run was given an empty user id, which would unscope the transaction")
+    # (project rule 4). One copy of the check, shared with the progress stream, because the two read
+    # the same rows under the same policies and a check fixed in one place and left wrong in the other
+    # is this project's most repeated mistake.
+    checked_user_id(user_id)
 
     conn = conn_factory()
     try:
@@ -629,14 +655,27 @@ def create_app(
         env, ENV_SUBMIT_WAIT_S, DEFAULT_SUBMIT_WAIT_S)
     poll_s = _float_from_env(env, ENV_SSE_POLL_S, DEFAULT_SSE_POLL_S)
     stream_max_s = _float_from_env(env, ENV_SSE_MAX_S, DEFAULT_SSE_MAX_S)
+    stream_gate = StreamGate(
+        max_total=int(_float_from_env(env, ENV_SSE_MAX_STREAMS, DEFAULT_MAX_STREAMS)),
+        max_per_caller=int(_float_from_env(
+            env, ENV_SSE_MAX_STREAMS_PER_CALLER, DEFAULT_MAX_STREAMS_PER_CALLER)),
+        ttl_s=stream_max_s + GATE_TTL_SLACK_S,
+    )
     connections = conn_factory if conn_factory is not None else _default_conn_factory(resolved)
     slot_ttl_s = _float_from_env(env, ENV_RUN_SLOT_TTL_S, DEFAULT_SLOT_TTL_S)
     rate_limiter = limiter if limiter is not None else _build_limiter(
         mode, rate_limits, connections, slot_ttl_s, clock)
     agent_runner: Runner = runner if runner is not None else AgentRunner(
         resolved, conn_factory=connections)
-    threads = max_run_threads if max_run_threads is not None else max(
-        2, rate_limits.max_concurrent_runs * RUN_THREAD_MULTIPLIER)
+    threads = max_run_threads if max_run_threads is not None else min(
+        MAX_DERIVED_RUN_THREADS, max(2, rate_limits.max_concurrent_runs * RUN_THREAD_MULTIPLIER))
+    # One permit per run thread, taken before a run is handed to the pool. `ThreadPoolExecutor` has an
+    # unbounded queue, so without this a run submitted when every thread is busy *waits* to start, and
+    # a run that has not started has no `runs` row and no run id to report: the submitting request gives
+    # up, answers 503, and the run then starts anyway and bills a model for an answer its caller was
+    # told did not exist and cannot find. A permit makes "a thread is free" true before the submission,
+    # so a run that is accepted starts at once, and a server genuinely at capacity says so instead.
+    run_permits = threading.BoundedSemaphore(threads)
 
     if resolved.anthropic_api_key is None:
         _log.warning("ANTHROPIC_API_KEY is not set: every agent run will fail at its first model call")
@@ -686,6 +725,8 @@ def create_app(
     app.state.submit_wait_s = submit_wait
     app.state.sse_poll_s = poll_s
     app.state.sse_max_s = stream_max_s
+    app.state.stream_gate = stream_gate
+    app.state.run_permits = run_permits
     app.state.max_body_bytes = body_cap
     app.state.run_executor = None  # replaced by the lifespan; tests using TestClient get it on enter
     app.state.http_pool = None     # likewise: the shared HTTP clients live for the lifespan's lifetime
@@ -849,6 +890,12 @@ def _add_routes(app: FastAPI) -> None:
 
         Scoped and metered exactly as `GET /v1/runs/{run_id}` is: a run that is not this caller's is
         reported as absent in the same sentence an id that was never issued gets.
+
+        This handler is not `async`: metering asks the shared limiter, which is a database round trip,
+        and that belongs on a worker thread rather than on the event loop. The **stream** it returns is
+        asynchronous, so the waiting between polls holds no thread at all. Everything that can refuse
+        the request -- metering, the id, the scope, the number of streams already open -- is settled
+        here, while a refusal can still be a status code instead of an empty 200.
         """
         _meter(request, caller)
         try:
@@ -856,14 +903,23 @@ def _add_routes(app: FastAPI) -> None:
         except ValueError:
             raise HTTPException(status.HTTP_400_BAD_REQUEST,
                                 detail="a run id is a UUID, as returned by a run endpoint") from None
+        user_id = checked_user_id(caller.user_id)
+        gate: StreamGate = request.app.state.stream_gate
+        try:
+            place = gate.acquire(caller.rate_limit_key)
+        except TooManyStreams:
+            raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS,
+                                detail=TOO_MANY_STREAMS_DETAIL) from None
         # `?after=` wins when given; otherwise the header an `EventSource` resends by itself.
         resume = resume_after(str(after) if after is not None else request.headers.get("last-event-id"))
         _log.info("caller %s opened the progress stream for run %s from step %d", caller.describe(),
                   run_id, resume)
         stream = run_event_stream(
-            request.app.state.conn_factory, run_id, caller=caller.name, user_id=caller.user_id,
+            request.app.state.conn_factory, run_id, caller=caller.name, user_id=user_id,
             after_index=resume, poll_s=request.app.state.sse_poll_s,
             max_s=request.app.state.sse_max_s,
+            on_start=lambda: gate.started(place),
+            on_finish=lambda: gate.release(place),
         )
         return StreamingResponse(stream, media_type=SSE_MEDIA_TYPE, headers={
             "Cache-Control": "no-store",
@@ -944,12 +1000,16 @@ def _release_slot(limiter: Limiter, caller: str, slot: str | None) -> None:
 
 def _start_run(request: Request, agent: str, payload: StrictModel, caller: Principal,
                limiter: Limiter, on_run_id: Callable[[str], None]) -> Future[RunOutcome]:
-    """Take a concurrency slot and put the run on a thread of the run pool.
+    """Take a run thread and a concurrency slot, and put the run on the run pool.
 
     Shared by both run paths, because the difference between them is only who waits: the slot and its
     release on completion are identical, and a second copy of them is how one path comes to hold a
     slot the other gives back. The caller has already been metered -- both paths do that first, so
     that a refusal they answer before this point still costs a request token.
+
+    The thread is claimed *before* the submission, so a run handed to the pool never sits in its queue
+    waiting for one. Both are given back by the same completion callback, which runs whether the run
+    succeeded, failed or raised, and whether or not the request that started it is still listening.
     """
     runner: Runner = request.app.state.runner
     executor: ThreadPoolExecutor | None = request.app.state.run_executor
@@ -957,21 +1017,42 @@ def _start_run(request: Request, agent: str, payload: StrictModel, caller: Princ
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
                             detail="the server is not ready to accept runs")
 
+    permits: threading.BoundedSemaphore = request.app.state.run_permits
+    if not permits.acquire(blocking=False):
+        _log.warning("refused agent %s for caller %s: every run thread is busy", agent,
+                     caller.describe())
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=NO_RUN_THREAD_DETAIL)
+
     bucket = caller.rate_limit_key
     # A shared limiter stores the slot as a row and hands back its handle, so the release deletes that
     # run's own row rather than any row of this caller's; the in-memory limiter holds a count and returns
     # None, and is told the caller alone.
-    slot = limiter.start_run(bucket)
+    try:
+        slot = limiter.start_run(bucket)
+    except BaseException:
+        permits.release()  # the slot was refused, so no run will ever release this thread
+        raise
     future: Future[RunOutcome] | None = None
     try:
         future = executor.submit(runner.run, agent, payload, caller=caller.name,
                                  user_id=caller.user_id, on_run_id=on_run_id)
     finally:
         if future is None:
-            _release_slot(limiter, bucket, slot)  # nothing was started, so nothing holds the slot
+            try:
+                _release_slot(limiter, bucket, slot)  # nothing started, so nothing holds the slot
+            finally:
+                permits.release()
         else:
-            # The slot is held until the run really ends, even if this request has already given up.
-            future.add_done_callback(lambda _f: _release_slot(limiter, bucket, slot))
+            # Held until the run really ends, even if this request has already given up. The permit
+            # comes back whatever the slot release does: a slot left behind is reclaimed once it goes
+            # stale, while a permit is only ever given back here, so a leak of one is permanent.
+            def _done(_f: Future[RunOutcome]) -> None:
+                try:
+                    _release_slot(limiter, bucket, slot)
+                finally:
+                    permits.release()
+
+            future.add_done_callback(_done)
     _log.info("caller %s started agent %s", caller.describe(), agent)
     return future
 
@@ -1002,6 +1083,10 @@ def _submit_run(request: Request, agent: str, payload: StrictModel, caller: Prin
     arrived = threading.Event()
 
     def announce(run_id: str) -> None:
+        # Logged the moment the row exists, not only on the success path: if this request has already
+        # given up by then, the log line is the one place the run that is nonetheless billing can be
+        # found by id.
+        _log.info("caller %s started agent %s as run %s", caller.describe(), agent, run_id)
         seen["run_id"] = run_id
         arrived.set()
 
@@ -1070,9 +1155,11 @@ __all__ = [
     "DEFAULT_MAX_BODY_BYTES",
     "DEFAULT_RUN_TIMEOUT_S",
     "DEFAULT_SUBMIT_WAIT_S",
+    "MAX_DERIVED_RUN_THREADS",
     "MAX_DETAIL_CHARS",
     "NOT_RECORDED_DETAIL",
     "NO_RUN_ID_DETAIL",
+    "NO_RUN_THREAD_DETAIL",
     "UNAVAILABLE_DETAIL",
     "ApiConfigError",
     "UnhandledErrorMiddleware",

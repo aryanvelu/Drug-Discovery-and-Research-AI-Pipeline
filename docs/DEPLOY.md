@@ -383,7 +383,17 @@ command with `?after=<last_step_index>` to carry on from where it stopped, which
 
 In the browser the same three steps are the workbench: submit the form, watch the step list fill in
 under the clock, and the result appears when the run finishes. Its permalink, `/runs/<id>`, serves the
-same answer afterwards.
+same answer afterwards, and the run id on the progress panel links straight to it.
+
+Two refusals to recognise here rather than in an incident:
+
+* **429 with "too many progress streams are open"** — `BIOAGENTS_SSE_MAX_STREAMS_PER_CALLER` (4) or
+  `BIOAGENTS_SSE_MAX_STREAMS` (24) for the machine. Each stream holds a database connection for its
+  whole life. Close one, or read the run at `/v1/runs/{id}` instead; the run is unaffected.
+* **503 with "running as many agents as it has threads for"** — every run thread on that machine is
+  busy. The run was *not* started and nothing is billing; retry, or raise the machine count. This is
+  deliberately a refusal rather than a queued run: a queued run has no id to report, so its submitter
+  cannot be told how to find it.
 
 ## 8. Rough monthly cost
 
@@ -602,7 +612,9 @@ the dashboard was never touched, which stood for one day and was wrong the momen
   elapses. The agent API closes its own stream at `BIOAGENTS_SSE_MAX_S` (240 s) first and the browser
   reconnects from the last step id, so the cap is a reconnection interval rather than a deadline. The
   run route asks for 60 s, because it only submits. On the demo none of this matters: no run is
-  executed.
+  executed. The route passes the browser's own `request.signal` upstream, so a closed tab closes the
+  agent API's stream; whether Vercel's Node runtime aborts that signal promptly on a client disconnect
+  is not documented, and the stream's own time limit and the gate's expiry cover it either way.
 * An **Ignored Build Step** is deliberately *not* configured. `"ignoreCommand": "git diff --quiet HEAD^ HEAD ./"`
   would skip rebuilds when nothing under `web/` changed, but Vercel documents only its exit codes 0 and
   1, and the command errors on a first commit or a shallow clone. A misfiring ignore step silently does

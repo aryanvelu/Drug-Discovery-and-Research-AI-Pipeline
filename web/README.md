@@ -313,6 +313,15 @@ run row, at the permalink.
 `fetch` has no timeout of its own. It is not a ladder and does not have to dodge a gateway any more:
 every request through it is a submission or a row read.
 
+Leaving the page closes the stream: the events route hands the browser request's own `signal` to
+`streamApi`, which passes it to `fetch`, so the API stops polling for a reader that has gone instead
+of holding a connection and a place in its stream allowance until its own time limit.
+
+**Stopping the watching does not stop the run**, and the UI says so rather than pretending otherwise:
+"Stop watching" keeps the run id on screen with a link to `/runs/<id>`, and the id shown beside a
+running agent is a link to the same place. The run goes on to its answer and its bill either way, so
+the id is the one thing worth keeping.
+
 ## Tests
 
 ```bash

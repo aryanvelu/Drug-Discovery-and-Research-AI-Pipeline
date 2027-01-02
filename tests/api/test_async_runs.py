@@ -14,13 +14,14 @@ import threading
 
 from fastapi.testclient import TestClient
 
-from bioagents.api.app import NO_RUN_ID_DETAIL, NOT_RECORDED_DETAIL
+from bioagents.api.app import NO_RUN_ID_DETAIL, NO_RUN_THREAD_DETAIL, NOT_RECORDED_DETAIL
 from bioagents.api.runner import RunNotRecorded, RunOutcome
 from bioagents.api.ratelimit import RateLimits
 from bioagents.api.schemas import UsageSummary
 from tests.api.helpers import (
     AUTH,
     CALLER,
+    OTHER_AUTH,
     RUN_AGENT,
     RUN_ID,
     RUN_PATH,
@@ -165,6 +166,52 @@ def test_the_body_is_still_validated_when_nobody_is_waiting_for_the_answer() -> 
         response = client.post(RUN_PATH, json={"query": ""}, params={"wait": "false"}, headers=AUTH)
     assert response.status_code == 422
     assert runner.calls == []
+
+
+def test_a_run_is_refused_outright_when_no_thread_is_free_rather_than_queued_unanswerably() -> None:
+    """A queued run has no row and no id yet, so the request that started it cannot report one.
+
+    `ThreadPoolExecutor`'s queue is unbounded, so without a thread claimed up front the submission
+    waits, gives up with a 503, and the run then starts anyway: an agent billing a model for an
+    answer whose caller was told it did not exist. Claiming the thread first makes the refusal
+    honest and immediate, and leaves nothing running behind it.
+    """
+    gate = threading.Event()
+    runner = FakeRunner(gate=gate)
+    app = build_app(runner=runner, environ=FAST_SUBMIT, max_run_threads=1,
+                    limits=RateLimits(requests_per_minute=60, max_concurrent_runs=4))
+    try:
+        with TestClient(app) as client:
+            first = client.post(RUN_PATH, json=payload_for(), params={"wait": "false"}, headers=AUTH)
+            assert first.status_code == 202
+            assert runner.started.wait(timeout=5)
+
+            # A different key, so the per-caller slot cap is not what answers: the machine itself has
+            # no thread left.
+            second = client.post(RUN_PATH, json=payload_for(), params={"wait": "false"},
+                                 headers=OTHER_AUTH)
+            assert second.status_code == 503
+            assert second.json()["detail"] == NO_RUN_THREAD_DETAIL
+            assert len(runner.calls) == 1, "the refused run must not have been started"
+    finally:
+        gate.set()
+
+
+def test_ACCEPTED_TWIN_the_thread_comes_back_and_the_next_run_is_accepted() -> None:
+    gate = threading.Event()
+    runner = FakeRunner(gate=gate)
+    limiter = RecordingLimiter(RateLimits(requests_per_minute=60, max_concurrent_runs=4))
+    app = build_app(runner=runner, limiter=limiter, environ=FAST_SUBMIT, max_run_threads=1)
+    with TestClient(app) as client:
+        assert client.post(RUN_PATH, json=payload_for(), params={"wait": "false"},
+                           headers=AUTH).status_code == 202
+        assert runner.started.wait(timeout=5)
+        gate.set()
+        assert limiter.released.wait(timeout=5), "the first run never finished"
+
+        second = client.post(RUN_PATH, json=payload_for(), params={"wait": "false"},
+                             headers=OTHER_AUTH)
+    assert second.status_code == 202, "a freed thread must be usable again"
 
 
 def test_wait_is_published_as_a_query_parameter_on_every_run_route() -> None:

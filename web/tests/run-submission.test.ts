@@ -18,6 +18,7 @@ import {
   runEventsPath,
   submittedRunId,
 } from "../lib/client-api.ts";
+import { streamApi } from "../lib/server-api.ts";
 import type { ApiEnvelope } from "../lib/types.ts";
 
 const originalFetch = globalThis.fetch;
@@ -116,5 +117,38 @@ describe("where the run is followed and read afterwards", () => {
   it("an envelope with no run id reports an empty string rather than inventing one", () => {
     const envelope = { api_version: "1", status: "accepted" } as ApiEnvelope;
     assert.equal(submittedRunId(envelope), "");
+  });
+});
+
+describe("leaving the page closes the stream instead of leaving it to be polled for", () => {
+  it("the browser's own signal is handed to the upstream fetch", async () => {
+    process.env["API_BASE_URL"] = "http://127.0.0.1:9/agent-api";
+    process.env["BIOAGENTS_API_KEY"] = "not-a-real-key-only-a-test-fixture-0123456789";
+    const seen: (AbortSignal | undefined | null)[] = [];
+    globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+      seen.push(init?.signal);
+      return Promise.resolve(new Response("event: done\ndata: {}\n\n", { status: 200 }));
+    }) as typeof fetch;
+
+    const controller = new AbortController();
+    const opened = await streamApi({ path: "/v1/runs/r1/events", signal: controller.signal });
+    assert.equal(opened.ok, true);
+    assert.equal(seen[0], controller.signal);
+
+    delete process.env["API_BASE_URL"];
+    delete process.env["BIOAGENTS_API_KEY"];
+  });
+
+  it("ACCEPTED TWIN: a stream opened without one is still opened, not refused", async () => {
+    process.env["API_BASE_URL"] = "http://127.0.0.1:9/agent-api";
+    process.env["BIOAGENTS_API_KEY"] = "not-a-real-key-only-a-test-fixture-0123456789";
+    globalThis.fetch = (() =>
+      Promise.resolve(new Response("event: done\ndata: {}\n\n", { status: 200 }))) as typeof fetch;
+
+    const opened = await streamApi({ path: "/v1/runs/r1/events" });
+    assert.equal(opened.ok, true);
+
+    delete process.env["API_BASE_URL"];
+    delete process.env["BIOAGENTS_API_KEY"];
   });
 });

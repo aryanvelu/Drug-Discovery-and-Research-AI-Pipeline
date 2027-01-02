@@ -266,6 +266,11 @@ interface StreamOptions {
   userToken?: string | null;
   /** The step id an `EventSource` resent, forwarded so the stream resumes instead of replaying. */
   lastEventId?: string | null;
+  /**
+   * The browser request's own signal. Passed on so that closing the tab closes the upstream stream
+   * too, instead of leaving the Python service polling its database for a reader that has gone.
+   */
+  signal?: AbortSignal;
 }
 
 /**
@@ -273,9 +278,10 @@ interface StreamOptions {
  *
  * Deliberately not `callApi`: that function buffers a JSON body and has a deadline, and both are
  * wrong here. A progress stream is read a frame at a time and is *meant* to stay open, so there is
- * no `AbortController` — the connection ends when the upstream sends its last event, when the
- * browser goes away, or when the platform cuts the function, and none of those is an error this
- * module can improve on.
+ * no deadline — the connection ends when the upstream sends its last event, when the browser goes
+ * away, or when the platform cuts the function, and none of those is an error this module can
+ * improve on. The browser's own signal is forwarded, so the first of those reaches the upstream as
+ * a closed connection rather than as nothing at all.
  *
  * It returns the upstream `Response` itself rather than a parsed envelope, so the route handler can
  * return `response.body` untouched. The API key still never leaves this module.
@@ -301,6 +307,7 @@ export async function streamApi(
       method: "GET",
       headers,
       cache: "no-store",
+      signal: options.signal,
     });
   } catch {
     return {

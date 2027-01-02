@@ -74,6 +74,7 @@ import { examplesFor, type FormExample } from "./workbench/examples";
 type Phase =
   | { state: "idle" }
   | { state: "running"; startedAt: number; runId: string }
+  | { state: "stopped"; runId: string }
   | { state: "done"; envelope: ApiEnvelope }
   | { state: "failed"; error: UiError };
 
@@ -354,7 +355,11 @@ export function AgentRunner({
   function cancel(): void {
     abortRef.current?.abort();
     abortRef.current = null;
-    setPhase({ state: "idle" });
+    // Stopping the watching does not stop the run: nothing here can, and the agent goes on to its
+    // answer and its bill either way. Dropping straight to `idle` would throw away the one thing
+    // that leads back to that answer, so a run that was really started keeps its id on screen.
+    const started = phase.state === "running" ? phase.runId : "";
+    setPhase(started.length > 0 ? { state: "stopped", runId: started } : { state: "idle" });
   }
 
   const describedBy = ["agent-description"]
@@ -565,6 +570,26 @@ export function AgentRunner({
             feed={feed}
             onCancel={cancel}
           />
+        ) : null}
+
+        {phase.state === "stopped" ? (
+          <section aria-labelledby="stopped-heading" className="card p-6">
+            <h2 id="stopped-heading" className="m-0 text-base font-semibold text-ink">
+              You stopped watching this run
+            </h2>
+            <p className="m-0 mt-2.5 max-w-xl text-sm text-muted">
+              It is still running on the server, and its answer is stored on its own page when it
+              finishes.
+            </p>
+            <p className="m-0 mt-2.5 text-sm break-all">
+              <Link
+                href={`/runs/${encodeURIComponent(phase.runId)}`}
+                className="font-mono underline underline-offset-2"
+              >
+                {phase.runId}
+              </Link>
+            </p>
+          </section>
         ) : null}
 
         {phase.state === "failed" ? (

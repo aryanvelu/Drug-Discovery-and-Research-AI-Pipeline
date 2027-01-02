@@ -37,7 +37,9 @@ primary_region = "iad"         # PLACEHOLDER: a region near the owner and near t
 
   # Per-key limits, shared across every worker and every machine: the limiter keeps its counters in
   # Postgres (ratelimit.py), so these are the true numbers whatever WEB_CONCURRENCY and the machine count
-  # are. They are what protects the model bill, so raise them deliberately.
+  # are. They are what protects the model bill, so raise them deliberately. The concurrency number also
+  # sizes this process's run thread pool, which is capped (app.MAX_DERIVED_RUN_THREADS) so that runs
+  # waited on over HTTP can never take every token of the threadpool /health answers from.
   BIOAGENTS_RATE_PER_MINUTE = "20"
   BIOAGENTS_MAX_CONCURRENT_RUNS = "2"
 
@@ -55,6 +57,12 @@ primary_region = "iad"         # PLACEHOLDER: a region near the owner and near t
   # cuts a function at its maxDuration, streamed responses included, and 300 s is the Hobby ceiling.
   # Ending the stream here rather than there is what makes the end of it ours, and resumable.
   BIOAGENTS_SSE_MAX_S = "240"
+
+  # How many of those streams may be open on one machine, and how many one caller may hold. A stream
+  # keeps a database connection for its whole life; these keep a burst of them from using up this
+  # machine's share of the Postgres connection allowance. Per machine, like the resource.
+  BIOAGENTS_SSE_MAX_STREAMS = "24"
+  BIOAGENTS_SSE_MAX_STREAMS_PER_CALLER = "4"
 
   # Embeddings come from the OpenAI API (text-embedding-3-small, 1536 dims). This REQUIRES an
   # OPENAI_API_KEY secret; without it the first embedding call fails with an auth error. No embedding

@@ -33,6 +33,11 @@ const STREAM_HEADERS: Readonly<Record<string, string>> = {
  *
  * The progress of one run, as server-sent events read from its own step log. The body is passed
  * through untouched, so what the browser parses is exactly what the agent API wrote.
+ *
+ * The browser's `request.signal` is handed to the upstream fetch, so a closed tab closes the agent
+ * API's stream as well. Without it the upstream would go on polling its database for a reader that
+ * no longer exists, holding a connection and a place in its stream allowance until its own time
+ * limit — which, with a browser that reconnects as it is meant to, is a place per abandoned tab.
  */
 export async function GET(
   request: Request,
@@ -63,6 +68,7 @@ export async function GET(
     path: `/v1/runs/${encodeURIComponent(runId)}/events`,
     userToken: caller.token,
     lastEventId: request.headers.get("last-event-id"),
+    signal: request.signal,
   });
   if (!opened.ok) {
     const status =
