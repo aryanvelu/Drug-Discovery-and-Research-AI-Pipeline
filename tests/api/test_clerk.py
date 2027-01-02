@@ -388,6 +388,37 @@ class TestTheKeyCache:
         clock.at += 60.0                      # past the minimum gap
         assert built.verify(make_token(clock.claims(), kid=KEY_ID)).user_id == USER
 
+    def test_an_unreachable_jwks_endpoint_is_retried_once_a_window_not_once_a_request(self) -> None:
+        """A fetch that never succeeds leaves `_fetched_at` None, so a throttle measured from it can
+        never close. Each attempt costs three timeouts and two backoff sleeps in a threadpool worker
+        shared with the rest of the API, so a Clerk outage would otherwise be an outage here."""
+        client = FakeJwksClient(raise_with=httpx.ConnectTimeout("jwks unreachable"))
+        clock = MovableClock()
+        built = ClerkVerifier(ISSUER, http_client=client, clock=clock, min_refetch_s=30.0,
+                              sleep=lambda _: None, authorized_parties=(ORIGIN,))
+        for _ in range(40):
+            with pytest.raises(ClerkVerificationError):
+                built.verify(make_token(clock.claims()))
+        attempts = len(client.calls)
+        assert attempts <= 3, f"40 requests during an outage cost {attempts} calls to Clerk"
+
+        clock.at += 60.0                      # past the minimum gap
+        with pytest.raises(ClerkVerificationError):
+            built.verify(make_token(clock.claims()))
+        assert len(client.calls) > attempts, "the endpoint was never retried after the window"
+
+    def test_the_endpoint_coming_back_is_picked_up_on_the_next_window(self) -> None:
+        """ACCEPTED TWIN for the outage throttle: refusing fast must not mean refusing forever."""
+        client = FakeJwksClient(raise_with=httpx.ConnectTimeout("jwks unreachable"))
+        clock = MovableClock()
+        built = ClerkVerifier(ISSUER, http_client=client, clock=clock, min_refetch_s=30.0,
+                              sleep=lambda _: None, authorized_parties=(ORIGIN,))
+        with pytest.raises(ClerkVerificationError):
+            built.verify(make_token(clock.claims()))
+        client.raise_with = None              # Clerk comes back
+        clock.at += 60.0
+        assert built.verify(make_token(clock.claims())).user_id == USER
+
     def test_the_lock_is_not_held_across_the_network_fetch(self) -> None:
         """A slow JWKS endpoint must not serialise every token-bearing request behind one lock.
 

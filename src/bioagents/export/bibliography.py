@@ -108,9 +108,9 @@ def _ris_fields(answer: CitedAnswer, reference: Reference) -> Iterator[tuple[str
     if year := _year(reference):
         yield "PY", year
     if doi := _doi(reference):
-        yield "DO", doi
+        yield "DO", _one_line(doi)
     if pmid := _pmid(reference):
-        yield "AN", pmid
+        yield "AN", _one_line(pmid)
     if reference.url:
         yield "UR", _one_line(reference.url)
     yield "N1", _note(answer, reference)

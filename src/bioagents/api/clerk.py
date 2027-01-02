@@ -263,6 +263,9 @@ class ClerkVerifier:
         self._fetched_at: float | None = None
         # When an unknown `kid` last prompted a refetch, which is what `min_refetch_s` throttles.
         self._probed_at: float | None = None
+        # When a fetch last failed. Throttled by the same window, because a fetch that never succeeds
+        # leaves `_fetched_at` None, and every throttle measured from it would stay open forever.
+        self._failed_at: float | None = None
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None, **kwargs: Any) -> ClerkVerifier | None:
@@ -371,7 +374,12 @@ class ClerkVerifier:
                 return decision
             was_fresh = decision
 
-        keys = self._fetch_jwks()
+        try:
+            keys = self._fetch_jwks()
+        except ClerkVerificationError:
+            with self._lock:
+                self._failed_at = self._clock()
+            raise
 
         with self._lock:
             # Another thread may have refreshed while this one was waiting on the network; prefer
@@ -380,6 +388,7 @@ class ClerkVerifier:
                 return self._keys[kid]
             self._keys = keys
             self._fetched_at = self._clock()
+            self._failed_at = None
             if was_fresh:
                 self._probed_at = self._fetched_at
             key = keys.get(kid)
@@ -392,12 +401,19 @@ class ClerkVerifier:
 
         Returns the `(modulus, exponent)` pair when the cache can serve `kid`. Otherwise returns True
         if the cache was fresh (so the coming fetch is a rotation probe and sets `_probed_at`) or
-        False if it had expired (an ordinary refresh). Raises when a probe is throttled.
+        False if it had expired (an ordinary refresh). Raises when a probe is throttled, and when a
+        recent fetch failed and the window it is throttled for has not passed.
         """
         now = self._clock()
         fresh = self._fetched_at is not None and now - self._fetched_at < self._jwks_ttl_s
         if fresh and kid in self._keys:
             return self._keys[kid]
+        # A fetch that fails costs three timeouts and two backoff sleeps, around eighteen seconds in a
+        # threadpool worker shared with the rest of the API. While the endpoint is unreachable that
+        # would be the cost of *every* token-bearing request, so one attempt per window is allowed and
+        # the rest are refused at once. A cache still inside its TTL is served above either way.
+        if self._failed_at is not None and now - self._failed_at < self._min_refetch_s:
+            raise ClerkVerificationError("the Clerk signing keys could not be read")
         # An unknown id is what a rotation looks like, so it prompts a refetch even while the cache
         # is fresh. The throttle is measured from the last refetch an unknown id *prompted*, not
         # from the last fetch of any kind: measured from the latter, the first token to arrive

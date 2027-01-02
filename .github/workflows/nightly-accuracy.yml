@@ -142,13 +142,19 @@ jobs:
           pip install -r requirements.txt -e .
 
       - name: Score the gold set
+        # The dispatch inputs arrive as environment variables, never interpolated into the script.
+        # `${{ }}` is substituted into the text before bash parses it, so a value carrying a quote and
+        # a semicolon would run as a command in a step whose env holds three secrets.
+        env:
+          LIMIT: ${{ github.event.inputs.limit }}
+          FAIL_UNDER: ${{ github.event.inputs.fail_under }}
         run: |
           args="--live --label ${GITHUB_SHA::12} --json accuracy.json"
-          if [ -n "${{ github.event.inputs.limit }}" ]; then
-            args="$args --limit ${{ github.event.inputs.limit }}"
+          if [ -n "$LIMIT" ]; then
+            args="$args --limit $LIMIT"
           fi
-          if [ -n "${{ github.event.inputs.fail_under }}" ]; then
-            args="$args --fail-under ${{ github.event.inputs.fail_under }}"
+          if [ -n "$FAIL_UNDER" ]; then
+            args="$args --fail-under $FAIL_UNDER"
           fi
           PYTHONPATH=src python -m bioagents.bench.accuracy $args | tee accuracy.txt
 
