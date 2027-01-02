@@ -10,6 +10,8 @@ resolve the record by DOI.
 """
 from __future__ import annotations
 
+from urllib.parse import unquote
+
 import re
 from collections.abc import Iterator, Sequence
 
@@ -46,13 +48,13 @@ def _year(reference: Reference) -> str:
 def _doi(reference: Reference) -> str:
     """The DOI from a doi.org link, or "" when the reference links elsewhere or nowhere."""
     url = _one_line(reference.url or "")
-    return url[len(_DOI_URL):] if url.startswith(_DOI_URL) else ""
+    return unquote(url[len(_DOI_URL):]) if url.startswith(_DOI_URL) else ""
 
 
 def _pmid(reference: Reference) -> str:
     """The PMID from a PubMed link, or "" when the reference links elsewhere or nowhere."""
     url = _one_line(reference.url or "")
-    return url[len(_PUBMED_URL):].strip("/") if url.startswith(_PUBMED_URL) else ""
+    return unquote(url[len(_PUBMED_URL):]).strip("/") if url.startswith(_PUBMED_URL) else ""
 
 
 def bibtex_keys(references: Sequence[Reference]) -> dict[int, str]:
@@ -78,7 +80,8 @@ def bibtex_keys(references: Sequence[Reference]) -> dict[int, str]:
 
 def _note(answer: CitedAnswer, reference: Reference) -> str:
     """Where the record came from: this run, this reference number, this document."""
-    return f"Reference {reference.number} of run {answer.run_id}, document {reference.document_id}."
+    run_id = _one_line(answer.run_id)
+    return f"Reference {reference.number} of run {run_id}, document {reference.document_id}."
 
 
 def _bibtex_entry(answer: CitedAnswer, reference: Reference, key: str) -> str:

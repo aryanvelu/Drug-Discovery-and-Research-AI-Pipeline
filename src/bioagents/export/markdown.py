@@ -12,5 +12,6 @@ def to_markdown(answer: CitedAnswer) -> str:
     composed yet is composed here, from its verified claims only.
     """
     body = answer.answer_markdown or compose_answer(answer)
-    header = f"Run `{answer.run_id}` · status **{answer.status.upper()}**"
+    run_id = " ".join(answer.run_id.split()).replace("`", "")
+    header = f"Run `{run_id}` · status **{answer.status.upper()}**"
     return f"{header}\n\n{body}"

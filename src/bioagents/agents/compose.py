@@ -44,12 +44,21 @@ def _sentence(claim: VerifiedClaim, numbers: set[int]) -> str:
     return statement + _marker(claim, numbers)
 
 
+def _no_claims_body(answer: CitedAnswer) -> str:
+    """What the Answer section says when no claim was verified.
+
+    Only a run that reached the citation check and lost every claim there failed source verification.
+    A refused, errored or otherwise unanswered run carries its own reason in `message`, and saying
+    anything else would state a cause that did not happen.
+    """
+    if answer.status == "answered":
+        return _NO_CLAIMS
+    return _escaped(answer.message) or _NO_CLAIMS
+
+
 def _dropped_note(count: int) -> str:
     """The one line that accounts for claims the citation check dropped, without repeating their text."""
-    return (
-        f"{count} claim(s) were dropped because they could not be verified against their sources; "
-        "their wording is not part of this answer."
-    )
+    return f"{count} claim(s) were dropped; their wording is not part of this answer."
 
 
 def _reference_line(reference: Reference) -> str:
@@ -71,7 +80,7 @@ def compose_answer(answer: CitedAnswer) -> str:
         _log.warning("%d verified claim(s) cite no numbered reference and are not composed", untraceable)
 
     lines = ["## Question", "", _escaped(answer.question) or "(no question was recorded)", "", "## Answer", ""]
-    lines.append(" ".join(sentences) if sentences else _NO_CLAIMS)
+    lines.append(" ".join(sentences) if sentences else _no_claims_body(answer))
     if answer.dropped:
         lines += ["", _dropped_note(len(answer.dropped))]
     if untraceable:
