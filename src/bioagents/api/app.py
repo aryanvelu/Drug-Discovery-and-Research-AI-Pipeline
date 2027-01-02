@@ -156,6 +156,7 @@ from bioagents.api.schemas import (
     StrictModel,
 )
 from bioagents.config import Settings, load_settings
+from bioagents.llm.types import LLMClient
 from bioagents.http.pool import HttpClientPool
 
 _log = logging.getLogger(__name__)
@@ -619,6 +620,7 @@ def create_app(
     max_body_bytes: int | None = None,
     cors_origins: list[str] | None = None,
     max_run_threads: int | None = None,
+    llm_factory: Callable[[Settings], LLMClient] | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> FastAPI:
     """Build the API. Every dependency is injectable, so a test can run it with a fake model and no network.
@@ -746,6 +748,13 @@ def create_app(
         max_age=600,
     )
     _add_routes(app)
+    # The question box asks this before it submits anything, so the person types a question rather than
+    # choosing an agent. It runs no agent and spends nothing beyond its own one classification call.
+    # Imported here rather than at module scope: `routing` reads `_meter` from this module, so a
+    # top-level import would close a cycle and fail while this module is still initialising.
+    from bioagents.api.routing import add_routing_routes
+
+    add_routing_routes(app, settings=resolved, llm_factory=llm_factory)
     return app
 
 

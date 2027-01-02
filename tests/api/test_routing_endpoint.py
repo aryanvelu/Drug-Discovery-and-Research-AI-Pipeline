@@ -16,9 +16,8 @@ from contextlib import contextmanager
 import pytest
 from fastapi.testclient import TestClient
 
-from bioagents.api.routing import ROUTE_PATH, add_routing_routes, question_field, required_inputs
+from bioagents.api.routing import ROUTE_PATH, question_field, required_inputs
 from bioagents.api.schemas import REQUEST_MODELS
-from bioagents.config import Settings
 from bioagents.llm.fake import FakeLLMClient, text_response, tool_call_response
 from bioagents.llm.types import ToolCall
 from bioagents.router import ROUTE_TOOL_NAME
@@ -31,9 +30,10 @@ QUESTION = "What does the literature say about TREM2 in Alzheimer's disease?"
 @contextmanager
 def client_for(*script: object) -> Iterator[TestClient]:
     """The whole app with the routing endpoint registered over a scripted model."""
-    app = build_app()
-    add_routing_routes(app, settings=Settings(),
-                       llm_factory=lambda _s: FakeLLMClient(list(script)))  # type: ignore[arg-type]
+    # The endpoint `create_app` already registered, over a scripted model. Registering a second one
+    # here would not replace it: the app matches the first route with the path, so the real one --
+    # and its real client -- would answer, and the script would never be read.
+    app = build_app(llm_factory=lambda _s: FakeLLMClient(list(script)))  # type: ignore[arg-type]
     with TestClient(app) as client:
         yield client
 
