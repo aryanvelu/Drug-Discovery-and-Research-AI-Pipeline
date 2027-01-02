@@ -3,6 +3,7 @@
 import { useMemo } from "react";
 import { extractResult } from "@/lib/result";
 import type { ApiEnvelope } from "@/lib/types";
+import { Answer } from "./Answer";
 import { Figure } from "./Figure";
 import { ClaimList, DroppedClaims, References } from "./Claims";
 import { ExportBar } from "./ExportBar";
@@ -15,13 +16,16 @@ import { UsagePanel } from "./UsagePanel";
  *
  * The order is the argument:
  *
- *   1. a **stat strip** — agent, status, run id, the evidence tiers present, what it cost. Five
- *      facts that frame everything underneath, on one line.
- *   2. **claims**, each with its numbered citations.
- *   3. **dropped claims**, open and in full, directly under the kept ones. They are a result, not
+ *   1. the **written answer**, when the pipeline composed one. It is what the question was asked
+ *      for, so nothing stands in front of it.
+ *   2. a **stat strip** — agent, status, run id, the evidence tiers present. Facts that frame
+ *      everything underneath, on one line.
+ *   3. the **figure panel**, numbered in document order: a figure belongs next to the prose it
+ *      illustrates, not after every list on the page.
+ *   4. **claims**, each with its numbered citations.
+ *   5. **dropped claims**, open and in full, directly under the kept ones. They are a result, not
  *      an error log: a researcher has to see what the citation and quote checks threw out, and why.
- *   4. the **figure panel**, numbered in document order.
- *   5. **references**, **exports**, then the raw payload in a collapsed `<details>`.
+ *   6. **references**, **exports**, then the raw payload in a collapsed `<details>`.
  *
  * Figure numbers are assigned here, not in `Figure`, because "Figure 1" only means anything relative
  * to the other figures on the page. Each figure gets `id="figure-N"` so the contents strip above can
@@ -51,14 +55,16 @@ export function ResultView({
   };
 
   const sections: readonly { href: string; label: string; count: number }[] = [
+    { href: "#figures", label: "Figures", count: extracted.charts.length },
     { href: "#claims", label: "Claims", count: extracted.claims.length },
     { href: "#dropped", label: "Dropped", count: extracted.dropped.length },
-    { href: "#figures", label: "Figures", count: extracted.charts.length },
     { href: "#references", label: "References", count: extracted.references.length },
   ];
 
   return (
     <div className="flex flex-col gap-8">
+      <Answer markdown={extracted.answerMarkdown} />
+
       <StatStrip
         agent={agent}
         status={envelope.status}
@@ -84,10 +90,6 @@ export function ResultView({
         </ul>
       </nav>
 
-      <ClaimList claims={extracted.claims} references={extracted.references} />
-
-      <DroppedClaims dropped={extracted.dropped} />
-
       <section aria-labelledby="figures-heading" id="figures" className="scroll-mt-24">
         <h2 id="figures-heading" className="m-0 text-base font-semibold text-ink">
           Figures{" "}
@@ -111,6 +113,10 @@ export function ResultView({
           </div>
         )}
       </section>
+
+      <ClaimList claims={extracted.claims} references={extracted.references} />
+
+      <DroppedClaims dropped={extracted.dropped} />
 
       <References references={extracted.references} />
 

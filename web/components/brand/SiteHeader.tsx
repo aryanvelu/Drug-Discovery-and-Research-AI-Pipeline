@@ -21,19 +21,18 @@ import { Logo } from "./Logo";
  *
  * **On a narrow screen the links move to a second row rather than disappearing.** They used to be
  * `hidden md:block` with nothing standing in for them, so below 768px this app had no navigation at
- * all: a visitor on a phone could reach `/examples` or `/about` only by editing the URL. `/examples`
- * is the one page an employer gets sent, and a link sent by message is opened on a phone more often
- * than not, so that was the most expensive 11 characters in the app.
+ * all: a visitor on a phone could reach the gallery or `/about` only by editing the URL, and a link
+ * sent by message is opened on a phone more often than not.
  *
- * It is a second row and not a hamburger on purpose: three links fit, and a disclosure button would
- * add state, a focus trap, an escape handler and an aria-expanded contract to hide three words. The
- * row scrolls horizontally if a fourth link is ever added, so it degrades rather than wrapping into
- * the content.
+ * It is a second row and not a hamburger on purpose: the links fit, and a disclosure button would
+ * add state, a focus trap, an escape handler and an aria-expanded contract to hide a few words. The
+ * row scrolls horizontally rather than wrapping into the content.
  */
 
 const LINKS: readonly { href: string; label: string }[] = [
-  { href: "/", label: "Workbench" },
-  { href: "/examples", label: "Examples" },
+  { href: "/", label: "Ask" },
+  { href: "/gallery", label: "Recorded runs" },
+  { href: "/advanced", label: "Pick an agent" },
   { href: "/about", label: "How it works" },
 ];
 
@@ -80,7 +79,7 @@ export function SiteHeader({ accountControls }: { accountControls?: React.ReactN
   return (
     <header className="sticky top-0 z-30 border-b border-[color:var(--color-line)] bg-white/85 backdrop-blur-sm">
       <div className="mx-auto flex h-16 max-w-[84rem] items-center gap-6 px-5">
-        <Link href="/" className="no-underline" aria-label="Evidence Engine, go to the workbench">
+        <Link href="/" className="no-underline" aria-label="Evidence Engine, ask a question">
           <Logo />
         </Link>
 

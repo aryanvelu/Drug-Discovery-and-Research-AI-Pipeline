@@ -120,10 +120,8 @@ jobs:
       # prerendered, a server component that reads an environment variable that is not there, or a
       # font fetch that does not resolve, all pass `tsc` and the unit suite and only show up here.
       #
-      # Run with **no** API base URL, no API key and no session secrets, because that is exactly the
-      # environment the $0 demo deployment has. `lib/demo.ts` then reports demo mode, every page
-      # serves committed fixtures, and nothing reaches the Python service or spends a cent.
-      - name: Production build (as the demo deployment is configured)
+      # Run with no API base URL, no API key and no session secrets: every page of this app is
+      # rendered on demand, so none of them is built against a backend, and a page that reads a
+      # variable that is not there fails here rather than on the deployment.
+      - name: Production build
         run: npm run build
-        env:
-          DEMO_MODE: "1"

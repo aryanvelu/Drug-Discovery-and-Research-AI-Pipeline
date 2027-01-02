@@ -1,4 +1,3 @@
-import { demoMode } from "@/lib/demo";
 import { streamApi } from "@/lib/server-api";
 import { requireUser } from "@/lib/auth";
 
@@ -38,14 +37,6 @@ export async function GET(
   request: Request,
   context: { params: Promise<{ runId: string }> },
 ): Promise<Response> {
-  // Demo mode runs nothing, so there is no progress to follow: one `done` event ends the stream at
-  // once rather than leaving an `EventSource` reconnecting against a 404 forever.
-  if (demoMode().demo) {
-    const { runId: sample } = await context.params;
-    const body = `event: done\ndata: ${JSON.stringify({ run_id: sample, status: "ok" })}\n\n`;
-    return new Response(body, { status: 200, headers: STREAM_HEADERS });
-  }
-
   // Same reasoning as `/api/runs/{id}`: following a run costs no model tokens, but it is somebody's
   // own data behind the owner's key, and the token is what makes the answer theirs.
   const caller = await requireUser();

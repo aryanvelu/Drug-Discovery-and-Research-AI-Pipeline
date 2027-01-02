@@ -1,6 +1,5 @@
 import { clerkMiddleware } from "@clerk/nextjs/server";
 import { isOpenPath, refusalResponse } from "@/lib/routes";
-import { demoMode } from "@/lib/demo";
 
 /**
  * The first of the two layers that keep a stranger from spending this deployment's model budget.
@@ -25,12 +24,6 @@ import { demoMode } from "@/lib/demo";
  * the token's `azp` claim to be checked against the origins allowed to mint tokens for this app. The
  * Python API is given the same list and makes the same check.
  *
- * **Demo mode opens the whole app, and that is the point.** When `demoMode().demo` is true this
- * deployment serves committed sample JSON and cannot reach the Python service at all: no route can
- * attach an API key, call `callApi` or spend a cent, so there is nothing for an account to protect
- * and a sign-in would only be friction in front of a portfolio piece. It is the same argument that
- * has always kept `/api/health` open. The guard is not weakened: `requireUser()` is still in every
- * paid route handler, the demo branches sit in front of it and only fire when demo mode is on, and
  * `tests/routes-guarded.test.ts` fails if a route that can reach `callApi` ever loses its guard.
  */
 const authorizedParties = (process.env["CLERK_AUTHORIZED_PARTIES"] ?? "")
@@ -40,8 +33,6 @@ const authorizedParties = (process.env["CLERK_AUTHORIZED_PARTIES"] ?? "")
 
 export default clerkMiddleware(
   async (auth, request) => {
-    if (demoMode().demo) return;
-
     const { pathname } = request.nextUrl;
     if (isOpenPath(pathname)) return;
 

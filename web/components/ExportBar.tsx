@@ -13,7 +13,7 @@ import { EXPORT_FORMATS, fileStem, type ExportInput } from "@/lib/export";
  * server-side proxy, so sharing a link never shares a credential.
  *
  * **Which page it points at is read from the current path, not assumed.** It used to always be
- * `/runs/<id>`, which is wrong on `/examples/<id>`: that page is open to signed-out visitors and
+ * `/runs/<id>`, which is wrong on `/gallery/<id>`: that page is open to signed-out visitors and
  * renders a committed fixture, whereas `/runs/<id>` needs a session and asks the live service for a
  * run id the service has never heard of. An employer following a copied link off the one page they
  * were sent would have landed on a sign-in form. A permalink that does not open the page it was
@@ -48,14 +48,13 @@ export function ExportBar({ input }: { input: ExportInput }) {
   /**
    * The path this result is permanently reachable at.
    *
-   * `/examples/<id>` keeps itself — it is open, it is fixture-backed, and it is the link worth
+   * `/gallery/<id>` keeps itself — it is open, it is a recorded run, and it is the link worth
    * sending. Everywhere else falls back to `/runs/<id>`, which is the run's own permalink and the
-   * right answer for a live result. The example case is matched on the literal current path rather
-   * than by sniffing the run id for a `demo-` prefix: the prefix is a fixture-naming convention, and
-   * a permalink should not rest on one.
+   * right answer for a live result. The gallery case is matched on the literal current path rather
+   * than by sniffing the run id, which carries no marker of where it is being read.
    */
   const path =
-    pathname === `/examples/${input.runId}`
+    pathname === `/gallery/${input.runId}`
       ? pathname
       : `/runs/${encodeURIComponent(input.runId)}`;
 

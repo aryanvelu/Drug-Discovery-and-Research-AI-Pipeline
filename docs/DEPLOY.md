@@ -4,7 +4,7 @@ The split the owner approved on 2026-12-29:
 
 | Piece | Where | What is in this repo |
 |---|---|---|
-| UI | Vercel | `web/`, with `web/vercel.json` — see [section 11](#11-the-vercel-ui-as-a-0-demo-no-backend) |
+| UI | Vercel | `web/`, with `web/vercel.json` — see [section 11](#11-the-vercel-ui) |
 | FastAPI service (`src/bioagents/api`) | Fly.io **or** Render | `Dockerfile`, `.dockerignore`, `fly.toml`, `render.yaml` |
 | Postgres 16 + pgvector | a managed Postgres | `src/bioagents/db/migrations/` |
 
@@ -16,10 +16,9 @@ running both means two processes with two independent rate limiters and two bill
 > listed in [Verified and unverified](#verified-and-unverified) at the end — read it before you trust a
 > number or a flag here.
 >
-> **If you only want the UI live, skip to [section 11](#11-the-vercel-ui-as-a-0-demo-no-backend).** It is
-> self-contained, needs no backend and no database, costs $0, and is about two minutes of dashboard
-> settings. Unlike the rest of this document, the build and the running server in that section *were*
-> exercised on this machine — section 11.5 says exactly what was run and what is still unproven.
+> **The UI's own dashboard settings are [section 11](#11-the-vercel-ui).** It needs the backend of
+> sections 1-10 to answer anything: there is no mode in which it serves stored output instead of
+> calling the API.
 
 ---
 
@@ -263,11 +262,8 @@ fly logs                                  # watch the boot line: "API ready in p
 
 > ## STOP — do not make the UI public until you have read this
 >
-> **This blocker applies to a deployment with a live backend. It does not apply to demo mode.**
-> With `DEMO_MODE=1` and no `BIOAGENTS_API_KEY`, the UI serves committed sample fixtures, calls no
-> API, reads no database and cannot spend anything — there is nothing for a stranger to run up a bill
-> on. Deploying demo mode needs neither of the two items below. Everything from here concerns the
-> live option (Fly.io / Render + a funded key). See `web/README.md` for which variables select which.
+> **This blocker applies to every UI deployment**, because every answer the UI shows comes from a
+> real run against a funded key. `/gallery` and `/about` are the only pages that call nothing.
 >
 > **Of the live blocker, half is now closed in code; the other half is still yours alone.**
 >
@@ -452,15 +448,12 @@ Nothing below is guessable from the repo; each needs a decision or an account.
 | which platform | — | Fly **or** Render, not both |
 | which managed Postgres | section 5 | must have pgvector >= 0.5 |
 
-## 11. The Vercel UI, as a $0 demo (no backend)
+## 11. The Vercel UI
 
-This section is self-contained. **It needs none of sections 1–10**: no Fly, no Render, no Postgres, no
-Anthropic key, no spend. The UI ships committed sample outputs in `web/demo/` and serves those instead
-of calling anything. Follow it and nothing in this repository costs money.
+The UI calls the FastAPI service of sections 1-10 for everything it shows. It has no fixture mode: with
+no API base URL and no key, the pages that need one say so.
 
 ### 11.1 What the owner enters in the Vercel dashboard
-
-Six settings. Nothing else.
 
 | Setting | Where | Value |
 |---|---|---|
@@ -469,7 +462,7 @@ Six settings. Nothing else.
 | Framework Preset | same page | **Next.js** (auto-detected; `web/vercel.json` also states it) |
 | Build / Install command | same page | leave on the defaults — `web/vercel.json` sets them |
 | Node.js Version | same page | leave it; `web/package.json`'s `engines.node` pins **22.x** and overrides the dropdown |
-| **Environment variable** | Settings → Environment Variables | name `DEMO_MODE`, value `1`, for **all** environments |
+| **Environment variables** | Settings → Environment Variables | the API base URL, the API key and the Clerk keys — section 11.2 |
 
 **Root Directory is the one that breaks the deploy if you get it wrong.** The repository root is a
 Python project: there is no `package.json` there, so a Vercel project pointed at the root will not
@@ -499,40 +492,23 @@ Two facts worth keeping, because neither is in Vercel's own docs where you would
   triggered). Redeploying an existing deployment rebuilds that deployment's own commit, which after a
   repoint is the stale one — it will appear to do nothing.
 
-### 11.2 `DEMO_MODE=1` is the only variable, and the Clerk keys are deliberately not set
+### 11.2 The variables this deployment needs
 
-Do **not** set the Clerk keys on this deployment, and do **not** set `API_BASE_URL`,
-`NEXT_PUBLIC_API_BASE_URL` or `BIOAGENTS_API_KEY`.
+Set `NEXT_PUBLIC_API_BASE_URL` (or `API_BASE_URL`), `BIOAGENTS_API_KEY` and the Clerk keys — see
+`web/README.md` for what each one is read by and which of them may never carry the `NEXT_PUBLIC_`
+prefix. Without the Clerk keys nobody can sign in and every paid route refuses, which is the safe
+direction to fail in but is not a deployment anyone can use.
 
-A sign-in here would protect nothing, and shipping one would be worse than shipping none. The reason is
-structural, not a judgement call — read `web/proxy.ts` and the route handlers:
+Make the origin Vercel serves from exactly what `BIOAGENTS_CORS_ORIGINS` names on the API side, and
+redeploy after changing any of them: the proxy bundle is built per deployment.
 
-* `proxy.ts` returns without a decision for every path when `demoMode().demo` is true, before the
-  account check is reached.
-* Every paid route (`app/api/agents/route.ts`, `app/api/agents/[agent]/run/route.ts`,
-  `app/api/runs/[runId]/route.ts`) takes its demo branch and returns committed JSON **before** its
-  `requireUser()` call. The guard is not removed; there is simply no paid call left to guard.
-* With no API base URL and no API key, `callApi` could not reach the Python service even if it were
-  called. There is nothing on this deployment that can spend a cent.
+`/gallery` and `/about` stay readable without a sign-in. They call nothing and can spend nothing,
+which is the same reason `/api/health` has always been open.
 
-So the demo is **open on purpose**, for the same reason `/api/health` has always been open. Section 6's
-release blocker is about a stranger spending the owner's money; a deployment that cannot spend money is
-not what that blocker is about. Setting the two variables anyway would put a sign-in in front of a free
-page, and — because `sessionConfig()` fails closed — it would be a sign-in that no password can ever
-open, since `proxy.ts` returns before ever asking for one. A door with no handle is worse than no
-door: a visitor reads it as the product being broken.
+### 11.3 Who can sign up
 
-`DEMO_MODE=1` is strictly speaking optional — with no API base URL and no API key, `demoMode()` already
-reports demo mode on its third branch. Set it anyway. It makes the intent explicit, and it means that
-adding an API base URL later cannot silently turn a public URL into one that spends money: you have to
-come back here and change `DEMO_MODE` deliberately.
-
-### 11.3 When the backend does go live
-
-Then, and only then: set `DEMO_MODE=0`, `NEXT_PUBLIC_API_BASE_URL`, `BIOAGENTS_API_KEY` and the Clerk
-variables (see section 6 for who may sign up and the spend ceiling that is still open), and redeploy — the proxy bundle is built per deployment, so a changed
-secret needs a new build. Make the origin Vercel serves from exactly what `BIOAGENTS_CORS_ORIGINS`
-names.
+Sign-up is open, by the owner's decision. Every account brings its own rate-limit allowance against
+the same funded key, so the spend ceiling in section 6 is what bounds the bill, not the sign-up page.
 
 ### 11.4 The proxy file is `web/proxy.ts`
 
@@ -545,10 +521,14 @@ warning it used to.
 
 ### 11.5 What was actually run, and what it proved
 
+**Taken against the fixture build that no longer exists.** The paths named `/examples` are now
+`/gallery`, and the deployment no longer answers any run from a file, so the 200s recorded below for a
+backendless deployment are history rather than current behaviour. What still holds is the part about
+the dashboard: Root Directory and Framework Preset are both settings, and both have to be right.
+
 Against a real `next build` output served by `next start` on this machine, Next.js 16.5.3, Node 24.16.0:
 
-**With no `API_BASE_URL`, no `BIOAGENTS_API_KEY`, no `DEMO_MODE` and no Clerk keys — i.e. exactly what
-Vercel will have.** Recorded against the shared-password build this section was written for; the paths
+**With no `API_BASE_URL`, no `BIOAGENTS_API_KEY` and no Clerk keys.** Recorded against the shared-password build this section was written for; the paths
 named below are unchanged by the move to Clerk except that `/login` is now `/sign-in`:
 
 * `next build` succeeds. `next/font/google` fetched Inter at build time with no network failure.
@@ -559,7 +539,7 @@ named below are unchanged by the move to Clerk except that `/login` is now `/sig
 * `GET /api/agents` returns the 14 committed descriptors; `POST /api/agents/ask/run` returns the demo's
   own 404 explaining there is no sample for that agent. Neither attaches a key or reaches the service.
 
-**With a backend configured and `DEMO_MODE=0`, using throwaway local values — i.e. the sign-in path.**
+**With a backend configured, using throwaway local values — i.e. the sign-in path.**
 Recorded against the shared-password build. The shape of the result is what carried over; the
 mechanism underneath it is now Clerk's, and **the equivalent transcript against a real Clerk instance
 has not been taken, because no Clerk account exists yet:**

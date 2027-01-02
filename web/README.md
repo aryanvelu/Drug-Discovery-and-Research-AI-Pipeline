@@ -4,26 +4,21 @@ A Next.js (App Router) + TypeScript + Tailwind app that runs the agents and show
 It deploys to Vercel as-is. The Python agent platform is **not** here: it runs as a FastAPI service
 on Fly.io or Render (owner's split, 2026-12-29), and this app only talks to it over HTTP.
 
-It has **two modes**, and which one a deployment is in is decided by its environment variables alone:
+The front door is a **question box**: a researcher types a question, the agent API's router decides
+which agent answers it (`src/bioagents/router/`), that agent runs, and the written answer comes back
+with its figures, its numbered citations and the claims the pipeline dropped. Nobody has to know the
+fleet exists to use it.
 
-* **Live** — the default. It calls the Python service, requires a sign-in, and every run spends money.
-* **Demo, $0** — the three proxy routes answer from committed
-  [sample outputs](#demo-mode-the-0-deployment) and call nothing: no Postgres, no embedding model, no
-  Anthropic spend, no sign-in.
+Three other surfaces: **`/advanced`**, the agent rail, for someone who wants to pick an agent by hand
+or whose question needs an input the box will not invent; **`/gallery`**, runs that were recorded
+against a working deployment; and **`/about`**, which explains what the pipeline does. The gallery and
+`/about` render no live call and are open without a sign-in, for the same reason `/api/health` is.
 
-Three pages are the same in both modes: **`/examples`**, the sample gallery; **`/about`**, which
-explains what the pipeline does; and each example's own permalink. All three render committed JSON
-and can spend nothing, so they are open without a sign-in for the same reason `/api/health` is.
-
-> **The standing "Demonstration — Sample output" band is gone** (2026-12-30). It used to sit above
-> the fold of every page, the live ones included, where it was false — a deployment with a backend
-> runs real agents and spends real money — and a visitor still could not tell from it what the
-> product was. The samples now live in one deliberately-visited place, `/examples`, which says in
-> full what they are; the live UI never mentions samples at all. The notice still appears on anything
-> fixture-derived, and `tests/demo-mode.test.ts` fails if a page reads the fixtures without it.
+**There is no fixture mode.** Every answer this app shows came from a run that happened. With no
+agent API configured, the pages that need one say so; none of them answers from a file instead.
 
 Nothing in this directory changes any Python behaviour. It owns no file outside `web/`, except the
-fixture generator `src/bioagents/bench/demo_fixtures.py`, which writes `web/demo/*.json`.
+gallery recorder `src/bioagents/bench/record_gallery.py`, which writes `web/gallery/runs.json`.
 
 ## Running it locally
 
@@ -56,10 +51,6 @@ accepts `http://localhost:3000` as an origin. The production instance expects yo
 | `NEXT_PUBLIC_CLERK_SIGN_IN_URL` / `..._SIGN_UP_URL` | server and browser | `/sign-in` and `/sign-up`, so Clerk sends people to this app's own pages rather than Clerk-hosted ones. |
 | `NEXT_PUBLIC_CLERK_SIGN_IN_FALLBACK_REDIRECT_URL` / `..._SIGN_UP_...` | server and browser | Where to land after signing in when the request carried no return URL. |
 | `CLERK_AUTHORIZED_PARTIES` | server only, optional | Comma-separated origins allowed to mint session tokens for this app, passed to `clerkMiddleware` as `authorizedParties`. Set the same value on the Python API. |
-| `DEMO_MODE` | server only | `1` turns on [demo mode](#demo-mode-the-0-deployment): committed sample outputs, no backend call, no sign-in, no spend. `0` forces the live mode even with nothing configured. Unset means "demo if there is no backend to call". |
-
-In demo mode **none of the variables above is used**: no API URL, no key and no Clerk instance.
-That is the whole point — there is nothing to protect, because nothing can be spent.
 
 On Vercel, set all of them under Project → Settings → Environment Variables. Only the
 `NEXT_PUBLIC_` ones are exposed to the browser; `CLERK_SECRET_KEY` must never be given that prefix.
@@ -92,34 +83,14 @@ build: **`vercel.json`** pins the framework, the install command and the build c
 | Output directory | detected; do not set one |
 | Node version | **22.x**, pinned by `engines.node` in `package.json`, which overrides the dashboard dropdown. Pinned rather than left to Vercel's default (26.x at the time of writing) because 22 is the major CI runs the suite and the production build on. |
 
-### Option A — the $0 demo (what the public deployment runs)
-
-Set exactly **one** environment variable, for the Production environment (and Preview, if you want
-previews to work the same way):
-
-```
-DEMO_MODE = 1
-```
-
-Set **none** of `NEXT_PUBLIC_API_BASE_URL`, `API_BASE_URL`, `BIOAGENTS_API_KEY` or the Clerk keys.
-There is no backend to point at, no key to attach and nothing to sign in to. **It costs nothing**: Vercel's free tier serves it, there is no Postgres, no
-embedding model and no Anthropic call, and no request from it can spend a cent. Deploy and open the
-URL — `/examples` lists the six sample runs with the notice that says what they are, and `/about`
-explains what the pipeline does. Neither needs a sign-in.
-
-Strictly, `DEMO_MODE=1` is belt and braces here: with no API URL and no key, the app falls into demo
-mode by itself. Setting it explicitly is better anyway — it states the intent, and it keeps working
-if someone later adds an API URL without meaning to make the deployment live.
-
-### Option B — live, against a real backend
+### Environment
 
 Set `NEXT_PUBLIC_API_BASE_URL` (or `API_BASE_URL`), `BIOAGENTS_API_KEY` and the Clerk variables as
-described under [Configuration](#configuration), and leave `DEMO_MODE` unset.
-Read the release blocker in `docs/DEPLOY.md` section 6 first: the spend ceiling on the Anthropic key
-is still the owner's to set and nothing in this repository substitutes for it.
+described under [Configuration](#configuration). Read the release blocker in `docs/DEPLOY.md` section
+6 first: the spend ceiling on the Anthropic key is still the owner's to set and nothing in this
+repository substitutes for it.
 
-Changing `DEMO_MODE` (like changing any Clerk key) needs a **redeploy**, because the proxy bundle is
-built per deployment.
+Changing any Clerk key needs a **redeploy**, because the proxy bundle is built per deployment.
 
 The Python service is deployed separately (Fly.io / Render) and only needs to accept requests from
 this app's server, not from browsers — all traffic to it originates server-side.
@@ -134,115 +105,27 @@ is still open and only the owner can do it: set a spend ceiling and a billing al
 Anthropic key this deployment uses.** That is the only control in the chain that fails closed if
 everything else is wrong.
 
-## Demo mode: the $0 deployment
+## The gallery
 
-### What the samples are, and are not
-
-They are **sample outputs: fixture-derived examples of the real pipeline's output shape, not results
-of a live run.** No live run happened. No agent ran, no model was called and no database was read to
-produce them. `src/bioagents/bench/demo_fixtures.py` builds them by calling this repository's real
-chart builders in `src/bioagents/viz/` over its real test sample data in `tests/viz/samples.py`, and
-writes `web/demo/agents.json` and `web/demo/runs.json`:
+`/gallery` shows runs that really happened. Each entry in `web/gallery/runs.json` is the response a
+run returned, written there by
 
 ```bash
-# from the repository root
-PYTHONPATH=src:. python -m bioagents.bench.demo_fixtures
+# from the repository root, against a deployment that has a database, an embedder and keys
+BIOAGENTS_API_KEY=... python -m bioagents.bench.record_gallery \
+    --api-base https://<the api host> --out web/gallery/runs.json
 ```
 
-In the samples that carry a figure, nothing is hand-written: every coordinate, caption, excluded row
-and exclusion reason is what `bioagents.viz` produced, and the agent list is built from
-`bioagents.api.schemas`' own request models, so the demo's forms are generated from the same JSON
-schemas a live API publishes. The eight agents that build no chart are the exception: those samples
-are written by hand and validated against each agent's own result model, which is what the notice
-shipped in every file and shown on every demo page already says.
+which posts each question through the same path the question box takes — `POST /v1/route` for the
+agent, then that agent's own run endpoint — waits for the run to finish, and stores the envelope
+verbatim. It spends money, once per question, because these are live runs.
 
-This is said **in the UI**, not only here. Where it is said changed on 2026-12-30: it used to be a
-band across the top of every page, which on a live deployment was simply false. It is now the
-explainer panel at the top of [`/examples`](#routes), plus a compact note directly above every
-fixture-derived result — where someone reading a chart is actually looking. A portfolio piece that
-overstates what it is, is worse than one that is modest and exact; one that *understates* a live
-deployment as a demo is worse still, because the researcher it misleads is the user.
-
-`tests/demo-mode.test.ts` walks `app/` on disk and classifies every page from its comment-stripped
-source: a page that reads the fixtures **must** render `DemoNotice`, a page that can show a live
-result must at least ask `demoMode()`, and a page that does neither is asserted to contain no
-`callApi`, no `ResultView` and no fixture import — so `/about` has a checked exemption rather than a
-free pass. The source is read with comments stripped because the root layout's doc comment explains
-why the band was deleted, and therefore legitimately contains the words "sample output": a check
-phrased over vocabulary would refuse correct prose.
-
-Two smaller honesty consequences, both asserted in the tests:
-
-* **`usage` is `null`, never zero.** No model was called, so there is no token count and no cost. The
-  result view already renders a null usage as "this run reported no cost"; zeros would say the run was
-  free, which is a different and false claim.
-* **An agent with no sample says so.** Asking the demo to run `report` gets a 404 naming the six
-  agents that do have one. It never invents a result.
-
-### The charts are real, and really rendered
-
-This app has no charting library on purpose, and the demo did not add one. `components/Figure.tsx`
-draws a `ChartSpec` as interactive SVG (and hands a `structure` spec to Mol*, loaded from a CDN on
-that figure alone), and in demo mode it is handed the spec straight out of
-`web/demo/runs.json` — so what a visitor sees is **the production chart code drawing real
-`src/bioagents/viz/` output**, not a picture of a chart. A pre-rendered SVG from `viz/render.py`
-would have been simpler and would have proved less: it would show that matplotlib works, not that
-this UI's chart layer does, and it could not have kept the `excluded[]` rules (never plotting a
-withheld value, listing it with its reason instead) visible as behaviour rather than as pixels.
-
-**Six runs carrying seven charts** — one run per chart builder, and `demo-trials-landscape` carries
-two (by phase and by status). The runs are enumerated from the builders in `bioagents.viz.__all__`,
-so a builder added later makes the generator fail rather than quietly go undemoed. `/examples` counts
-both numbers off the fixture file rather than printing them, and `tests/demo-mode.test.ts` asserts
-the six and the seven, because a wrong count on the one page whose purpose is honesty is worse than a
-wrong count anywhere else:
-
-| Run id | Agent | Chart |
-| --- | --- | --- |
-| `demo-genomics-volcano` | 5 — genomics | volcano plot (scatter), two genes excluded |
-| `demo-singlecell-celltypes` | 9 — singlecell | expression by author cell type (bar), one excluded |
-| `demo-dock-scores` | 10 — dock | docking scores (barh), one unscored compound excluded |
-| `demo-targets-evidence` | 12 — targets | evidence by datatype (stacked bar), one component excluded |
-| `demo-pathways-enrichment` | 13 — pathways | enrichment dot plot, two unusable terms excluded |
-| `demo-trials-landscape` | 14 — trials | registry counts by phase and by status |
-
-### Why the demo routes are open, and why that is not a hole
-
-The release blocker in `docs/DEPLOY.md` section 6 is about a stranger **spending the owner's money**.
-A demo route reads a committed JSON file: it never calls `callApi`, never attaches an API key and
-never reaches the Python service. It costs exactly what `/api/health` costs, which is nothing — and
-`/api/health` has been open for that same reason since the day the door was built. A password in
-front of a portfolio piece that cannot spend anything is friction, not security.
-
-The door is not weakened, and that is checked rather than asserted:
-
-* `requireUser()` is still called in **every** paid route handler. The demo branch sits *in front
-  of* it and returns early; it never replaces it. With `DEMO_MODE` off and a backend configured, the
-  behaviour is exactly what it was before demo mode existed — `curl` still gets `401`.
-* `tests/routes-guarded.test.ts` enumerates `app/api/` on disk and fails if a route that can reach
-  `callApi` loses its guard, **and** if a route that can serve a fixture stops asking `demoMode()` or
-  stops branching on its answer. It reads the source with comments stripped, because an earlier
-  version of that check passed a mutated proxy whose doc comment still described the guard.
-* The proxy's one bypass must be `if (demoMode().demo) return;`, and every bare `return;` in the
-  file — which is how a `clerkMiddleware` handler says "let this through" — must be conditional.
-* The same test asserts that `/about`, `/examples` and `/examples/[runId]` — the three pages that are
-  open in **both** modes — reach no `callApi`, name no `BIOAGENTS_API_KEY` and import no
-  `lib/server-api.ts`, paired with the twin that they really are on the open list. Without that
-  pairing the check would pass just as happily with the pages closed, which is the opposite of what
-  it is for.
-
-Five mutations were run against these tests — switch stuck off, switch stuck on, a paid route's
-`requireUser` deleted, a demo branch ungated, and the proxy's bypass made unconditional — and
-each one fails the suite. Five more were run on 2026-12-30 against the restructure: `DemoNotice`
-deleted from a page that still reads the fixtures, `/about` grown a `callApi`, `/about` grown a
-fixture import, `isExampleRun` widened to a `startsWith`, and the two pages dropped off `OPEN_PATHS`.
-Each one fails the suite too. `tests/routes.test.ts` carries the path-policy half of those checks, which
-moved out of the deleted cookie tests along with `isOpenPath` itself.
+Nothing on that page is composed, illustrated or written by hand. When the file holds no runs the
+page says so; it never shows an example of what a run would have looked like.
 
 ## Access control
 
-**In live mode, nothing that can spend money is reachable without signing in.** (In demo mode nothing
-can spend money at all; see [Demo mode](#demo-mode-the-0-deployment) for why its routes are open.) A `curl` against
+**Nothing that can spend money is reachable without signing in.** A `curl` against
 `/api/agents/report/run` with no credential gets `401`, and so does one with a forged or expired
 session token. CORS is not the control — it is browser-only and `curl` ignores it.
 
@@ -272,12 +155,12 @@ Properties worth naming:
   and multi-factor are Clerk's to handle.
 * **Fails closed.** With the Clerk keys unset, nobody can sign in and every paid route refuses.
   A misconfiguration cannot silently remove the door.
-* **`/api/health`, `/about` and `/examples` stay open**, because none of them costs anything.
+* **`/api/health`, `/about` and `/gallery` stay open**, because none of them costs anything.
   `/api/health` never calls `callApi`, sends no API key and reduces the service's answer to
   `{reachable, status}`. The two pages render prose and committed JSON; neither imports
-  `lib/server-api.ts`, the one module that attaches the key. `/examples/<id>` is open through an
+  `lib/server-api.ts`, the one module that attaches the key. `/gallery/<id>` is open through an
   exact three-segment rule with a character class on the id, not a `startsWith` — so
-  `/examples-internal`, `/examples/..`, `/examples/../api/agents` and `/examples/a/b` all stay
+  `/gallery-internal`, `/gallery/..`, `/gallery/../api/agents` and `/gallery/a/b` all stay
   closed, each asserted in `tests/routes.test.ts` alongside the twin that must stay open.
 
 Because the backend learns who the researcher is from Clerk's signature rather than from this app's
@@ -346,11 +229,13 @@ browser. The build output under `.next/static/` contains neither the key nor the
 
 | Route | Kind | What it does |
 | --- | --- | --- |
-| `/` | page | The agent runner: pick an agent, fill its generated form, run it, read the result. |
+| `/` | page | The question box: type a question, it is routed, run and answered. |
+| `/advanced` | page | The agent rail: pick an agent, fill the form its published schema generates, run it. `?agent=<name>` opens on one. |
 | `/runs/[runId]` | page (server-rendered) | The shareable permalink for one recorded run. |
-| `/examples` | page | The sample gallery: six fixture-derived runs carrying seven charts, with the notice that says what they are. **Identical in both modes, and deliberately never asks `demoMode()`** — an employer gets the gallery, a researcher gets the workbench, and neither sees the other's framing. Open: it reads committed JSON and can spend nothing. |
-| `/examples/[runId]` | page | One sample, rendered by the same `ResultView` a live run uses. An unknown id lists the six valid ids instead of 404ing. Open, for the same reason. |
-| `/about` | page | How it works: the pipeline, the three evidence tiers, and what this is not. Prose only — no API call, no fixture, no result view. Open, and `tests/demo-mode.test.ts` holds it to that. |
+| `/gallery` | page | Runs recorded against a working deployment. Open: it reads a committed JSON file and can spend nothing. |
+| `/gallery/[runId]` | page | One recorded run, rendered by the same `ResultView` a live run uses. Open, for the same reason. |
+| `/about` | page | How it works: the pipeline, the three evidence tiers, and what this is not. Prose only — no API call, no result view. Open, and `tests/routes-guarded.test.ts` holds it to that. |
+| `/api/ask` | route handler | Proxy for `POST /v1/route`: which agent answers this question. Needs an account — it makes a model call. |
 | `/api/agents` | route handler | Proxy for `GET /v1/agents`. |
 | `/api/agents/[agent]/run` | route handler | Proxy for `POST /v1/agents/{agent}/run`. `maxDuration = 300`. |
 | `/api/runs/[runId]` | route handler | Proxy for `GET /v1/runs/{run_id}`. |
@@ -359,10 +244,6 @@ browser. The build output under `.next/static/` contains neither the key nor the
 | `/sign-up/[[...sign-up]]` | page | Clerk's sign-up flow. Who may create an account is a Clerk dashboard setting, not a code path. |
 
 Signing out is Clerk's `<UserButton />` in the header; there is no route handler of our own for it.
-
-In demo mode the three proxy routes answer from `web/demo/*.json` and return before the account check
-and before `callApi`, `/api/health` reports `{reachable: false, demo: true}` with the reason, and
-`/sign-in` says there is nothing to sign in to. Everything else is unchanged.
 
 ### Long runs on Vercel
 
@@ -394,7 +275,7 @@ does not know its inputs rather than inventing them.
 
 ## Charts
 
-`components/Chart.tsx` draws a `ChartSpec` from `src/bioagents/viz/data.py` as interactive SVG.
+`components/Figure.tsx` draws a `ChartSpec` from `src/bioagents/viz/data.py` as interactive SVG.
 The spec's rules are enforced here, not left to the drawing code:
 
 * `caption` is always rendered: it names the data source and the evidence tier.
@@ -435,6 +316,6 @@ is no component framework, no state-management library and no auth SDK: the sign
 [Access control](#access-control) is HMAC-SHA256 over Web Crypto, which both the edge runtime and
 Node already provide, and `npm test` runs on Node's own test runner. Neither added a package.
 
-[Demo mode](#demo-mode-the-0-deployment) added none either: the fixtures are plain JSON imports, the
-switch is three environment-variable reads, and the charts are drawn by the same `Figure.tsx` that
-draws a live run's.
+The question box added none either: the routing is one call to the agent API, the written answer is
+parsed by `lib/markdown.ts` (the composer escapes every markdown character inside a sentence, so
+there is no inline syntax to interpret), and the gallery is a plain JSON import.

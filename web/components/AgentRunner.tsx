@@ -21,7 +21,6 @@ import {
   type UiError,
 } from "@/lib/types";
 import { AgentForm } from "./AgentForm";
-import { DemoNotice } from "./DemoNotice";
 import { ErrorPanel } from "./ErrorPanel";
 import { ResultView } from "./ResultView";
 import { RunProgress, useRunFeed } from "./RunProgress";
@@ -578,10 +577,7 @@ export function AgentRunner({
         ) : null}
 
         {phase.state === "done" ? (
-          <div className="flex flex-col gap-4">
-            {demo ? <DemoNotice variant="inline" /> : null}
-            <ResultView agent={selected} envelope={phase.envelope} />
-          </div>
+          <ResultView agent={selected} envelope={phase.envelope} />
         ) : null}
 
         {phase.state === "idle" && agent ? (

@@ -33,6 +33,15 @@ export interface ExtractedResult {
   tiers: string[];
   /** A one-line status/message the payload carried, if any. */
   message: string;
+  /**
+   * The written answer the pipeline composed, as markdown, when the payload carries one.
+   *
+   * It is `CitedAnswer.answer_markdown`, which sits wherever the agent's own result model puts its
+   * answer — at the top level for some, under `answer` for the literature pipeline. The walk picks
+   * up the first one it meets rather than reaching into a named path, so an agent that composes an
+   * answer gets it rendered without this module knowing the agent's shape.
+   */
+  answerMarkdown: string;
 }
 
 const CLAIM_KEYS = new Set(["claims", "verified_claims", "statements"]);
@@ -52,6 +61,7 @@ export function extractResult(result: unknown): ExtractedResult {
     charts: [],
     tiers: [],
     message: "",
+    answerMarkdown: "",
   };
   const seen = new Set<object>();
   const seenClaims = new Set<string>();
@@ -107,6 +117,14 @@ export function extractResult(result: unknown): ExtractedResult {
     for (const [childKey, child] of Object.entries(node)) {
       if (childKey === "message" && typeof child === "string" && out.message === "") {
         out.message = child;
+      }
+      if (
+        childKey === "answer_markdown" &&
+        typeof child === "string" &&
+        child.trim().length > 0 &&
+        out.answerMarkdown === ""
+      ) {
+        out.answerMarkdown = child;
       }
       walk(child, depth + 1, childKey);
     }
