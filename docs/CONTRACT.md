@@ -2522,3 +2522,107 @@ No Clerk account exists yet, so **no token minted by Clerk itself has ever been 
 tests sign with a throwaway RSA key (`tests/api/clerk_key.py`) against a fake JWKS endpoint, which proves
 the algorithm and every claim check but not the shape of a real Clerk instance's JWKS or issuer. RLS was
 proved on Postgres 16 in Docker as a purpose-made non-superuser role, not against Neon.
+
+---
+
+## 25. Asynchronous runs and streamed progress
+
+A run takes 30 s to 4 minutes and no HTTP connection in front of it is asked to live that long.
+Submission and progress are separate requests from the answer, keyed on the run id.
+
+### 25.1 `?wait=false`
+
+Every run route takes `wait` (default `true`, so a caller that has never heard of it is served exactly
+as before). With `wait=false` the run is submitted to the same bounded thread pool and takes the same
+concurrency slot, but the request answers **202** with `status: "accepted"`, the `run_id`, and the two
+paths that follow it (`run_path`, `events_path`) as soon as the run row exists. The run carries on to
+its end, finishes its row and writes its answer there.
+
+The one thing a submission waits for is the run **id**, which is one `INSERT` away:
+`BIOAGENTS_SUBMIT_WAIT_S` (default 30) bounds that wait. Without an id there is nothing to poll and
+nothing to stream, so the answer is 503, not a 202 with an empty promise — and its sentence says the
+run may still be going, because no Python thread can be stopped. `AgentUnavailable` is asked of
+`Runner.unavailable_reason` *before* submitting, since the waiting path catches it from the run and
+this path has already answered by then.
+
+### 25.2 The answer is on the run row
+
+`AgentRunner._record_result` merges the agent's own `model_dump(mode="json")` into `runs.output` under
+`result`, on its own connection, after the row is finished — the same discipline `_record_cost` follows,
+for the same reason: a database that cannot take it leaves a finished row and a logged warning, never a
+rolled-back finish. A merge, not an overwrite, because the row's summary is written by
+`_finish_run_row` for most agents and by `pipeline.ask` itself for agents 1-4, and both are wanted.
+
+This is what makes `GET /v1/runs/{id}` the same answer a waiting caller was handed rather than a
+summary of it. A run with no row stores nothing.
+
+It passes through `redact_default`, as everything written to a run row does (rule 8): a model-written
+report can quote a key out of a paper, and the row is read by people and pasted into tickets. That
+also means a single string over `MAX_STRING_CHARS` (10,000) is truncated on the row but not in the
+waiting caller's response. No current agent's report carries one — a report is about fifteen sentences
+and a quote is at most forty words — but the two are not guaranteed byte-identical.
+
+### 25.3 `GET /v1/runs/{run_id}/events`
+
+Server-sent events over `run_steps` and the run row — the step log every agent already writes (rule 6),
+never a second account of the run. No new dependency: FastAPI's `StreamingResponse` over a synchronous
+generator, which Starlette iterates in its threadpool.
+
+Events: `run` once (agent, model, status, start), `step` per recorded step, then `done` when the row
+has a `finished_at`. `stream_end` means this connection's time is up; `stream_error` means no such run
+for this caller, or the store could not be read. Both terminal sentences are written in `events.py`,
+like every other `detail` on this API.
+
+**Polling, not an in-process bus.** A run holds a thread on the machine that accepted it, and the
+stream is a separate request the Fly proxy may route to a different machine. `run_steps` is the one
+place both can see — the same reason the production limiter keeps its counters in Postgres (22.3).
+
+**Scoped by one predicate.** `events.RUN_SCOPE_BY_USER` and `RUN_SCOPE_BY_KEY` are the single copy of
+"which run may this caller see"; `app.read_run` builds its own SELECT on them, so the reader of a
+finished run and the follower of a running one cannot drift apart. A run that is not this caller's gets
+the same sentence an id that was never issued does. The stream is metered like every other
+authenticated endpoint, and holds no concurrency slot: it runs no agent.
+
+**A stream is shorter than a run, on purpose.** `BIOAGENTS_SSE_MAX_S` (default 240) closes it with a
+`stream_end` naming the last step index sent; each `step` event carries its index as the SSE `id`, so
+an `EventSource` reconnecting with `Last-Event-ID` — or any client with `?after=` — resumes exactly
+there. `resume_after` reads anything that is not a whole number as "nothing seen yet", which replays
+rather than leaving a gap a client cannot see. A heartbeat comment every 15 s keeps a quiet run's
+connection from being read as a dead one.
+
+### 25.4 Why 240 s, and what Vercel does
+
+**Checked on Vercel's own documentation (2027-01-01):** a function's `maxDuration` covers "time spent
+processing the request and sending the response, including streamed responses", and the streaming page
+says a stream "can end mid-answer" when the function times out. Streaming is **not** exempt. The
+ceiling is 300 s on Hobby (default and maximum), 800 s on Pro and Enterprise with a 1,800 s beta, and
+Fluid compute changes none of it. No separate idle or first-byte timeout is documented for the Node.js
+runtime; the docs do suggest heartbeats because HTTP/1.1 intermediaries may close an idle connection.
+
+So **Vercel cannot hold an SSE connection for the length of a long run on this deployment's plan**, and
+nothing here assumes it can. 240 s is under 300 s so that the *server* ends each stream, with a resume
+point, instead of the platform cutting one mid-frame. A four-minute run is followed across two
+connections; losing every one of them costs the progress feed and nothing else.
+
+### 25.5 The web app
+
+`web/lib/limits.ts` and its 280/290/300-second ladder are **deleted**. The ladder existed only to keep
+a run request under a gateway limit, and no request holds a run open any more: the run route submits
+(`maxDuration = 60`) and the events route streams (`maxDuration = 300`, the Hobby ceiling, now a
+reconnection interval). `clampTimeout` moved to `lib/server-api.ts` with one bound, 60 s, because
+`fetch` still has no timeout of its own.
+
+`streamApi` opens the upstream stream with no `AbortController` and hands back the body to pass
+through; the API key stays in that module. `components/RunProgress.tsx` renders the feed and
+`useRunFeed` subscribes to it, de-duplicating by step index because a resumed stream may replay the
+last frame it sent. `AgentRunner` owns the state machine: submit, follow, then read the run row when
+`done` arrives. In demo mode the submission returns the whole recorded sample and the events route
+answers one `done` at once, so an `EventSource` cannot sit reconnecting against a 404.
+
+### 25.6 Not settled
+
+The full answer now lives twice on a finished row — once as the summary, once under `output.result` —
+and nothing caps how large the second can be. `GET /v1/runs/{id}` still carries no `usage`, so a run
+read back from its permalink shows no cost even though migration 0008's columns hold one. Neither is
+new to this section; both are now more visible, because the permalink is the normal way to read an
+answer rather than the recovery path.

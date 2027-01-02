@@ -50,6 +50,12 @@ primary_region = "iad"         # PLACEHOLDER: a region near the owner and near t
   BIOAGENTS_RUN_SLOT_TTL_S = "3600"
   BIOAGENTS_MAX_BODY_BYTES = "262144"
 
+  # How long one progress stream (GET /v1/runs/{id}/events) lives before it closes itself and names the
+  # step to resume from. It has to stay under what the UI's host lets a streamed response live: Vercel
+  # cuts a function at its maxDuration, streamed responses included, and 300 s is the Hobby ceiling.
+  # Ending the stream here rather than there is what makes the end of it ours, and resumable.
+  BIOAGENTS_SSE_MAX_S = "240"
+
   # Embeddings come from the OpenAI API (text-embedding-3-small, 1536 dims). This REQUIRES an
   # OPENAI_API_KEY secret; without it the first embedding call fails with an auth error. No embedding
   # model ships in the image, so "local" cannot work here -- see docs/DEPLOY.md.

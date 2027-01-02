@@ -9,11 +9,16 @@ Endpoints
                                       configured for it, answered by the runner that would refuse the run.
 * `POST /v1/agents/{agent}/run`    -- run one agent. One route per agent, so each has its own validated
                                       body and its own OpenAPI entry; the names are the CLI's subcommands.
+                                      `?wait=false` answers 202 with the run id as soon as the run row
+                                      exists and leaves the run going (see "Submitting without waiting").
 * `GET  /v1/runs/{run_id}`         -- a run **this caller owns**, read back from `runs` and `run_steps`:
                                       the signed-in person's own run, or, for a machine key with nobody
                                       signed in, a run that key started. Anyone else's run answers exactly
                                       as an id that was never issued does, so the status cannot be used to
                                       tell real ids apart.
+* `GET  /v1/runs/{run_id}/events`  -- the same run's progress as server-sent events, scoped the same way:
+                                      one event per recorded step, then `done` when the run row finishes
+                                      (see `events.py`).
 
 Everything but `/health` needs `Authorization: Bearer <credential>` -- a machine API key, or a Clerk
 session token from a signed-in person (see `auth.py`) -- and **every authenticated endpoint spends a
@@ -31,6 +36,20 @@ The agent cannot be cancelled -- nothing in Python can safely kill a thread mid-
 times out returns 504 with the run id and the run keeps going to its end, finishes its `runs` row, and
 stays readable at `/v1/runs/{run_id}`. Its concurrency slot is held until it really finishes, otherwise a
 caller could start unlimited paid runs by abandoning each one.
+
+Submitting without waiting
+--------------------------
+`?wait=false` changes only who waits. The run is submitted to the same pool and holds the same slot, but
+the request returns 202 as soon as the run row exists, carrying `run_id` and the two paths that follow
+it: `/v1/runs/{id}` for the answer and `/v1/runs/{id}/events` for the progress. Nothing then depends on
+one HTTP connection outliving a four-minute run, which is what a gateway in front of this service will
+not do. The answer is read back from the run row: `AgentRunner` writes the agent's own payload under
+`output.result` when the run ends, so `GET /v1/runs/{id}` serves the same report the waiting caller would
+have been handed.
+
+The one thing this request does wait for is the run **id**, which is one INSERT away and arrives in
+roughly a second. Without it there is nothing to poll, so a submission that never sees one answers 503
+rather than 202 with nothing in it.
 
 Deployment notes
 ----------------
@@ -56,6 +75,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 import traceback
 import uuid
@@ -66,10 +86,10 @@ from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any, Final
 
-from fastapi import FastAPI, HTTPException, Request, Response, status
+from fastapi import FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from bioagents.api.auth import (
@@ -82,6 +102,18 @@ from bioagents.api.auth import (
     require_keys_or_fail,
 )
 from bioagents.api.clerk import ClerkVerifier
+from bioagents.api.events import (
+    DEFAULT_SSE_MAX_S,
+    DEFAULT_SSE_POLL_S,
+    ENV_SSE_MAX_S,
+    ENV_SSE_POLL_S,
+    RUN_SCOPE_BY_KEY,
+    RUN_SCOPE_BY_USER,
+    SCOPE_TO_USER_SQL,
+    SSE_MEDIA_TYPE,
+    resume_after,
+    run_event_stream,
+)
 from bioagents.api.ratelimit import (
     DEFAULT_SLOT_TTL_S,
     ENV_RUN_SLOT_TTL_S,
@@ -111,12 +143,17 @@ _log = logging.getLogger(__name__)
 ENV_CORS_ORIGINS: Final = "BIOAGENTS_CORS_ORIGINS"      # comma-separated, exact origins, never "*"
 ENV_RUN_TIMEOUT_S: Final = "BIOAGENTS_RUN_TIMEOUT_S"
 ENV_MAX_BODY_BYTES: Final = "BIOAGENTS_MAX_BODY_BYTES"
+ENV_SUBMIT_WAIT_S: Final = "BIOAGENTS_SUBMIT_WAIT_S"
 
 # 10 minutes: long enough for a report or a small screen, short enough that a stuck client gives up. The
 # run itself is not stopped by this (see the module docstring).
 DEFAULT_RUN_TIMEOUT_S: Final = 600.0
 # 256 KiB. The largest legitimate body is a docking request: 200 SMILES of up to 500 characters each.
 DEFAULT_MAX_BODY_BYTES: Final = 256 * 1024
+# How long `?wait=false` waits for the run id before it gives up on being able to offer one. Generous
+# because a submission may queue behind runs already holding every thread, and still far below any
+# gateway's patience: this request does no agent work.
+DEFAULT_SUBMIT_WAIT_S: Final = 30.0
 # How many agent runs this process will hold threads for. Bigger than the per-key concurrency cap on
 # purpose: a timed-out run keeps its thread until it finishes, and several keys may run at once.
 RUN_THREAD_MULTIPLIER: Final = 4
@@ -132,6 +169,9 @@ _ALLOWED_CORS_HEADERS: Final = ("authorization", "content-type", USER_TOKEN_HEAD
 # connection string -- is ever echoed into a response body.
 UNAVAILABLE_DETAIL: Final = "this deployment is not configured to run that agent"
 NOT_RECORDED_DETAIL: Final = "the run could not be recorded, so it was not started"
+NO_RUN_ID_DETAIL: Final = (
+    "the run was started but reported no run id in time, so it cannot be followed; it may still be running"
+)
 
 
 class ApiConfigError(RuntimeError):
@@ -428,19 +468,19 @@ def _envelope_response(outcome: RunOutcome) -> JSONResponse:
 _RUN_COLUMNS: Final = (
     "SELECT id::text AS id, agent, model, status, started_at, finished_at, output FROM runs "
 )
+# The two predicates come from `events.py`, which is also what the progress stream scopes on, so the
+# page that reads a finished run and the stream that follows a running one cannot drift apart.
 # A signed-in person reads the runs that are theirs, whichever key started them -- the UI's key starts
 # every run of every researcher, so the key cannot be what scopes this.
-_RUN_BY_USER_SQL: Final = _RUN_COLUMNS + "WHERE id = %s::uuid AND user_id = %s"
+_RUN_BY_USER_SQL: Final = _RUN_COLUMNS + RUN_SCOPE_BY_USER
 # A machine caller with nobody signed in reads the runs it started that belong to no person. The
 # `user_id IS NULL` half is what stops the UI's own key reading every researcher's run: a run the UI
 # started for someone is that person's, not the UI's.
-_RUN_BY_KEY_SQL: Final = (
-    _RUN_COLUMNS + "WHERE id = %s::uuid AND user_id IS NULL AND config->>'api_caller' = %s"
-)
+_RUN_BY_KEY_SQL: Final = _RUN_COLUMNS + RUN_SCOPE_BY_KEY
 # Tells migration 0012's row-level-security policies who is reading, for the length of this transaction
 # only. The application's own WHERE clause is the control; this makes the database enforce the same
 # answer, so a query that one day forgets the clause returns nothing rather than everyone's runs.
-_SCOPE_TO_USER_SQL: Final = "SELECT set_config('bioagents.user_id', %s, true)"
+_SCOPE_TO_USER_SQL: Final = SCOPE_TO_USER_SQL
 _STEPS_SQL: Final = (
     "SELECT step_index, kind, name, duration_ms, error FROM run_steps "
     "WHERE run_id = %s::uuid ORDER BY step_index LIMIT %s"
@@ -549,6 +589,7 @@ def create_app(
     limits: RateLimits | None = None,
     environ: Mapping[str, str] | None = None,
     run_timeout_s: float | None = None,
+    submit_wait_s: float | None = None,
     max_body_bytes: int | None = None,
     cors_origins: list[str] | None = None,
     max_run_threads: int | None = None,
@@ -584,6 +625,10 @@ def create_app(
         env, ENV_RUN_TIMEOUT_S, DEFAULT_RUN_TIMEOUT_S)
     body_cap = int(max_body_bytes if max_body_bytes is not None else _float_from_env(
         env, ENV_MAX_BODY_BYTES, DEFAULT_MAX_BODY_BYTES))
+    submit_wait = submit_wait_s if submit_wait_s is not None else _float_from_env(
+        env, ENV_SUBMIT_WAIT_S, DEFAULT_SUBMIT_WAIT_S)
+    poll_s = _float_from_env(env, ENV_SSE_POLL_S, DEFAULT_SSE_POLL_S)
+    stream_max_s = _float_from_env(env, ENV_SSE_MAX_S, DEFAULT_SSE_MAX_S)
     connections = conn_factory if conn_factory is not None else _default_conn_factory(resolved)
     slot_ttl_s = _float_from_env(env, ENV_RUN_SLOT_TTL_S, DEFAULT_SLOT_TTL_S)
     rate_limiter = limiter if limiter is not None else _build_limiter(
@@ -638,6 +683,9 @@ def create_app(
     app.state.runner = agent_runner
     app.state.conn_factory = connections
     app.state.run_timeout_s = timeout_s
+    app.state.submit_wait_s = submit_wait
+    app.state.sse_poll_s = poll_s
+    app.state.sse_max_s = stream_max_s
     app.state.max_body_bytes = body_cap
     app.state.run_executor = None  # replaced by the lifespan; tests using TestClient get it on enter
     app.state.http_pool = None     # likewise: the shared HTTP clients live for the lifespan's lifetime
@@ -785,6 +833,45 @@ def _add_routes(app: FastAPI) -> None:
         envelope = RunEnvelope(status=info.status, result=info.model_dump(mode="json"), run_id=info.run_id)
         return JSONResponse(envelope.model_dump(mode="json"))
 
+    @app.get("/v1/runs/{run_id}/events", tags=["runs"], response_model=None)
+    def run_events(run_id: str, request: Request, caller: Caller,
+                   after: int | None = None) -> Response:
+        """The progress of a run **this caller owns**, as server-sent events.
+
+        One `run` event, one `step` event per recorded step, then `done` when the run row finishes.
+        The events come from `run_steps` and the run row -- the step log every agent already writes
+        (project rule 6) -- so nothing here is a second account of what a run did.
+
+        A stream closes itself before a gateway can cut it (`BIOAGENTS_SSE_MAX_S`) and says so with a
+        `stream_end` event naming the last step index it sent. Each `step` event carries that index as
+        its SSE id, so a client reconnecting with `Last-Event-ID` resumes exactly there; `?after=`
+        does the same for a client that is not an `EventSource`.
+
+        Scoped and metered exactly as `GET /v1/runs/{run_id}` is: a run that is not this caller's is
+        reported as absent in the same sentence an id that was never issued gets.
+        """
+        _meter(request, caller)
+        try:
+            uuid.UUID(run_id)
+        except ValueError:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                                detail="a run id is a UUID, as returned by a run endpoint") from None
+        # `?after=` wins when given; otherwise the header an `EventSource` resends by itself.
+        resume = resume_after(str(after) if after is not None else request.headers.get("last-event-id"))
+        _log.info("caller %s opened the progress stream for run %s from step %d", caller.describe(),
+                  run_id, resume)
+        stream = run_event_stream(
+            request.app.state.conn_factory, run_id, caller=caller.name, user_id=caller.user_id,
+            after_index=resume, poll_s=request.app.state.sse_poll_s,
+            max_s=request.app.state.sse_max_s,
+        )
+        return StreamingResponse(stream, media_type=SSE_MEDIA_TYPE, headers={
+            "Cache-Control": "no-store",
+            # Tells an nginx-shaped proxy not to buffer: a buffered event stream arrives all at once
+            # at the end, which is the one thing a progress stream may not do.
+            "X-Accel-Buffering": "no",
+        })
+
     for name, model in REQUEST_MODELS.items():
         app.add_api_route(
             f"/v1/agents/{name}/run",
@@ -797,6 +884,17 @@ def _add_routes(app: FastAPI) -> None:
         )
 
 
+#: `?wait=` on every run route. True keeps the request open until the agent is done; false answers 202
+#: with the run id and leaves the run going. The default is True so a caller that has never heard of
+#: the parameter gets exactly the behaviour it always had.
+_WAIT_QUERY: Final = Query(
+    default=True,
+    description="Wait for the answer (the default), or answer 202 with the run id and leave the run "
+                "going. With false, read the answer from /v1/runs/{run_id} and the progress from "
+                "/v1/runs/{run_id}/events.",
+)
+
+
 def _make_run_endpoint(agent: str, model: type[StrictModel]) -> Callable[..., Response]:
     """Build the POST endpoint for one agent, with that agent's request model as its body.
 
@@ -804,15 +902,18 @@ def _make_run_endpoint(agent: str, model: type[StrictModel]) -> Callable[..., Re
     takes minutes (see the module docstring for why there is a second pool inside it).
     """
 
-    def run_agent(request: Request, payload: model, caller: Caller) -> Response:  # type: ignore[valid-type]
-        return _execute_run(request, agent, payload, caller)
+    def run_agent(request: Request, payload: model, caller: Caller,  # type: ignore[valid-type]
+                  wait: bool = _WAIT_QUERY) -> Response:
+        if wait:
+            return _execute_run(request, agent, payload, caller)
+        return _submit_run(request, agent, payload, caller)
 
     run_agent.__name__ = f"run_{agent}"
     run_agent.__doc__ = f"Run {agent}. {AGENT_DESCRIPTIONS[agent]}"
     # Set as real objects, not strings: `model` is a local name that no module-level annotation could
     # resolve, and FastAPI reads these to build the body validator.
     run_agent.__annotations__ = {"request": Request, "payload": model, "caller": Caller,
-                                 "return": Response}
+                                 "wait": bool, "return": Response}
     return run_agent
 
 
@@ -841,35 +942,102 @@ def _release_slot(limiter: Limiter, caller: str, slot: str | None) -> None:
     limiter.finish_run(caller, slot)
 
 
-def _execute_run(request: Request, agent: str, payload: StrictModel, caller: Principal) -> Response:
-    """Rate-limit, start the run on its own thread, wait up to the timeout, and answer with the envelope."""
+def _start_run(request: Request, agent: str, payload: StrictModel, caller: Principal,
+               limiter: Limiter, on_run_id: Callable[[str], None]) -> Future[RunOutcome]:
+    """Take a concurrency slot and put the run on a thread of the run pool.
+
+    Shared by both run paths, because the difference between them is only who waits: the slot and its
+    release on completion are identical, and a second copy of them is how one path comes to hold a
+    slot the other gives back. The caller has already been metered -- both paths do that first, so
+    that a refusal they answer before this point still costs a request token.
+    """
     runner: Runner = request.app.state.runner
     executor: ThreadPoolExecutor | None = request.app.state.run_executor
-    timeout_s: float = request.app.state.run_timeout_s
     if executor is None:  # the lifespan has not run: refuse rather than run unbounded work
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
                             detail="the server is not ready to accept runs")
 
-    limiter = _meter(request, caller)
     bucket = caller.rate_limit_key
     # A shared limiter stores the slot as a row and hands back its handle, so the release deletes that
     # run's own row rather than any row of this caller's; the in-memory limiter holds a count and returns
     # None, and is told the caller alone.
     slot = limiter.start_run(bucket)
-    seen: dict[str, str] = {}
     future: Future[RunOutcome] | None = None
     try:
         future = executor.submit(runner.run, agent, payload, caller=caller.name,
-                                 user_id=caller.user_id,
-                                 on_run_id=lambda run_id: seen.__setitem__("run_id", run_id))
+                                 user_id=caller.user_id, on_run_id=on_run_id)
     finally:
         if future is None:
             _release_slot(limiter, bucket, slot)  # nothing was started, so nothing holds the slot
         else:
             # The slot is held until the run really ends, even if this request has already given up.
             future.add_done_callback(lambda _f: _release_slot(limiter, bucket, slot))
-
     _log.info("caller %s started agent %s", caller.describe(), agent)
+    return future
+
+
+def _submit_run(request: Request, agent: str, payload: StrictModel, caller: Principal) -> Response:
+    """Start the run, wait only for its run id, and answer 202 with the two paths that follow it.
+
+    The run keeps going for its whole length on the run pool, holding its concurrency slot, finishing
+    its `runs` row and writing its answer there. What this request does *not* do is stay open for any
+    of that, which is the whole point: a four-minute HTTP response is what a gateway in front of this
+    service refuses to carry.
+
+    `AgentUnavailable` is checked here rather than caught from the future, because the waiting path
+    catches it from the run and this one has already answered by then. It is a configuration question
+    (`Runner.unavailable_reason`) with no database and no model call behind it, so asking first costs
+    nothing and is the same answer `/v1/agents` published. It is asked *after* the bucket is charged,
+    so asking it repeatedly is not free either.
+    """
+    runner: Runner = request.app.state.runner
+    limiter = _meter(request, caller)
+    reason = runner.unavailable_reason(agent)
+    if reason is not None:
+        _log.info("agent %s is not available to caller %s in this deployment", agent, caller.describe())
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=reason)
+
+    wait_s: float = request.app.state.submit_wait_s
+    seen: dict[str, str] = {}
+    arrived = threading.Event()
+
+    def announce(run_id: str) -> None:
+        seen["run_id"] = run_id
+        arrived.set()
+
+    future = _start_run(request, agent, payload, caller, limiter, announce)
+
+    if not arrived.wait(wait_s):
+        # No id means nothing to poll and nothing to stream, so 202 would be an empty promise. The run
+        # itself cannot be stopped -- no thread in Python can be -- so the sentence says it may still
+        # be running rather than claiming it was never started.
+        if future.done() and isinstance(future.exception(), RunNotRecorded):
+            _log.warning("agent %s for caller %s could not be recorded, so it was not started", agent,
+                         caller.describe())
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=NOT_RECORDED_DETAIL)
+        _log.warning("agent %s for caller %s reported no run id within %gs", agent, caller.describe(),
+                     wait_s)
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=NO_RUN_ID_DETAIL)
+
+    run_id = seen["run_id"]
+    _log.info("caller %s submitted agent %s as run %s", caller.describe(), agent, run_id)
+    envelope = RunEnvelope(status="accepted", run_id=run_id, result={
+        "run_id": run_id,
+        "agent": agent,
+        "run_path": f"/v1/runs/{run_id}",
+        "events_path": f"/v1/runs/{run_id}/events",
+    })
+    return JSONResponse(envelope.model_dump(mode="json"), status_code=status.HTTP_202_ACCEPTED)
+
+
+def _execute_run(request: Request, agent: str, payload: StrictModel, caller: Principal) -> Response:
+    """Rate-limit, start the run on its own thread, wait up to the timeout, and answer with the envelope."""
+    runner: Runner = request.app.state.runner
+    timeout_s: float = request.app.state.run_timeout_s
+    limiter = _meter(request, caller)
+    seen: dict[str, str] = {}
+    future = _start_run(request, agent, payload, caller, limiter,
+                        lambda run_id: seen.__setitem__("run_id", run_id))
     try:
         outcome = future.result(timeout=timeout_s)
     except FutureTimeoutError:
@@ -901,8 +1069,10 @@ __all__ = [
     "BodySizeLimitMiddleware",
     "DEFAULT_MAX_BODY_BYTES",
     "DEFAULT_RUN_TIMEOUT_S",
+    "DEFAULT_SUBMIT_WAIT_S",
     "MAX_DETAIL_CHARS",
     "NOT_RECORDED_DETAIL",
+    "NO_RUN_ID_DETAIL",
     "UNAVAILABLE_DETAIL",
     "ApiConfigError",
     "UnhandledErrorMiddleware",

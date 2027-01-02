@@ -1,49 +1,181 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { runEventsPath } from "@/lib/client-api";
+import { isRecord } from "@/lib/types";
 
 /**
- * Honest progress for a run that takes 30 s to 4 minutes.
+ * What a run is doing right now, read from the run's own step log.
  *
- * **There is still no progress bar, and that is the point.** The API gives no completion fraction,
- * so a bar that fills on a timer is a lie — it would say "60% done" about something nobody has
- * measured. What is shown instead is all true: the seconds elapsed, which agent is running, and
- * what the UI is waiting for. The expected range is named so a 90-second wait reads as normal
- * rather than as a hang, and nothing resembling a result appears until one exists.
+ * **There is still no progress bar, and that is still the point.** Nothing knows how many steps a
+ * run will take, so a bar that fills on a timer would say "60% done" about something nobody has
+ * measured. What is shown instead is all true and all recorded: the steps the agent has actually
+ * logged, newest first, each with the tool or model call it was and how long it took, plus the
+ * seconds elapsed and which agent is running.
  *
- * The one moving part is a dot that pulses, which claims nothing about progress — only that this
- * page is still alive. `globals.css` already neutralises animation under
- * `prefers-reduced-motion: reduce`, so it stops for anyone who asked for that, and the dot still
- * reads as a dot.
+ * Where the steps come from: `GET /api/runs/{id}/events`, which passes through the agent API's own
+ * event stream over `run_steps` — the log every agent writes as it works (project rule 6). No second
+ * account of the run is constructed here; this component renders what the run recorded.
+ *
+ * Reconnection is the browser's job and is expected, not exceptional. A platform function cannot
+ * hold one response for a four-minute run, so the server closes each stream before it is cut and an
+ * `EventSource` reopens it, resending `Last-Event-ID` so only unseen steps arrive. The run is
+ * unaffected either way: it lives on the agent API, keyed by its run id.
  */
 
-const PHASES: readonly { until: number; text: string }[] = [
-  { until: 10, text: "Request sent. Waiting for the agent API to accept it." },
-  { until: 35, text: "The agent is running: retrieving sources and calling its tools." },
-  { until: 120, text: "Still running. Tool calls and model steps take most of the time." },
-  { until: 240, text: "Still running, and still within the normal 30 s to 4 minute range." },
-  {
-    until: Number.POSITIVE_INFINITY,
-    text:
-      "Past 4 minutes, which is longer than a usual run. This page gives up at 5 minutes and says so; " +
-      "it will not keep counting forever.",
-  },
-];
-
-function phaseFor(seconds: number): string {
-  for (const phase of PHASES) {
-    if (seconds < phase.until) return phase.text;
-  }
-  return PHASES[PHASES.length - 1]?.text ?? "";
+/** One step as the stream reports it. */
+export interface RunStep {
+  stepIndex: number;
+  kind: string;
+  name: string;
+  durationMs: number;
+  failed: boolean;
 }
 
+/** What the stream has said so far about a run. */
+export interface RunFeed {
+  steps: RunStep[];
+  /** The run's final status once a `done` event has arrived, otherwise an empty string. */
+  finished: string;
+  /** A terminal problem the stream reported, e.g. the run store could not be read. */
+  problem: string;
+  /** How many times this feed has had to reopen the connection. */
+  reconnects: number;
+}
+
+const EMPTY_FEED: RunFeed = { steps: [], finished: "", problem: "", reconnects: 0 };
+
+function readStep(payload: unknown): RunStep | undefined {
+  if (!isRecord(payload) || typeof payload["step_index"] !== "number") return undefined;
+  return {
+    stepIndex: payload["step_index"],
+    kind: typeof payload["kind"] === "string" ? payload["kind"] : "",
+    name: typeof payload["name"] === "string" ? payload["name"] : "",
+    durationMs: typeof payload["duration_ms"] === "number" ? payload["duration_ms"] : 0,
+    failed: payload["failed"] === true,
+  };
+}
+
+function readText(payload: unknown, key: string): string {
+  return isRecord(payload) && typeof payload[key] === "string" ? (payload[key] as string) : "";
+}
+
+/**
+ * Follow one run's progress. Returns what the stream has said so far.
+ *
+ * `runId` empty means there is nothing to follow (the demo, or a submission that named no id), and
+ * the hook does nothing at all rather than opening a connection to a path it knows is not a run.
+ */
+export function useRunFeed(runId: string): RunFeed {
+  const [feed, setFeed] = useState<RunFeed>(EMPTY_FEED);
+  const seen = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    seen.current = new Set();
+    setFeed(EMPTY_FEED);
+    if (runId.length === 0 || typeof EventSource === "undefined") return;
+
+    const source = new EventSource(runEventsPath(runId));
+
+    source.addEventListener("step", (event) => {
+      let payload: unknown;
+      try {
+        payload = JSON.parse((event as MessageEvent<string>).data);
+      } catch {
+        return;
+      }
+      const step = readStep(payload);
+      // A reconnection can replay a step the page already has (the server resumes from the last id
+      // it sent, and that id only moves once a frame has left). De-duplicating by index keeps the
+      // list honest without the server having to guarantee exactly-once delivery.
+      if (!step || seen.current.has(step.stepIndex)) return;
+      seen.current.add(step.stepIndex);
+      setFeed((current) => ({
+        ...current,
+        steps: [...current.steps, step].sort((left, right) => left.stepIndex - right.stepIndex),
+      }));
+    });
+
+    source.addEventListener("done", (event) => {
+      let status = "";
+      try {
+        status = readText(JSON.parse((event as MessageEvent<string>).data), "status");
+      } catch {
+        status = "";
+      }
+      setFeed((current) => ({ ...current, finished: status.length > 0 ? status : "finished" }));
+      source.close();
+    });
+
+    source.addEventListener("stream_error", (event) => {
+      let detail = "";
+      try {
+        detail = readText(JSON.parse((event as MessageEvent<string>).data), "detail");
+      } catch {
+        detail = "";
+      }
+      setFeed((current) => ({
+        ...current,
+        problem:
+          detail.length > 0 ? detail : "the progress of this run could not be read",
+      }));
+      source.close();
+    });
+
+    // A closed stream is the normal end of a connection, not of a run: the server ends one before a
+    // platform can cut it, and the browser reopens it by itself. Counted so the page can say so.
+    source.onerror = () => {
+      setFeed((current) =>
+        current.finished.length > 0 || current.problem.length > 0
+          ? current
+          : { ...current, reconnects: current.reconnects + 1 },
+      );
+    };
+
+    return () => source.close();
+  }, [runId]);
+
+  return feed;
+}
+
+function clockText(elapsed: number): string {
+  const minutes = Math.floor(elapsed / 60);
+  const seconds = elapsed % 60;
+  return minutes > 0 ? `${minutes} min ${seconds} s` : `${seconds} s`;
+}
+
+/** The plain-language line under the heading: what is happening, said from what is known. */
+function statusLine(feed: RunFeed, runId: string): string {
+  if (feed.problem.length > 0) {
+    return `Progress cannot be followed: ${feed.problem}. The run itself may still be going — open its permalink to check.`;
+  }
+  if (runId.length === 0) {
+    return "Request sent. Waiting for the agent API to accept it and report a run id.";
+  }
+  if (feed.steps.length === 0) {
+    return "Accepted. The run has started and has not recorded a step yet.";
+  }
+  const latest = feed.steps[feed.steps.length - 1];
+  return `Step ${latest!.stepIndex + 1}: ${latest!.kind} ${latest!.name}.`;
+}
+
+/**
+ * The feed is a prop rather than this component's own hook call: the page it sits on is the thing
+ * that has to act when a run finishes (fetch the report and show it), so the state machine owns the
+ * subscription and this renders it.
+ */
 export function RunProgress({
   agent,
   startedAt,
+  runId = "",
+  feed = EMPTY_FEED,
   onCancel,
 }: {
   agent: string;
   startedAt: number;
+  /** The submitted run's id. Empty until the submission has answered with one. */
+  runId?: string;
+  feed?: RunFeed;
   onCancel: () => void;
 }) {
   const [elapsed, setElapsed] = useState(0);
@@ -55,9 +187,7 @@ export function RunProgress({
     return () => window.clearInterval(timer);
   }, [startedAt]);
 
-  const minutes = Math.floor(elapsed / 60);
-  const seconds = elapsed % 60;
-  const clock = minutes > 0 ? `${minutes} min ${seconds} s` : `${seconds} s`;
+  const clock = clockText(elapsed);
 
   return (
     <section aria-labelledby="progress-heading" className="card p-5 sm:p-6">
@@ -74,8 +204,11 @@ export function RunProgress({
           </div>
           {/* role="status" announces changes politely; the clock itself is not announced every second. */}
           <p className="m-0 mt-2.5 max-w-xl text-sm text-muted" role="status">
-            {phaseFor(elapsed)}
+            {statusLine(feed, runId)}
           </p>
+          {runId.length > 0 ? (
+            <p className="m-0 mt-1.5 font-mono text-xs break-all text-faint">{runId}</p>
+          ) : null}
         </div>
 
         <p
@@ -88,13 +221,41 @@ export function RunProgress({
 
       <p className="visually-hidden">Elapsed time: {clock}.</p>
 
+      {feed.steps.length > 0 ? (
+        <ol
+          aria-label="Steps this run has recorded"
+          className="m-0 mt-5 grid list-none gap-px overflow-hidden rounded-lg border border-[color:var(--color-line)] bg-[color:var(--color-line)] p-0"
+        >
+          {[...feed.steps].reverse().map((step) => (
+            <li
+              key={step.stepIndex}
+              className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 bg-surface px-3.5 py-2"
+            >
+              <span className="min-w-0 text-sm text-ink">
+                <span className="eyebrow mr-2 text-muted">{step.kind}</span>
+                <span className="font-mono break-all">{step.name}</span>
+                {step.failed ? (
+                  <span className="ml-2 text-xs font-medium text-[color:var(--color-warn-ink,#9a3412)]">
+                    failed
+                  </span>
+                ) : null}
+              </span>
+              <span className="shrink-0 text-xs tabular-nums text-muted">
+                {(step.durationMs / 1000).toFixed(1)} s
+              </span>
+            </li>
+          ))}
+        </ol>
+      ) : null}
+
       <div className="mt-5 flex flex-wrap items-center gap-4 border-t border-[color:var(--color-line)] pt-4">
         <button type="button" onClick={onCancel} className="btn btn-secondary">
-          Stop waiting
+          Stop watching
         </button>
         <span className="max-w-xl text-xs text-muted">
-          Runs normally take between 30 seconds and 4 minutes. Leave this tab open; closing it
-          abandons the request from this side, though the server may finish the run anyway.
+          Runs normally take between 30 seconds and 4 minutes. The run is on the server, not in this
+          tab: closing this page stops the progress feed and nothing else, and its permalink above has
+          the answer once it is done.
         </span>
       </div>
     </section>

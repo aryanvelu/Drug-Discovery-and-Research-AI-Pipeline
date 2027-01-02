@@ -320,6 +320,47 @@ class TestTheHappyPath:
         )
 
 
+class TestTheReportOnTheRunRow:
+    """A caller who did not wait for the answer reads it from the row, so the row must carry it."""
+
+    def test_the_agents_own_report_is_stored_on_the_run_row(self, harness: Harness) -> None:
+        outcome = harness.run_design()
+
+        stored = harness.one("output = coalesce(output")
+        assert stored[1] == outcome.run_id
+        assert set(stored[0].obj) == {"result"}, "the merge adds the report and nothing else"
+        assert stored[0].obj["result"] == outcome.result, (
+            "the stored report must be the same payload a waiting caller was handed"
+        )
+
+    def test_the_report_is_stored_after_the_row_is_finished(self, harness: Harness) -> None:
+        """A database that cannot take the report must leave a finished row behind, not an open one."""
+        harness.run_design()
+        order = [sql for sql in harness.statements
+                 if "UPDATE runs SET status" in sql or "output = coalesce(output" in sql]
+        assert "UPDATE runs SET status" in order[0]
+        assert "output = coalesce(output" in order[-1]
+
+    def test_a_run_with_no_row_stores_no_report(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        harness = Harness(monkeypatch, literature_script(), tmp_path=tmp_path,
+                          conn_factory=_refusing_factory("INSERT INTO runs", [literature_chunk()]))
+        harness.run_design()
+        assert not harness.params_for("output = coalesce(output")
+
+    def test_a_refused_report_write_does_not_cost_the_caller_its_answer(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """ACCEPTED TWIN of the happy path: storing the report is bookkeeping, never the result."""
+        harness = Harness(monkeypatch, literature_script(), tmp_path=tmp_path,
+                          conn_factory=_refusing_factory("output = coalesce(output",
+                                                         [literature_chunk()]))
+        outcome = harness.run_design()
+        assert outcome.status == "ok", outcome.result
+        assert outcome.result is not None
+
+
 # ===================================================== 3. the exception path (findings 6 and 14)
 
 
