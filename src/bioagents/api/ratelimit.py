@@ -27,8 +27,12 @@ it could not delete is reclaimed by age instead. A slot row older than the run t
 that is gone, and the next `start_run` for that caller deletes it before it counts slots; the in-memory
 limiter needed nothing like this, because a restart cleared its counters.
 
-The caller a limiter is keyed on is the API key's **name** (`auth.require_api_key` returns the label from
-`BIOAGENTS_API_KEYS`, never the presented key), which is what makes it safe to write into a database row.
+The caller a limiter is keyed on comes from `bucket_key` below: the **Clerk user id** when a person is
+signed in, and otherwise the API key's **name** (the label from `BIOAGENTS_API_KEYS`, never the presented
+key). Both are safe to write into a database row, and neither is a secret. Keying on the person is what
+stops one deployment-wide key -- the UI's -- spending every researcher's allowance between them: without
+it, two signed-in users sharing the UI share one bucket and one pair of concurrency slots, so one of them
+running two reports locks the other out.
 
 Limits come from the environment:
 
@@ -172,7 +176,7 @@ class RateLimiter:
 
     @property
     def limits(self) -> RateLimits:
-        """The limits in force (per process)."""
+        """The limits in force (this process only; the Postgres limiter shares them across machines)."""
         return self._limits
 
     def _refill(self, caller: str, now: float) -> float:
@@ -321,6 +325,26 @@ DELETE FROM rate_limit_run_slots
                    ORDER BY started_at
                    LIMIT 1)
 """
+
+
+USER_BUCKET_PREFIX: Final = "clerk:"
+
+
+def bucket_key(*, api_key_name: str | None, user_id: str | None) -> str:
+    """The key this caller's allowance is counted under: the signed-in person, or else the API key.
+
+    One person gets one bucket and one set of concurrency slots wherever they call from, and a machine
+    key with no person behind it keeps the bucket it has always had.
+
+    The prefix keeps the two namespaces apart. An API key's name is matched by `auth._NAME_PATTERN`,
+    which allows letters, digits, `.`, `_` and `-` -- no colon -- so no key name can be written that
+    collides with a user's key, and a Clerk user called `vercel-ui` cannot spend the UI's allowance.
+    """
+    if user_id is not None and user_id.strip():
+        return f"{USER_BUCKET_PREFIX}{user_id.strip()}"
+    if api_key_name is not None and api_key_name.strip():
+        return api_key_name.strip()
+    raise ValueError("a rate-limit key needs either an API key name or a user id")
 
 
 def _validated_caller(caller: str) -> str:
@@ -543,6 +567,8 @@ __all__ = [
     "ENV_MAX_CONCURRENT_RUNS",
     "ENV_RATE_PER_MINUTE",
     "UNAVAILABLE_RETRY_AFTER_S",
+    "USER_BUCKET_PREFIX",
+    "bucket_key",
     "Limiter",
     "PostgresRateLimiter",
     "RateLimitConfigError",
