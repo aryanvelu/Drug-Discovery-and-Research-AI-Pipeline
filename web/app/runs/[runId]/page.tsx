@@ -14,7 +14,7 @@ import { isRecord, type ApiEnvelope, type ProxyResult } from "@/lib/types";
  * server's environment and the page the browser receives contains the result and no credential.
  *
  * In demo mode it reads the committed sample of that id instead and calls nothing. The charts on this
- * page are drawn by `components/Chart.tsx` from the spec in the fixture, which means an employer looking
+ * page are drawn by `components/Figure.tsx` from the spec in the fixture, which means an employer looking
  * at this page is looking at the real chart layer over real `src/bioagents/viz/` output — not a picture
  * of one. The notice above the result says, in the page itself, that the numbers are fixture-derived
  * samples and not a live run.

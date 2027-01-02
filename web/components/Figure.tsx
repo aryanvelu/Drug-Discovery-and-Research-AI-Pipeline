@@ -11,6 +11,7 @@ import {
   emptyMessage,
   foldPointSeries,
   formatNumber,
+  lollipopLayout,
   markerRadius,
   scale,
   scatterLayout,
@@ -29,11 +30,18 @@ import { FigureFrame } from "./figure/FigureFrame";
 import { FigureLegend } from "./figure/FigureLegend";
 import { FigureTable } from "./figure/FigureTable";
 import { Hatch, Marker } from "./figure/marks";
+import { StructureViewer } from "./figure/StructureViewer";
 
 /**
- * One `ChartSpec`, drawn as an interactive SVG figure. No charting library: a spec this narrow
+ * One `ChartSpec`, drawn as the figure its kind calls for. No charting library: a spec this narrow
  * needs about four hundred lines of arithmetic, and a library would bring its own visual language
  * along with its own idea of what an axis looks like.
+ *
+ * Six of the kinds are SVG drawn here — bars, grouped bars, stacked bars, a scatter, a categorical
+ * dot plot and a lollipop along a sequence coordinate. The seventh, `structure`, is not a plot at
+ * all: it is a molecule, so the plot area holds a Mol* viewer (`figure/StructureViewer`) and the
+ * distances measured on it are drawn underneath as bars, each carrying the confidence of the two
+ * residues it was taken between.
  *
  * What this component will not do, in the spec's own words:
  *  - it never draws a point from `excluded[]`. Those rows are counted and their reasons listed
@@ -75,7 +83,7 @@ interface Hover {
   detail: string;
 }
 
-export function Chart({
+export function Figure({
   spec,
   number,
   anchorId,
@@ -95,11 +103,19 @@ export function Chart({
   // Folding happens for the *drawing* only; the legend, table and text alternative below are built
   // from the spec as it arrived, so no series disappears from the record.
   const folded = useMemo(() => foldPointSeries(spec.series ?? []), [spec.series]);
-  const isPointKind = spec.kind === "scatter" || spec.kind === "dot";
+  // Scatter, dot and lollipop marks can all end up side by side in the colour sense, so they share
+  // the four-colour cap and the folding that goes with it.
+  const isPointKind =
+    spec.kind === "scatter" || spec.kind === "dot" || spec.kind === "lollipop";
   const drawnSpec: ChartSpec = isPointKind ? { ...spec, series: folded.series } : spec;
   const legendSpec: ChartSpec = isPointKind ? drawnSpec : spec;
 
-  const plot =
+  // A structure figure is a molecule first. The viewer is rendered whether or not a distance was
+  // measured on it, because the structure is the figure; "nothing is plotted" would otherwise hide
+  // the one thing this figure is of.
+  const viewer = spec.structure ? <StructureViewer view={spec.structure} uid={uid} /> : null;
+
+  const drawn =
     empty.length > 0 ? (
       <p className="notice notice-info m-0">
         <strong className="font-semibold">Nothing is plotted.</strong> {empty}
@@ -148,6 +164,15 @@ export function Chart({
         ) : null}
       </>
     );
+
+  const plot = viewer ? (
+    <div className="flex flex-col gap-4">
+      {viewer}
+      {drawn}
+    </div>
+  ) : (
+    drawn
+  );
 
   // The legend describes marks that were drawn, so it is omitted when nothing was. The excluded
   // rows are shown either way: they are the one thing an empty figure still has to account for.
@@ -200,8 +225,11 @@ function Plot({
   if (spec.kind === "bar" || spec.kind === "stacked_bar") {
     return <Bars spec={spec} uid={uid} onHover={onHover} horizontal={false} />;
   }
-  if (spec.kind === "barh") {
+  if (spec.kind === "barh" || spec.kind === "structure") {
     return <Bars spec={spec} uid={uid} onHover={onHover} horizontal />;
+  }
+  if (spec.kind === "lollipop") {
+    return <Lollipops spec={spec} uid={uid} onHover={onHover} />;
   }
   return <Points spec={spec} uid={uid} onHover={onHover} />;
 }
@@ -474,6 +502,78 @@ function Points({
               cx={xAt(datum.x)}
               cy={yAt(datum.y)}
               r={radius}
+              colour={colour}
+              hatchId={`${uid}-hatch-${datum.seriesIndex}`}
+            />
+          </g>
+        );
+      })}
+      <Thresholds spec={spec} plot={plot} xAt={xAt} yAt={yAt} />
+    </g>
+  );
+}
+
+function Lollipops({
+  spec,
+  uid,
+  onHover,
+}: {
+  spec: ChartSpec;
+  uid: string;
+  onHover: (hover: Hover | null) => void;
+}) {
+  const layout = lollipopLayout(spec);
+  const plot = { x0: 76, x1: WIDTH - RIGHT, y0: TOP, y1: HEIGHT - 64 };
+  const xAt = (value: number) => scale(value, layout.xRange, plot.x0, plot.x1);
+  const yAt = (value: number) => scale(value, layout.valueRange, plot.y1, plot.y0);
+  const baseline = yAt(0);
+
+  return (
+    <g>
+      <ScatterAxes
+        spec={spec}
+        plot={plot}
+        xRange={layout.xRange}
+        yRange={layout.valueRange}
+        categories={undefined}
+        yAt={yAt}
+        xAt={xAt}
+      />
+      {layout.points.map((datum, index) => {
+        const colour = seriesColour(datum.seriesIndex);
+        const group = (spec.series ?? [])[datum.seriesIndex] ?? { name: "", points: [] };
+        const marker: MarkerShape = seriesMarker(group, datum.seriesIndex);
+        const x = xAt(datum.x);
+        const y = yAt(datum.value);
+        const detail =
+          `${spec.x_label || "position"} ${formatNumber(datum.x)}` +
+          `${spec.x_unit ? ` ${spec.x_unit}` : ""}, ` +
+          `${spec.y_label || "value"} ${formatNumber(datum.value)}` +
+          `${spec.y_unit ? ` ${spec.y_unit}` : ""}` +
+          `${datum.point.note ? ` — ${datum.point.note}` : ""}`;
+        const name = `${datum.point.label}, ${datum.seriesName}: ${detail}`;
+
+        return (
+          <g
+            key={`${datum.point.label}-${index}`}
+            tabIndex={0}
+            role="group"
+            aria-label={name}
+            onMouseEnter={() =>
+              onHover({ label: datum.point.label, series: datum.seriesName, detail })
+            }
+            onMouseLeave={() => onHover(null)}
+            onFocus={() => onHover({ label: datum.point.label, series: datum.seriesName, detail })}
+            onBlur={() => onHover(null)}
+          >
+            <title>{name}</title>
+            {/* The stem runs from the baseline, so its height is read against the axis. */}
+            <line x1={x} y1={baseline} x2={x} y2={y} stroke={colour} strokeWidth={1.25} />
+            <Marker
+              shape={marker}
+              cx={x}
+              cy={y}
+              r={MARKER_MIN_RADIUS + 1}
               colour={colour}
               hatchId={`${uid}-hatch-${datum.seriesIndex}`}
             />

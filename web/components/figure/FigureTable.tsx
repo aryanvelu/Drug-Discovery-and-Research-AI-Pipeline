@@ -14,8 +14,17 @@ import { finiteNumber, type ChartSpec } from "@/lib/types";
  */
 export function FigureTable({ spec }: { spec: ChartSpec }) {
   const series = spec.series ?? [];
-  const isPointKind = spec.kind === "scatter" || spec.kind === "dot";
+  // These kinds put a coordinate on x and their quantity in a second channel, so the two numeric
+  // columns are that pair rather than "value and error": a lollipop has no error bar to show.
+  const isPointKind =
+    spec.kind === "scatter" || spec.kind === "dot" || spec.kind === "lollipop";
   const excluded = spec.excluded ?? [];
+  const secondColumn =
+    spec.kind === "dot"
+      ? spec.size_legend || "size"
+      : spec.kind === "lollipop"
+        ? spec.y_label || "value"
+        : spec.y_label || "y";
 
   const headCell = "py-1.5 pr-3 text-left font-semibold text-ink";
   const bodyCell = "py-1.5 pr-3 align-top";
@@ -43,7 +52,7 @@ export function FigureTable({ spec }: { spec: ChartSpec }) {
                   {spec.x_label || "x"}
                 </th>
                 <th scope="col" className={headCell}>
-                  {spec.kind === "dot" ? spec.size_legend || "size" : spec.y_label || "y"}
+                  {secondColumn}
                 </th>
               </>
             ) : (
@@ -71,7 +80,13 @@ export function FigureTable({ spec }: { spec: ChartSpec }) {
                   <>
                     <td className={`${bodyCell} tabular-nums`}>{formatNumber(point.x)}</td>
                     <td className={`${bodyCell} tabular-nums`}>
-                      {formatNumber(spec.kind === "dot" ? point.size : point.y)}
+                      {formatNumber(
+                        spec.kind === "dot"
+                          ? point.size
+                          : spec.kind === "lollipop"
+                            ? point.value
+                            : point.y,
+                      )}
                     </td>
                   </>
                 ) : (
