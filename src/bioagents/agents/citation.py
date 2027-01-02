@@ -14,6 +14,7 @@ from typing import Any, Protocol
 from urllib.parse import quote as url_quote
 
 from bioagents.agents.claims import CitedAnswer, Citation, Claim, DroppedClaim, Reference, VerifiedClaim
+from bioagents.agents.compose import with_composed_answer
 from bioagents.config import Settings
 from bioagents.llm.types import LLMClient, LLMRequest, Message, ToolSpec
 from bioagents.retrieval.guard import check_cited_documents, check_cited_ids, normalize_text, verify_quote
@@ -876,7 +877,27 @@ def cite(
     settings: Settings,
     logger: StepLogger | None = None,
 ) -> CitedAnswer:
-    """Verify every claim, store those that pass in one transaction (commits `conn`) and return the cited answer."""
+    """Verify every claim, store those that pass, and return the cited answer with its prose composed.
+
+    The prose is written after verification, from the surviving claims only, so a dropped claim has no
+    wording in `answer_markdown`.
+    """
+    answer = _verified_answer(conn, llm, run_id, question, output, session, settings=settings, logger=logger)
+    return with_composed_answer(answer)
+
+
+def _verified_answer(
+    conn: Any,
+    llm: LLMClient,
+    run_id: str,
+    question: str,
+    output: QAOutputLike,
+    session: RetrievalSession,
+    *,
+    settings: Settings,
+    logger: StepLogger | None = None,
+) -> CitedAnswer:
+    """Verify every claim and store those that pass in one transaction (commits `conn`)."""
     try:
         status = str(output.status)
         if status != "answered":
