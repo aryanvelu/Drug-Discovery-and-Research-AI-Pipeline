@@ -149,6 +149,7 @@ def build_app(
     clock: Callable[[], float] | None = None,
     conn_factory: Callable[[], Any] = no_database,
     clerk: Any | None = None,
+    max_run_threads: int | None = None,
 ) -> FastAPI:
     """The whole app over explicit settings, keys and environment. `api_keys` may be the raw string.
 
@@ -160,6 +161,8 @@ def build_app(
     extra: dict[str, Any] = {}
     if clock is not None:
         extra["clock"] = clock
+    if max_run_threads is not None:
+        extra["max_run_threads"] = max_run_threads
     return create_app(
         Settings(),
         runner=runner if runner is not None else FakeRunner(),

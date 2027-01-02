@@ -4,7 +4,6 @@
  * Python service's hostname unless the deployment chose to make it public.
  */
 
-import { RUN_DEADLINE_MS } from "./limits";
 import { isApiEnvelope, isRecord, type ApiEnvelope, type ProxyResult, type UiError } from "./types";
 
 function unknownError(status: number): UiError {
@@ -62,63 +61,46 @@ export function fetchAgents(signal?: AbortSignal): Promise<ProxyResult> {
 }
 
 /**
- * Start one agent run, with a **hard ceiling on how long this run thread may live**.
+ * Submit one agent run and come back with its id.
  *
- * `fetch` has no timeout of its own. Without the deadline below, a connection the platform stopped
- * answering — a function cut off mid-run, a dropped network, a proxy holding the socket open — left
- * the page showing "Running…" and a clock that climbed for as long as the tab stayed open. There was
- * no path from that state back to a message, and the person watching could not tell a four-minute run
- * from a dead one.
+ * This no longer waits for the answer, and that is the whole change: the route handler asks the
+ * agent API for `wait=false`, which replies as soon as the run row exists and leaves the run going
+ * on its own machine. The envelope's `status` is `accepted` and its `run_id` is what everything
+ * afterwards is keyed on — progress from `runEventsPath(runId)`, the report from `fetchRun(runId)`.
  *
- * Now the run thread always ends: either the route handler answers, or `RUN_DEADLINE_MS` passes and
- * this returns a definite failure that points at the permalink, because the server may well have
- * finished the run that the browser gave up on. `deadlineMs` is a parameter so the tests can prove
- * this without waiting five minutes.
+ * So there is no deadline here and no clock racing a gateway. A submission takes about a second; if
+ * the network drops during it, `request` reports that, and nothing has been started to lose track of.
  *
- * A caller's own `signal` (the "Stop waiting" button) is separate and still wins immediately.
+ * In demo mode the route answers with the whole recorded sample instead, whose `status` is the
+ * sample's own — which is exactly how a caller tells the two apart.
  */
-export async function runAgent(
+export function runAgent(
   agent: string,
   body: Record<string, unknown>,
   signal?: AbortSignal,
-  deadlineMs: number = RUN_DEADLINE_MS,
 ): Promise<ProxyResult> {
-  const deadline = new AbortController();
-  let expired = false;
+  return request(`/api/agents/${encodeURIComponent(agent)}/run`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    ...(signal ? { signal } : {}),
+  });
+}
 
-  const stop = () => deadline.abort();
-  const timer = setTimeout(() => {
-    expired = true;
-    deadline.abort();
-  }, deadlineMs);
-  if (signal?.aborted) deadline.abort();
-  else signal?.addEventListener("abort", stop, { once: true });
+/** The status an envelope carries when the run was submitted and is still going. */
+export const ACCEPTED_STATUS = "accepted";
 
-  try {
-    const result = await request(`/api/agents/${encodeURIComponent(agent)}/run`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      signal: deadline.signal,
-    });
-    // The caller's own cancel keeps its own answer; only the deadline is reported as a deadline.
-    if (expired && !signal?.aborted) {
-      return {
-        ok: false,
-        error: {
-          message:
-            `This run was given up on after ${Math.round(deadlineMs / 1000)} seconds, which is past ` +
-            "the longest a run should take. The server may have finished it anyway: if a run id was " +
-            "issued, open its permalink to check. Nothing shown here is a result.",
-          status: 0,
-        },
-      };
-    }
-    return result;
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", stop);
-  }
+/** The run id a submission reported, or an empty string when the envelope named none. */
+export function submittedRunId(envelope: ApiEnvelope): string {
+  return typeof envelope.run_id === "string" ? envelope.run_id : "";
+}
+
+/**
+ * Where this app serves one run's progress. An `EventSource` is pointed at it and reconnects by
+ * itself, resending `Last-Event-ID`, so a run longer than one connection is followed across several.
+ */
+export function runEventsPath(runId: string): string {
+  return `/api/runs/${encodeURIComponent(runId)}/events`;
 }
 
 export function fetchRun(runId: string, signal?: AbortSignal): Promise<ProxyResult> {

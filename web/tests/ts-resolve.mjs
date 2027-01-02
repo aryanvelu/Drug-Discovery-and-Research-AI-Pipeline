@@ -1,7 +1,7 @@
 /**
  * Let Node's own test runner import this app's modules unchanged.
  *
- * Next.js resolves `import { x } from "./limits"` without a file extension; Node's ESM loader does
+ * Next.js resolves `import { x } from "./routes"` without a file extension; Node's ESM loader does
  * not. Rather than rewrite every import in the application to suit the tests — which would be the
  * tests changing the code they are meant to check — this hook retries a failed relative resolution
  * with `.ts` and `.tsx` appended. Node 22.18+/24 strips the types itself, so no compiler, no bundler

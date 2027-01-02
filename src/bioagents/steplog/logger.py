@@ -51,7 +51,13 @@ class StepLogger:
         self._clock = clock
         self._now = now
         self._next_index = 0
-        self._lock = threading.Lock()
+        # Re-entrant, so a sink that logs a step of its own cannot deadlock the logger holding the lock
+        # across its write. That trade is deliberate and has a cost: the nested step is numbered and
+        # written entirely inside the outer one, so the later index reaches the sinks first and the
+        # ordering below does not hold for it. No sink in this project logs a step, and one that did
+        # would be choosing a hang or a reordering; re-entrancy is per thread, so a sink that hands its
+        # write to another thread and waits for that thread would deadlock either way.
+        self._lock = threading.RLock()
 
     def _scrub(self, value: Any) -> Any:
         # Fail closed: if the redactor itself breaks, the raw value must not reach a sink.
@@ -83,26 +89,33 @@ class StepLogger:
         safe_error = self._scrub(error) if error is not None else None
         if safe_error is not None and not isinstance(safe_error, str):
             safe_error = str(safe_error)
+        safe_output = self._scrub(output)
+        safe_meta = self._scrub_dict(meta)
+        # Numbering and writing are one step, not two. Releasing the lock after taking an index would
+        # let two threads -- and agent 19 runs its specialists in parallel -- write their records in the
+        # other order, so a reader that follows the log by "the highest index I have seen" can take 7
+        # before 6 exists and never ask for 6 again. Redaction stays outside the lock: it is the slow
+        # part and has nothing to do with the order.
         with self._lock:
             index = self._next_index
             self._next_index += 1
-        record = StepRecord(
-            run_id=self.run_id,
-            step_index=index,
-            kind=kind,
-            name=encodable_text(name),  # not secret-masked, but must stay encodable for every sink
-            inputs=safe_inputs,
-            output=self._scrub(output),
-            error=safe_error,
-            duration_ms=max(0, int(duration_ms)),
-            started_at=started_at,
-            meta=self._scrub_dict(meta),
-        )
-        for sink in self._sinks:
-            try:
-                sink.write(record)
-            except Exception:  # noqa: BLE001 - a broken sink must never crash the agent
-                _log.exception("step sink %s failed for step %d", type(sink).__name__, index)
+            record = StepRecord(
+                run_id=self.run_id,
+                step_index=index,
+                kind=kind,
+                name=encodable_text(name),  # not secret-masked, but must stay encodable for every sink
+                inputs=safe_inputs,
+                output=safe_output,
+                error=safe_error,
+                duration_ms=max(0, int(duration_ms)),
+                started_at=started_at,
+                meta=safe_meta,
+            )
+            for sink in self._sinks:
+                try:
+                    sink.write(record)
+                except Exception:  # noqa: BLE001 - a broken sink must never crash the agent
+                    _log.exception("step sink %s failed for step %d", type(sink).__name__, index)
         return record
 
     def log(

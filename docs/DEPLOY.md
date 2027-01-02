@@ -100,8 +100,9 @@ Two consequences worth knowing before you scale:
   limiter that fails open during an outage would allow unlimited paid runs. `/health` is unaffected — it
   is unauthenticated and touches no database.
 * **A slot is reclaimed after `BIOAGENTS_RUN_SLOT_TTL_S`** (3600 s), which is deliberately a separate
-  variable from `BIOAGENTS_RUN_TIMEOUT_S` (600 s). The request timeout is how long a *client* waits: at
-  it the request answers 504 and the run keeps going. If the slot expired then, the slot of a run that is
+  variable from `BIOAGENTS_RUN_TIMEOUT_S` (600 s). The request timeout is how long a *client* waits,
+  and only on the waiting path: at it the request answers 504 and the run keeps going. A submission
+  (`?wait=false`) never reaches it at all, and still holds its slot for the whole run. If the slot expired then, the slot of a run that is
   still costing money would be freed, and a caller could hold unlimited concurrent paid runs by letting
   every request time out. The expiry therefore has to exceed how long a *run* can live. Erring long only
   means a crashed worker's slot is held until it expires, which refuses work rather than allowing it.
@@ -352,6 +353,48 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST "$API/v1/agents/ask/run" \
 
 Then one real run (this costs model tokens) and read it back at `/v1/runs/{run_id}`.
 
+### 7.1 One run, submitted rather than waited for
+
+Three commands: submit, watch, read. The first answers in about a second, the second prints each step
+as the run records it, the third prints the answer. Nothing here holds a connection open for the run.
+
+```bash
+API=https://REPLACE-ME.fly.dev
+
+# 1. Submit. Answers 202 with the run id; the run carries on on the server.
+RUN=$(curl -s -X POST "$API/v1/agents/pathways/run?wait=false" \
+  -H "Authorization: Bearer $API_KEY" -H 'Content-Type: application/json' \
+  -d '{"query": "Which pathways is LRRK2 listed in?"}' \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["run_id"])')
+echo "$RUN"
+
+# 2. Watch it work. One `step` event per recorded step, then `done`. Ends by itself.
+curl -N -s -H "Authorization: Bearer $API_KEY" -H 'Accept: text/event-stream' \
+  "$API/v1/runs/$RUN/events"
+
+# 3. Read the answer back off the run row.
+curl -s -H "Authorization: Bearer $API_KEY" "$API/v1/runs/$RUN" | python3 -m json.tool
+```
+
+`-N` matters on step 2: without it curl buffers and the events arrive all at once at the end. If the
+stream ends with `event: stream_end` rather than `event: done`, the run is still going — repeat the
+command with `?after=<last_step_index>` to carry on from where it stopped, which is what the UI's
+`EventSource` does by itself.
+
+In the browser the same three steps are the workbench: submit the form, watch the step list fill in
+under the clock, and the result appears when the run finishes. Its permalink, `/runs/<id>`, serves the
+same answer afterwards, and the run id on the progress panel links straight to it.
+
+Two refusals to recognise here rather than in an incident:
+
+* **429 with "too many progress streams are open"** — `BIOAGENTS_SSE_MAX_STREAMS_PER_CALLER` (4) or
+  `BIOAGENTS_SSE_MAX_STREAMS` (24) for the machine. Each stream holds a database connection for its
+  whole life. Close one, or read the run at `/v1/runs/{id}` instead; the run is unaffected.
+* **503 with "running as many agents as it has threads for"** — every run thread on that machine is
+  busy. The run was *not* started and nothing is billing; retry, or raise the machine count. This is
+  deliberately a refusal rather than a queued run: a queued run has no id to report, so its submitter
+  cannot be told how to find it.
+
 ## 8. Rough monthly cost
 
 **Estimates, from each platform's published pricing as last read — re-check the pricing pages before
@@ -563,8 +606,15 @@ the dashboard was never touched, which stood for one day and was wrong the momen
 * The Node 22.x build image. The local build ran on Node 24.16.0 and CI runs the suite and the build on
   Node 22; Vercel's published majors are 22.x, 24.x and 26.x, and its default for a new project is 26.x
   — which is why `engines.node` pins 22.x rather than leaving the default to a major nothing has tested.
-* `export const maxDuration = 300` in the run route is exactly the Hobby plan maximum per Vercel's
-  duration table, so it should not be refused. On the demo it never matters: no run is executed.
+* `export const maxDuration = 300` in `app/api/runs/[runId]/events/route.ts` is exactly the Hobby plan
+  maximum per Vercel's duration table, so it should not be refused. It bounds the progress stream, not
+  a run: Vercel's own limits page says the cap covers "streamed responses", so a stream is cut when it
+  elapses. The agent API closes its own stream at `BIOAGENTS_SSE_MAX_S` (240 s) first and the browser
+  reconnects from the last step id, so the cap is a reconnection interval rather than a deadline. The
+  run route asks for 60 s, because it only submits. On the demo none of this matters: no run is
+  executed. The route passes the browser's own `request.signal` upstream, so a closed tab closes the
+  agent API's stream; whether Vercel's Node runtime aborts that signal promptly on a client disconnect
+  is not documented, and the stream's own time limit and the gate's expiry cover it either way.
 * An **Ignored Build Step** is deliberately *not* configured. `"ignoreCommand": "git diff --quiet HEAD^ HEAD ./"`
   would skip rebuilds when nothing under `web/` changed, but Vercel documents only its exit codes 0 and
   1, and the command errors on a first commit or a shallow clone. A misfiring ignore step silently does
