@@ -12,10 +12,11 @@ import httpx
 import psycopg
 import pytest
 
-from bioagents.config import EMBEDDING_DIM
+from bioagents.config import EARLIEST_PUB_YEAR, EMBEDDING_DIM, MAX_RESULTS_CAP, MIN_PUB_YEAR
 from bioagents.ingest import IngestReport, build_gene_query, ingest_gene, ingest_query
 from bioagents.ingest import pipeline as pipeline_module
-from bioagents.ingest.pipeline import DISEASE_SCOPE, HUMAN_SCOPE_EXCLUSION, MAX_RESULTS_CAP
+from bioagents.ingest.pipeline import DISEASE_SCOPE, HUMAN_SCOPE_EXCLUSION
+from bioagents.literature import pubmed as pubmed_module
 from bioagents.retrieval.guard import verify_quote
 from bioagents.steplog import MemorySink, StepLogger
 from tests.ingest.helpers import (
@@ -49,6 +50,7 @@ class Run:
         embedder: Any = None,
         query: Any = QUERY,
         max_results: int = 10,
+        min_year: int = MIN_PUB_YEAR,
         logger: StepLogger | None = None,
         **service: Any,
     ) -> None:
@@ -60,7 +62,10 @@ class Run:
         self.conn = FakeConnection(self.store)
         self.client, self.ncbi = make_ncbi(**service)
         self.embedder = embedder if embedder is not None else CountingEmbedder()
-        self.report = ingest_query(self.conn, self.client, self.embedder, query, max_results=max_results, logger=logger)
+        self.report = ingest_query(
+            self.conn, self.client, self.embedder, query,
+            max_results=max_results, min_year=min_year, logger=logger,
+        )
 
     @property
     def documents(self) -> list[dict[str, Any]]:
@@ -110,12 +115,19 @@ def test_terms_are_trimmed_but_otherwise_untouched() -> None:
 # ============================================================================== argument validation
 
 
-@pytest.mark.parametrize("max_results", [0, -1, 11, 100, True, False, 3.0, "3", None])
-def test_max_results_outside_one_to_ten_is_refused_before_any_request(make_ncbi, max_results) -> None:
+@pytest.mark.parametrize("max_results", [0, -1, MAX_RESULTS_CAP + 1, 10**6, True, False, 3.0, "3", None])
+def test_max_results_outside_one_to_the_cap_is_refused_before_any_request(make_ncbi, max_results) -> None:
     client, service = make_ncbi()
     with pytest.raises(ValueError, match="max_results"):
         ingest_query(FakeConnection(FakeStore()), client, CountingEmbedder(), QUERY, max_results=max_results)
     assert service.requests == []
+
+
+@pytest.mark.parametrize("max_results", [1, 11, 100, MAX_RESULTS_CAP])
+def test_max_results_inside_the_cap_reaches_the_search(make_ncbi, max_results) -> None:
+    run = Run(make_ncbi, search_ids=[], max_results=max_results)
+    assert run.ncbi.calls("esearch.fcgi", "pubmed")[0]["retmax"] == str(max_results)
+    assert run.report.failures == []
 
 
 @pytest.mark.parametrize("query", ["", "   ", "\n", None, 42, ["a query"]])
@@ -126,8 +138,10 @@ def test_an_empty_or_non_string_query_is_refused(make_ncbi, query) -> None:
     assert service.requests == []
 
 
-def test_the_owners_cap_is_ten_papers_per_call() -> None:
-    assert MAX_RESULTS_CAP == 10
+def test_the_cap_has_one_definition_shared_by_the_pipeline_and_the_search() -> None:
+    """Both modules read `config.MAX_RESULTS_CAP`; a local copy that drifted from it would fail here."""
+    assert pipeline_module.MAX_RESULTS_CAP == MAX_RESULTS_CAP
+    assert pubmed_module.MAX_RESULTS_CAP == MAX_RESULTS_CAP
 
 
 # ============================================================================== year and count limits
@@ -136,15 +150,15 @@ def test_the_owners_cap_is_ten_papers_per_call() -> None:
 def test_the_publication_year_floor_is_part_of_the_search(make_ncbi) -> None:
     run = one_paper(make_ncbi)
     (search,) = run.ncbi.calls("esearch.fcgi", "pubmed")
-    assert search["mindate"] == "2020" and search["datetype"] == "pdat"
+    assert search["mindate"] == str(MIN_PUB_YEAR) and search["datetype"] == "pdat"
     assert search["term"] == QUERY and search["retmax"] == "10"
 
 
-def test_a_paper_published_before_2020_is_dropped_after_parsing(make_ncbi) -> None:
+def test_a_paper_published_before_the_floor_is_dropped_after_parsing(make_ncbi) -> None:
     """The year limit is enforced again on the parsed record, not only in the query."""
     run = Run(
         make_ncbi,
-        papers=[paper("40000001", abstract=ABSTRACT, year="2019")],
+        papers=[paper("40000001", abstract=ABSTRACT, year=str(MIN_PUB_YEAR - 1))],
         search_ids=["40000001"],
     )
     assert run.report.found == 1
@@ -153,9 +167,32 @@ def test_a_paper_published_before_2020_is_dropped_after_parsing(make_ncbi) -> No
     assert run.embedder.calls == []  # nothing is embedded for a paper outside the scope
 
 
-def test_a_2020_paper_is_still_inside_the_scope(make_ncbi) -> None:
-    run = Run(make_ncbi, papers=[paper("40000001", abstract=ABSTRACT, year="2020")], search_ids=["40000001"])
+def test_a_paper_from_the_floor_year_is_still_inside_the_scope(make_ncbi) -> None:
+    run = Run(
+        make_ncbi, papers=[paper("40000001", abstract=ABSTRACT, year=str(MIN_PUB_YEAR))], search_ids=["40000001"]
+    )
     assert run.report.new_documents == 1
+
+
+def test_a_lower_min_year_is_passed_to_the_search_and_keeps_older_papers(make_ncbi) -> None:
+    """`min_year` is how a gene whose foundational papers predate the default cutoff gets them."""
+    run = Run(
+        make_ncbi,
+        papers=[paper("40000001", abstract=ABSTRACT, year=str(MIN_PUB_YEAR - 5))],
+        search_ids=["40000001"],
+        min_year=EARLIEST_PUB_YEAR,
+    )
+    assert run.ncbi.calls("esearch.fcgi", "pubmed")[0]["mindate"] == str(EARLIEST_PUB_YEAR)
+    assert run.report.new_documents == 1 and run.report.chunks == 1
+
+
+@pytest.mark.parametrize("min_year", [EARLIEST_PUB_YEAR - 1, 0, 3001, "2020", True, None])
+def test_a_min_year_outside_the_allowed_range_never_reaches_ncbi(make_ncbi, min_year) -> None:
+    """The search layer refuses it before the request; the run reports the failure instead of finding nothing."""
+    run = Run(make_ncbi, search_ids=[], min_year=min_year)
+    assert run.ncbi.requests == []
+    assert len(run.report.failures) == 1 and "min_year" in run.report.failures[0]
+    assert run.report.found == 0 and run.report.new_documents == 0
 
 
 def test_max_results_is_passed_to_the_search(make_ncbi) -> None:
@@ -555,12 +592,19 @@ def test_every_step_is_logged_with_tool_inputs_duration_and_output(make_ncbi) ->
     assert names == ["pubmed_search", "ingest_document", "ingest_document", "ingest_document"]
     search = sink.records[0]
     assert search.kind == "tool"
-    assert search.inputs == {"query": QUERY, "max_results": 10}
+    assert search.inputs == {"query": QUERY, "max_results": 10, "min_year": MIN_PUB_YEAR}
     assert search.output == {"pmids": ["40000001", "40000002", "40000003"], "articles": 3}
     assert search.duration_ms >= 0 and search.error is None
     assert [r.inputs["pmid"] for r in sink.records[1:]] == ["40000001", "40000002", "40000003"]
     assert sink.records[-1].output == {"chunks_so_far": 3, "new_documents_so_far": 3}
     assert [r.step_index for r in sink.records] == [0, 1, 2, 3]
+
+
+def test_the_logged_search_inputs_name_the_year_floor_that_was_used(make_ncbi) -> None:
+    sink = MemorySink()
+    logger = StepLogger(run_id="11111111-1111-1111-1111-111111111111", sinks=[sink])
+    Run(make_ncbi, search_ids=[], min_year=EARLIEST_PUB_YEAR, logger=logger)
+    assert sink.records[0].inputs == {"query": QUERY, "max_results": 10, "min_year": EARLIEST_PUB_YEAR}
 
 
 def test_a_failing_paper_is_logged_with_its_error(make_ncbi) -> None:
@@ -618,5 +662,18 @@ def test_a_gene_can_be_named_by_its_hgnc_id(make_ncbi) -> None:
 def test_ingest_gene_validates_max_results_too(make_ncbi) -> None:
     client, service = make_ncbi()
     with pytest.raises(ValueError, match="max_results"):
-        ingest_gene(FakeConnection(FakeStore()), client, CountingEmbedder(), "APOE", max_results=99)
+        ingest_gene(
+            FakeConnection(FakeStore()), client, CountingEmbedder(), "APOE", max_results=MAX_RESULTS_CAP + 1
+        )
     assert service.requests == []
+
+
+def test_ingest_gene_passes_a_year_floor_of_its_own_to_the_search(make_ncbi) -> None:
+    client, service = make_ncbi(search_ids=[], articles=pubmed_set())
+    report = ingest_gene(
+        FakeConnection(FakeStore()), client, CountingEmbedder(), "APOE",
+        max_results=MAX_RESULTS_CAP, min_year=EARLIEST_PUB_YEAR,
+    )
+    search = service.calls("esearch.fcgi", "pubmed")[0]
+    assert search["mindate"] == str(EARLIEST_PUB_YEAR) and search["retmax"] == str(MAX_RESULTS_CAP)
+    assert report.found == 0 and report.failures == []

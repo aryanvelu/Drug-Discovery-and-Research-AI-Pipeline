@@ -14,7 +14,13 @@ from pydantic import BaseModel, Field, SecretStr, ValidationInfo, field_validato
 # default embedder. Must match vector(1536) in the schema (migration 0010). Per-run overrides go through
 # Settings.embedding_dim (env EMBEDDING_DIM), which the embedder and the column both have to agree with.
 EMBEDDING_DIM = 1536
-MIN_PUB_YEAR = 2020   # literature scope: 2020-01-01 onwards
+MIN_PUB_YEAR = 2020   # default literature scope: 2020-01-01 onwards; `Settings.min_pub_year` moves it
+# The oldest cutoff `Settings.min_pub_year` may be set to. PubMed's own coverage starts in the 1800s; this is
+# simply a floor that keeps an obvious typo (year 20) out of a search.
+EARLIEST_PUB_YEAR = 1900
+# Papers one ingest call may fetch, PubMed's `retmax` for that call. One gene's literature usually runs to a few
+# hundred papers in scope, so this is the size of a per-gene sweep, not of a whole corpus.
+MAX_RESULTS_CAP = 200
 # Measured for BAAI/bge-large-en-v1.5; NOT re-measured for text-embedding-3-small. See Settings.retrieval_min_score.
 DEFAULT_RETRIEVAL_MIN_SCORE = 0.68
 
@@ -100,6 +106,12 @@ class Settings(BaseModel):
     # as coverage of it. This replaced a test for "any literature chunk at all" (18.23).
     min_literature_documents: int = Field(default=10, gt=0)
     min_literature_chunks: int = Field(default=50, gt=0)
+
+    # Publication-date floor for ingestion (env MIN_PUB_YEAR): PubMed searches and the parser both drop anything
+    # older. 2020 is the owner's literature scope and stays the default; lowering it is how a gene whose
+    # foundational papers predate 2020 gets them. Retrieval applies its own floor of MIN_PUB_YEAR, so chunks
+    # ingested below this default are stored but not yet searchable.
+    min_pub_year: int = Field(default=MIN_PUB_YEAR, ge=EARLIEST_PUB_YEAR, le=3000)
 
     # Relevance floor for vector hits (cosine similarity), contract 18.43 item 1. The 0.68 was measured
     # against the live index built with BAAI/bge-large-en-v1.5 (n=45 questions, one labeller: 0% of 900
@@ -277,6 +289,7 @@ def load_settings(env_file: str | os.PathLike[str] | None = ".env", environ: dic
         ("embedding_dim", "EMBEDDING_DIM"),   # must match the chunks.embedding column
         ("min_literature_documents", "MIN_LITERATURE_DOCUMENTS"),  # ingest threshold for `ask --ingest`
         ("min_literature_chunks", "MIN_LITERATURE_CHUNKS"),        # second ingest threshold, both must be met
+        ("min_pub_year", "MIN_PUB_YEAR"),     # publication-date floor for ingestion
         ("vina_binary", "VINA_BINARY"),   # path to the hand-installed AutoDock Vina binary (never in git)
     ]:
         if (v := get(env)) is not None:

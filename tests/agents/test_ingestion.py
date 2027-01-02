@@ -21,14 +21,15 @@ from bioagents.agents.ingestion import (
     MAX_INGEST_CALLS,
     MAX_PAPERS_LIMIT,
     MAX_STEPS,
+    PAPERS_PER_CALL,
     SYSTEM_PROMPT,
     CoverageReport,
     IngestBudget,
     make_ingest_tools,
     run_ingestion_agent,
 )
-from bioagents.config import Settings
-from bioagents.ingest.pipeline import HUMAN_SCOPE_EXCLUSION, MAX_RESULTS_CAP
+from bioagents.config import MAX_RESULTS_CAP, Settings
+from bioagents.ingest.pipeline import HUMAN_SCOPE_EXCLUSION
 from bioagents.literature.ncbi import NCBIClient
 from bioagents.llm.fake import FakeLLMClient, text_response, tool_call_response
 from bioagents.llm.types import ToolCall
@@ -272,8 +273,14 @@ def test_the_scope_filter_cannot_be_dropped_whatever_the_model_writes(query) -> 
 def test_the_year_floor_and_the_per_call_cap_are_applied_for_the_model() -> None:
     run = Run([turn(ingest()), done()], pmids=["40000001"])
     (search_params,) = run.service.calls("esearch.fcgi", "pubmed")
-    assert search_params["mindate"] == "2020" and search_params["datetype"] == "pdat"
-    assert search_params["retmax"] == str(MAX_RESULTS_CAP)
+    assert search_params["mindate"] == str(SETTINGS.min_pub_year) and search_params["datetype"] == "pdat"
+    assert search_params["retmax"] == str(PAPERS_PER_CALL)
+
+
+def test_the_configured_year_floor_is_the_one_the_tools_use() -> None:
+    settings = SETTINGS.model_copy(update={"min_pub_year": 1975})
+    run = Run([turn(preview()), done()], settings=settings)
+    assert run.service.calls("esearch.fcgi", "pubmed")[0]["mindate"] == "1975"
 
 
 def test_the_report_keeps_the_models_own_query_text() -> None:
@@ -293,6 +300,11 @@ def test_previewing_touches_no_database_and_stores_nothing() -> None:
     titles = payload(run.last_block())
     assert [t["pmid"] for t in titles] == ["40000001", "40000002"]
     assert set(titles[0]) == {"pmid", "title"}
+
+
+def test_a_preview_asks_for_at_most_the_per_call_number_of_titles() -> None:
+    run = Run([turn(preview()), done()], pmids=["40000001"])
+    assert run.service.calls("esearch.fcgi", "pubmed")[0]["retmax"] == str(PAPERS_PER_CALL)
 
 
 def test_preview_titles_are_cut_so_one_page_cannot_flood_the_context() -> None:
@@ -363,9 +375,15 @@ def test_the_paper_budget_caps_the_first_call_and_refuses_the_next() -> None:
     assert len(searches) == 1, "the refused call never reaches NCBI"
 
 
-def test_the_per_call_cap_is_ten_even_with_a_large_budget() -> None:
+def test_the_per_call_cap_holds_even_with_a_large_budget() -> None:
     run = Run([turn(ingest()), done()], pmids=[], max_papers=MAX_PAPERS_LIMIT)
-    assert run.service.calls("esearch.fcgi", "pubmed")[0]["retmax"] == "10"
+    assert run.service.calls("esearch.fcgi", "pubmed")[0]["retmax"] == str(PAPERS_PER_CALL)
+
+
+def test_a_loop_step_asks_for_far_fewer_papers_than_the_pipeline_allows() -> None:
+    """The agent's per-call limit and the deterministic pipeline's cap are separate numbers on purpose:
+    one loop step has to stay small enough for its output limit and its timeout."""
+    assert PAPERS_PER_CALL < MAX_RESULTS_CAP
 
 
 def test_papers_that_were_already_indexed_do_not_use_up_the_budget() -> None:

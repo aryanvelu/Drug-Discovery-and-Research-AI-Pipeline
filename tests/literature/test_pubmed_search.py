@@ -1,11 +1,12 @@
-"""search_pubmed: the owner's limits (max 10 results, 2020+) are enforced in the query and on the answer."""
+"""search_pubmed: the configured limits (MAX_RESULTS_CAP results, MIN_PUB_YEAR onwards) are enforced in the
+query and on the answer."""
 from __future__ import annotations
 
 import pytest
 
+from bioagents.config import EARLIEST_PUB_YEAR, MAX_RESULTS_CAP, MIN_PUB_YEAR
 from bioagents.llm.errors import LLMBadRequestError, LLMServerError
 from bioagents.literature import search_pubmed
-from bioagents.literature.pubmed import MAX_RESULTS_CAP
 
 from .conftest import Recorder, xml_response
 from .helpers import esearch_xml
@@ -34,11 +35,11 @@ def test_request_parameters(make_client, load_fixture):
     assert sent["tool"] == "bioagents-literature"
 
 
-def test_defaults_are_ten_results_from_2020(make_client, load_fixture):
+def test_defaults_are_ten_results_from_the_default_publication_year(make_client, load_fixture):
     client, rec = make_client([xml_response(load_fixture("sample_esearch_pubmed.xml"))])
     search_pubmed(client, "tau")
     assert rec.params[0]["retmax"] == "10"
-    assert rec.params[0]["mindate"] == "2020"
+    assert rec.params[0]["mindate"] == str(MIN_PUB_YEAR)
 
 
 def test_result_is_capped_at_max_results_even_if_the_server_sends_more(make_client, load_fixture):
@@ -58,11 +59,18 @@ def test_huge_id_list_is_handled_quickly(make_client):
     assert len(search_pubmed(client, "tau", max_results=5)) == 5
 
 
-def test_cap_constant_is_ten():
-    assert MAX_RESULTS_CAP == 10
+def test_the_cap_is_the_largest_accepted_max_results(make_client):
+    client, rec = make_client([xml_response(esearch_xml(["1"]))])
+    assert search_pubmed(client, "tau", max_results=MAX_RESULTS_CAP) == ["1"]
+    assert rec.params[0]["retmax"] == str(MAX_RESULTS_CAP)
+
+    client, rec = make_client([])
+    with pytest.raises(ValueError):
+        search_pubmed(client, "tau", max_results=MAX_RESULTS_CAP + 1)
+    assert rec.requests == []
 
 
-@pytest.mark.parametrize("bad", [0, -1, 11, 100, 10**9, "5", 5.0, 2.5, True, False, None])
+@pytest.mark.parametrize("bad", [0, -1, MAX_RESULTS_CAP + 1, 10**9, "5", 5.0, 2.5, True, False, None])
 def test_bad_max_results_is_rejected_without_a_request(make_client, bad):
     client, rec = make_client([])
     with pytest.raises(ValueError):
@@ -70,14 +78,14 @@ def test_bad_max_results_is_rejected_without_a_request(make_client, bad):
     assert rec.requests == []
 
 
-@pytest.mark.parametrize("ok", [1, 5, 10])
+@pytest.mark.parametrize("ok", [1, 5, 10, 11, 100, MAX_RESULTS_CAP])
 def test_boundary_max_results_accepted(make_client, ok):
     client, rec = make_client([xml_response(esearch_xml(["1"]))])
     assert search_pubmed(client, "tau", max_results=ok) == ["1"]
     assert rec.params[0]["retmax"] == str(ok)
 
 
-@pytest.mark.parametrize("bad", [2019, 1999, 0, -2020, 3001, "2020", 2020.0, True, None])
+@pytest.mark.parametrize("bad", [EARLIEST_PUB_YEAR - 1, 0, -2020, 3001, "2020", 2020.0, True, None])
 def test_bad_min_year_is_rejected_without_a_request(make_client, bad):
     client, rec = make_client([])
     with pytest.raises(ValueError):
@@ -85,7 +93,7 @@ def test_bad_min_year_is_rejected_without_a_request(make_client, bad):
     assert rec.requests == []
 
 
-@pytest.mark.parametrize("ok", [2020, 2025, 3000])
+@pytest.mark.parametrize("ok", [EARLIEST_PUB_YEAR, 1999, 2019, MIN_PUB_YEAR, 2025, 3000])
 def test_boundary_min_year_accepted(make_client, ok):
     client, rec = make_client([xml_response(esearch_xml([]))])
     assert search_pubmed(client, "tau", min_year=ok) == []

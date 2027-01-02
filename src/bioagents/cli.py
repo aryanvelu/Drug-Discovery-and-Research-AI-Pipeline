@@ -1892,7 +1892,12 @@ def build_parser() -> argparse.ArgumentParser:
     ask = subs.add_parser("ask", help="agents 1-4: answer a question from the literature, with citations")
     ask.add_argument("question")
     ask.add_argument("--gene", default=None, help="gene the question is about")
-    ask.add_argument("--ingest", action="store_true", help="pull papers first if the index is thin")
+    ask.add_argument(
+        "--ingest",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="pull papers from PubMed first if the index is thin for this gene (default: on)",
+    )
     ask.set_defaults(func=cmd_ask)
 
     variant = subs.add_parser("variant", help="agent 7: a variant's evidence summary")
