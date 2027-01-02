@@ -1,3 +1,4 @@
+import { auth } from "@clerk/nextjs/server";
 import Link from "next/link";
 import { ErrorPanel } from "@/components/ErrorPanel";
 import { ResultView } from "@/components/ResultView";
@@ -29,10 +30,20 @@ function agentNameFrom(result: unknown): string {
 
 export default async function RunPage({ params }: { params: Promise<{ runId: string }> }) {
   const { runId } = await params;
+
+  // The caller's own token, or the page finds nothing. A run started from the UI is filed under the
+  // person who started it, and the API's machine key on its own only matches runs with no owner, so
+  // a read without the token answers "no such run" for every run this permalink is ever given. The
+  // path requires an account (`lib/routes.ts`), so there is a session here; if Clerk will not mint a
+  // token the call still goes out and the API's own refusal is what the page shows.
+  const { getToken } = await auth();
+  const userToken = await getToken();
+
   const outcome = await callApi({
     method: "GET",
     path: `/v1/runs/${encodeURIComponent(runId)}`,
     timeoutMs: 30_000,
+    userToken,
   });
 
   const agent = outcome.ok ? agentNameFrom(outcome.envelope.result) : "";
