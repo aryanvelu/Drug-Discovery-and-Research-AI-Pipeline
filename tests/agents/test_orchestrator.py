@@ -41,6 +41,7 @@ from bioagents.config import Settings
 from bioagents.llm.fake import FakeLLMClient, text_response, tool_call_response
 from bioagents.llm.types import LLMRequest, LLMResponse, Message, ToolCall, Usage
 from bioagents.orchestrator.adapters import SpecialistEnv
+from bioagents.router import SHORTLIST_TOOL_NAME
 from bioagents.orchestrator.models import (
     CACHE_READ_INPUT_MULTIPLIER,
     CACHE_WRITE_INPUT_MULTIPLIER,
@@ -144,6 +145,42 @@ def route(choice: str) -> LLMResponse:
     return call("route_question", {"route": choice})
 
 
+def shortlist(*agents: str, reason: str = "These specialists cover the question.") -> LLMResponse:
+    """The router's answer to "which specialists does this question need"."""
+    return call("select_specialists", {"agents": list(agents), "reason": reason})
+
+
+# What `World` answers the shortlist call with unless a test scripts its own: a reply code cannot use, so
+# the plan is not narrowed and every plannable specialist stays available -- the behaviour these tests
+# were written against. A test of the narrowed plan scripts `shortlist(...)` itself.
+UNNARROWED = end
+
+
+class ShortlistAware:
+    """The scripted client, with agent 19's shortlist call answered off the positional script.
+
+    Every orchestrated report asks the router which specialists the question needs before it plans. That
+    call is not what these tests are about, so its reply comes from `shortlisted` and consumes no script
+    entry: a test still scripts the plan, the draft and the review in order. Its requests are recorded
+    separately, so a test that checks what every request carries can ask for them.
+    """
+
+    def __init__(self, inner: FakeLLMClient | list[Any], shortlisted: LLMResponse | None = None) -> None:
+        # A list is accepted so that `type(w.fake)([...])` re-scripts a world the way it always did.
+        self.inner = FakeLLMClient(list(inner)) if isinstance(inner, list) else inner
+        self.shortlisted = shortlisted if shortlisted is not None else UNNARROWED()
+        self.shortlist_requests: list[Any] = []
+
+    def complete(self, request: Any) -> LLMResponse:
+        if any(tool.name == SHORTLIST_TOOL_NAME for tool in (request.tools or ())):
+            self.shortlist_requests.append(request)
+            return self.shortlisted
+        return self.inner.complete(request)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+
 def ptask(agent: str = "literature_qa", question: str = "What is known about TREM2 in microglia?", *,
           topic: str = "Literature", gene: str = "", hgnc_id: str = "", uniprot_id: str = "",
           sites: list[str] | None = None, smiles: list[str] | None = None, gpu: bool = False) -> dict[str, Any]:
@@ -213,8 +250,10 @@ class World:
     def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: list[Any], *,
                  settings: Settings | None = None, entries: list[LedgerEntry] | None = None,
                  ids: dict[str, list[int]] | None = None,
-                 behaviours: dict[str, Callable[[Any, Any], AgentResult]] | None = None) -> None:
-        self.fake = FakeLLMClient(list(script))
+                 behaviours: dict[str, Callable[[Any, Any], AgentResult]] | None = None,
+                 shortlisted: LLMResponse | None = None) -> None:
+        self.fake = ShortlistAware(FakeLLMClient(list(script)),
+                                   shortlisted if shortlisted is not None else UNNARROWED())
         self.sink = MemorySink()
         self.logger = StepLogger(RUN, [self.sink])
         self.settings = settings or Settings()
@@ -1140,7 +1179,7 @@ def test_each_step_is_logged_with_a_report_step(tmp_path, monkeypatch) -> None:
     (step,) = w.steps("guard", "report")
     assert step.inputs == {"question": ORCH_Q}
     assert step.output["status"] == "ok" and step.output["path"] == str(report.markdown_path)
-    assert len([r for r in w.sink.records if r.kind == "llm"]) == 4
+    assert len([r for r in w.sink.records if r.kind == "llm"]) == 5  # shortlist, 2 plan, 2 draft
     assert w.steps("guard", "save_report")[0].output["references"] == 3
 
 
@@ -1161,7 +1200,7 @@ def test_specialist_model_calls_go_through_the_budget(tmp_path, monkeypatch) -> 
     w = World(tmp_path, monkeypatch, script, behaviours={"literature_qa": calls_the_model})
     report = w.run()
     assert isinstance(seen[0], BudgetedLLM)
-    assert report.steps_used == 5  # 2 plan + 1 specialist + 2 draft
+    assert report.steps_used == 6  # 1 shortlist + 2 plan + 1 specialist + 2 draft
     assert report.cost_usd == pytest.approx(0.10)
     assert report.status == "ok"
 
@@ -1214,7 +1253,8 @@ def test_reaching_forty_steps_in_planning_stops_before_any_specialist(tmp_path, 
     w = World(tmp_path, monkeypatch, [plan(ptask()), end()], settings=Settings(report_max_steps=1),
               ids={"literature_qa": [2]})
     report = w.run()
-    assert len(w.fake.requests) == 1 and w.agents_called == []
+    # The one call the budget allowed was the shortlist; the plan was refused before it was sent.
+    assert len(w.fake.shortlist_requests) == 1 and w.fake.requests == [] and w.agents_called == []
     assert report.status == "budget_stopped" and "report_max_steps" in (report.budget_stop_reason or "")
 
 
