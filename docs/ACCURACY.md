@@ -382,8 +382,11 @@ would have treated as expired. That is an internal consistency argument, not evi
 Calibrating it is the same job as §7.12 — sample each source over time, record when a body's content
 changes — and the same nobody has done it.
 
-Nothing purges the table on a schedule: a row is overwritten whenever the body behind its URL is fetched
-again, and `SourceCache.purge_expired()` exists for a maintenance caller that does not yet exist.
+The lifetime only hides a row from a read, so something has to delete one: every report calls
+`SourceCache.purge_expired()` once, after it is saved, which deletes every row past the lifetime. A body
+over `MAX_CACHED_BODY_BYTES` (8 MiB) is never stored at all -- the disk cache keeps it and this table does
+not -- so one huge response cannot sit in the table or risk the statement timeout on its way in. Neither
+number is calibrated either; the 8 MiB is a quarter of the 32 MB the HTTP clients accept.
 
 ### Summary
 
