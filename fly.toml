@@ -33,7 +33,7 @@ primary_region = "iad"         # PLACEHOLDER: a region near the owner and near t
   # refused at start-up by design (app.py `_origins_from_env`), because these requests carry an
   # Authorization header. Add the preview-deployment origin as a second comma-separated entry if the UI
   # needs one; `https://<project>-*.vercel.app` wildcards are NOT supported by this API.
-  BIOAGENTS_CORS_ORIGINS = "https://REPLACE-ME.vercel.app"
+  BIOAGENTS_CORS_ORIGINS = "https://drug-discovery-agents.vercel.app"
 
   # Per-key limits, shared across every worker and every machine: the limiter keeps its counters in
   # Postgres (ratelimit.py), so these are the true numbers whatever WEB_CONCURRENCY and the machine count
