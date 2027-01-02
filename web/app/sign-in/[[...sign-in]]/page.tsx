@@ -1,10 +1,7 @@
 import { SignIn } from "@clerk/nextjs";
-import Link from "next/link";
 import { Suspense } from "react";
 import { AuthShell } from "@/components/AuthShell";
-import { demoMode } from "@/lib/demo";
 
-/** Never cached: whether this deployment has a backend to sign in to is read at request time. */
 export const dynamic = "force-dynamic";
 
 /**
@@ -17,30 +14,6 @@ export const dynamic = "force-dynamic";
  * in an app using Cache Components without it.
  */
 export default function Page() {
-  const demo = demoMode();
-
-  // Nothing here can spend money, so there is nothing to sign in to. Saying so beats showing a form
-  // that no account opens, and beats a silent redirect that leaves someone wondering what they missed.
-  if (demo.demo) {
-    return (
-      <AuthShell eyebrow="Access" heading="No account needed">
-        <p className="m-0 mt-2.5 text-sm text-muted">{demo.reason}</p>
-        <p className="m-0 mt-3 text-sm text-muted">
-          Every page is open because every page is free: no route in this deployment can reach the
-          agent API, attach an API key or spend a cent, which is the same reason the health endpoint
-          has always been open. Accounts are still in the code, still enforced by{" "}
-          <code className="font-mono text-xs text-ink">proxy.ts</code> and by every paid route
-          handler, and come back the moment a backend is configured.
-        </p>
-        <p className="m-0 mt-5">
-          <Link href="/" className="link text-sm font-medium">
-            Go to the sample outputs
-          </Link>
-        </p>
-      </AuthShell>
-    );
-  }
-
   return (
     <AuthShell eyebrow="Access" heading="Sign in">
       <p className="m-0 mt-2.5 text-sm text-muted">

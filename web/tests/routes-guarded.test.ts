@@ -17,7 +17,6 @@ import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
 
-import { demoMode } from "../lib/demo.ts";
 import { isOpenPath } from "../lib/routes.ts";
 
 const webRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -49,9 +48,9 @@ const routes = routeFiles(join(webRoot, "app"));
  * Every assertion below reads source text, and this repository writes long explanatory comments. A
  * check for `requireUser(` or for a gated bypass that matched the *prose describing* the guard
  * would pass a file whose guard had been deleted and whose comment still said it was there — which is
- * not a hypothetical: an earlier version of the middleware test passed with the bypass mutated to an
- * unconditional `return`, because the doc comment above it mentioned `demoMode().demo`. So the code is
- * read, and the commentary about the code is not.
+ * not a hypothetical: an earlier version of the middleware test passed with a bypass mutated to an
+ * unconditional `return`, because the doc comment above it described the bypass. So the code is read,
+ * and the commentary about the code is not.
  *
  * `://` is left alone so a URL in a string survives; a trailing `// note` on a line of code is
  * stripped with the rest.
@@ -148,17 +147,11 @@ describe("the middleware layer is wired up", () => {
     assert.equal(/api\\?\/runs/.test(source), false, "a paid route must not be excluded by the matcher");
   });
 
-  it("the middleware's demo bypass reads the switch, and every allow is conditional", () => {
+  it("every allow in the middleware is conditional", () => {
     const source = code("proxy.ts");
-    assert.match(
-      source,
-      /if\s*\(\s*demoMode\(\)\.demo\s*\)\s*return\s*;/,
-      "the proxy's demo bypass must read the switch, not a hardcoded flag",
-    );
     // Inside a `clerkMiddleware` handler a bare `return;` is the allow: returning nothing lets the
-    // request continue to the route. The mutation this exists for is `if (demoMode().demo) return;`
-    // becoming an unconditional `return;`, which opens every paid route in a configured deployment.
-    // So every bare return in this file has to be guarded by a condition on the same line.
+    // request continue to the route. So every bare return in this file has to be guarded by a
+    // condition on the same line; an unconditional one would open every paid route.
     for (const line of source.split("\n")) {
       const trimmed = line.trim();
       if (!/(^|[^.\w])return\s*;/.test(trimmed)) continue;
@@ -172,16 +165,12 @@ describe("the middleware layer is wired up", () => {
 });
 
 /**
- * Demo mode is open **because it is free**, and this says so in a form that fails if it stops being
- * true. The question the enumeration below answers is not "is the password still there" — that is the
- * block above — but "can a demo branch ever be the thing standing between a stranger and a paid call".
+ * The open paths are open **because they are free**, said in a form that fails if it stops being true.
  *
- * The invariant: a route that can reach `callApi` calls `requireUser`, whether or not it also has a
- * demo branch. A demo branch may come *before* the guard (it returns early, so the guard is not
- * reached) but may never *replace* it, because `demoMode()` returning false must drop the request
- * straight onto the account check with nothing in between.
+ * The invariant: every route that can reach `callApi` or `streamApi` calls `requireUser`, and every
+ * page on the open list reaches neither.
  */
-describe("the demo branches are open because they are free, not because the door was removed", () => {
+describe("the open paths cost nothing, and the paid ones keep their door", () => {
   const paid = routes.filter((route) => {
     const source = code(route.file);
     return /callApi\s*\(|streamApi\s*\(/.test(source);
@@ -192,51 +181,29 @@ describe("the demo branches are open because they are free, not because the door
   });
 
   for (const route of paid) {
-    it(`${route.pathname} keeps requireUser() even though it has a demo branch`, () => {
+    it(`${route.pathname} keeps requireUser()`, () => {
       const source = code(route.file);
       assert.match(
         source,
         /requireUser\s*\(/,
         `${route.file} can reach the paid API and must keep its account guard`,
       );
-      // A route that can serve a committed fixture must *ask the switch* and must act on its
-      // answer. The test keys off the fixtures, not off the word `demoMode`, on purpose: deleting
-      // the `demoMode()` call while leaving the fixture branch in place — `if (true) { ...serve the
-      // sample... }` — is precisely the "fake a live deployment" failure, and a check that looked
-      // for `demoMode` would be deleted along with it and pass.
-      const servesFixtures = /DEMO_RUNS|DEMO_AGENTS|demoRunById|demoRunByAgent|demoAgentsEnvelope/.test(
-        source,
-      );
-      if (servesFixtures) {
-        assert.match(
-          source,
-          /demoMode\s*\(\s*\)/,
-          `${route.file} can serve a committed fixture but never calls demoMode(): it would serve ` +
-            "samples in a configured deployment, which is faking a live deployment.",
-        );
-        assert.match(
-          source,
-          /mode\.demo|demoMode\(\)\.demo/,
-          `${route.file} calls demoMode() but does not branch on its answer`,
-        );
-      }
     });
   }
 
   /**
    * The open pages, held to the reason they are open.
    *
-   * `lib/routes.ts` opens `/about`, `/examples` and `/examples/<id>` on the claim that they cannot
+   * `lib/routes.ts` opens `/about`, `/gallery` and `/gallery/<id>` on the claim that they cannot
    * spend anything. That claim has a structural form, and this is it: the pages must not reach
    * `callApi` and must not name `BIOAGENTS_API_KEY`. `lib/server-api.ts` is the only module in the
-   * app that reads that variable for a request (`lib/demo.ts` reads it too, but only to decide
-   * whether a backend exists — it attaches it to nothing), so a page that mentions it is a page that
-   * has grown a way to call the paid service.
+   * app that reads that variable for a request, so a page that mentions it is a page that has grown
+   * a way to call the paid service.
    */
   const openPages: readonly string[] = [
     join("app", "about", "page.tsx"),
-    join("app", "examples", "page.tsx"),
-    join("app", "examples", "[runId]", "page.tsx"),
+    join("app", "gallery", "page.tsx"),
+    join("app", "gallery", "[runId]", "page.tsx"),
   ];
 
   for (const page of openPages) {
@@ -263,21 +230,8 @@ describe("the demo branches are open because they are free, not because the door
   it("ACCEPTED TWIN: those same pages really are on the open list", () => {
     // Without this the block above would pass just as well if the pages were closed, which is the
     // opposite of what it is meant to be checking.
-    for (const path of ["/about", "/examples", "/examples/demo-dock-scores"]) {
+    for (const path of ["/about", "/gallery", "/gallery/0f8c9a1e-1b2c-4d3e-8f90-a1b2c3d4e5f6"]) {
       assert.equal(isOpenPath(path), true, `${path} must be open`);
     }
-  });
-
-  it("a demo route serves no key and makes no call: the switch is off in a configured deployment", () => {
-    // The code-level proof that `DEMO_MODE` off plus a configured backend is exactly today's
-    // behaviour. If this ever returned `{demo: true}`, every demo branch above would fire in
-    // production and the UI would silently show fixtures instead of results.
-    assert.deepEqual(
-      demoMode({
-        NEXT_PUBLIC_API_BASE_URL: "https://bioagents.example.com",
-        BIOAGENTS_API_KEY: "a-server-side-key-value",
-      }),
-      { demo: false },
-    );
   });
 });

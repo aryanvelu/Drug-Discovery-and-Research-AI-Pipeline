@@ -1,11 +1,3 @@
-import {
-  demoAgentsWithRuns,
-  demoMode,
-  demoNotFound,
-  demoRunByAgent,
-  noSampleMessage,
-} from "@/lib/demo";
-import { DEMO_RUNS } from "@/lib/demo-data";
 import { callApi, toResponse } from "@/lib/server-api";
 import { requireUser } from "@/lib/auth";
 import { isRecord } from "@/lib/types";
@@ -37,23 +29,6 @@ export async function POST(
   request: Request,
   context: { params: Promise<{ agent: string }> },
 ): Promise<Response> {
-  // Demo mode answers from `web/demo/runs.json` and returns before anything paid can happen: no
-  // `callApi`, no API key, no model call, nothing spent. The account check below is untouched — it is
-  // simply not reached, for the same reason `/api/health` has never needed one. With `DEMO_MODE` off
-  // and a backend configured this branch is inert and the route behaves exactly as it always has.
-  const mode = demoMode();
-  if (mode.demo) {
-    const { agent: wanted } = await context.params;
-    const recorded = AGENT_NAME.test(wanted) ? demoRunByAgent(DEMO_RUNS, wanted) : undefined;
-    if (!recorded) {
-      return Response.json(demoNotFound(noSampleMessage(wanted, demoAgentsWithRuns(DEMO_RUNS))), {
-        status: 404,
-        headers: { "Cache-Control": "no-store" },
-      });
-    }
-    return Response.json(recorded, { status: 200, headers: { "Cache-Control": "no-store" } });
-  }
-
   // The most expensive route in the app: every run spends the owner's Anthropic credits. Nothing
   // below this line runs for a caller without an account.
   const caller = await requireUser();

@@ -56,6 +56,54 @@ async function request<TResult>(
   return { ok: true, envelope: body as ApiEnvelope<TResult> };
 }
 
+/**
+ * Which agent answers a question, as `/api/ask` reports it.
+ *
+ * `questionField` is the property on that agent's own published schema to put the question in, and is
+ * empty when the agent needs more than a question — a gene symbol, for instance. `requiredInputs`
+ * then names what it asks for, so a page can send the researcher to that agent's own form instead of
+ * inventing a value for it.
+ */
+export interface Route {
+  choice: string;
+  agent: string;
+  reason: string;
+  decidedBy: string;
+  questionField: string;
+  requiredInputs: string[];
+}
+
+/** The route in an `/api/ask` envelope, or undefined when the body was not one. */
+export function readRoute(result: unknown): Route | undefined {
+  if (!isRecord(result)) return undefined;
+  const agent = result["agent"];
+  if (typeof agent !== "string" || agent.length === 0) return undefined;
+  const inputs = result["required_inputs"];
+  return {
+    choice: typeof result["choice"] === "string" ? result["choice"] : "",
+    agent,
+    reason: typeof result["reason"] === "string" ? result["reason"] : "",
+    decidedBy: typeof result["decided_by"] === "string" ? result["decided_by"] : "",
+    questionField: typeof result["question_field"] === "string" ? result["question_field"] : "",
+    requiredInputs: Array.isArray(inputs) ? inputs.filter((name) => typeof name === "string") : [],
+  };
+}
+
+/**
+ * Ask which agent a question needs. One cheap model call on the API's side; no run is started.
+ *
+ * The browser never chooses the agent: it sends the question and is told which agent answers it and
+ * why, then submits that agent's run through `runAgent` exactly as the agent rail does.
+ */
+export function routeQuestion(question: string, signal?: AbortSignal): Promise<ProxyResult> {
+  return request("/api/ask", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ question }),
+    ...(signal ? { signal } : {}),
+  });
+}
+
 export function fetchAgents(signal?: AbortSignal): Promise<ProxyResult> {
   return request("/api/agents", signal ? { method: "GET", signal } : { method: "GET" });
 }

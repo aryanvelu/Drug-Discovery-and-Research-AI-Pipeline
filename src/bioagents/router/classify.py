@@ -47,6 +47,9 @@ if TYPE_CHECKING:  # the step logger is only needed for its type here (rule 6 lo
 logger = logging.getLogger(__name__)
 
 ROUTE_TOOL_NAME: Final = "route_query"
+# What a researcher is told when the routing call itself did not come back. `RouteDecision.reason` is
+# shown in the UI, so it says what happened in their terms; which exception it was belongs in the log.
+CALL_FAILED: Final = "the routing call did not complete"
 # Room for the model's default thinking plus a short reason. A reply cut short by `max_tokens` is not a
 # usable routing answer, and code routes down on it.
 _MAX_TOKENS: Final = 4_000
@@ -277,7 +280,7 @@ def classify_query(
         response = client.complete(request)
         duration_ms = int((time.monotonic() - started) * 1000)
     except Exception as exc:  # noqa: BLE001 - a failed routing call routes down, it never raises
-        problem = f"the routing call failed ({type(exc).__name__})"
+        problem = CALL_FAILED
         logger.warning("the query routing call failed (%s); routing to the cheaper option", type(exc).__name__)
         _log_step(step_logger, step_name, step_inputs, error=problem)
         return fallback_decision(query, settings, problem)
@@ -478,6 +481,7 @@ def select_specialists(
 
 
 __all__ = [
+    "CALL_FAILED",
     "ROUTE_TOOL_NAME",
     "SHORTLIST_TOOL_NAME",
     "classify_query",

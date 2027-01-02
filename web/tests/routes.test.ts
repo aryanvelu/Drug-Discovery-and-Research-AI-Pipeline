@@ -8,7 +8,7 @@
  *
  * Every closed case is paired with the legitimate path it most resembles, asserted open. A policy that
  * returned `false` for everything would pass every refusal test here and break the whole site, and the
- * `/examples/<id>` rule in particular is one character class away from either opening `/examples/..` or
+ * `/gallery/<id>` rule in particular is one character class away from either opening `/gallery/..` or
  * closing the gallery it exists to serve.
  *
  * These cases were previously asserted in `tests/session.test.ts`, which went when the shared-password
@@ -22,7 +22,7 @@ import { isOpenPath, refusalResponse } from "../lib/routes.ts";
 
 describe("isOpenPath: what may be served with nobody signed in", () => {
   it("opens the paths that cannot spend anything", () => {
-    for (const path of ["/api/health", "/about", "/examples", "/sign-in", "/sign-up"]) {
+    for (const path of ["/api/health", "/about", "/gallery", "/sign-in", "/sign-up"]) {
       assert.equal(isOpenPath(path), true, `${path} should be open`);
     }
   });
@@ -48,8 +48,8 @@ describe("isOpenPath: what may be served with nobody signed in", () => {
       "/api/health/agents",
       "/aboutus",
       "/about-internal",
-      "/examples-internal",
-      "/examplesomething",
+      "/gallery-internal",
+      "/gallerysomething",
       "/sign-in-internal",
       "/sign-insomething",
       "/sign-up-internal",
@@ -62,39 +62,39 @@ describe("isOpenPath: what may be served with nobody signed in", () => {
   it("refuses a dot segment rather than trusting the platform to normalise it", () => {
     for (const path of [
       "/api/health/../agents",
-      "/examples/..",
-      "/examples/.",
-      "/examples/../api/agents",
+      "/gallery/..",
+      "/gallery/.",
+      "/gallery/../api/agents",
       "/about/../api/agents",
     ]) {
       assert.equal(isOpenPath(path), false, `${path} should be closed`);
     }
   });
 
-  describe("/examples/<run id>", () => {
+  describe("/gallery/<run id>", () => {
     it("ACCEPTED TWIN: a real sample id is open", () => {
       for (const id of ["abc", "00000000-0000-0000-0000-00000000beef", "run_1.2-3"]) {
-        assert.equal(isOpenPath(`/examples/${id}`), true, `/examples/${id} should be open`);
+        assert.equal(isOpenPath(`/gallery/${id}`), true, `/gallery/${id} should be open`);
       }
     });
 
     it("closes a nested route under it, so a later addition is considered on its own", () => {
-      for (const path of ["/examples/a/b", "/examples/abc/raw", "/examples/abc/run"]) {
+      for (const path of ["/gallery/a/b", "/gallery/abc/raw", "/gallery/abc/run"]) {
         assert.equal(isOpenPath(path), false, `${path} should be closed`);
       }
     });
 
     it("closes an id with characters a run id does not have", () => {
       for (const id of ["a%2f..", "a/b", "a b", "a?b", "a#b"]) {
-        assert.equal(isOpenPath(`/examples/${id}`), false, `/examples/${id} should be closed`);
+        assert.equal(isOpenPath(`/gallery/${id}`), false, `/gallery/${id} should be closed`);
       }
     });
 
     it("closes an empty id, which is the gallery's own path with a slash", () => {
-      // `/examples/` normalises to `/examples`, which IS open — the point is that it is open as the
+      // `/gallery/` normalises to `/gallery`, which IS open — the point is that it is open as the
       // gallery, not as a run with a blank id.
-      assert.equal(isOpenPath("/examples/"), true);
-      assert.equal(isOpenPath("/examples//"), true);
+      assert.equal(isOpenPath("/gallery/"), true);
+      assert.equal(isOpenPath("/gallery//"), true);
     });
   });
 
@@ -128,7 +128,7 @@ describe("isOpenPath: what may be served with nobody signed in", () => {
 
   describe("trailing slashes", () => {
     it("ACCEPTED TWIN: an open path with a trailing slash is still open", () => {
-      for (const path of ["/about/", "/examples/", "/api/health/", "/sign-in/"]) {
+      for (const path of ["/about/", "/gallery/", "/api/health/", "/sign-in/"]) {
         assert.equal(isOpenPath(path), true, `${path} should be open`);
       }
     });

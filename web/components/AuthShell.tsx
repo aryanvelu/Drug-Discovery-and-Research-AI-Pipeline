@@ -20,7 +20,7 @@ export function AuthShell({
   return (
     <div className="grid-backdrop">
       <div className="mx-auto flex max-w-md flex-col items-center px-5 py-16 sm:py-24">
-        <Link href="/" className="no-underline" aria-label="Evidence Engine, go to the workbench">
+        <Link href="/" className="no-underline" aria-label="Evidence Engine, ask a question">
           <Logo />
         </Link>
         <div className="card mt-8 w-full p-7">

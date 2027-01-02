@@ -1,10 +1,7 @@
 import { SignUp } from "@clerk/nextjs";
-import Link from "next/link";
 import { Suspense } from "react";
 import { AuthShell } from "@/components/AuthShell";
-import { demoMode } from "@/lib/demo";
 
-/** Never cached: whether this deployment has a backend to sign up for is read at request time. */
 export const dynamic = "force-dynamic";
 
 /**
@@ -16,21 +13,6 @@ export const dynamic = "force-dynamic";
  * where they can be changed without a deploy.
  */
 export default function Page() {
-  const demo = demoMode();
-
-  if (demo.demo) {
-    return (
-      <AuthShell eyebrow="Access" heading="No account needed">
-        <p className="m-0 mt-2.5 text-sm text-muted">{demo.reason}</p>
-        <p className="m-0 mt-5">
-          <Link href="/" className="link text-sm font-medium">
-            Go to the sample outputs
-          </Link>
-        </p>
-      </AuthShell>
-    );
-  }
-
   return (
     <AuthShell eyebrow="Access" heading="Create an account">
       <p className="m-0 mt-2.5 text-sm text-muted">

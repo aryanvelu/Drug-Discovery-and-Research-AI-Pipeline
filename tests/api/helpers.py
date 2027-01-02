@@ -150,6 +150,7 @@ def build_app(
     conn_factory: Callable[[], Any] = no_database,
     clerk: Any | None = None,
     max_run_threads: int | None = None,
+    llm_factory: Any | None = None,
 ) -> FastAPI:
     """The whole app over explicit settings, keys and environment. `api_keys` may be the raw string.
 
@@ -173,5 +174,6 @@ def build_app(
         limits=limits,
         environ=dict(environ or {}),
         run_timeout_s=run_timeout_s,
+        llm_factory=llm_factory,
         **extra,
     )

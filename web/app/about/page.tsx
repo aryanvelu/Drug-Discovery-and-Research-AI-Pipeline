@@ -6,9 +6,9 @@ import Link from "next/link";
  * It exists because of a plain complaint: a visitor could not tell what the product was. The page is
  * prose and a table. It imports no fixture, calls no API and attaches no key, which is why
  * `lib/routes.ts` lists it as an open path — requiring an account to read "here is what this does"
- * is friction in front of something free. `tests/demo-mode.test.ts` holds it to that exemption
- * rather than granting it: the page walk asserts this file contains no `callApi`, no `ResultView`
- * and no fixture import, so the exemption is checked instead of trusted.
+ * is friction in front of something free. `tests/routes-guarded.test.ts` holds it to that exemption
+ * rather than granting it: the page walk asserts this file contains no `callApi`, so the exemption
+ * is checked instead of trusted.
  *
  * **Every number and claim below was read out of this repository**, and each is annotated with where.
  * Deliberately absent: any test count or benchmark figure. The suite total in `CLAUDE.md` is a dated
@@ -141,11 +141,11 @@ export default function AboutPage() {
               could not support is shown to you with the reason it was dropped.
             </p>
             <p className="m-0 mt-6 flex flex-wrap gap-3">
-              <Link href="/examples" className="btn btn-primary no-underline">
-                See example output
+              <Link href="/" className="btn btn-primary no-underline">
+                Ask a question
               </Link>
-              <Link href="/" className="btn btn-secondary no-underline">
-                Go to the workbench
+              <Link href="/gallery" className="btn btn-secondary no-underline">
+                See recorded runs
               </Link>
             </p>
           </div>
