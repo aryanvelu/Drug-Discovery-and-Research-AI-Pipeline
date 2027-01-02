@@ -995,16 +995,25 @@ def _payload_of(result: Any) -> dict[str, Any] | None:
 # (b) **A chart may never fail a run.** `AgentRunner._charts` catches everything and records the failure.
 
 #: Why an agent that produced a real result still has no chart. Not an error: most agents return checked
-#: sentences and citations, which no axis can carry.
+#: sentences and citations, which no axis can carry. Where `bioagents.viz` does build a figure for the
+#: subject, the sentence says so rather than claiming none is possible.
 _NO_CHART_REASON: Final[dict[str, str]] = {
-    "ask": "a cited literature answer carries no numeric series to plot",
-    "variant": "a variant evidence summary carries no numeric series to plot",
+    "ask": (
+        "this run records the answer and its citations; the publications-per-year figure is drawn by "
+        "the figures command"
+    ),
+    "variant": (
+        "this run records one variant's evidence; the lollipop figure is drawn by the figures command"
+    ),
     "transcripts": "a transcript report carries checked statements, not a numeric series",
     "genomics": (
         "a GenomicReport carries checked statements and findings, not the per-gene numbers a volcano "
         "plot needs (see the module docstring of bioagents.viz)"
     ),
-    "structure": "a structural verdict is a distance with its confidence, not a series",
+    "structure": (
+        "this run records the verdict and its confidence; the structure view is drawn by the figures "
+        "command"
+    ),
     "compound": "a medchem report carries per-property statements, not a series",
     "design": "an experiment proposal carries a calculation trace, not a series",
     "critique": "a critique carries verdicts and citation checks, not a series",
