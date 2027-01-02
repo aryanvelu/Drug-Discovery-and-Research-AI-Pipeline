@@ -118,12 +118,10 @@ NEXT_PUBLIC_CLERK_SIGN_IN_URL=/sign-in
 NEXT_PUBLIC_CLERK_SIGN_UP_URL=/sign-up
 NEXT_PUBLIC_CLERK_SIGN_IN_FALLBACK_REDIRECT_URL=/
 NEXT_PUBLIC_CLERK_SIGN_UP_FALLBACK_REDIRECT_URL=/
-DEMO_MODE=0
 ```
 
-* `DEMO_MODE=0` is not optional here. Unset, the UI falls back to serving committed sample outputs
-  whenever it finds no backend, which would quietly mask a misconfigured one. `0` says "this is a
-  real deployment" and makes a broken configuration show up as the configuration error it is.
+* Without `NEXT_PUBLIC_API_BASE_URL` and `BIOAGENTS_API_KEY` the UI has no agent API to call and
+  every page that needs one says so: there is no mode in which it answers from a file instead.
 * Use a Clerk **development** instance (`pk_test_` / `sk_test_`): it accepts `http://localhost:3000`
   as an origin, which a production instance does not. Both keys come from the Clerk dashboard's API
   keys page — copy them into the file, not onto a screen. Without them nobody can sign in and every
@@ -158,9 +156,9 @@ Two things that are **not** the fix, so nobody spends an afternoon on them:
   Anthropic account that will be billed, with a spend ceiling set on it — which is still the open half
   of the release blocker in `docs/DEPLOY.md` section 6.
 
-Until the key is replaced, the demo fixtures are what works end to end: `/examples` renders the real
-chart layer over real `src/bioagents/viz/` output and needs no backend at all. It is open without a
-session for the same reason `/api/health` is — it cannot spend anything.
+Until the key is replaced, nothing the UI runs can finish: every answer on it comes from a real run.
+`/gallery` shows runs that were recorded against a working deployment, and it needs no backend to
+read, for the same reason `/api/health` needs none — it cannot spend anything.
 
 ## Stopping
 

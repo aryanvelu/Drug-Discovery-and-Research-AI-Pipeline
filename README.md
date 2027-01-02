@@ -2,7 +2,7 @@
 
 [![tests](https://github.com/aryanvelu/Drug-Discovery-and-Research-AI-Pipeline/actions/workflows/tests.yml/badge.svg)](https://github.com/aryanvelu/Drug-Discovery-and-Research-AI-Pipeline/actions/workflows/tests.yml)
 
-AI research agents for neurodegenerative-disease drug discovery (Alzheimer's, Parkinson's, ALS, Huntington's), built on Claude with retrieval over Postgres + pgvector.
+AI research agents for neurodegenerative-disease drug discovery (Alzheimer's, Parkinson's, ALS, Huntington's), built on Claude with retrieval over Postgres + pgvector. The researcher-facing app is called **Evidence Engine**.
 
 ## What it is
 
@@ -34,6 +34,18 @@ Research use only. Not medical advice.
 | `design` | 17 | How to test a hypothesis: controls, sample size, plate layout | Power calculations |
 | `critique` | 18 | Does a claim hold up? Retractions, citations, wording | Crossref, Europe PMC |
 | `report` | 19 | A cited report across the agents above, reviewed by agent 18 | All of the above |
+
+## Evidence Engine, the web app
+
+`web/` is the app a researcher uses. It is a question box: you type a question, the router in
+`src/bioagents/router/` decides which agent answers it, that agent runs, and the answer comes back
+written out, with its figures, its numbered citations and the claims the pipeline dropped. Nobody has
+to know the fleet exists to use it.
+
+`/advanced` is the same fleet with the agent chosen by hand, for a question that needs an input the
+box will not invent — a gene symbol alongside the question, for instance. `/gallery` holds runs that
+were recorded against a working deployment, and `/about` explains the pipeline. See
+[`web/README.md`](web/README.md) for how it is configured and deployed.
 
 ## Installation
 
@@ -138,12 +150,15 @@ GitHub Actions runs the full suite, database tests included, on every push.
 │   ├── dossier/            append-only gene dossier
 │   ├── db/                 Postgres connection and SQL migrations
 │   ├── agents/             the agent loops (one module per agent)
+│   ├── router/             which agent a question needs, before anything is spent
+│   ├── api/                the FastAPI service the web app calls
 │   ├── literature/ ingest/ genomics/ structure/ variants/ transcripts/ singlecell/
 │   ├── docking/ compounds/ targets/ pathways/ trials/ design/ critic/ orchestrator/
 │   │                       one data layer per agent
 │   ├── cli.py              the `python -m bioagents` commands
 │   └── config.py           settings loaded from .env
 ├── tests/                  pytest suite, mirroring src/
+├── web/                    Evidence Engine: the Next.js app (see web/README.md)
 ├── docs/CONTRACT.md        interfaces, database schema and design decisions
 ├── research/               background research on data sources and licences
 ├── .github/workflows/      CI: the test suite on every push

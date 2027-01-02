@@ -1,4 +1,3 @@
-import { DEMO_NOTICE, demoMode } from "@/lib/demo";
 import { apiBaseUrl } from "@/lib/server-api";
 
 export const dynamic = "force-dynamic";
@@ -12,16 +11,6 @@ export const dynamic = "force-dynamic";
  * into the page.
  */
 export async function GET(): Promise<Response> {
-  // In demo mode there is no service to probe, and saying "unreachable" would imply there should be
-  // one. `reachable: false` is still the honest answer — nothing is being reached — with the reason.
-  const mode = demoMode();
-  if (mode.demo) {
-    return Response.json(
-      { reachable: false, status: 0, demo: true, message: `${mode.reason} ${DEMO_NOTICE}` },
-      { status: 200, headers: { "Cache-Control": "no-store" } },
-    );
-  }
-
   const base = apiBaseUrl();
   if (!base) {
     return Response.json(

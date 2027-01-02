@@ -4,7 +4,6 @@ import { Inter } from "next/font/google";
 import { Suspense } from "react";
 import { SiteFooter } from "@/components/brand/SiteFooter";
 import { SiteHeader } from "@/components/brand/SiteHeader";
-import { demoMode } from "@/lib/demo";
 import "./globals.css";
 
 /**
@@ -16,13 +15,6 @@ import "./globals.css";
  *
  * `<Suspense>` around them is what Clerk's documentation asks for: `<Show>` reads the request, and in
  * an app using Cache Components an unwrapped read fails the build.
- *
- * **There is no demonstration banner here, and that is deliberate.** An earlier version put a
- * standing "sample output" band above the fold of every page, including the live one. It was the
- * loudest thing on the screen and it was usually false: a deployment with a backend configured runs
- * real agents, and a band telling the researcher their result is a sample would be a lie. The
- * sample outputs now live in one place that says what it is — `/examples` — and the only place a
- * notice appears is on a result that genuinely came from a fixture.
  */
 
 const inter = Inter({
@@ -41,10 +33,9 @@ const DESCRIPTION =
   "cites, every fact its evidence tier, and every discarded claim the reason it was discarded.";
 
 export const metadata: Metadata = {
-  // No `title.template` here on purpose: `/about` and `/examples` already end their own titles with
-  // "— Evidence Engine", so a template would render "Examples — Evidence Engine · Evidence Engine".
-  // The pages append the product name themselves; this is only the default for pages that do not.
-  title: "Evidence Engine — drug discovery agents",
+  // No `title.template` here on purpose: the pages that have their own title already end it with
+  // "— Evidence Engine", so a template would render it twice. This is the default for the rest.
+  title: "Evidence Engine — ask a research question",
   description: DESCRIPTION,
   applicationName: "Evidence Engine",
   // Without this a link pasted into a message renders as a bare URL. There is deliberately **no
@@ -54,24 +45,18 @@ export const metadata: Metadata = {
   openGraph: {
     type: "website",
     siteName: "Evidence Engine",
-    title: "Evidence Engine — drug discovery agents",
+    title: "Evidence Engine — ask a research question",
     description: DESCRIPTION,
   },
   twitter: {
     card: "summary",
-    title: "Evidence Engine — drug discovery agents",
+    title: "Evidence Engine — ask a research question",
     description: DESCRIPTION,
   },
 };
 
-/**
- * Sign-in and sign-up, or the account menu: Clerk picks which from the request's own session.
- *
- * In demo mode there is nothing to sign in to -- no route can reach the agent API or spend a cent --
- * so the header carries no account controls at all rather than offering a sign-in that buys nothing.
- */
+/** Sign-in and sign-up, or the account menu: Clerk picks which from the request's own session. */
 function AccountControls() {
-  if (demoMode().demo) return null;
   return (
     <Suspense>
       <Show when="signed-out">
