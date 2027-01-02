@@ -16,7 +16,8 @@ import { Hatch, Marker, hatchWord, markerWord } from "./marks";
 export function FigureLegend({ spec, uid }: { spec: ChartSpec; uid: string }) {
   const series = spec.series ?? [];
   if (series.length < 2) return null;
-  const isPointKind = spec.kind === "scatter" || spec.kind === "dot";
+  const isPointKind =
+    spec.kind === "scatter" || spec.kind === "dot" || spec.kind === "lollipop";
 
   const channels: string[] = [];
   if (spec.size_legend) channels.push(spec.size_legend);

@@ -43,6 +43,11 @@ UNSCORED_COMPOUND = "ZZZZZZZZZZZZZZ-UHFFFAOYSA-N"
 NO_FDR_TERM = "ZZ term with no FDR"
 NO_COUNTS_TERM = "ZZ term with no counts"
 BROKEN_PHASE_ROW = "ZZ unreadable count"
+NO_MEDIAN_TISSUE = "ZZnomedian"
+NO_POSITION_VARIANT = "ZZc.123+4A>G outside the coding sequence"
+NO_CLINVAR_VARIANT = "p.Gly99Val"
+UNCOUNTED_MEASUREMENT = "model 2 A:R176 - A:ZZuncounted"
+NO_YEAR_DOCUMENT = "ZZ document with no publication year"
 
 ASPIRIN_INCHIKEY = "BSYNRYMUTXBXSQ-UHFFFAOYSA-N"
 DONEPEZIL_INCHIKEY = "ADEBPBSSDYVVLD-UHFFFAOYSA-N"
@@ -239,6 +244,148 @@ def landscape(**overrides: Any) -> dict[str, Any]:
     return data
 
 
+def gtex_expression(**overrides: Any) -> dict[str, Any]:
+    """A `genomics.gtex.GtexExpression` dict view, one tissue of which has no median."""
+    data: dict[str, Any] = {
+        "dataset_id": "gtex_v10",
+        "gencode_version": "v39",
+        "gencode_id": "ENSG00000130203.10",
+        "gtex_symbol": "APOE",
+        "found": True,
+        "evidence_tier": "database",
+        "donors": (
+            "GTEx samples come from healthy post-mortem donors: this is baseline expression and is "
+            "never evidence about a disease."
+        ),
+        "attribution": "Data source: GTEx Portal (https://gtexportal.org). No endorsement implied.",
+        "tissues": [
+            {"tissue_site_detail_id": "Liver", "median": 2118.0, "unit": "TPM"},
+            {"tissue_site_detail_id": "Brain Cortex", "median": 312.4, "unit": "TPM"},
+            {"tissue_site_detail_id": NO_MEDIAN_TISSUE, "median": None, "unit": "TPM"},
+        ],
+    }
+    data.update(overrides)
+    return data
+
+
+def variant_evidence_report(**overrides: Any) -> dict[str, Any]:
+    """Agent 7 evidence records for four alleles: two ClinVar lollipops and two rows that cannot be one."""
+    data: dict[str, Any] = {
+        "gene": "APOE",
+        "transcript": "NM_000041.4",
+        "evidence_tier": "database",
+        "disclaimer": (
+            "Evidence summary only. ClinVar's classification is quoted, never assigned here."
+        ),
+        "evidence": [
+            {
+                "variant": {"hgvs_p": "NP_000032.1:p.Arg176Cys",
+                            "hgvs_c": "NM_000041.4:c.526C>T",
+                            "hgvs_g": "NC_000019.10:g.44908822C>T"},
+                "clinvar": [{"variation_id": "17860", "classification": "Pathogenic",
+                             "review_status": "criteria provided, multiple submitters, no conflicts",
+                             "stars": 2, "conflicting": False, "release": "2026-10"}],
+            },
+            {
+                "variant": {"hgvs_p": "NP_000032.1:p.Cys130Arg",
+                            "hgvs_c": "NM_000041.4:c.388T>C",
+                            "hgvs_g": "NC_000019.10:g.44908684T>C"},
+                "clinvar": [{"variation_id": "441269", "classification": "Benign",
+                             "review_status": "criteria provided, conflicting classifications",
+                             "stars": 1, "conflicting": True, "release": "2026-10"}],
+            },
+            {
+                # An intronic allele: real, classified, and with no residue to sit above.
+                "variant": {"hgvs_p": None, "hgvs_c": NO_POSITION_VARIANT,
+                            "hgvs_g": "NC_000019.10:g.44906000A>G"},
+                "clinvar": [{"variation_id": "999001", "classification": "Likely benign",
+                             "review_status": "criteria provided, single submitter",
+                             "stars": 1, "conflicting": False, "release": "2026-10"}],
+            },
+            {
+                # A gap: ClinVar lists nothing for this allele, which is never a benign call.
+                "variant": {"hgvs_p": f"NP_000032.1:{NO_CLINVAR_VARIANT}",
+                            "hgvs_c": "NM_000041.4:c.296G>T",
+                            "hgvs_g": "NC_000019.10:g.44908592G>T"},
+                "clinvar": [],
+            },
+        ],
+    }
+    data.update(overrides)
+    return data
+
+
+def structure_evaluation(**overrides: Any) -> dict[str, Any]:
+    """Agent 6's `ClaimEvaluation` dict view plus the `StructureHit` it measured, one measurement
+    of which the confidence gate did not count."""
+    data: dict[str, Any] = {
+        "evidence_tier": "computational_prediction",
+        "structure_identifier": "AF-P02649-F1",
+        "structure_kind": "predicted",
+        "geometry_status": "ok",
+        "wording": "The measured distance is consistent with the paper's claim.",
+        "warnings": [],
+        "structure": {
+            "kind": "predicted",
+            "identifier": "AF-P02649-F1",
+            "method": "AlphaFold prediction",
+            "resolution_a": None,
+            "chains": [],
+            "title": "AlphaFold DB predicted model of Apolipoprotein E",
+            "url": "https://alphafold.ebi.ac.uk/files/AF-P02649-F1-model_v4.cif",
+            "file_format": "mmcif",
+            "version": "4",
+        },
+        "structure_confidence": {
+            "metric": "pLDDT",
+            "plddt_available": True,
+            "pae_available": True,
+            "iptm_available": False,
+            "pae_a": 3.2,
+            "iptm": None,
+            "min_value": 78.4,
+            "max_value": 94.1,
+            "method": "AlphaFold prediction",
+            "resolution_a": None,
+            "notes": ["pLDDT is a per-residue confidence, not an error bar on a distance."],
+        },
+        "measurements": [
+            {"model_num": 1, "label_a": "A:R176", "label_b": "A:C130", "chain_a": "A", "chain_b": "A",
+             "same_chain": True, "atom_a": "CZ", "atom_b": "SG", "distance_a": 12.4,
+             "confidence_metric": "pLDDT", "confidence_a": 94.1, "confidence_b": 88.2,
+             "pae_a": 3.2, "counts": True, "excluded_because": []},
+            {"model_num": 1, "label_a": "A:R176", "label_b": "A:G99", "chain_a": "A", "chain_b": "A",
+             "same_chain": True, "atom_a": "CZ", "atom_b": "CA", "distance_a": 21.8,
+             "confidence_metric": "pLDDT", "confidence_a": 94.1, "confidence_b": 79.0,
+             "pae_a": 5.1, "counts": True, "excluded_because": []},
+            {"model_num": 2, "label_a": "A:R176", "label_b": "A:ZZuncounted", "chain_a": "A",
+             "chain_b": "A", "same_chain": True, "atom_a": "CZ", "atom_b": "CA", "distance_a": 9.1,
+             "confidence_metric": "pLDDT", "confidence_a": 94.1, "confidence_b": 41.2,
+             "pae_a": 18.7, "counts": False,
+             "excluded_because": ["the pLDDT of one residue is below the confidence gate"]},
+        ],
+    }
+    data.update(overrides)
+    return data
+
+
+def retrieved_documents(**overrides: Any) -> dict[str, Any]:
+    """Retrieved chunks as `retrieval.search.RetrievedChunk` dict views, one with no year."""
+    data: dict[str, Any] = {
+        "evidence_tier": "literature",
+        "source": "the project's literature index (PubMed and PMC, 2020 onwards)",
+        "chunks": [
+            {"document_id": 11, "pub_year": 2021, "title": "APOE4 and reactive astrocytes"},
+            # The same document again: one paper contributes many chunks and must count once.
+            {"document_id": 11, "pub_year": 2021, "title": "APOE4 and reactive astrocytes"},
+            {"document_id": 12, "pub_year": 2023, "title": "TREM2 signalling in microglia"},
+            {"document_id": 13, "pub_year": None, "title": NO_YEAR_DOCUMENT},
+        ],
+    }
+    data.update(overrides)
+    return data
+
+
 # -------------------------------------------------------------------- one sample per builder
 
 
@@ -286,6 +433,34 @@ SAMPLES: dict[str, Sample] = {
         source_fragment="ClinicalTrials.gov",
         plotted=("PHASE2", "PHASE3"),
         forbidden=((None, BROKEN_PHASE_ROW),),
+    ),
+    "gtex_tissue_expression_spec": Sample(
+        payload=gtex_expression(),
+        tier="database",
+        source_fragment="gtex_v10",
+        plotted=("Liver", "Brain Cortex"),
+        forbidden=((None, NO_MEDIAN_TISSUE),),
+    ),
+    "variant_lollipop_spec": Sample(
+        payload=variant_evidence_report(),
+        tier="database",
+        source_fragment="ClinVar",
+        plotted=("p.Arg176Cys", "p.Cys130Arg"),
+        forbidden=((None, NO_POSITION_VARIANT), (None, NO_CLINVAR_VARIANT)),
+    ),
+    "structure_view_spec": Sample(
+        payload=structure_evaluation(),
+        tier="computational_prediction",
+        source_fragment="AF-P02649-F1",
+        plotted=("model 1 A:R176 - A:C130",),
+        forbidden=((None, UNCOUNTED_MEASUREMENT),),
+    ),
+    "publication_year_spec": Sample(
+        payload=retrieved_documents(),
+        tier="literature",
+        source_fragment="literature index",
+        plotted=("2021", "2023"),
+        forbidden=((None, NO_YEAR_DOCUMENT),),
     ),
 }
 

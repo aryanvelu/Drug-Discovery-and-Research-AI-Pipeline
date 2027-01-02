@@ -219,7 +219,15 @@ export interface Reference {
 
 // ---------------------------------------------------------------------------- ChartSpec
 
-export type ChartKind = "bar" | "barh" | "stacked_bar" | "scatter" | "dot" | "none";
+export type ChartKind =
+  | "bar"
+  | "barh"
+  | "stacked_bar"
+  | "scatter"
+  | "dot"
+  | "lollipop"
+  | "structure"
+  | "none";
 
 export const CHART_KINDS: readonly ChartKind[] = [
   "bar",
@@ -227,6 +235,8 @@ export const CHART_KINDS: readonly ChartKind[] = [
   "stacked_bar",
   "scatter",
   "dot",
+  "lollipop",
+  "structure",
   "none",
 ] as const;
 
@@ -260,6 +270,30 @@ export interface ThresholdLine {
 }
 
 /**
+ * Which coordinate file a three-dimensional viewer loads for a `structure` figure, and the
+ * confidence its source states for it (`StructureView` in `src/bioagents/viz/data.py`).
+ *
+ * `url` is the structure source's own URL, which the Python side refuses to construct and requires
+ * to be `https://`. The confidence fields are whichever of pLDDT, PAE and ipTM the source gives, so
+ * a distance measured on a predicted model is never shown without what qualifies it.
+ */
+export interface StructureView {
+  identifier: string;
+  kind: "experimental" | "predicted";
+  url: string;
+  /** The source's own format name: mmcif, pdb or bcif. Passed straight to the viewer. */
+  file_format: string;
+  version?: string;
+  method?: string;
+  resolution_a?: number | null;
+  confidence_metric?: string;
+  plddt_min?: number | null;
+  plddt_max?: number | null;
+  pae_a?: number | null;
+  iptm?: number | null;
+}
+
+/**
  * The neutral chart spec `src/bioagents/viz/data.py` produces. `caption` is mandatory there and is
  * always rendered here: it names the data source and the evidence tier.
  */
@@ -280,6 +314,13 @@ export interface ChartSpec {
   y_unit?: string;
   size_legend?: string;
   colour_legend?: string;
+  /**
+   * The verified claims this figure was named as evidence for, by database `citations.id`. Empty
+   * means no claim was named for it, which is not a statement that no claim rests on the numbers.
+   */
+  supports_claim_ids?: readonly number[];
+  /** Set on a `structure` figure: what the viewer loads. Null or absent on every other kind. */
+  structure?: StructureView | null;
   /** Non-empty means there is nothing to draw and this text says why. */
   empty_reason?: string;
   /** Computed server-side by pydantic. Recomputed here if the field is absent. */

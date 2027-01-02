@@ -3,7 +3,7 @@
 import { useMemo } from "react";
 import { extractResult } from "@/lib/result";
 import type { ApiEnvelope } from "@/lib/types";
-import { Chart } from "./Chart";
+import { Figure } from "./Figure";
 import { ClaimList, DroppedClaims, References } from "./Claims";
 import { ExportBar } from "./ExportBar";
 import { JsonTree } from "./JsonTree";
@@ -23,7 +23,7 @@ import { UsagePanel } from "./UsagePanel";
  *   4. the **figure panel**, numbered in document order.
  *   5. **references**, **exports**, then the raw payload in a collapsed `<details>`.
  *
- * Figure numbers are assigned here, not in `Chart`, because "Figure 1" only means anything relative
+ * Figure numbers are assigned here, not in `Figure`, because "Figure 1" only means anything relative
  * to the other figures on the page. Each figure gets `id="figure-N"` so the contents strip above can
  * link to it.
  *
@@ -101,7 +101,7 @@ export function ResultView({
         ) : (
           <div className="mt-3 flex flex-col gap-6">
             {extracted.charts.map((spec, index) => (
-              <Chart
+              <Figure
                 key={`${index}-${spec.title}`}
                 spec={spec}
                 number={index + 1}

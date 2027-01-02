@@ -5,7 +5,7 @@ import type { MarkerShape } from "@/lib/types";
  * The marks a figure is drawn with: the five marker shapes, and the fill patterns that let two
  * series be told apart in greyscale, on a printout, and by a reader with colour-vision deficiency.
  *
- * They live here rather than inside `Chart.tsx` because the legend draws the same marks as the plot
+ * They live here rather than inside `Figure.tsx` because the legend draws the same marks as the plot
  * does, from the same code. A legend swatch that was drawn separately would eventually stop
  * matching the plot, and the legend is where the shape is *named in text* — so the two must agree.
  *

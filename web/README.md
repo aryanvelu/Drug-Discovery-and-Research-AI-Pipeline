@@ -181,8 +181,9 @@ Two smaller honesty consequences, both asserted in the tests:
 
 ### The charts are real, and really rendered
 
-This app has no charting library on purpose, and the demo did not add one. `components/Chart.tsx`
-draws a `ChartSpec` as interactive SVG, and in demo mode it is handed the spec straight out of
+This app has no charting library on purpose, and the demo did not add one. `components/Figure.tsx`
+draws a `ChartSpec` as interactive SVG (and hands a `structure` spec to Mol*, loaded from a CDN on
+that figure alone), and in demo mode it is handed the spec straight out of
 `web/demo/runs.json` — so what a visitor sees is **the production chart code drawing real
 `src/bioagents/viz/` output**, not a picture of a chart. A pre-rendered SVG from `viz/render.py`
 would have been simpler and would have proved less: it would show that matplotlib works, not that
@@ -435,5 +436,5 @@ is no component framework, no state-management library and no auth SDK: the sign
 Node already provide, and `npm test` runs on Node's own test runner. Neither added a package.
 
 [Demo mode](#demo-mode-the-0-deployment) added none either: the fixtures are plain JSON imports, the
-switch is three environment-variable reads, and the charts are drawn by the same `Chart.tsx` that
+switch is three environment-variable reads, and the charts are drawn by the same `Figure.tsx` that
 draws a live run's.
