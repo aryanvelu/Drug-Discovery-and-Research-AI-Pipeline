@@ -33,6 +33,12 @@ dependencies = [
     # Not a new dependency: the version is requirements.txt's, written as this file's minimum (PSF-based
     # matplotlib licence, BSD-compatible).
     "matplotlib>=3.11.2",
+    # Imported directly by bioagents.api.events, which hands a progress stream's two database
+    # statements to a worker thread and waits on the event loop in between. Not a new dependency:
+    # FastAPI requires starlette requires anyio, it is already pinned in requirements.txt (==4.16.0),
+    # and using *its* thread pool rather than asyncio's is the point -- that is the pool whose forty
+    # tokens the rest of the app shares (MIT).
+    "anyio>=4.16",
     # AutoDock Vina (Apache-2.0) is NOT a Python package here: the PyPI wheel needs Boost and fails to
     # build. The official mac_aarch64 binary is used via subprocess, path in Settings.vina_binary.
 ]

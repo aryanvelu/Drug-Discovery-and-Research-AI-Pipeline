@@ -98,6 +98,77 @@ def test_step_indexes_unique_under_threads(fixed_now):
     assert sorted(r.step_index for r in sink.records) == list(range(400))
 
 
+def test_parallel_steps_reach_a_sink_in_index_order(fixed_now):
+    """Numbering and writing are one step, so a reader following the log cannot be handed a gap.
+
+    Agent 19 runs its specialists in parallel, and the progress stream follows `run_steps` by "the
+    highest index I have seen". If two threads took indices 6 and 7 and then wrote them in the other
+    order, a poll landing between the two writes would see 7, record 7 as seen, and never ask for 6
+    again: the step is in the database and invisible for ever.
+    """
+    sink = MemorySink()
+    lg = StepLogger(RUN_ID, [sink], now=fixed_now)
+
+    def work() -> None:
+        for _ in range(50):
+            lg.log("tool", "t", {})
+
+    threads = [threading.Thread(target=work) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    written = [r.step_index for r in sink.records]
+    assert written == sorted(written), "a sink saw a later step before an earlier one"
+    assert written == list(range(400))
+
+
+def test_the_logger_holds_its_lock_while_a_sink_writes(fixed_now):
+    """Stated directly, because the ordering above depends on scheduling to expose a regression."""
+    held: list[bool] = []
+
+    class ProbingSink:
+        def write(self, record) -> None:
+            # From another thread: a re-entrant lock is re-acquirable by its own holder, so only a
+            # different thread can tell whether it is held at all.
+            def probe() -> None:
+                got = lg._lock.acquire(blocking=False)
+                held.append(not got)
+                if got:
+                    lg._lock.release()
+
+            other = threading.Thread(target=probe)
+            other.start()
+            other.join()
+
+    lg = StepLogger(RUN_ID, [ProbingSink()], now=fixed_now)
+    lg.log("tool", "t", {})
+    assert held == [True], "the index was taken and released before the sink wrote it"
+
+
+def test_ACCEPTED_TWIN_a_sink_that_logs_a_step_of_its_own_does_not_hang(fixed_now):
+    """Holding the lock across the write must not turn a re-entrant sink into a hung agent.
+
+    Only that. A nested emit is numbered and written inside the outer one, so its later index does
+    reach the sinks first -- the lock cannot order what happens within a single `_emit` call. The
+    trade is named in `logger.py`: no sink in this project logs a step, and one that did would be
+    choosing between this and a deadlock.
+    """
+    mem = MemorySink()
+    logged: list[int] = []
+
+    class ReentrantSink:
+        def write(self, record) -> None:
+            if record.kind != "guard":
+                logged.append(lg.log("guard", "sink-of-its-own", {}).step_index)
+
+    lg = StepLogger(RUN_ID, [ReentrantSink(), mem], now=fixed_now)
+    lg.log("tool", "t", {})   # returns at all: the point of the test
+    assert logged == [1], "the nested step was numbered"
+    assert sorted(r.step_index for r in mem.records) == [0, 1], "both steps reached the sink"
+
+
 def test_every_sink_gets_the_same_record(fixed_now):
     s1, s2 = MemorySink(), MemorySink()
     rec = StepLogger(RUN_ID, [s1, s2], now=fixed_now).log("llm", "m", {"n": 1})
