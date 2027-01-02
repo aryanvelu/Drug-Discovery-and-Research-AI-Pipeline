@@ -32,7 +32,7 @@ import argparse
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -45,6 +45,7 @@ from bioagents.llm.fake import text_response, tool_call_response
 from bioagents.llm.types import LLMRequest, LLMResponse, Message, ToolCall, Usage
 from bioagents.orchestrator.adapters import SpecialistEnv
 from bioagents.orchestrator.models import AgentResult, LedgerEntry
+from bioagents.router import SHORTLIST_TOOL_NAME
 from bioagents.steplog import MemorySink, StepLogger
 
 RUN_ID = "11111111-2222-4333-8444-555555555555"
@@ -125,8 +126,12 @@ def _entry(entry_id: int, agent: str) -> LedgerEntry:
 class _World:
     """One measured report: the fakes, and the stub specialists that stand in for the eleven adapters."""
 
-    def __init__(self, tmp: Path, agents: list[str], calls: int, delay_s: float) -> None:
+    def __init__(self, tmp: Path, agents: list[str], calls: int, delay_s: float, *,
+                 shortlisted: bool = False) -> None:
         self.agents = agents
+        # Whether the router narrows the plan to exactly these specialists. The plan is the same either
+        # way: what changes is that an unnarrowed report is free to plan (and start) more of them.
+        self.shortlisted = shortlisted
         self.calls = calls
         self.document = {"id": 100, "title": "TREM2 variants in Alzheimer disease",
                          "authors": [{"family": "Smith", "given": "Jane"}], "journal": "Nature",
@@ -135,7 +140,8 @@ class _World:
         self.settings = Settings(anthropic_api_key=None)
         self.sink = MemorySink()
         self.logger = StepLogger(RUN_ID, [self.sink])
-        self.fake = RoleScriptedLLM(self._plan_response(), _draft_response(), self._usage())
+        self.fake = RoleScriptedLLM(self._plan_response(), _draft_response(), self._usage(),
+                                    self._shortlist_response())
         self.llm = DelayingLLM(self.fake, delay_s)
         deps = Deps(settings=self.settings, cache_dir=tmp / "cache", work_dir=tmp / "work")
         self.env = SpecialistEnv(deps=deps, conn_factory=lambda: _Conn(self), embedder=object(), llm=self.llm,
@@ -150,6 +156,14 @@ class _World:
                   "needs_cloud_gpu": False} for agent in self.agents]
         return tool_call_response(ToolCall(id="toolu_plan", name="submit_plan",
                                            input={"tasks": tasks, "note": ""}))
+
+    def _shortlist_response(self) -> LLMResponse | None:
+        """The router's shortlist for this report, or None to leave the plan unnarrowed."""
+        if not self.shortlisted:
+            return None
+        return tool_call_response(ToolCall(
+            id="toolu_shortlist", name=SHORTLIST_TOOL_NAME,
+            input={"agents": list(self.agents), "reason": "These specialists hold the evidence asked for."}))
 
     @staticmethod
     def _usage() -> LLMResponse:
@@ -192,23 +206,36 @@ class RoleScriptedLLM:
     specialists' and the review's) returns the same small priced answer.
     """
 
-    def __init__(self, plan: LLMResponse, draft: LLMResponse, usage: LLMResponse) -> None:
+    def __init__(self, plan: LLMResponse, draft: LLMResponse, usage: LLMResponse,
+                 shortlist: LLMResponse | None = None) -> None:
         self._plan = plan
         self._draft = draft
         self._usage = usage
+        # None leaves the shortlist call answered with plain text, which code cannot use: the plan is then
+        # not narrowed, which is the report as it was before shortlisting.
+        self._shortlist = shortlist
         self._seen: dict[str, int] = {}
         self._lock = threading.Lock()
         self.requests = 0
 
     def complete(self, request: LLMRequest) -> LLMResponse:
-        role = "plan" if request.system == orch.PLAN_SYSTEM else (
-            "draft" if request.system == orch.DRAFT_SYSTEM else "other")
+        tools = [tool.name for tool in (request.tools or ())]
+        if SHORTLIST_TOOL_NAME in tools:
+            role = "shortlist"
+        elif request.system == orch.PLAN_SYSTEM:
+            role = "plan"
+        elif request.system == orch.DRAFT_SYSTEM:
+            role = "draft"
+        else:
+            role = "other"
         with self._lock:
             self.requests += 1
             count = self._seen.get(role, 0)
             self._seen[role] = count + 1
         if role == "other":
             return self._usage
+        if role == "shortlist":
+            return self._shortlist if self._shortlist is not None else _end()
         if count == 0:
             return self._plan if role == "plan" else self._draft
         return _end()
@@ -227,14 +254,19 @@ class Measurement:
     cost_usd: float | None
     peak_overlap: int
     logged_steps: int
+    label: str = ""
+    specialists: int = 0
+    dispatched: int = 0
+    phases: dict[str, float] = field(default_factory=dict)
 
 
 def measure(max_parallel: int, *, specialists: int, calls: int, delay_s: float,
-            settings: Settings | None = None) -> Measurement:
+            settings: Settings | None = None, shortlisted: bool = False,
+            label: str = "") -> Measurement:
     """Run one full report with `max_parallel` specialists at a time and return its wall clock."""
     with TemporaryDirectory(prefix="bioagents-bench-") as raw:
         tmp = Path(raw)
-        world = _World(tmp, AGENTS[:specialists], calls, delay_s)
+        world = _World(tmp, AGENTS[:specialists], calls, delay_s, shortlisted=shortlisted)
         if settings is not None:
             world.settings = settings
             world.env = type(world.env)(**{**world.env.__dict__,
@@ -253,9 +285,12 @@ def measure(max_parallel: int, *, specialists: int, calls: int, delay_s: float,
         finally:
             orch.run_specialist = real_specialist                   # type: ignore[assignment]
             orch.ledger_store.entries_for_run = real_entries        # type: ignore[assignment]
+    dispatched = len([agent for agent in world.dispatched if agent != "critique"])
     return Measurement(max_parallel=max_parallel, wall_s=wall, status=report.status, steps=report.steps_used,
                        specialist_calls=report.specialist_calls, cost_usd=report.cost_usd,
-                       peak_overlap=world.llm.peak_overlap, logged_steps=len(world.sink.records))
+                       peak_overlap=world.llm.peak_overlap, logged_steps=len(world.sink.records),
+                       label=label or f"{specialists} specialists", specialists=specialists,
+                       dispatched=dispatched, phases=dict(report.phase_seconds))
 
 
 def format_table(rows: list[Measurement], baseline: Measurement) -> str:
@@ -269,6 +304,40 @@ def format_table(rows: list[Measurement], baseline: Measurement) -> str:
     return "\n".join(lines)
 
 
+def format_routing(rows: list[Measurement], target_s: float) -> str:
+    """The arms of the routing comparison, each against the target wall clock."""
+    lines = ["| report | wall clock | under target | specialists planned | run | model calls | cost |",
+             "|---|---|---|---|---|---|---|"]
+    for row in rows:
+        cost = "unknown" if row.cost_usd is None else f"${row.cost_usd:.4f}"
+        lines.append(f"| {row.label} | {row.wall_s:.2f} s | {'yes' if row.wall_s < target_s else 'NO'} | "
+                     f"{row.specialists} | {row.dispatched} | {row.steps} | {cost} |")
+    return "\n".join(lines)
+
+
+def format_phases(row: Measurement) -> str:
+    """Where one report's wall clock went, longest phase first, with what is left over named."""
+    named = sum(row.phases.values())
+    lines = [f"{row.label}: {row.wall_s:.2f} s total"]
+    for name, seconds in row.phases.items():
+        share = 100 * seconds / row.wall_s if row.wall_s else 0.0
+        lines.append(f"  {name:<12} {seconds:7.2f} s  {share:5.1f} %")
+    rest = row.wall_s - named
+    lines.append(f"  {'elsewhere':<12} {rest:7.2f} s  {100 * rest / row.wall_s if row.wall_s else 0:5.1f} %"
+                 "   (the phases that are not named: routing decisions in code, guards, accounting)")
+    return "\n".join(lines)
+
+
+def routing_rows(args: argparse.Namespace) -> list[Measurement]:
+    """The two reports the routing comparison measures: the wide plan, and the router's shortlist."""
+    return [
+        measure(args.parallel[-1], specialists=args.specialists, calls=args.calls, delay_s=args.delay,
+                label=f"no shortlist, {args.specialists} specialists planned"),
+        measure(args.parallel[-1], specialists=args.shortlist, calls=args.calls, delay_s=args.delay,
+                shortlisted=True, label=f"router shortlist of {args.shortlist}"),
+    ]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--specialists", type=int, default=6, help="planned specialists in the report (1-8)")
@@ -277,9 +346,27 @@ def main(argv: list[str] | None = None) -> int:
                         help="seconds every model call waits (8.0 reproduces a real report's 4 minutes)")
     parser.add_argument("--parallel", type=int, nargs="+", default=[1, 2, 4],
                         help="the max_parallel_specialists settings to compare; 1 is today's serial dispatch")
+    parser.add_argument("--routing", action="store_true",
+                        help="compare a report whose plan the router narrowed with one it did not, and "
+                             "print where each one's wall clock went")
+    parser.add_argument("--shortlist", type=int, default=3,
+                        help="specialists in the router's shortlist for the --routing comparison")
+    parser.add_argument("--target", type=float, default=45.0,
+                        help="the wall clock the --routing comparison reports each arm against")
     args = parser.parse_args(argv)
     if not 1 <= args.specialists <= len(AGENTS):
         parser.error(f"--specialists must be between 1 and {len(AGENTS)}")
+    if args.routing:
+        if not 1 <= args.shortlist <= args.specialists:
+            parser.error(f"--shortlist must be between 1 and --specialists ({args.specialists})")
+        rows = routing_rows(args)
+        print(f"{args.calls} model calls a specialist, {args.delay:g} s injected per call, "
+              f"{args.parallel[-1]} specialists at a time (fake model, no network, no database)")
+        print(format_routing(rows, args.target))
+        for row in rows:
+            print()
+            print(format_phases(row))
+        return 0
     rows = [measure(setting, specialists=args.specialists, calls=args.calls, delay_s=args.delay)
             for setting in args.parallel]
     baseline = next((row for row in rows if row.max_parallel == 1), rows[0])

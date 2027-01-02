@@ -176,7 +176,8 @@ The set is also, not incidentally, the instrument needed to re-measure the retri
 ## 7. The uncalibrated thresholds
 
 `CLAUDE.md` names four thresholds as "not yet calibrated". A sweep for `placeholder` and `calibrat` across
-`src/` finds **eleven**, and the HTTP cache lifetimes in 7.12 bring the count to **seventeen** constants.
+`src/` finds **eleven**, the HTTP cache lifetimes in 7.12 bring the count to **seventeen** constants, and
+the Postgres source cache's own lifetime in 7.13 makes it **eighteen**.
 Each is listed below with what it is, what its value rests on, and what it would take to calibrate it.
 
 The gap between four and seventeen is the point of this section: a value nobody measured is not wrong,
@@ -365,6 +366,25 @@ Three caches deliberately keep bodies forever, which is a decision rather than a
 agent 6's structure cache, and agent 8's transcripts cache. Each is either a static reference or keyed so
 that the key changes when the data does.
 
+### 7.13 Postgres source-cache lifetime — `sources.cache.SOURCE_CACHE_TTL_S`
+
+`src/bioagents/sources/cache.py`. **24 hours (86,400 s)** — how long a response body stored in the
+`source_cache` table of migration 0013 is served before the source is asked again. This is the second
+cache, beside the on-disk one of §7.12, not a replacement for it: a read asks the disk first and this
+table second, and a body this table answers with is written back to the disk.
+
+**Uncalibrated, like every lifetime in §7.12.** Nobody has measured how often any of these sources changes,
+and this number is not a measurement of anything.
+
+What it *is* chosen against is the cache beside it: 24 h is the **shortest** of the on-disk lifetimes (24 h
+for ClinicalTrials.gov, 7 days for the rest), so the database can never serve a body that the disk cache
+would have treated as expired. That is an internal consistency argument, not evidence about the sources.
+Calibrating it is the same job as §7.12 — sample each source over time, record when a body's content
+changes — and the same nobody has done it.
+
+Nothing purges the table on a schedule: a row is overwritten whenever the body behind its URL is fetched
+again, and `SourceCache.purge_expired()` exists for a maintenance caller that does not yet exist.
+
 ### Summary
 
 | Threshold | Value | Status |
@@ -381,6 +401,7 @@ that the key changes when the data does.
 | `DEFAULT_FDR_THRESHOLD` | 0.05 | Should stay at the convention (§7.10) |
 | `screen.py` control constants | see §7.11 | Uncalibrated by design; a tunable control is not a control |
 | HTTP cache lifetimes | 24 h / 7 days | Conservative choices, never measured against how often each source changes (§7.12) |
+| `SOURCE_CACHE_TTL_S` | 24 h | The shortest on-disk lifetime, so the database cannot outlive the disk; unmeasured (§7.13) |
 
 ---
 

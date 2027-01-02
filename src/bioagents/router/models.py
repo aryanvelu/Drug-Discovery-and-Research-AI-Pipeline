@@ -138,6 +138,40 @@ class RouteDecision(BaseModel):
         return self
 
 
+class SpecialistShortlist(BaseModel):
+    """The few specialists one question needs, or an empty list meaning "no shortlist: plan as before".
+
+    `agents` is validated against the candidate names the caller offered, never against a list written
+    here, so a name the model invented cannot reach a dispatcher (rule 4). An empty `agents` is the
+    honest answer when the model's reply could not be used: the caller then plans over every candidate,
+    which is what it did before a shortlist existed. Narrowing is the risky direction here -- a wrong
+    shortlist drops the specialist that mattered -- so code never narrows on its own.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    agents: tuple[str, ...] = ()
+    reason: str
+    decided_by: Literal["model", "code"] = "model"
+    rejected: str | None = None
+
+    @model_validator(mode="after")
+    def _check_shape(self) -> SpecialistShortlist:
+        """Distinct names, money-free prose, and no shortlist without a reason."""
+        if len(set(self.agents)) != len(self.agents):
+            raise ValueError("a shortlist must not name the same specialist twice")
+        if not self.reason.strip():
+            raise ValueError("reason must not be empty")
+        if _MONEY_RE.search(self.reason):
+            raise ValueError("reason must not mention money: researchers are not shown an estimated cost")
+        return self
+
+    @property
+    def narrowed(self) -> bool:
+        """True when this shortlist actually constrains the plan."""
+        return bool(self.agents)
+
+
 def mentions_money(text: str) -> bool:
     """True when prose carries a currency figure or a money word (so it may not be used as a `reason`)."""
     return bool(_MONEY_RE.search(text))
@@ -275,6 +309,7 @@ __all__ = [
     "RouteDecision",
     "RouterError",
     "RoutingQuery",
+    "SpecialistShortlist",
     "agent_catalogue",
     "build_decision",
     "check_agent_name",

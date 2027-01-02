@@ -753,3 +753,63 @@ Fixes whose value is correctness, not speed, so they have no before/after timing
 `max_parallel_tools` is still 1 and no agent has opted in, so the 3.9× measured for parallel **tool**
 calls in §3 remains **unrealised in the product**. It is a measured capability, not a delivered
 improvement, and it should not be counted twice alongside 14.1 — they are different levers.
+
+---
+
+## 15. A report in under 45 seconds — measured, and not reached
+
+Measured 2027-01-02, after the source cache, the per-gene prefetch and the router shortlist were built.
+The target was a full report in **under 45 s**. It was not reached, and the measurement says why.
+
+Reproducible, and the same harness as §14.1 (real agent 19, fake model that waits `--delay` before each
+call, no network, no database, no money):
+
+```
+PYTHONPATH=src python -m bioagents.bench.report_latency --routing --specialists 6 --shortlist 3 \
+    --calls 9 --delay 8.0
+```
+
+### 15.1 The two arms
+
+| specialist calls | report | wall clock | under 45 s | specialists run | model calls | cost |
+|---|---|---|---|---|---|---|
+| 9 | no shortlist, 6 planned | 192.10 s | **no** | 2 | 24 | $0.0057 |
+| 9 | router shortlist of 3 | 192.10 s | **no** | 2 | 24 | $0.0057 |
+| 5 | no shortlist, 6 planned | 128.07 s | **no** | 5 | 31 | $0.0078 |
+| 5 | router shortlist of 3 | 128.08 s | **no** | 3 | 21 | $0.0048 |
+
+Where the 9-call report's time goes: specialists 144.06 s (75.0 %), plan 16.01 s (8.3 %), draft 16.01 s
+(8.3 %), review 8.01 s (4.2 %), shortlist 8.01 s (4.2 %), rendering and routing 0.00 s. At 5 calls:
+specialists 62.5 %, plan 12.5 %, draft 12.5 %, shortlist 6.2 %, review 6.2 %.
+
+### 15.2 Why 45 s is not reachable by narrowing the plan
+
+The calls that **cannot** overlap are the shortlist (1), planning (2), drafting (2) and the review (1):
+six calls, 48 s at 8 s a call, before any specialist runs at all. That is already over the target. Then
+the first specialist of every report runs alone, because `Budget.can_add_concurrent` admits a second only
+once one has finished (§14.1, CONTRACT 20.8), so even a one-specialist-per-wave report adds 9 more calls.
+**Nothing in this ticket shortens the serial spine**, and the spine alone misses 45 s.
+
+Reaching 45 s needs a different lever: fewer sequential model calls on the report's own path (a planner
+and a writer that are one call each, a review that overlaps drafting), or faster calls (a smaller model
+for the spine, which is a routing decision the owner makes). Both are outside this ticket.
+
+### 15.3 What the shortlist did change, and what it cost
+
+At 5 calls a specialist -- the parameters §14.1 used -- the shortlist cut the report from 31 model calls
+to 21 (-32 %) and from $0.0078 to $0.0048 (-38 %), for the same wall clock. At 9 calls it changed neither:
+the step reserve already stopped the report at two specialists, so what the shortlist changes there is
+*which* two run, and that the report no longer lists four planned tasks as never started.
+
+It is not free. Against §14.1's 120.07 s for the same 5-call configuration, this round measures 128.07 s:
+the shortlist call is one more 8 s step on the serial spine. **The router shortlist buys model calls and
+cost, and spends about 8 s of wall clock to do it.**
+
+### 15.4 What is not measured here
+
+The source cache and the prefetch are not in these numbers and cannot be: the benchmark makes no HTTP
+request at all, and a prefetch only runs for a report that owns a shared client pool. What they save is
+the fetching inside a specialist's own steps, which §2.3 already measured as small beside the model calls
+(40 ms a handshake against 8 s a call). They were built to stop a second question about the same gene from
+re-fetching, and to start the gene's fetches before the model asks -- **not** to move the wall clock of
+the first report, and these measurements do not claim that they do.
