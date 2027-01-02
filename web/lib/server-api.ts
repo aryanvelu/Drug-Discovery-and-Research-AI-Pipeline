@@ -5,6 +5,11 @@
  * instead of silent: if this code is ever bundled for the browser, the first call throws rather
  * than shipping a key. (A `NEXT_PUBLIC_`-prefixed key would be inlined into JavaScript served to
  * every visitor, which is why the key is deliberately *not* prefixed.)
+ *
+ * Two credentials travel on a signed-in request, answering two questions. The machine key in
+ * `Authorization` says the request came from this deployment; the Clerk session token in
+ * `X-Bioagents-User-Token` says which researcher is behind it. The key authorises the spend, the
+ * token attributes it.
  */
 
 import { clampTimeout } from "./limits";
@@ -151,12 +156,25 @@ async function readError(response: Response, path: string): Promise<UiError> {
   };
 }
 
+/**
+ * The header the Python API reads the signed-in person's Clerk session token from. It verifies that
+ * token against Clerk's published signing keys, so the identity is Clerk's word rather than this
+ * app's. Mirrors `USER_TOKEN_HEADER` in `src/bioagents/api/auth.py`.
+ */
+export const USER_TOKEN_HEADER = "X-Bioagents-User-Token";
+
 interface CallOptions {
   method: "GET" | "POST";
   path: string;
   body?: unknown;
   /** Milliseconds. Agent runs are slow, so each caller sets its own. */
   timeoutMs: number;
+  /**
+   * The caller's Clerk session token, from `requireUser()`. Sent alongside the machine key so the run
+   * is recorded against the person and metered against their own allowance rather than the UI's.
+   * Omitted or null for a call with nobody signed in, which the API treats as the machine key alone.
+   */
+  userToken?: string | null;
 }
 
 /**
@@ -183,6 +201,7 @@ export async function callApi<TResult = unknown>(
       Accept: "application/json",
     };
     if (options.body !== undefined) headers["Content-Type"] = "application/json";
+    if (options.userToken) headers[USER_TOKEN_HEADER] = options.userToken;
 
     const response = await fetch(`${apiBaseUrl()}${options.path}`, {
       method: options.method,

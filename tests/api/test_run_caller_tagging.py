@@ -4,7 +4,8 @@ Scoping is an equality between two values written by different code paths:
 
 * `runner._create_run_row` stores `{"entry": "api", "api_caller": caller}` through `steplog.create_run`,
   which puts the whole config through `redact_default` before the INSERT;
-* `app._RUN_SQL` matches `config->>'api_caller' = %s` against the name straight from `ApiKeyStore`.
+* `app._RUN_BY_KEY_SQL` matches `config->>'api_caller' = %s` against the name straight from
+  `ApiKeyStore`, for a machine caller with nobody signed in.
 
 If redaction rewrites that value the two are no longer the same string, and the owner of a run cannot
 read its own run -- a silent outage no test of an ordinary caller name would see. This file needs no
@@ -82,9 +83,9 @@ def test_the_caller_name_is_recorded_under_the_key_the_endpoint_reads() -> None:
     A rename on one side alone would make every run unreadable, and both sides would still look right in
     isolation. This reads the production SQL rather than restating the string.
     """
-    from bioagents.api.app import _RUN_SQL
+    from bioagents.api.app import _RUN_BY_KEY_SQL
 
-    assert "config->>'api_caller'" in _RUN_SQL
+    assert "config->>'api_caller'" in _RUN_BY_KEY_SQL
     stored = redact_default({"entry": "api", "api_caller": "vercel-ui"})
     assert "api_caller" in stored, "the field the WHERE clause reads is not the field that is written"
 

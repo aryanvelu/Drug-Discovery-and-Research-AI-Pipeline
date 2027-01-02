@@ -14,20 +14,24 @@ services:
     dockerfilePath: ./Dockerfile
     dockerContext: .
     region: oregon            # PLACEHOLDER: pick the region holding the database too
-    # 4 GB of RAM. torch, the 1.3 GB embedding model and scanpy do not fit a 512 MB or 2 GB instance; an
-    # under-sized instance dies on the first agent run, not at boot, which is the worst way to find out.
-    # Verify the current plan name and its memory in Render's pricing page before the first deploy.
-    plan: pro
-    # ONE instance. ratelimit.py counts per process, and the Dockerfile runs one uvicorn worker: with
-    # numInstances: 2 every configured limit doubles silently. Scale by raising the limits, not the count.
+    # The process peaks at 423 MiB (measured: API plus genomics, single-cell and compounds imported; the
+    # embedding model is gone and torch is never imported on the OpenAI path). Anything at or above 1 GB
+    # fits, with room for a run's own data. An under-sized instance dies on the first agent run rather
+    # than at boot, which is the worst way to find out, so do not go below this.
+    # Verify the current plan name and its memory on Render's pricing page before the first deploy.
+    plan: standard
+    # One instance by default. The limiter keeps its counters in Postgres, so extra instances share one
+    # allowance rather than multiplying it; raise this deliberately, knowing each instance costs money.
     numInstances: 1
     healthCheckPath: /health   # unauthenticated, no database, no model call
     autoDeploy: false          # the owner deploys deliberately; see docs/DEPLOY.md "Rolling back"
     # Migrations, once per deploy, before the new instance takes traffic. Same runner the README documents
     # (src/bioagents/db/migrate.py). A failure here stops the deploy. NOTE: preDeployCommand needs a paid
     # instance type; on a free instance, run the same command manually (docs/DEPLOY.md, step 4).
+    # statement_timeout_ms=None: 0010 rewrites chunks and rebuilds the HNSW index, which connect()'s 30 s
+    # default would cancel and roll back, failing the deploy for a reason nothing names.
     preDeployCommand: >-
-      python -c "from bioagents.db import connect, apply_migrations; print(apply_migrations(connect()))"
+      python -c "from bioagents.db import connect, apply_migrations; print(apply_migrations(connect(statement_timeout_ms=None)))"
     envVars:
       # ---- public configuration -------------------------------------------------------------------
       # Requirement 2: without this the API starts unauthenticated-but-401-ing; with it, a missing
@@ -37,21 +41,29 @@ services:
       # Requirement 3: the Vercel origin, exactly. "*" is refused at start-up (app.py).
       - key: BIOAGENTS_CORS_ORIGINS
         value: https://REPLACE-ME.vercel.app     # PLACEHOLDER
-      # Per-process limits -- true numbers only because numInstances is 1 and there is one worker.
+      # Shared across every instance and worker: the counters live in Postgres (migration 0011).
       - key: BIOAGENTS_RATE_PER_MINUTE
         value: "20"
       - key: BIOAGENTS_MAX_CONCURRENT_RUNS
         value: "2"
       - key: BIOAGENTS_RUN_TIMEOUT_S
         value: "600"
+      # How long a concurrency slot may sit before it is treated as abandoned. Must exceed how long a RUN
+      # can live, NOT how long a client waits: a run outlives its request, which answers 504 at
+      # BIOAGENTS_RUN_TIMEOUT_S while the run continues.
+      - key: BIOAGENTS_RUN_SLOT_TTL_S
+        value: "3600"
       - key: BIOAGENTS_MAX_BODY_BYTES
         value: "262144"
       - key: EMBEDDER
-        value: local
+        value: openai
       # ---- secrets: set in the Render dashboard, never here -----------------------------------------
       # `sync: false` = Render asks for the value when the blueprint is applied and keeps it in its own
       # store. Do not replace any of these with a literal value.
       - key: ANTHROPIC_API_KEY
+        sync: false
+      # Embeddings are an OpenAI call now, so this key is required, not optional.
+      - key: OPENAI_API_KEY
         sync: false
       - key: BIOAGENTS_API_KEYS
         sync: false

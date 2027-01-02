@@ -5,6 +5,7 @@ from datetime import date
 
 import pytest
 
+from bioagents.config import EARLIEST_PUB_YEAR, MIN_PUB_YEAR
 from bioagents.llm.errors import LLMServerError
 from bioagents.literature import Article, Author, fetch_articles
 from bioagents.literature.pubmed import parse_pubmed_xml
@@ -178,12 +179,21 @@ def test_pmids_must_be_ascii_digits_only(make_client, bad):
     assert rec.requests == []
 
 
-@pytest.mark.parametrize("bad", [2019, 0, 3001, "2020", True, None, 2020.0])
+@pytest.mark.parametrize("bad", [EARLIEST_PUB_YEAR - 1, 0, 3001, "2020", True, None, 2020.0])
 def test_fetch_rejects_bad_min_year(make_client, bad):
     client, rec = make_client([])
     with pytest.raises(ValueError):
         fetch_articles(client, ["123"], min_year=bad)
     assert rec.requests == []
+
+
+@pytest.mark.parametrize("ok", [EARLIEST_PUB_YEAR, 1999, 2019, MIN_PUB_YEAR, 3000])
+def test_fetch_accepts_any_year_from_the_floor_upwards(make_client, ok):
+    """A cutoff older than the default is what brings a gene's pre-2020 papers in."""
+    client, rec = make_client([xml_response(pubmed_set(pubmed_article("11", pub_date="<Year>2019</Year>")))])
+    articles = fetch_articles(client, ["11"], min_year=ok)
+    assert [a.pmid for a in articles] == (["11"] if ok <= 2019 else [])
+    assert rec.params[0]["id"] == "11"
 
 
 def test_one_to_ten_digit_pmids_are_accepted(make_client):

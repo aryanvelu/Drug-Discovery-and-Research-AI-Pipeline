@@ -1,0 +1,184 @@
+name: nightly accuracy
+
+# Scores the literature Q&A agent against the 50-question gold set in
+# `src/bioagents/bench/gold_questions.json`. See docs/ACCURACY.md for what is measured and what is not.
+#
+# This workflow deliberately does NOT run on push or pull_request. The live job calls the Claude API 50
+# times against the real index, so every push would spend real money; the unit tests in
+# `tests/bench/test_accuracy.py` are what guard the scorer on a pull request, and they run in `tests.yml`
+# with the rest of the suite.
+#
+# Secrets the live job needs, which have to be set under Settings -> Secrets and variables -> Actions:
+#
+#   ANTHROPIC_API_KEY   the Claude API key the agent loop and the support check use
+#   OPENAI_API_KEY      embeddings only (text-embedding-3-small, 1536 dims) -- the index was built with
+#                       it, so a run without it cannot search
+#   BENCH_DATABASE_URL  Postgres connection string for the index being measured, pgvector included
+#                       (a separate secret from any deployment's DATABASE_URL on purpose: this points at
+#                       whichever index is being benchmarked, which need not be production)
+#
+# No value for any of these appears in this file or anywhere else in the repository. If they are not set,
+# the live job is skipped and the dry run still reports, which is the useful default for a fork or a clone.
+
+on:
+  schedule:
+    # 03:17 UTC daily. Off the hour because the whole hour is the busiest slot on shared runners, and
+    # this job waits on an external API rather than on CPU.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Score only the first N questions (blank = all 50)"
+        required: false
+        default: ""
+      fail_under:
+        description: "Fail the job if the share of questions with no failure is below this (0-1, blank = never fail)"
+        required: false
+        default: ""
+
+concurrency:
+  group: nightly-accuracy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  # The scorer and the question set, checked without a model, a database or a key. This runs on every
+  # trigger and in every fork: it is what says the harness itself still works.
+  harness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+
+      - name: Install
+        # torch first, from PyTorch's CPU-only index, for the reason tests.yml gives: the default Linux
+        # build pulls several GB of NVIDIA libraries that nothing here uses and fills the runner's disk.
+        run: |
+          python -m pip install --upgrade pip
+          TORCH=$(grep -E '^torch==' requirements.txt)
+          pip install "$TORCH" --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt -e .
+
+      - name: The scorer's own tests
+        run: pytest tests/bench/test_accuracy.py -q
+
+      - name: The gold set and the scorer
+        run: PYTHONPATH=src python -m bioagents.bench.accuracy --dry-run | tee dry-run.txt
+
+      - name: Put the dry run in the job summary
+        run: |
+          {
+            echo '## Harness dry run'
+            echo ''
+            echo '```'
+            cat dry-run.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Whether the live job can run at all. A job-level `if` cannot read the `secrets` context, so the
+  # question "is a key configured?" has to be answered inside a step and passed on as an output.
+  keys:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      present: ${{ steps.check.outputs.present }}
+    steps:
+      - id: check
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          BENCH_DATABASE_URL: ${{ secrets.BENCH_DATABASE_URL }}
+        # Only whether each value is empty is ever printed, never any part of a value.
+        run: |
+          missing=""
+          [ -n "$ANTHROPIC_API_KEY" ] || missing="$missing ANTHROPIC_API_KEY"
+          [ -n "$OPENAI_API_KEY" ] || missing="$missing OPENAI_API_KEY"
+          [ -n "$BENCH_DATABASE_URL" ] || missing="$missing BENCH_DATABASE_URL"
+          if [ -n "$missing" ]; then
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "Live accuracy run skipped; these secrets are not set:$missing" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  live:
+    needs: [harness, keys]
+    if: needs.keys.outputs.present == 'true'
+    runs-on: ubuntu-latest
+    # 50 questions, each an agent loop of up to 8 model calls plus a support check per claim.
+    timeout-minutes: 90
+
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      DATABASE_URL: ${{ secrets.BENCH_DATABASE_URL }}
+      # The index was built at 1536 dims with OpenAI's text-embedding-3-small; searching it with any
+      # other embedder would compare vectors from two different spaces.
+      EMBEDDER: openai
+      EMBEDDING_DIM: "1536"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+
+      - name: Install
+        # torch first, from PyTorch's CPU-only index, for the reason tests.yml gives: the default Linux
+        # build pulls several GB of NVIDIA libraries that nothing here uses and fills the runner's disk.
+        run: |
+          python -m pip install --upgrade pip
+          TORCH=$(grep -E '^torch==' requirements.txt)
+          pip install "$TORCH" --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt -e .
+
+      - name: Score the gold set
+        # The dispatch inputs arrive as environment variables, never interpolated into the script.
+        # `${{ }}` is substituted into the text before bash parses it, so a value carrying a quote and
+        # a semicolon would run as a command in a step whose env holds three secrets.
+        env:
+          LIMIT: ${{ github.event.inputs.limit }}
+          FAIL_UNDER: ${{ github.event.inputs.fail_under }}
+        run: |
+          args="--live --label ${GITHUB_SHA::12} --json accuracy.json"
+          if [ -n "$LIMIT" ]; then
+            args="$args --limit $LIMIT"
+          fi
+          if [ -n "$FAIL_UNDER" ]; then
+            args="$args --fail-under $FAIL_UNDER"
+          fi
+          PYTHONPATH=src python -m bioagents.bench.accuracy $args | tee accuracy.txt
+
+      - name: Put the scores in the job summary
+        # `always()`: a run that stopped on --fail-under is exactly the run whose numbers somebody wants
+        # to read, and the report is written before the exit code is decided.
+        if: always()
+        run: |
+          {
+            echo '## Live accuracy run'
+            echo ''
+            echo '```'
+            cat accuracy.txt || echo '(no output)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: accuracy-${{ github.run_id }}
+          path: |
+            accuracy.txt
+            accuracy.json
+          if-no-files-found: warn
+          # Long enough to compare a month of nightly runs, which is the point of recording them.
+          retention-days: 90

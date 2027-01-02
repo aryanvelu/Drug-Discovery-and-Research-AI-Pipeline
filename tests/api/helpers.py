@@ -96,6 +96,9 @@ class FakeRunner:
         unavailable: Mapping[str, str] | None = None,
     ) -> None:
         self.calls: list[tuple[str, str]] = []
+        # The user id each call named, in call order: None when a machine key called with nobody
+        # signed in. Kept beside `calls` rather than widening it, so existing assertions still read.
+        self.users: list[str | None] = []
         self.started = threading.Event()
         self._gate = gate
         if gate is not None:
@@ -103,9 +106,10 @@ class FakeRunner:
         self._fail_with = fail_with
         self._unavailable = dict(unavailable or {})
 
-    def run(self, agent: str, payload: Any, *, caller: str,
+    def run(self, agent: str, payload: Any, *, caller: str, user_id: str | None = None,
             on_run_id: Callable[[str], None] | None = None) -> RunOutcome:
         self.calls.append((agent, caller))
+        self.users.append(user_id)
         if on_run_id is not None:
             on_run_id(RUN_ID)
         self.started.set()
@@ -128,8 +132,8 @@ class RecordingLimiter(RateLimiter):
         self.released = threading.Event()
         self.finished: list[str] = []
 
-    def finish_run(self, caller: str) -> None:
-        super().finish_run(caller)
+    def finish_run(self, caller: str, slot: str | None = None) -> None:
+        super().finish_run(caller, slot)
         self.finished.append(caller)
         self.released.set()
 
@@ -144,6 +148,7 @@ def build_app(
     run_timeout_s: float | None = None,
     clock: Callable[[], float] | None = None,
     conn_factory: Callable[[], Any] = no_database,
+    clerk: Any | None = None,
 ) -> FastAPI:
     """The whole app over explicit settings, keys and environment. `api_keys` may be the raw string.
 
@@ -160,6 +165,7 @@ def build_app(
         runner=runner if runner is not None else FakeRunner(),
         conn_factory=conn_factory,
         api_keys=store,
+        clerk=clerk,
         limiter=limiter,
         limits=limits,
         environ=dict(environ or {}),

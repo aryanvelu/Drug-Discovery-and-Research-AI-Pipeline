@@ -12,12 +12,17 @@ from bioagents.db.migrate import DEFAULT_MIGRATIONS_DIR
 CONTRACT = Path(__file__).resolve().parents[2] / "docs" / "CONTRACT.md"
 SQL_FILE = DEFAULT_MIGRATIONS_DIR / "0001_init.sql"
 DIM_MIGRATION = DEFAULT_MIGRATIONS_DIR / "0005_embedding_dim.sql"
+# The migration that sets the dimension in force. 0005 moved the column to the local model's 1024; 0010
+# moved it on to EMBEDDING_DIM for the default (OpenAI) embedder. Both are kept: an applied migration is
+# history, so each new dimension is a new file.
+CURRENT_DIM_MIGRATION = DEFAULT_MIGRATIONS_DIR / "0010_embedding_dim_1536.sql"
 
 TABLES = ["documents", "chunks", "runs", "run_steps", "citations"]
 
 # 0001 is history, not current state: it was written when embeddings came from OpenAI at 1536 dims, and an
 # applied migration must never be edited (every existing database has already run it with this text). The
-# dimension in force now lives in 0005; see contract 18.12.
+# dimension in force lives in the newest dimension migration, 0010 -- which happens to be 1536 again, so
+# this literal must not be read as "the current dimension".
 INIT_SQL_HISTORICAL_DIM = 1536
 
 
@@ -61,9 +66,9 @@ def test_init_still_holds_the_dimension_it_was_applied_with(sql_text: str) -> No
     assert f"embedding vector({INIT_SQL_HISTORICAL_DIM})" in sql_text
 
 
-def test_the_dimension_in_force_comes_from_migration_0005_and_matches_config() -> None:
-    """The current dimension is config's EMBEDDING_DIM, and 0005 is where the column was moved to it."""
-    dim_sql = normalize(DIM_MIGRATION.read_text(encoding="utf-8"))
+def test_the_dimension_in_force_comes_from_migration_0010_and_matches_config() -> None:
+    """The current dimension is config's EMBEDDING_DIM, and 0010 is where the column was moved to it."""
+    dim_sql = normalize(CURRENT_DIM_MIGRATION.read_text(encoding="utf-8"))
     assert f"alter table chunks alter column embedding type vector({EMBEDDING_DIM});" in dim_sql
 
 

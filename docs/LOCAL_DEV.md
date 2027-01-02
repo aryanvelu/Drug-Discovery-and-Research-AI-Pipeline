@@ -57,8 +57,9 @@ PYTHONPATH=src .venv/bin/python -m bioagents doctor
 binary, and **reports rather than raises** — a failure in one check does not hide the others. Run it
 before anything else; it is faster than finding the same problem through a 401 in a browser.
 
-The first run after a fresh install downloads `BAAI/bge-large-en-v1.5` (about 1.3 GB) into the
-HuggingFace cache. That is a one-off, and it is why a deployed backend would need a ~4 GB instance.
+Embeddings are an OpenAI API call (`text-embedding-3-small`, 1536 dims), so a fresh install downloads
+nothing for them and needs `OPENAI_API_KEY` in `.env`. Setting `EMBEDDER=local` instead downloads
+`BAAI/bge-large-en-v1.5` (about 1.3 GB) into the HuggingFace cache on first run.
 
 ## 4. The API
 
@@ -70,6 +71,7 @@ PYTHONPATH=src \
 BIOAGENTS_API_ENV=production \
 BIOAGENTS_API_KEYS="local-ui:$(python3 -c 'import secrets;print(secrets.token_urlsafe(32))')" \
 BIOAGENTS_CORS_ORIGINS=http://localhost:3000 \
+CLERK_ISSUER=https://your-app.clerk.accounts.dev \
 .venv/bin/uvicorn bioagents.api.app:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
@@ -78,7 +80,8 @@ What each variable does:
 | Variable | Why |
 | --- | --- |
 | `BIOAGENTS_API_ENV=production` | Makes a missing `BIOAGENTS_API_KEYS` **fatal at start-up** rather than starting an unauthenticated service. Worth having locally for the same reason it is worth having in production: the failure is loud. |
-| `BIOAGENTS_API_KEYS` | `name:key` pairs. The name is a label for the logs and the per-key limits. |
+| `BIOAGENTS_API_KEYS` | `name:key` pairs. The name is a label for the logs and, when nobody is signed in, for the per-caller limits. |
+| `CLERK_ISSUER` | Optional here. Set it to the Clerk instance's Frontend API URL and the API will verify the session token the UI forwards, so a run is recorded against the person rather than the `local-ui` key. Unset, the API works exactly as it did before accounts existed. |
 | `BIOAGENTS_CORS_ORIGINS` | Exact origins, never `*`. Strictly belt and braces here: the browser never calls this service, only the UI's own server does. |
 | `--host 127.0.0.1` | Nothing off this machine can reach it. |
 
@@ -104,39 +107,39 @@ BIOAGENTS_CORS_ORIGINS=http://localhost:3000 \
 
 ## 5. The UI
 
-`web/.env.local` needs five values:
+`web/.env.local` needs these values:
 
 ```
 NEXT_PUBLIC_API_BASE_URL=http://127.0.0.1:8000
 BIOAGENTS_API_KEY=<the same key the API was started with>
-UI_ACCESS_PASSWORD=<16+ characters>
-UI_SESSION_SECRET=<16+ characters, a different value>
+NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=<pk_test_... from the Clerk dashboard>
+CLERK_SECRET_KEY=<sk_test_... from the Clerk dashboard>
+NEXT_PUBLIC_CLERK_SIGN_IN_URL=/sign-in
+NEXT_PUBLIC_CLERK_SIGN_UP_URL=/sign-up
+NEXT_PUBLIC_CLERK_SIGN_IN_FALLBACK_REDIRECT_URL=/
+NEXT_PUBLIC_CLERK_SIGN_UP_FALLBACK_REDIRECT_URL=/
 DEMO_MODE=0
 ```
 
 * `DEMO_MODE=0` is not optional here. Unset, the UI falls back to serving committed sample outputs
   whenever it finds no backend, which would quietly mask a misconfigured one. `0` says "this is a
   real deployment" and makes a broken configuration show up as the configuration error it is.
-* The two `UI_*` values must differ and must each be at least 16 characters, or every paid route
-  answers `503` and `/login` says which value is missing. Generate them with
-  `python3 -c "import secrets; print(secrets.token_urlsafe(32))"` — into the file, not onto a screen.
+* Use a Clerk **development** instance (`pk_test_` / `sk_test_`): it accepts `http://localhost:3000`
+  as an origin, which a production instance does not. Both keys come from the Clerk dashboard's API
+  keys page — copy them into the file, not onto a screen. Without them nobody can sign in and every
+  paid route refuses, which is the safe direction to fail in.
 
 Then:
 
 ```bash
 cd web
 npm ci
-npm run dev        # http://localhost:3000, then sign in at /login
+npm run dev        # http://localhost:3000, then sign in at /sign-in
 ```
-
-**Use `npm run dev`, not `npm run start`.** A production build marks the session cookie `Secure`,
-and a browser drops a `Secure` cookie served over plain `http://localhost`, so sign-in appears to
-succeed and then silently does nothing. `npm run dev` serves a non-`Secure` cookie for exactly this
-case.
 
 ### Verified on 2026-12-30
 
-A real sign-in through `/login`, then the UI's own proxy routes returning the real agent list from
+A real sign-in through `/sign-in`, then the UI's own proxy routes returning the real agent list from
 the local service — browser to `/api/agents`, server to `GET /v1/agents` with the key attached
 server-side. The key is never in the page or the bundle.
 

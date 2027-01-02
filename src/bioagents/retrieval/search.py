@@ -99,7 +99,7 @@ def _check_embedder_dim(embedder: Embedder, embedding_dim: int) -> None:
     """Refuse an embedder whose `dim` is not the configured dimension, before any text is embedded.
 
     Settings.embedding_dim (env EMBEDDING_DIM) and the embedder are set separately, and the chunks.embedding
-    column is a third, fixed size (vector(1024), migration 0005). Saying which two disagree here is clearer
+    column is a third, fixed size (vector(1536), migration 0010). Saying which two disagree here is clearer
     than a vector-length error later, or Postgres refusing the vector after the work was done.
     """
     actual = getattr(embedder, "dim", None)

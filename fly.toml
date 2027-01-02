@@ -15,9 +15,14 @@ primary_region = "iad"         # PLACEHOLDER: a region near the owner and near t
 # must succeed before the new version goes live, so a database the code cannot migrate blocks the deploy
 # instead of producing a half-working API. This is the repo's own runner (src/bioagents/db/migrate.py) via
 # the command README.md documents -- no second copy of the migration logic.
-# NOTE: `0008_run_cost.sql` has never been applied anywhere; this is where it first runs.
+# NOTE: `0010_embedding_dim_1536.sql` and `0011_rate_limit.sql` have never been applied anywhere; this is
+# where they first run. 0010 REFUSES to run while any chunk still holds a 1024-dim embedding, so a
+# database carrying the old vectors fails the deploy until `python -m bioagents reembed --yes` has run.
 [deploy]
-  release_command = "python -c \"from bioagents.db import connect, apply_migrations; print(apply_migrations(connect()))\""
+  # statement_timeout_ms=None on purpose: 0010 rewrites the whole chunks table and rebuilds the HNSW
+  # index, which `connect()`'s 30 s default would cancel, rolling the migration back and failing the
+  # deploy with no obvious cause. `reembed` opens its connection the same way, for the same reason.
+  release_command = "python -c \"from bioagents.db import connect, apply_migrations; print(apply_migrations(connect(statement_timeout_ms=None)))\""
 
 [env]
   # Requirement 2. Without it the API would start with no keys and 401 everything; with it, an empty
@@ -28,28 +33,34 @@ primary_region = "iad"         # PLACEHOLDER: a region near the owner and near t
   # refused at start-up by design (app.py `_origins_from_env`), because these requests carry an
   # Authorization header. Add the preview-deployment origin as a second comma-separated entry if the UI
   # needs one; `https://<project>-*.vercel.app` wildcards are NOT supported by this API.
-  BIOAGENTS_CORS_ORIGINS = "https://REPLACE-ME.vercel.app"
+  BIOAGENTS_CORS_ORIGINS = "https://drug-discovery-agents.vercel.app"
 
-  # Per-key limits. THESE ARE PER PROCESS (ratelimit.py). This deployment runs one uvicorn worker on one
-  # machine, so the numbers below are the true numbers. If the owner scales to N machines or N workers,
-  # the effective allowance becomes N x these values -- raise the numbers deliberately instead, or put a
-  # shared store in front, which this project does not have.
+  # Per-key limits, shared across every worker and every machine: the limiter keeps its counters in
+  # Postgres (ratelimit.py), so these are the true numbers whatever WEB_CONCURRENCY and the machine count
+  # are. They are what protects the model bill, so raise them deliberately.
   BIOAGENTS_RATE_PER_MINUTE = "20"
   BIOAGENTS_MAX_CONCURRENT_RUNS = "2"
 
   BIOAGENTS_RUN_TIMEOUT_S = "600"
+
+  # How long a concurrency slot may sit before `start_run` treats it as abandoned. This bounds how long a
+  # RUN can live, not how long a client waits for one: at BIOAGENTS_RUN_TIMEOUT_S the request answers 504
+  # and the run keeps going, so setting this to that value would free the slot of a run still being paid
+  # for. Too large only costs a crashed worker's slot until it expires, which refuses work, not allows it.
+  BIOAGENTS_RUN_SLOT_TTL_S = "3600"
   BIOAGENTS_MAX_BODY_BYTES = "262144"
 
-  # Local embeddings (BAAI/bge-large-en-v1.5, baked into the image). Set to "openai" only with an
-  # OPENAI_API_KEY secret, and only after reading the embedding-dimension note in docs/DEPLOY.md.
-  EMBEDDER = "local"
+  # Embeddings come from the OpenAI API (text-embedding-3-small, 1536 dims). This REQUIRES an
+  # OPENAI_API_KEY secret; without it the first embedding call fails with an auth error. No embedding
+  # model ships in the image, so "local" cannot work here -- see docs/DEPLOY.md.
+  EMBEDDER = "openai"
 
 [http_service]
   internal_port = 8080
   force_https = true
   auto_start_machines = true
-  # Never suspend: a cold machine would reload a 1.3 GB model on the next run, and the project's own
-  # concurrency accounting assumes a single long-lived process.
+  # Never suspend: an agent run takes minutes and keeps costing money after the client stops waiting, so
+  # a machine must not be stopped out from under one in flight.
   auto_stop_machines = "off"
   min_machines_running = 1
   processes = ["app"]
@@ -71,9 +82,13 @@ primary_region = "iad"         # PLACEHOLDER: a region near the owner and near t
     path = "/health"
 
 # `cpu_kind`/`cpus`/`memory` rather than `size`: Fly rejects a [[vm]] block that gives both. The
-# equivalent preset is "shared-cpu-2x" with 4 GB of memory.
+# equivalent preset is "shared-cpu-2x" with 1 GB of memory.
 [[vm]]
   cpu_kind = "shared"
   cpus = 2
-  memory = "4gb"            # torch + the 1.3 GB model + scanpy/pydeseq2; 1 GB (the Fly default) OOMs
+  # Measured, not estimated: a 3.03 GB image whose process peaks at 423 MiB after importing the API plus
+  # genomics, single-cell and compounds. torch is never imported on this path -- it is reached only
+  # through sentence_transformers in retrieval/local_embedder.py, lazily, and EMBEDDER=openai never calls
+  # it. That leaves roughly 600 MiB for an agent run's own data; raise this if a single-cell run is killed.
+  memory = "1gb"
   processes = ["app"]

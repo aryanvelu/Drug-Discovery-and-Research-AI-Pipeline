@@ -25,7 +25,7 @@
  * stranger *spending the owner's money*. A demo route reads a committed JSON file: it never calls
  * `callApi`, never attaches an API key and never reaches the Python service, so it costs exactly what
  * `/api/health` costs, which is nothing. That is the same reason `/api/health` has always been open.
- * It is **not** a hole in the door: every paid route still calls `requireSession()`, the demo branch
+ * It is **not** a hole in the door: every paid route still calls `requireUser()`, the demo branch
  * sits in front of that call and returns only when `demoMode().demo` is true, and
  * `tests/routes-guarded.test.ts` fails if a route that can reach `callApi` ever loses its guard or if
  * a demo branch is ever used to *replace* one.

@@ -9,12 +9,15 @@ Endpoints
                                       configured for it, answered by the runner that would refuse the run.
 * `POST /v1/agents/{agent}/run`    -- run one agent. One route per agent, so each has its own validated
                                       body and its own OpenAPI entry; the names are the CLI's subcommands.
-* `GET  /v1/runs/{run_id}`         -- a run **this key started**, read back from `runs` and `run_steps`.
-                                      A run another key started answers exactly as an id that was never
-                                      issued does, so the status cannot be used to tell real ids apart.
+* `GET  /v1/runs/{run_id}`         -- a run **this caller owns**, read back from `runs` and `run_steps`:
+                                      the signed-in person's own run, or, for a machine key with nobody
+                                      signed in, a run that key started. Anyone else's run answers exactly
+                                      as an id that was never issued does, so the status cannot be used to
+                                      tell real ids apart.
 
-Everything but `/health` needs `Authorization: Bearer <key>` (see `auth.py`), and **every authenticated
-endpoint spends a request token** from the caller's bucket -- the listings as well as the runs, so an
+Everything but `/health` needs `Authorization: Bearer <credential>` -- a machine API key, or a Clerk
+session token from a signed-in person (see `auth.py`) -- and **every authenticated endpoint spends a
+request token** from the caller's bucket, which is the person's when there is one, so an
 authenticated caller cannot hammer the cheap endpoints for free. Runs additionally hold one of the
 caller's concurrency slots (see `ratelimit.py`). `/health` is the one unmetered endpoint, deliberately:
 it is the deployment's liveness probe and has to answer while a bucket is empty.
@@ -31,7 +34,9 @@ caller could start unlimited paid runs by abandoning each one.
 
 Deployment notes
 ----------------
-`BIOAGENTS_API_ENV=production` makes a missing `BIOAGENTS_API_KEYS` fatal at start-up. CORS allows only
+`BIOAGENTS_API_ENV=production` makes a missing `BIOAGENTS_API_KEYS` fatal at start-up, and puts the rate
+limiter's counters in Postgres (`ratelimit.PostgresRateLimiter`) so that the per-key limits hold across
+every worker and every machine rather than per process. CORS allows only
 the origins named in `BIOAGENTS_CORS_ORIGINS` and never `*`, because these requests carry an
 `Authorization` header. The request body is capped and so is the run time. Errors come back as
 `ProblemDetail`; every `detail` on this API is a sentence written here, never an exception's message or
@@ -67,8 +72,25 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from bioagents.api.auth import ApiKeyStore, CallerName, api_mode, require_keys_or_fail
-from bioagents.api.ratelimit import RateLimiter, RateLimitExceeded, RateLimits
+from bioagents.api.auth import (
+    PRODUCTION_MODE,
+    USER_TOKEN_HEADER,
+    ApiKeyStore,
+    Caller,
+    Principal,
+    api_mode,
+    require_keys_or_fail,
+)
+from bioagents.api.clerk import ClerkVerifier
+from bioagents.api.ratelimit import (
+    DEFAULT_SLOT_TTL_S,
+    ENV_RUN_SLOT_TTL_S,
+    Limiter,
+    PostgresRateLimiter,
+    RateLimiter,
+    RateLimitExceeded,
+    RateLimits,
+)
 from bioagents.api.runner import AgentRunner, AgentUnavailable, RunNotRecorded, Runner, RunOutcome
 from bioagents.api.schemas import (
     AGENT_DESCRIPTIONS,
@@ -103,7 +125,7 @@ MAX_STEPS_RETURNED: Final = 200   # `/v1/runs` summarises; the full step log liv
 MAX_DETAIL_CHARS: Final = 500   # a `detail` is one sentence; anything longer is a mistake, so it is cut
 
 _ALLOWED_CORS_METHODS: Final = ("GET", "POST", "OPTIONS")
-_ALLOWED_CORS_HEADERS: Final = ("authorization", "content-type")
+_ALLOWED_CORS_HEADERS: Final = ("authorization", "content-type", USER_TOKEN_HEADER.lower())
 
 # The sentences a caller is given when the runner refuses. Written here, from the runner's exception
 # *type*, so no part of an exception's message -- which could one day carry an upstream error page or a
@@ -398,14 +420,27 @@ def _envelope_response(outcome: RunOutcome) -> JSONResponse:
 # ------------------------------------------------------------------------------------ reading a run
 
 
-# The caller that started a run is recorded on the run row itself, in `config.api_caller`
-# (`AgentRunner._create_run_row` and `_tag_run_caller`). Matching on it in the WHERE clause -- rather
-# than reading the row and comparing afterwards -- means a run belonging to another key is literally no
-# row at all here, so there is no path on which an unscoped `RunInfo` could be built by mistake.
-_RUN_SQL: Final = (
-    "SELECT id::text AS id, agent, model, status, started_at, finished_at, output "
-    "FROM runs WHERE id = %s::uuid AND config->>'api_caller' = %s"
+# Who a run belongs to is recorded on the row itself: the person in `runs.user_id` (migration 0012) and
+# the API key in `config.api_caller` (`AgentRunner._create_run_row` and `_tag_run_caller`). Matching on
+# it in the WHERE clause -- rather than reading the row and comparing afterwards -- means someone else's
+# run is literally no row at all here, so there is no path on which an unscoped `RunInfo` could be built
+# by mistake.
+_RUN_COLUMNS: Final = (
+    "SELECT id::text AS id, agent, model, status, started_at, finished_at, output FROM runs "
 )
+# A signed-in person reads the runs that are theirs, whichever key started them -- the UI's key starts
+# every run of every researcher, so the key cannot be what scopes this.
+_RUN_BY_USER_SQL: Final = _RUN_COLUMNS + "WHERE id = %s::uuid AND user_id = %s"
+# A machine caller with nobody signed in reads the runs it started that belong to no person. The
+# `user_id IS NULL` half is what stops the UI's own key reading every researcher's run: a run the UI
+# started for someone is that person's, not the UI's.
+_RUN_BY_KEY_SQL: Final = (
+    _RUN_COLUMNS + "WHERE id = %s::uuid AND user_id IS NULL AND config->>'api_caller' = %s"
+)
+# Tells migration 0012's row-level-security policies who is reading, for the length of this transaction
+# only. The application's own WHERE clause is the control; this makes the database enforce the same
+# answer, so a query that one day forgets the clause returns nothing rather than everyone's runs.
+_SCOPE_TO_USER_SQL: Final = "SELECT set_config('bioagents.user_id', %s, true)"
 _STEPS_SQL: Final = (
     "SELECT step_index, kind, name, duration_ms, error FROM run_steps "
     "WHERE run_id = %s::uuid ORDER BY step_index LIMIT %s"
@@ -413,20 +448,34 @@ _STEPS_SQL: Final = (
 _STEP_COUNT_SQL: Final = "SELECT count(*) AS n FROM run_steps WHERE run_id = %s::uuid"
 
 
-def read_run(conn_factory: Callable[[], Any], run_id: str, *, caller: str) -> RunInfo | None:
-    """One run that `caller` started, with a summary of its steps, or None when there is no such run.
+def read_run(conn_factory: Callable[[], Any], run_id: str, *, caller: str,
+             user_id: str | None = None) -> RunInfo | None:
+    """One run this caller owns, with a summary of its steps, or None when there is no such run.
 
-    Scoped, not just looked up: `caller` is the API key's name, and a row started by a different key --
-    or a row with no caller recorded at all, which cannot be shown to anyone -- is reported as absent.
-    `caller` is keyword-only and required so no call site can read a run unscoped by forgetting it.
+    Scoped, not just looked up. With a `user_id` the row must belong to that person; without one,
+    `caller` is the API key's name and the row must be one that key started with nobody signed in.
+    Anything else -- someone else's run, or a row with no owner recorded at all, which cannot be shown
+    to anyone -- is reported as absent. Both are keyword-only so no call site can read a run unscoped
+    by forgetting them.
 
     Steps are summarised deliberately: their inputs and outputs can be large and hold quoted source text,
     and the point of this endpoint is to let a UI poll a run it started, not to replay the evidence.
     """
+    # Validated here, at the boundary, rather than trusted from `clerk._check_claims` one module away
+    # (project rule 4). An empty string is the case that matters: migration 0012's service policy is
+    # written as `current_setting(...) = ''`, so scoping a transaction to `''` would re-open it to
+    # every row and leave the application's own WHERE as the only control.
+    if user_id is not None and not user_id.strip():
+        raise ValueError("read_run was given an empty user id, which would unscope the transaction")
+
     conn = conn_factory()
     try:
         with conn.cursor() as cur:
-            cur.execute(_RUN_SQL, (run_id, caller))
+            if user_id is not None:
+                cur.execute(_SCOPE_TO_USER_SQL, (user_id,))
+                cur.execute(_RUN_BY_USER_SQL, (run_id, user_id))
+            else:
+                cur.execute(_RUN_BY_KEY_SQL, (run_id, caller))
             row = cur.fetchone()
             if row is None:
                 return None
@@ -495,7 +544,8 @@ def create_app(
     runner: Runner | None = None,
     conn_factory: Callable[[], Any] | None = None,
     api_keys: ApiKeyStore | None = None,
-    limiter: RateLimiter | None = None,
+    clerk: ClerkVerifier | None = None,
+    limiter: Limiter | None = None,
     limits: RateLimits | None = None,
     environ: Mapping[str, str] | None = None,
     run_timeout_s: float | None = None,
@@ -524,15 +574,20 @@ def create_app(
     store = api_keys if api_keys is not None else ApiKeyStore.from_env(env)
     mode = api_mode(env)
     require_keys_or_fail(store, mode)
+    # None when `CLERK_ISSUER` is unset, which is a deployment with no user accounts: API-key callers
+    # are served exactly as before and no request can name a person.
+    verifier = clerk if clerk is not None else ClerkVerifier.from_env(env)
 
     rate_limits = limits if limits is not None else RateLimits.from_env(env)
-    rate_limiter = limiter if limiter is not None else RateLimiter(rate_limits, clock=clock)
     origins = cors_origins if cors_origins is not None else _origins_from_env(env)
     timeout_s = run_timeout_s if run_timeout_s is not None else _float_from_env(
         env, ENV_RUN_TIMEOUT_S, DEFAULT_RUN_TIMEOUT_S)
     body_cap = int(max_body_bytes if max_body_bytes is not None else _float_from_env(
         env, ENV_MAX_BODY_BYTES, DEFAULT_MAX_BODY_BYTES))
     connections = conn_factory if conn_factory is not None else _default_conn_factory(resolved)
+    slot_ttl_s = _float_from_env(env, ENV_RUN_SLOT_TTL_S, DEFAULT_SLOT_TTL_S)
+    rate_limiter = limiter if limiter is not None else _build_limiter(
+        mode, rate_limits, connections, slot_ttl_s, clock)
     agent_runner: Runner = runner if runner is not None else AgentRunner(
         resolved, conn_factory=connections)
     threads = max_run_threads if max_run_threads is not None else max(
@@ -558,8 +613,9 @@ def create_app(
         app.state.run_executor = executor
         with HttpClientPool() as http, _runner_http(agent_runner, http):
             app.state.http_pool = http
-            _log.info("API ready in %s mode: %d key(s), %d req/min, %d concurrent run(s) per key, "
-                      "%d run thread(s)", mode, len(store), rate_limits.requests_per_minute,
+            _log.info("API ready in %s mode: %d key(s), user accounts %s, %d req/min, "
+                      "%d concurrent run(s) per caller, %d run thread(s)", mode, len(store),
+                      "via Clerk" if verifier is not None else "off", rate_limits.requests_per_minute,
                       rate_limits.max_concurrent_runs, threads)
             try:
                 yield
@@ -576,6 +632,7 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.api_keys = store
+    app.state.clerk = verifier
     app.state.api_mode = mode
     app.state.rate_limiter = rate_limiter
     app.state.runner = agent_runner
@@ -601,6 +658,28 @@ def create_app(
     )
     _add_routes(app)
     return app
+
+
+def _build_limiter(mode: str, limits: RateLimits, conn_factory: Callable[[], Any],
+                   slot_ttl_s: float, clock: Callable[[], float]) -> Limiter:
+    """The shared Postgres limiter for a real deployment, the in-memory one for dev and tests.
+
+    Production mode is the signal, because it is already what says "this process is serving real traffic"
+    (it is what makes a missing key list fatal). There the limits have to hold across every uvicorn worker
+    and every machine, which an in-memory counter cannot do; locally there is one process, no migration to
+    have applied and a clock the tests drive, so memory is both enough and easier.
+
+    `slot_ttl_s` (BIOAGENTS_RUN_SLOT_TTL_S) is how long a slot may sit before it is treated as abandoned.
+    It is deliberately NOT the request timeout: a run outlives the request that started it, so expiring a
+    slot when the client gives up would free the slot of a run that is still running and still being paid
+    for.
+    """
+    if mode == PRODUCTION_MODE:
+        _log.info("rate limits are enforced in Postgres (migration 0011): %d req/min and %d concurrent "
+                  "run(s) per key across every worker, slots expiring after %gs",
+                  limits.requests_per_minute, limits.max_concurrent_runs, slot_ttl_s)
+        return PostgresRateLimiter(conn_factory, limits, slot_ttl_s=slot_ttl_s)
+    return RateLimiter(limits, clock=clock)
 
 
 def _load_settings(env: Mapping[str, str], *, from_dotenv: bool = True) -> Settings:
@@ -640,7 +719,7 @@ def _add_routes(app: FastAPI) -> None:
         return JSONResponse(envelope.model_dump(mode="json"))
 
     @app.get("/v1/agents", tags=["agents"], response_model=None)
-    def list_agents(request: Request, caller: CallerName) -> Response:
+    def list_agents(request: Request, caller: Caller) -> Response:
         """Every agent, with its description, its JSON input schema, and whether it can run here.
 
         The availability answer comes from the runner itself (`Runner.unavailable_reason`) -- the same
@@ -666,13 +745,14 @@ def _add_routes(app: FastAPI) -> None:
                 ).model_dump(mode="json")
             )
         blocked = [entry["name"] for entry in agents if not entry["available"]]
-        _log.info("caller %s listed %d agents; %d cannot run here%s", caller, len(agents), len(blocked),
+        _log.info("caller %s listed %d agents; %d cannot run here%s", caller.describe(), len(agents),
+                  len(blocked),
                   f" ({', '.join(blocked)})" if blocked else "")
         envelope = RunEnvelope(status="ok", result={"agents": agents})
         return JSONResponse(envelope.model_dump(mode="json"))
 
     @app.get("/v1/runs/{run_id}", tags=["runs"], response_model=None)
-    def get_run(run_id: str, request: Request, caller: CallerName) -> Response:
+    def get_run(run_id: str, request: Request, caller: Caller) -> Response:
         """The status, output and step summary of a run **this key started**.
 
         A run belongs to the API key that started it. One started by another key answers with the very
@@ -690,16 +770,18 @@ def _add_routes(app: FastAPI) -> None:
             raise HTTPException(status.HTTP_400_BAD_REQUEST,
                                 detail="a run id is a UUID, as returned by a run endpoint") from None
         try:
-            info = read_run(request.app.state.conn_factory, run_id, caller=caller)
+            info = read_run(request.app.state.conn_factory, run_id, caller=caller.name,
+                            user_id=caller.user_id)
         except Exception as exc:  # noqa: BLE001 - the type only, so the DSN cannot leak
             _log.warning("could not read run %s: %s", run_id, type(exc).__name__)
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
                                 detail=f"the run store could not be read ({type(exc).__name__})") from None
         if info is None:
             # One sentence for "no such run" and for "not yours", so the two are indistinguishable.
-            _log.info("caller %s asked for run %s, which is not theirs or does not exist", caller, run_id)
+            _log.info("caller %s asked for run %s, which is not theirs or does not exist",
+                      caller.describe(), run_id)
             raise HTTPException(status.HTTP_404_NOT_FOUND, detail="no run with that id is recorded")
-        _log.info("caller %s read run %s", caller, run_id)
+        _log.info("caller %s read run %s", caller.describe(), run_id)
         envelope = RunEnvelope(status=info.status, result=info.model_dump(mode="json"), run_id=info.run_id)
         return JSONResponse(envelope.model_dump(mode="json"))
 
@@ -722,36 +804,44 @@ def _make_run_endpoint(agent: str, model: type[StrictModel]) -> Callable[..., Re
     takes minutes (see the module docstring for why there is a second pool inside it).
     """
 
-    def run_agent(request: Request, payload: model, caller: CallerName) -> Response:  # type: ignore[valid-type]
+    def run_agent(request: Request, payload: model, caller: Caller) -> Response:  # type: ignore[valid-type]
         return _execute_run(request, agent, payload, caller)
 
     run_agent.__name__ = f"run_{agent}"
     run_agent.__doc__ = f"Run {agent}. {AGENT_DESCRIPTIONS[agent]}"
     # Set as real objects, not strings: `model` is a local name that no module-level annotation could
     # resolve, and FastAPI reads these to build the body validator.
-    run_agent.__annotations__ = {"request": Request, "payload": model, "caller": CallerName,
+    run_agent.__annotations__ = {"request": Request, "payload": model, "caller": Caller,
                                  "return": Response}
     return run_agent
 
 
-def _meter(request: Request, caller: str) -> RateLimiter:
+def _meter(request: Request, caller: Principal) -> Limiter:
     """Charge this caller one request token and hand back the limiter, or refuse.
 
     The one place an authenticated request is metered, called by every authenticated endpoint -- so
     adding an endpoint and forgetting the bucket is a visible omission rather than an invisible one.
     Raises `RateLimitExceeded` (answered as 429 with a `Retry-After`) when the bucket is empty, and
     refuses with 503 when the app has no limiter at all: a misassembled app must not serve unmetered.
+
+    The bucket is `Principal.rate_limit_key`: the signed-in person when there is one, so two
+    researchers behind the same UI key get an allowance each rather than sharing one.
     """
-    limiter: RateLimiter | None = getattr(request.app.state, "rate_limiter", None)
+    limiter: Limiter | None = getattr(request.app.state, "rate_limiter", None)
     if limiter is None:
         _log.error("the app has no rate limiter; refusing rather than serving unmetered requests")
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
                             detail="the server is not ready to accept requests")
-    limiter.check_request(caller)
+    limiter.check_request(caller.rate_limit_key)
     return limiter
 
 
-def _execute_run(request: Request, agent: str, payload: StrictModel, caller: str) -> Response:
+def _release_slot(limiter: Limiter, caller: str, slot: str | None) -> None:
+    """Give back the concurrency slot, naming it when `start_run` issued a handle for it."""
+    limiter.finish_run(caller, slot)
+
+
+def _execute_run(request: Request, agent: str, payload: StrictModel, caller: Principal) -> Response:
     """Rate-limit, start the run on its own thread, wait up to the timeout, and answer with the envelope."""
     runner: Runner = request.app.state.runner
     executor: ThreadPoolExecutor | None = request.app.state.run_executor
@@ -761,27 +851,32 @@ def _execute_run(request: Request, agent: str, payload: StrictModel, caller: str
                             detail="the server is not ready to accept runs")
 
     limiter = _meter(request, caller)
-    limiter.start_run(caller)
+    bucket = caller.rate_limit_key
+    # A shared limiter stores the slot as a row and hands back its handle, so the release deletes that
+    # run's own row rather than any row of this caller's; the in-memory limiter holds a count and returns
+    # None, and is told the caller alone.
+    slot = limiter.start_run(bucket)
     seen: dict[str, str] = {}
     future: Future[RunOutcome] | None = None
     try:
-        future = executor.submit(runner.run, agent, payload, caller=caller,
+        future = executor.submit(runner.run, agent, payload, caller=caller.name,
+                                 user_id=caller.user_id,
                                  on_run_id=lambda run_id: seen.__setitem__("run_id", run_id))
     finally:
         if future is None:
-            limiter.finish_run(caller)  # nothing was started, so nothing holds the slot
+            _release_slot(limiter, bucket, slot)  # nothing was started, so nothing holds the slot
         else:
             # The slot is held until the run really ends, even if this request has already given up.
-            future.add_done_callback(lambda _f: limiter.finish_run(caller))
+            future.add_done_callback(lambda _f: _release_slot(limiter, bucket, slot))
 
-    _log.info("caller %s started agent %s", caller, agent)
+    _log.info("caller %s started agent %s", caller.describe(), agent)
     try:
         outcome = future.result(timeout=timeout_s)
     except FutureTimeoutError:
         run_id = seen.get("run_id")
         where = f" Its run id is {run_id}; poll /v1/runs/{run_id}." if run_id else ""
         _log.warning("agent %s for caller %s passed the %gs request timeout and is still running",
-                     agent, caller, timeout_s)
+                     agent, caller.describe(), timeout_s)
         raise HTTPException(
             status.HTTP_504_GATEWAY_TIMEOUT,
             detail=f"the run did not finish within {timeout_s:g} seconds and is still going.{where}",
@@ -790,14 +885,15 @@ def _execute_run(request: Request, agent: str, payload: StrictModel, caller: str
         # Our own sentence for this deployment, asked of the runner here rather than read off the
         # exception: the body carries no bytes this API did not write, whatever a future caller of
         # `AgentUnavailable` puts in its message. It is the same sentence `/v1/agents` listed.
-        _log.info("agent %s is not available to caller %s in this deployment", agent, caller)
+        _log.info("agent %s is not available to caller %s in this deployment", agent, caller.describe())
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
                             detail=runner.unavailable_reason(agent) or UNAVAILABLE_DETAIL) from None
     except RunNotRecorded:
-        _log.warning("agent %s for caller %s could not be recorded, so it was not started", agent, caller)
+        _log.warning("agent %s for caller %s could not be recorded, so it was not started", agent,
+                     caller.describe())
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=NOT_RECORDED_DETAIL) from None
-    _log.info("agent %s for caller %s finished with status %s (run %s)", agent, caller, outcome.status,
-              outcome.run_id)
+    _log.info("agent %s for caller %s finished with status %s (run %s)", agent, caller.describe(),
+              outcome.status, outcome.run_id)
     return _envelope_response(outcome)
 
 

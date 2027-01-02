@@ -146,6 +146,9 @@ class ChartSpec(BaseModel):
     y_unit: str = Field(default="", max_length=64)
     size_legend: str = Field(default="", max_length=200)
     colour_legend: str = Field(default="", max_length=200)
+    #: The verified claims this chart is evidence for, by `VerifiedClaim.citation_ids` entry. Empty means
+    #: no claim in the answer rests on these numbers.
+    supports_claim_ids: list[int] = Field(default_factory=list)
     #: Non-empty means there is nothing to draw and this text says why.
     empty_reason: str = Field(default="", max_length=400)
 

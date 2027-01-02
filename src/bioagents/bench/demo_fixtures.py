@@ -1,4 +1,4 @@
-"""Build the web UI's demo-mode fixtures from this repo's own test samples (ticket T26).
+"""Build the web UI's demo-mode fixtures from this repo's own test samples.
 
 The Vercel deployment of `web/` is a **$0 demo**: no Postgres, no local embedding model, no Anthropic
 spend. For it to be worth showing, it has to serve something real, and the one thing that can be made
@@ -7,8 +7,11 @@ real with no backend at all is the chart layer -- `src/bioagents/viz/` turns an 
 
 So this script calls the **actual** chart builders over the **actual** sample payloads in
 `tests/viz/samples.py` and writes the resulting specs, wrapped in the API's own envelope shape, to
-`web/demo/*.json`. Nothing is hand-written: every coordinate, every caption, every excluded row and
-every reason comes out of `bioagents.viz`.
+`web/demo/*.json`. For those samples nothing is hand-written: every coordinate, every caption, every
+excluded row and every reason comes out of `bioagents.viz`. The eight agents that build no chart have
+no such payload to generate, so their samples ARE written by hand and validated against each agent's
+own result model -- `NOTICE` and `PROVENANCE` below say so, and so must anything that describes these
+files.
 
 **What these fixtures are, stated once here and again in the UI itself.** They are *sample outputs*:
 fixture-derived examples of the real pipeline's output shape. They are **not** recordings of live

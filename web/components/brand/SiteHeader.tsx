@@ -3,10 +3,14 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { Logo } from "./Logo";
-import { SignOutButton } from "../SignOutButton";
 
 /**
- * The header on every page: the wordmark, the three places there are to go, and sign-out.
+ * The header on every page: the wordmark, the three places there are to go, and the account
+ * controls.
+ *
+ * `accountControls` is rendered by the layout, on the server, and passed in as a node: this is a
+ * client component (it reads the current path to mark the active link), and Clerk's own account
+ * components decide what to show from the request's session, which only the server knows.
  *
  * It is a client component only because the current section has to be marked, which needs the
  * pathname. `aria-current="page"` carries that for a screen reader; the underline carries it
@@ -33,7 +37,7 @@ const LINKS: readonly { href: string; label: string }[] = [
   { href: "/about", label: "How it works" },
 ];
 
-export function SiteHeader({ signedIn }: { signedIn: boolean }) {
+export function SiteHeader({ accountControls }: { accountControls?: React.ReactNode }) {
   const pathname = usePathname();
 
   function active(href: string): boolean {
@@ -91,7 +95,7 @@ export function SiteHeader({ signedIn }: { signedIn: boolean }) {
           <span className="pill hidden border-[color:var(--color-line-strong)] bg-page text-muted sm:inline-flex">
             Research use only
           </span>
-          {signedIn ? <SignOutButton /> : null}
+          {accountControls}
         </div>
       </div>
 

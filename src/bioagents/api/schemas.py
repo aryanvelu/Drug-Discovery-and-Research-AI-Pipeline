@@ -96,13 +96,15 @@ class StrictModel(BaseModel):
 
 
 class AskRequest(StrictModel):
-    """Agents 1-4: a literature question, optionally scoped to a gene, optionally ingesting first."""
+    """Agents 1-4: a literature question, optionally scoped to a gene, ingesting first when the index is thin."""
 
     question: _text(MAX_QUESTION_CHARS) = Field(  # type: ignore[valid-type]
         description="The question to answer from the indexed literature."
     )
     gene: GeneSymbol | None = Field(default=None, description="Gene the question is about, e.g. APOE.")
-    ingest: bool = Field(default=False, description="Pull papers from PubMed/PMC first if the index is thin.")
+    # On by default: a gene the index barely holds is answered with "nothing relevant was found" otherwise, and
+    # the papers that would answer it are one PubMed search away. Send false to answer from the index alone.
+    ingest: bool = Field(default=True, description="Pull papers from PubMed/PMC first if the index is thin.")
 
 
 class VariantRequest(StrictModel):

@@ -2,18 +2,17 @@
 # Postgres is a managed service (see docs/DEPLOY.md). Nothing here runs an agent at build time.
 #
 # Two stages, because the runtime image must not carry a C toolchain:
-#   builder  - compiler + headers, builds a venv at /opt/venv and warms the HuggingFace cache at /opt/hf
-#   runtime  - python:3.14-slim plus those two directories, no compiler, no pip wheels, no root
+#   builder  - compiler + headers, builds a venv at /opt/venv
+#   runtime  - python:3.14-slim plus that venv, no compiler, no pip wheels, no root
 #
 # Python 3.14: pyproject.toml requires >= 3.12, and requirements.txt is a freeze from a clean install on
 # 3.14 that passed the full suite (2026-12-16). 3.12 is the floor, 3.14 is what was actually tested.
 #
-# THE MODEL WEIGHTS ARE BAKED IN (about 1.3 GB, BAAI/bge-large-en-v1.5). This is a deliberate choice and
-# the reason this image is large; see docs/DEPLOY.md "Why the weights are in the image". In short:
-# retrieval/local_embedder.py loads the model with `local_files_only=True`, so the application NEVER
-# downloads weights at run time -- a run with an empty cache fails with "not in the local HuggingFace
-# cache" instead of fetching them. A volume would therefore need a separate warm step on first boot plus a
-# live dependency on HuggingFace; the image pays build time and registry size once instead.
+# NO MODEL WEIGHTS ARE IN THIS IMAGE. Embeddings are served by the OpenAI API (text-embedding-3-small,
+# 1536 dims), so the container carries no embedding model. The `local` embedder setting still exists and
+# still loads BAAI/bge-large-en-v1.5 with `local_files_only=True`, which means it will fail in THIS image
+# with "not in the local HuggingFace cache": running the local embedder in a container needs a build that
+# warms the cache, and this is not that build.
 
 # ------------------------------------------------------------------------------------------- builder
 
@@ -42,12 +41,6 @@ COPY requirements.txt /tmp/requirements.txt
 RUN pip install --index-url https://download.pytorch.org/whl/cpu torch==2.15.0 \
  && pip install -r /tmp/requirements.txt
 
-# Warm the HuggingFace cache so the runtime image has the weights on disk. Downloads here, at build time,
-# never during a request.
-ENV HF_HOME=/opt/hf
-RUN python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('BAAI/bge-large-en-v1.5')" \
- && find /opt/hf -name '*.lock' -delete
-
 # ------------------------------------------------------------------------------------------- runtime
 
 FROM python:3.14-slim-bookworm
@@ -56,7 +49,6 @@ FROM python:3.14-slim-bookworm
 RUN useradd --system --create-home --uid 10001 --shell /usr/sbin/nologin bioagents
 
 COPY --from=builder /opt/venv /opt/venv
-COPY --from=builder /opt/hf /opt/hf
 
 WORKDIR /app
 # The package is put on PYTHONPATH rather than pip-installed: `bioagents.api.runner` resolves the cache,
@@ -74,15 +66,7 @@ RUN mkdir -p /app/.cache /app/.work /app/reports \
 ENV PATH="/opt/venv/bin:${PATH}" \
     PYTHONPATH=/app/src \
     PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    HF_HOME=/opt/hf \
-    HF_HUB_DISABLE_PROGRESS_BARS=1 \
-    TQDM_DISABLE=1
-
-# The weights are already in the image, so offline mode makes a cache miss fail loudly at the first
-# embedding call instead of reaching out to huggingface.co from production.
-ENV HF_HUB_OFFLINE=1 \
-    TRANSFORMERS_OFFLINE=1
+    PYTHONUNBUFFERED=1
 
 # A default only. fly.toml and render.yaml set the operational values; BIOAGENTS_API_KEYS and
 # BIOAGENTS_CORS_ORIGINS are never baked into an image. With this set and no keys configured, the app
@@ -98,9 +82,9 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
   CMD ["python", "-c", "import os,urllib.request;urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('PORT','8080')+'/health',timeout=4).read()"]
 
-# ONE worker, on purpose. bioagents/api/ratelimit.py keeps its counters in memory, per process: with two
-# workers each allows BIOAGENTS_RATE_PER_MINUTE requests and BIOAGENTS_MAX_CONCURRENT_RUNS paid agent runs
-# independently, so the configured numbers would silently double. Raise capacity by raising the limits, not
-# the worker count. `sh -c` so $PORT is honoured (Render sets it); `exec` so uvicorn is PID 1 and gets the
-# platform's SIGTERM.
-CMD ["sh", "-c", "exec uvicorn bioagents.api.app:create_app --factory --host 0.0.0.0 --port ${PORT:-8080} --workers 1 --timeout-graceful-shutdown 30"]
+# Worker count comes from WEB_CONCURRENCY and defaults to 1. The rate limiter keeps its counters in
+# Postgres, so workers share one allowance and the configured limits stay the true limits as this number
+# rises -- that is what makes raising it safe. It is still 1 by default because each worker holds its own
+# connections and its own agent-run threads. `sh -c` so $PORT is honoured (Render sets it); `exec` so
+# uvicorn is PID 1 and gets the platform's SIGTERM.
+CMD ["sh", "-c", "exec uvicorn bioagents.api.app:create_app --factory --host 0.0.0.0 --port ${PORT:-8080} --workers ${WEB_CONCURRENCY:-1} --timeout-graceful-shutdown 30"]

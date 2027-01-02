@@ -14,7 +14,7 @@ A fleet of 17 deployable AI agents (1-14 and 17-19, all built; 15 and 16 cut 202
 
 **Not yet calibrated** — labelled as such in code, and the numbers are placeholders until someone with the domain judgement sets them: agent 12's ranking weights, agent 10's 2.0 Å redock threshold, the retrieval relevance floor, and `min_literature_documents = 5`. No thousand-compound screen has run.
 
-**Embeddings are local since 2026-11-05:** `BAAI/bge-large-en-v1.5`, **1024 dims** (migration 0005), selected by `Settings.embedder`. OpenAI is still supported but no longer the default. Its token window is **512**, a sixteenth of OpenAI's, so chunk sizes are derived by calling the embedder's tokenizer, never from a words-per-token constant (18.18), and any unbroken run the tokenizer discards as `[UNK]` is refused rather than silently embedded (18.20).
+**Embeddings are hosted since 2027-01-01:** OpenAI `text-embedding-3-small`, **1536 dims** (migration 0010), selected by `Settings.embedder`. The local `BAAI/bge-large-en-v1.5` (1024 dims) is still supported but no longer the default, and no longer ships in the Docker image. Chunk sizes are derived by calling the embedder's own tokenizer when it has one, never from a words-per-token constant (18.18): that matters for the local model, whose window is **512** tokens, a sixteenth of OpenAI's 8,191. An embedder with no tokenizer, OpenAI's included, falls back to the word estimate, which is safe only because its window is far larger. Any unbroken run a real tokenizer discards as `[UNK]` is refused rather than silently embedded (18.20).
 
 Then 1.5-1.6 (API, UI). The files in `.claude/` are helpers for *building* the project, not part of the app. `docs/CONTRACT.md` is the source of truth for interfaces and the DB schema.
 
@@ -71,7 +71,7 @@ Subagents in `.claude/agents/`, skills in `.claude/skills/`, guard hook in `.cla
 
 **Storage:** Postgres 16 + pgvector (`docker-compose.yml`, localhost only). Documents, chunks, embeddings, citations, run logs live in database `bioagents` (`bioagents_test` for tests).
 
-**Providers:** reasoning and agent loops use the **Claude API** (SDK `anthropic`, pinned to the 1.x line that this repo's docs cover). The Claude API reference I checked lists no embedding model, so embeddings use OpenAI `text-embedding-3-large` shortened to 1536 dims behind an `Embedder` interface that can be swapped for a local open-source model.
+**Providers:** reasoning and agent loops use the **Claude API** (SDK `anthropic`, pinned to the 1.x line that this repo's docs cover). The Claude API reference I checked lists no embedding model, so embeddings use OpenAI `text-embedding-3-small` at its native 1536 dims behind an `Embedder` interface that can be swapped for a local open-source model.
 
 **Model routing (set in config per agent, never hardcoded in logic):**
 - loops and bulk steps: `claude-haiku-5-5` ($0.10 / $0.50 per M tokens **up to a 100K-token prompt, $0.50 / $2.50 above it** — the tier matters, see CONTRACT 20.2)

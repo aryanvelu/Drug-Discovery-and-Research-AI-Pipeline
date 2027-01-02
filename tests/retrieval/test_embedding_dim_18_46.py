@@ -9,7 +9,7 @@ What is attacked here:
     bool treated as the int 1 would otherwise have passed the length check;
   * insert_chunks accepts exactly embedding_dim and refuses dim +/- 1 with the unchanged message;
   * the ingest pipeline passes embedder.dim (a dim-8 fake embedder runs end to end);
-  * default callers (no embedding_dim) behave exactly as before at 1024;
+  * default callers (no embedding_dim) use config's EMBEDDING_DIM;
   * cli._chunk_embedding_column_dim parses vector(N) and returns None for anything else;
   * cmd_doctor reports [ok]/[XX] for column-vs-setting and embedder-vs-setting, with an embedder that has no
     `embed_documents` (like OpenAIEmbedder);
@@ -114,7 +114,7 @@ def test_the_same_768_vector_is_refused_at_the_default_dimension() -> None:
     assert conn.executed == []
 
 
-def test_a_1024_vector_is_refused_when_embedding_dim_is_768() -> None:
+def test_a_default_dimension_vector_is_refused_when_embedding_dim_is_768() -> None:
     conn = no_sql()
     with pytest.raises(ValueError, match=f"query_embedding must have {OTHER_DIM} values, got {EMBEDDING_DIM}"):
         vector_search(conn, [0.1] * EMBEDDING_DIM, embedding_dim=OTHER_DIM)
@@ -138,13 +138,13 @@ def test_vector_search_refuses_an_embedding_dim_that_is_not_a_positive_int(bad: 
     assert conn.executed == []
 
 
-def test_vector_search_default_still_accepts_1024() -> None:
+def test_vector_search_default_still_accepts_the_configured_dimension() -> None:
     conn = answering()
     assert [c.chunk_id for c in vector_search(conn, [0.1] * EMBEDDING_DIM)] == [1]
     assert vector_param_lengths(conn) == [EMBEDDING_DIM]
 
 
-def test_vector_search_default_still_refuses_1023_with_the_old_message() -> None:
+def test_vector_search_default_still_refuses_one_value_short_with_the_old_message() -> None:
     conn = no_sql()
     with pytest.raises(ValueError, match=f"^query_embedding must have {EMBEDDING_DIM} values, got {EMBEDDING_DIM - 1}$"):
         vector_search(conn, [0.1] * (EMBEDDING_DIM - 1))
@@ -175,17 +175,19 @@ def test_hybrid_search_refuses_a_768_embedder_at_the_default_dimension_before_em
         hybrid_search(conn, embedder, QUERY)
     message = str(info.value)
     assert re.search(rf"\b{OTHER_DIM}\b", message) and re.search(rf"\b{EMBEDDING_DIM}\b", message), message
-    assert "makes 768-dimensional vectors" in message and "embedding_dim is 1024" in message
+    assert f"makes {OTHER_DIM}-dimensional vectors" in message
+    assert f"embedding_dim is {EMBEDDING_DIM}" in message
     assert embedder.calls == []
     assert conn.executed == []
 
 
-def test_hybrid_search_refuses_a_1024_embedder_when_embedding_dim_is_768_before_embedding_or_sql() -> None:
+def test_hybrid_search_refuses_a_default_dim_embedder_when_embedding_dim_is_768_before_embedding_or_sql() -> None:
     conn, embedder = no_sql(), RecordingEmbedder(EMBEDDING_DIM)
     with pytest.raises(ValueError) as info:
         hybrid_search(conn, embedder, QUERY, embedding_dim=OTHER_DIM)
     message = str(info.value)
-    assert "makes 1024-dimensional vectors" in message and "embedding_dim is 768" in message, message
+    assert f"makes {EMBEDDING_DIM}-dimensional vectors" in message, message
+    assert f"embedding_dim is {OTHER_DIM}" in message, message
     assert embedder.calls == []
     assert conn.executed == []
 
@@ -225,7 +227,7 @@ def test_hybrid_search_refuses_an_embedding_dim_that_is_not_a_positive_int(bad: 
     assert conn.executed == []
 
 
-def test_hybrid_search_default_still_works_at_1024() -> None:
+def test_hybrid_search_default_still_works_at_the_configured_dimension() -> None:
     conn, embedder = answering(), RecordingEmbedder(EMBEDDING_DIM)
     assert {c.chunk_id for c in hybrid_search(conn, embedder, QUERY)} == {1, 2}
     assert vector_param_lengths(conn) == [EMBEDDING_DIM]
@@ -254,23 +256,24 @@ def test_the_tool_refuses_a_768_embedder_with_default_settings_before_sql() -> N
     embedder = RecordingEmbedder(OTHER_DIM)
     result, factory, session = run_tool(embedder, Settings())
     assert not result.ok
-    assert "768" in result.content and "1024" in result.content, result.content
+    assert str(OTHER_DIM) in result.content and str(EMBEDDING_DIM) in result.content, result.content
     assert embedder.calls == []
     assert all(conn.executed == [] for conn in factory.connections)
     assert session.all() == []
 
 
-def test_the_tool_refuses_a_1024_embedder_when_settings_say_768_before_sql() -> None:
+def test_the_tool_refuses_a_default_dim_embedder_when_settings_say_768_before_sql() -> None:
     embedder = RecordingEmbedder(EMBEDDING_DIM)
     result, factory, session = run_tool(embedder, Settings(embedding_dim=OTHER_DIM))
     assert not result.ok
-    assert "makes 1024-dimensional vectors" in result.content and "embedding_dim is 768" in result.content
+    assert f"makes {EMBEDDING_DIM}-dimensional vectors" in result.content, result.content
+    assert f"embedding_dim is {OTHER_DIM}" in result.content, result.content
     assert embedder.calls == []
     assert all(conn.executed == [] for conn in factory.connections)
     assert session.all() == []
 
 
-def test_the_tool_without_settings_still_uses_1024() -> None:
+def test_the_tool_without_settings_still_uses_the_configured_dimension() -> None:
     result, factory, _ = run_tool(RecordingEmbedder(EMBEDDING_DIM), None)
     assert result.ok, result.content
     assert vector_param_lengths(factory.connections[0]) == [EMBEDDING_DIM]
@@ -307,7 +310,7 @@ def test_insert_chunks_refuses_one_off_with_the_unchanged_message(dim: int, delt
     assert conn.executed == []  # checked for every embedding before the first INSERT
 
 
-def test_insert_chunks_default_is_still_1024() -> None:
+def test_insert_chunks_default_is_still_the_configured_dimension() -> None:
     ok = FakeConnection(ids_responder)
     insert_chunks(ok, 5, drafts(1), [[0.0] * EMBEDDING_DIM], [[]])
     refused = FakeConnection(execute_error=SQL_FORBIDDEN)
@@ -421,13 +424,13 @@ def test_chunk_embedding_column_dim_parses_only_vector_n(row: Any, expected: int
 
 
 @pytest.mark.db
-def test_chunk_embedding_column_dim_on_the_real_test_database_is_1024(migrated_dsn: str) -> None:
+def test_chunk_embedding_column_dim_on_the_real_test_database_matches_config(migrated_dsn: str) -> None:
     from bioagents.db import connect
 
     conn = connect(dsn=migrated_dsn)
     try:
         with conn.cursor() as cur:
-            assert cli._chunk_embedding_column_dim(cur) == EMBEDDING_DIM == 1024
+            assert cli._chunk_embedding_column_dim(cur) == EMBEDDING_DIM
     finally:
         conn.rollback()
         conn.close()
@@ -505,7 +508,7 @@ class EmbedDocumentsTrap(OpenAILikeEmbedder):
 
 
 def run_doctor(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], *,
-               setting: int = EMBEDDING_DIM, column: str | None = "vector(1024)",
+               setting: int = EMBEDDING_DIM, column: str | None = f"vector({EMBEDDING_DIM})",
                embedder: Any = None) -> tuple[int, dict[str, str], str]:
     import bioagents.db.connection as connection
 
@@ -535,24 +538,24 @@ def test_doctor_all_matching_is_ok_and_exits_zero(monkeypatch, tmp_path, capsys)
     assert status["embedding column"] == "ok", out
     assert status["embedder dim"] == "ok", out
     assert status["embed"] == "ok", out
-    assert "chunks.embedding is vector(1024), EMBEDDING_DIM is 1024" in out
+    assert f"chunks.embedding is vector({EMBEDDING_DIM}), EMBEDDING_DIM is {EMBEDDING_DIM}" in out
     assert "must match" not in out
     assert code == 0, out
 
 
-def test_doctor_768_setting_768_embedder_on_a_1024_column(monkeypatch, tmp_path, capsys) -> None:
+def test_doctor_768_setting_768_embedder_on_a_default_dimension_column(monkeypatch, tmp_path, capsys) -> None:
     code, status, out = run_doctor(monkeypatch, tmp_path, capsys, setting=OTHER_DIM)
     assert status["embedding column"] == "XX", out
-    assert "chunks.embedding is vector(1024), EMBEDDING_DIM is 768" in out
-    assert "they must match (no migration changes it)" in out
+    assert f"chunks.embedding is vector({EMBEDDING_DIM}), EMBEDDING_DIM is {OTHER_DIM}" in out
+    assert "they must match (`reembed --yes`" in out  # the command that moves the column and re-embeds
     assert status["embedder dim"] == "ok" and status["embed"] == "ok", out
     assert code != 0
 
 
 def test_doctor_768_column_with_the_default_setting(monkeypatch, tmp_path, capsys) -> None:
-    code, status, out = run_doctor(monkeypatch, tmp_path, capsys, column="vector(768)")
+    code, status, out = run_doctor(monkeypatch, tmp_path, capsys, column=f"vector({OTHER_DIM})")
     assert status["embedding column"] == "XX", out
-    assert "chunks.embedding is vector(768), EMBEDDING_DIM is 1024" in out
+    assert f"chunks.embedding is vector({OTHER_DIM}), EMBEDDING_DIM is {EMBEDDING_DIM}" in out
     assert code != 0
 
 
@@ -568,9 +571,9 @@ def test_doctor_embedder_dim_mismatch(monkeypatch, tmp_path, capsys) -> None:
     code, status, out = run_doctor(monkeypatch, tmp_path, capsys, embedder=OpenAILikeEmbedder(OTHER_DIM))
     assert status["embedding column"] == "ok", out
     assert status["embedder dim"] == "XX", out
-    assert "embedder.dim 768, EMBEDDING_DIM 1024; they must match" in out
+    assert f"embedder.dim {OTHER_DIM}, EMBEDDING_DIM {EMBEDDING_DIM}; they must match" in out
     assert status["embed"] == "XX", out
-    assert "768 dims, expected EMBEDDING_DIM 1024" in out
+    assert f"{OTHER_DIM} dims, expected EMBEDDING_DIM {EMBEDDING_DIM}" in out
     assert code != 0
 
 

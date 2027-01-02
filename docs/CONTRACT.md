@@ -8,7 +8,7 @@ Source of truth for file paths, names, signatures, errors and the DB schema. Bui
 - `from __future__ import annotations` in every module. Type hints everywhere. pydantic v2 for data models. Standard `logging` for diagnostics (never `print`).
 - **Synchronous code**, not async. Tradeoff: simpler to test and reason about; FastAPI runs sync endpoints in a thread pool; revisit only if throughput demands it.
 - Time, sleep and randomness are injectable parameters with defaults (`sleep=time.sleep`, `clock=time.monotonic`, `rng=random.random`).
-- No network or DB access at import time. No secrets in code or logs. Settings come from `bioagents.config.load_settings()` (already written: `Settings`, `EMBEDDING_DIM` (1536 originally, **1024 since 18.12**), `MIN_PUB_YEAR = 2020`).
+- No network or DB access at import time. No secrets in code or logs. Settings come from `bioagents.config.load_settings()` (already written: `Settings`, `EMBEDDING_DIM` (**1536**; 1024 while the local embedder was the default), `MIN_PUB_YEAR = 2020`).
 - Each piece owns exactly one directory (section 3). No piece edits another's files.
 - Dependencies are fixed by `pyproject.toml`. HTTP client for our own calls is `httpx` (tests use `httpx.MockTransport`).
 - DB tests are marked `@pytest.mark.db` and skipped unless `RUN_DB_TESTS=1` (set only in the main checkout, which has `.env`). Everything else must run with no DB, no network and no API keys.
@@ -19,7 +19,7 @@ Source of truth for file paths, names, signatures, errors and the DB schema. Bui
 |---|---|---|
 | Agent loops, bulk steps | `claude-haiku-5-5` | `Settings.agent_model` |
 | Hard reasoning | `claude-opus-5-6` | `Settings.reasoning_model` |
-| Embeddings | **BAAI/bge-large-en-v1.5 locally, 1024 dims, since 18.12** (was OpenAI `text-embedding-3-large` at 1536) | `Settings.embedder` selects `local` or `openai`, behind the `Embedder` interface |
+| Embeddings | **OpenAI `text-embedding-3-small`, 1536 dims** (BAAI/bge-large-en-v1.5 locally at 1024 dims while `local` was the default) | `Settings.embedder` selects `local` or `openai`, behind the `Embedder` interface |
 
 ## 3. Layout and ownership
 
@@ -236,7 +236,7 @@ CREATE TABLE chunks (
   text          TEXT NOT NULL,
   evidence_tier TEXT NOT NULL CHECK (evidence_tier IN ('literature','database','computational_prediction')),
   gene_ids      TEXT[] NOT NULL DEFAULT '{}',
-  embedding     vector(1536),   -- changed to vector(1024) by migration 0005 (contract 18.12)
+  embedding     vector(1536),   -- set to vector(1024) by migration 0005, back to vector(1536) by 0010
   token_count   INT,
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
   UNIQUE (document_id, chunk_index)
@@ -256,6 +256,7 @@ CREATE TABLE runs (
   started_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
   finished_at TIMESTAMPTZ
 );
+-- Migration 0012 adds `user_id TEXT` (NULL = belongs to no person) and row-level security; see 24.3.
 
 CREATE TABLE run_steps (
   id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -304,8 +305,8 @@ Files: `embedder.py`, `search.py`, `session.py`, `guard.py`, `tools.py`, `__init
 class Embedder(Protocol):
     dim: int
     def embed(self, texts: list[str]) -> list[list[float]]: ...      # same order as input; every vector has len == dim
-class OpenAIEmbedder:        # model from Settings.embedding_model, dimensions=Settings.embedding_dim (1024 since 18.12)
-    def __init__(self, api_key: str | None = None, client: Any | None = None, model: str = "text-embedding-3-large",
+class OpenAIEmbedder:        # model from Settings.embedding_model, dimensions=Settings.embedding_dim (1536)
+    def __init__(self, api_key: str | None = None, client: Any | None = None, model: str = "text-embedding-3-small",
                  dim: int = EMBEDDING_DIM, batch_size: int = 64, timeout_s: float = 60.0,
                  retry: RetryPolicy = RetryPolicy(), sleep=time.sleep, rng=random.random): ...
 class FakeEmbedder:          # deterministic: same text -> same unit vector; different texts -> different vectors; no network
@@ -325,9 +326,9 @@ def vector_search(conn, query_embedding: list[float], *, k: int = 5, evidence_ti
 def keyword_search(conn, query: str, *, k: int = 5, (same filters, no min_score)) -> list[RetrievedChunk]    # Postgres full-text (plainto_tsquery), ts_rank
 def hybrid_search(conn, embedder: Embedder, query: str, *, k: int = 5, (same filters), min_score: float | None = None) -> list[RetrievedChunk]
 ```
-`min_score` is a relevance floor (project rule 5: "nothing relevant found" must be possible). In `vector_search` it drops hits whose similarity is below it. In `hybrid_search` it applies to the vector leg only, before fusion; keyword hits are not affected (ts_rank is not a similarity). `None` means no floor; otherwise it must be a number in `[-1, 1]` (else `ValueError`). `Settings.retrieval_min_score` is the value the tools use. **Its default is 0.68, not the 0.25 this line carried until 2026-11-07, and it is no longer UNCALIBRATED — see 18.43 item 1 and 18.46.** Owner, verbatim, 2026-11-07, to session fa: "regarding the retirvial floor calcualtion keep it at 0.68". The value is measured and specific to `BAAI/bge-large-en-v1.5`; re-measure after a large ingest or an embedder change.
+`min_score` is a relevance floor (project rule 5: "nothing relevant found" must be possible). In `vector_search` it drops hits whose similarity is below it. In `hybrid_search` it applies to the vector leg only, before fusion; keyword hits are not affected (ts_rank is not a similarity). `None` means no floor; otherwise it must be a number in `[-1, 1]` (else `ValueError`). `Settings.retrieval_min_score` is the value the tools use. **Its default is 0.68, not the 0.25 this line carried until 2026-11-07, and it is no longer UNCALIBRATED — see 18.43 item 1 and 18.46.** Owner, verbatim, 2026-11-07, to session fa: "regarding the retirvial floor calcualtion keep it at 0.68". The value is measured and specific to `BAAI/bge-large-en-v1.5`. **The default embedder is now OpenAI `text-embedding-3-small`, against which 0.68 has NOT been measured, so the floor is once again unvalidated** -- it is kept unchanged rather than guessed at, and is one of the thresholds the accuracy harness is to calibrate.
 
-Validate: `1 <= k <= 20`, `len(query_embedding) == EMBEDDING_DIM` (1024 since 18.12, read from the embedder rather than hardcoded), tiers subset of the three allowed values, `min_year >= 2020`. Parameterised SQL only. Because pgvector's HNSW index filters after the index scan, `vector_search` must first run `SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true)` (transaction-local; pgvector >= 0.8) so filtered queries still return up to `k` hits. Hybrid = reciprocal rank fusion (constant 60) of the top `3*k` of each, then top `k`. Similarity = `1 - (embedding <=> q)`. Chunks with a NULL embedding are never returned by vector search.
+Validate: `1 <= k <= 20`, `len(query_embedding) == EMBEDDING_DIM` (1536, read from the embedder rather than hardcoded), tiers subset of the three allowed values, `min_year >= 2020`. Parameterised SQL only. Because pgvector's HNSW index filters after the index scan, `vector_search` must first run `SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true)` (transaction-local; pgvector >= 0.8) so filtered queries still return up to `k` hits. Hybrid = reciprocal rank fusion (constant 60) of the top `3*k` of each, then top `k`. Similarity = `1 - (embedding <=> q)`. Chunks with a NULL embedding are never returned by vector search.
 
 ```python
 # session.py
@@ -2307,3 +2308,217 @@ is rejected rather than dispatched, and one that an ambiguous question routes to
 
 No HTTP endpoint (needs `api/`, held by another session), no UI, no streaming. Those are separate
 tickets once C1 and C2 are green and the other session's PR #3 has landed.
+
+## 22. Hosted embeddings and a shared rate limiter (owner 2027-01-01)
+
+### 22.1 The embedder
+
+Default: OpenAI `text-embedding-3-small` at its native **1536** dims. `Settings.embedder` still selects
+`local` or `openai`, `local` still loads `BAAI/bge-large-en-v1.5` at 1024 dims, and the `Embedder`
+interface is unchanged. `OPENAI_API_KEY` is required unless `EMBEDDER=local`.
+
+The container carries no embedding model, so `EMBEDDER=local` cannot work inside it: `local_embedder.py`
+loads with `local_files_only=True` against an empty cache. Running it in a container again needs a build
+that warms the cache.
+
+Chunking is unaffected in behaviour: `_resolve_counter` uses an embedder's own tokenizer when it has one
+and the word estimate otherwise, which is safe here only because OpenAI's window is 8,191 tokens against
+`DEFAULT_MAX_TOKENS = 512`. Chunks are therefore still sized for a 512-token window.
+
+### 22.2 Migration 0010 and `reembed`
+
+`0010_embedding_dim_1536.sql` moves `chunks.embedding` to `vector(1536)` and rebuilds the HNSW index. Like
+0005 it **refuses to run** while any chunk holds an embedding: a 1024-dim vector has no correct conversion
+to 1536, so the only path is to clear and re-embed. `chunks.embedding` is the schema's only vector column.
+
+`python -m bioagents reembed` does that in one command. `--yes` is required before anything is cleared;
+without it the command reports counts and exits 2. It validates `--batch-size` (1..512) before connecting,
+opens its connection with no statement timeout, builds the embedder and checks its dimension **before**
+clearing, commits per batch so an interrupted run keeps finished batches, and returns 0 only when no chunk
+is left without an embedding.
+
+It clears only when `chunks.embedding` is not already the target dimension, since that is the only case in
+which a stored vector is worthless. When the column already matches it keeps the stored vectors and
+embeds only the rows without one, which is what makes re-running after a failure a genuine resume rather
+than paying to embed the whole corpus again. A column whose dimension cannot be read is treated as
+changing, preferring cost over a corrupted index.
+
+### 22.3 Rate limits in Postgres
+
+`0011_rate_limit.sql` adds `rate_limit_buckets` (one row per caller) and `rate_limit_run_slots` (one row
+per in-flight run). Both are mutable by design and carry no `forbid_change()`: they are counters, not
+evidence. `caller` is the API key's **name**, never the key — `auth.caller_for` returns the label and the
+presented key stops at the auth layer.
+
+`PostgresRateLimiter` has the same interface as `RateLimiter` (`check_request`, `start_run`, `finish_run`,
+`running`, `limits`) and raises the same `RateLimitExceeded` with the same `limit` strings, so the 429
+bodies are unchanged. `start_run` returns a slot handle; `finish_run` takes it as an optional second
+argument. Both limiters satisfy one `Limiter` protocol. Production mode selects the Postgres one.
+
+* The bucket refills and spends in one `INSERT ... ON CONFLICT DO UPDATE`, so two workers cannot both
+  spend the same token.
+* `start_run` takes a per-caller `pg_advisory_xact_lock`, reclaims that caller's stale slots, then inserts
+  only if the live count is under the limit, all in one transaction.
+* **Fail closed.** Any database failure in `check_request` or `start_run` refuses the request; only the
+  exception type is logged, because a driver error carries the DSN and therefore the password.
+  `finish_run` never raises (it runs in a completion callback) and `running()` raises rather than invent a
+  count.
+* `BIOAGENTS_RUN_SLOT_TTL_S` (default 3600) is how long a slot may sit before it is abandoned. It is
+  deliberately **not** `BIOAGENTS_RUN_TIMEOUT_S`: a run outlives its request, which answers 504 while the
+  run continues, so expiring a slot at the request timeout would free the slot of a run still being paid
+  for and let a caller hold unlimited concurrent runs by timing out on purpose.
+
+### 22.4 Not settled
+
+`Settings.retrieval_min_score` keeps its measured 0.68, which was measured against `bge-large` and has
+**not** been measured against `text-embedding-3-small`. It is unvalidated for the default embedder and is
+to be measured on the live index after re-embedding. Deployment needs **pgvector 0.8+**, not 0.5+:
+`retrieval/search.py` sets `hnsw.iterative_scan` before every vector search, and nothing checks the
+version in code.
+
+## 23. A composed written answer, and bibliography exports
+
+### 23.1 `CitedAnswer.answer_markdown`
+
+`CitedAnswer` carries `answer_markdown: str`, the run's answer as readable prose. It is built in code by
+`agents/compose.py`, never by a model call, so every sentence traces to a claim that survived citation
+verification. The paragraph is the verified claims' own statements, each followed by the `[n]` markers its
+`ref_numbers` name, filtered to numbers that exist in `references`: a marker can never name a reference
+that is not listed. Statements are escaped for markdown and HTML specials, because the text is
+model-written and is rendered in a browser.
+
+Dropped claims are never read by the composer. Their count appears as one code-written line; their wording
+does not appear at all.
+
+### 23.2 Composition runs after verification
+
+`citation.cite()` delegates to `_verified_answer(...)` and returns `with_composed_answer(...)` of its
+result, so composition happens on every return path and only ever sees verified claims. The order is the
+guarantee: composing first and verifying second would leave prose citing evidence that was then dropped.
+
+`CitedAnswer.message` is model-written on some paths and is deliberately not copied into the prose. An
+answer with no verified claims gets one code-written sentence saying so.
+
+### 23.3 `ChartSpec.supports_claim_ids`
+
+`ChartSpec` carries `supports_claim_ids: list[int]`, holding `VerifiedClaim.citation_ids` entries — the
+database `citations.id` values, not positions in `CitedAnswer.claims`, which shift. A figure names the
+claims it is evidence for. Nothing populates the field yet.
+
+### 23.4 `bioagents.export`
+
+`to_markdown`, `to_bibtex`, `to_ris` and `bibtex_keys`. One record per `Reference`. BibTeX keys are
+`bioagents-doc<document_id>`, stable across runs because they key on the document rather than the
+reference number, with numeric suffixes if a document appears twice.
+
+`Reference` holds only the formatted Nature-style string, not separate author, title and journal fields,
+so the exports carry that whole string as the title plus whatever DOI, PMID and year can be read from it
+unambiguously. Splitting a journal abbreviation from a title that contains a full stop is a guess, and is
+not made. Making these real bibliographic records means keeping the structured fields on `Reference` that
+`format_reference` already has in hand.
+
+### 23.5 Not settled
+
+Nothing wires `bioagents.export` into the HTTP API or the CLI. `answer_markdown` already reaches clients,
+because `api/runner._payload_of` dumps the whole result.
+
+## 24. Real user accounts (owner chose Clerk, 2027-01-01)
+
+The shared UI password is gone. `UI_ACCESS_PASSWORD` and `UI_SESSION_SECRET`, the signed cookie in
+`web/lib/session.ts`, `/api/auth/login`, `/api/auth/logout`, `/login`, `LoginForm` and `SignOutButton` are
+deleted: one secret shared by everyone could not say *who* asked, so no run could be attributed, no
+allowance could be per-person, and revoking one reader meant rotating the password for all of them.
+
+### 24.1 Who a request is: `api/auth.Principal`
+
+`require_principal` replaces `require_api_key` on every route and resolves one of three callers:
+
+| Credential | `api_key_name` | `user_id` | Who |
+|---|---|---|---|
+| `Authorization: Bearer <machine key>` | the key's label | `None` | CLI, `curl`, any server-to-server caller |
+| a machine key **plus** `X-Bioagents-User-Token: <session token>` | the key's label | the token's `sub` | the Next.js UI acting for a signed-in researcher |
+| `Authorization: Bearer <session token>` | `None` | the token's `sub` | a Clerk-signed-in client calling the API directly |
+
+`Principal` refuses to be built as nobody. `name` is what the run row records (the key's label when there
+is one, so "which deployment asked" survives); `user_id` is who it is for; `rate_limit_key` is what the
+limiter spends from. The machine-key path is byte-for-byte unchanged, including its 401 body — a wrong key
+and an unverifiable token are one indistinguishable refusal, so a prober learns nothing from the
+difference. An **empty** `X-Bioagents-User-Token` means nobody is signed in; a **present but invalid** one
+is a 401, because a UI bug must not quietly bill a run to no one.
+
+### 24.2 Verifying a session token: `api/clerk.py`
+
+No new Python dependency. Clerk signs session tokens RS256 and publishes the public keys at
+`<CLERK_ISSUER>/.well-known/jwks.json`; `ClerkVerifier` fetches that document (timeout and
+backoff from `llm.retry`, rule 3), caches it for 10 minutes, and checks the signature with
+`rsa_pkcs1_sha256_verify` — RFC 8017 §8.2.2 in `pow()` and `hmac.compare_digest`, written in the
+reconstruct-and-compare form so a forged block with the digest moved is refused. `alg` is taken from this
+module, never from the token, so `alg: none` and the HMAC families cannot be substituted. Then `iss` must
+match, `exp` must not have passed (a small leeway for clock skew), `nbf` must not be in the future, `azp`
+must be in `CLERK_AUTHORIZED_PARTIES` when any are configured, and `sub` must be a non-empty string.
+
+An unknown `kid` is what a key rotation looks like, so it prompts one refetch — throttled from the last
+refetch an unknown id *prompted*, not from the last fetch of any kind, so the first token after a rotation
+is not refused for the whole window while a stream of invented key ids still costs one request.
+
+**`CLERK_ISSUER` unset means no accounts**: `from_env` returns `None`, nothing can present a user, and a
+deployment that has never heard of Clerk behaves exactly as before. A session token presented to such a
+deployment is refused rather than trusted — it has no keys to check it with. `CLERK_SECRET_KEY` is **not**
+read by the Python API; it verifies against the public JWKS only.
+
+### 24.3 `0012_run_user.sql`: `runs.user_id` and row-level security
+
+Additive and NULLable, with no backfill: every existing row keeps `user_id IS NULL`, which is exactly
+"belongs to no person". A partial index covers the non-null rows. `create_run` takes `user_id`;
+`_tag_run_caller` writes it alongside the caller tag.
+
+`GET /v1/runs/{id}` splits in two. A person runs `set_config('bioagents.user_id', ..., true)` and then
+`WHERE id = %s::uuid AND user_id = %s`; a machine key runs `WHERE id = %s::uuid AND user_id IS NULL AND
+config->>'api_caller' = %s`. That `user_id IS NULL` is load-bearing and not redundant: the UI presents one
+key for every researcher, so without it, holding that key would read every researcher's runs.
+
+Underneath, `runs` has `ENABLE` **and** `FORCE ROW LEVEL SECURITY` (FORCE because the migration's own role
+owns the table and an owner ignores policies otherwise), with two permissive policies:
+
+* `runs_service_access` — everything, while `bioagents.user_id` is unset. Every write path (the runner, the
+  step logger, the migrations) names no person, so without this the API could not record a run at all.
+* `runs_own_rows` — SELECT, where `user_id = current_setting('bioagents.user_id', true)`.
+
+So a transaction that names a person sees only that person's rows **even from a query with no predicate at
+all** — the floor under a future endpoint that forgets the `WHERE`. The setting is transaction-local, so a
+pooled connection cannot leak one person's scope into the next request that borrows it. Two caveats, both
+tested and both real: a **superuser bypasses RLS unconditionally** (local Docker's `postgres` sees
+everything; Neon's application role is not a superuser), and a scoped transaction may not INSERT, because
+the SELECT policy carries no `WITH CHECK` — which also means it cannot forge a row under another person's
+id. `run_steps` has no policy; it is only reached through a run id already authorised.
+
+### 24.4 Per-person rate limits
+
+`ratelimit.bucket_key` returns `clerk:<user id>` when there is a user and the API key's label otherwise.
+The prefix cannot collide with a key name, because `auth`'s name pattern forbids `:`. Two researchers
+behind one UI key therefore have one allowance each, and a bare machine key keeps its own.
+
+### 24.5 The web app
+
+`@clerk/nextjs`. `middleware.ts` is renamed `proxy.ts` (Next 16 deprecated the old filename and warns on
+build); it wraps `clerkMiddleware`, returns early in demo mode, lets `isOpenPath` through, and otherwise
+redirects a browser to `/sign-in` or refuses an `/api/` call with a 401. The path policy lives in
+`web/lib/routes.ts` with no framework imports, so the plain Node test loader can read it;
+`web/lib/auth.ts` holds `requireUser()`, which every route handler calls and which forwards the person's
+token to the Python API as `X-Bioagents-User-Token`. Sign-in and sign-up are optional catch-all routes
+(`app/sign-in/[[...sign-in]]/page.tsx`). Clerk's `<SignedIn>`/`<SignedOut>` throw in v7; `<Show when=...>`
+replaces them.
+
+### 24.6 Environment variables
+
+Python API: `CLERK_ISSUER` (the Clerk Frontend API URL — it cannot be derived from the publishable key, so
+it is asked for) and optional `CLERK_AUTHORIZED_PARTIES`. Web: `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`,
+`CLERK_SECRET_KEY`, and the four `NEXT_PUBLIC_CLERK_SIGN_{IN,UP}_{URL,FALLBACK_REDIRECT_URL}`. Names only
+in `.env.example` and `web/.env.example`, never values.
+
+### 24.7 Not verified
+
+No Clerk account exists yet, so **no token minted by Clerk itself has ever been verified end to end**. The
+tests sign with a throwaway RSA key (`tests/api/clerk_key.py`) against a fake JWKS endpoint, which proves
+the algorithm and every claim check but not the shape of a real Clerk instance's JWKS or issuer. RLS was
+proved on Postgres 16 in Docker as a purpose-made non-superuser role, not against Neon.

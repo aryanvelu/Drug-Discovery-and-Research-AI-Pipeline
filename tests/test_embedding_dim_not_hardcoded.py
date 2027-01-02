@@ -7,9 +7,9 @@ fails on any dimension literal in test code: vectors come from `bioagents.config
 
 Scope and exceptions:
   * only `tests/` is scanned. Library code may name a dimension where that is the fact being stated
-    (`config.EMBEDDING_DIM`, `local_embedder.LOCAL_EMBEDDING_DIM`, migration 0001 and 0005).
-  * `tests/db/test_init_sql.py` pins 0001's historical 1536 on purpose: an applied migration is history
-    and is never rewritten, so that literal is the assertion.
+    (`config.EMBEDDING_DIM`, `local_embedder.LOCAL_EMBEDDING_DIM`, migrations 0001, 0005 and 0010).
+  * `tests/db/test_init_sql.py` pins the dimension each migration states on purpose: an applied
+    migration is history and is never rewritten, so those literals are the assertions.
   * a negative literal (`-1536`) is a deliberately invalid argument, not a dimension, and is allowed.
   * comments and docstrings may mention a number in prose; code may not.
 """
@@ -29,7 +29,7 @@ TESTS_DIR = REPO_ROOT / "tests"
 BANNED_DIMS = (1024, 1536)
 
 ALLOWED_FILES = {
-    # Pins 0001's historical 1536 as history (the dimension now changes in 0005).
+    # Pins the dimension each migration states: 0001's 1536, 0005's move to 1024, 0010's move back to 1536.
     "tests/db/test_init_sql.py",
     # The dimension itself is this file's subject: it tests LocalEmbedder's 1024 and the rejection of
     # 1023/1025/1536-dimensional output, so the numbers are the assertions.
@@ -74,9 +74,9 @@ def code_lines(path: Path) -> list[tuple[int, str]]:
     return lines
 
 
-def test_config_default_is_the_local_models_dimension() -> None:
-    """bge-large-en-v1.5 is 1024-dimensional (contract 18.12); the schema column follows it via 0005."""
-    assert EMBEDDING_DIM == 1024
+def test_config_holds_the_default_embedders_dimension() -> None:
+    """OpenAI text-embedding-3-small is 1536-dimensional; the schema column follows it via migration 0010."""
+    assert EMBEDDING_DIM == 1536
 
 
 def test_the_scan_sees_the_test_suite() -> None:
