@@ -112,9 +112,9 @@ describe("every API route is guarded or deliberately open", () => {
         // ACCEPTED TWIN side: an open route is allowed to have no guard, and must not need one —
         // but it must also never attach the API key, or "open" would mean "open and paid".
         assert.equal(
-          /BIOAGENTS_API_KEY|callApi\s*\(/.test(source),
+          /BIOAGENTS_API_KEY|callApi\s*\(|streamApi\s*\(/.test(source),
           false,
-          `${route.file} is on the open list but calls the paid API. Either guard it or stop calling callApi.`,
+          `${route.file} is on the open list but calls the paid API. Either guard it or stop calling it.`,
         );
         return;
       }
@@ -184,7 +184,7 @@ describe("the middleware layer is wired up", () => {
 describe("the demo branches are open because they are free, not because the door was removed", () => {
   const paid = routes.filter((route) => {
     const source = code(route.file);
-    return /callApi\s*\(/.test(source);
+    return /callApi\s*\(|streamApi\s*\(/.test(source);
   });
 
   it("finds the paid routes at all", () => {
@@ -197,7 +197,7 @@ describe("the demo branches are open because they are free, not because the door
       assert.match(
         source,
         /requireUser\s*\(/,
-        `${route.file} can reach callApi and must keep its account guard`,
+        `${route.file} can reach the paid API and must keep its account guard`,
       );
       // A route that can serve a committed fixture must *ask the switch* and must act on its
       // answer. The test keys off the fixtures, not off the word `demoMode`, on purpose: deleting
