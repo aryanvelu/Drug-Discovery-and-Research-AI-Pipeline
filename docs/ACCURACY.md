@@ -176,8 +176,11 @@ The set is also, not incidentally, the instrument needed to re-measure the retri
 ## 7. The uncalibrated thresholds
 
 `CLAUDE.md` names four thresholds as "not yet calibrated". A sweep for `placeholder` and `calibrat` across
-`src/` finds **eleven**. Each is listed below with what it is, what its value rests on, and what it would
-take to calibrate it.
+`src/` finds **eleven**, and the HTTP cache lifetimes in 7.12 bring the count to **seventeen** constants.
+Each is listed below with what it is, what its value rests on, and what it would take to calibrate it.
+
+The gap between four and seventeen is the point of this section: a value nobody measured is not wrong,
+but a value nobody knows is unmeasured will be read as settled.
 
 **Nothing in this section was calibrated by this work.** Every one of them needs either the live index, the
 cloud GPU, a labelled outcome set, or a domain judgement the project does not have, and none of those were
@@ -342,6 +345,26 @@ be fitted would destroy the thing they are for. `MIN_REFERENCE_PCHEMBL` is ChEMB
 ours to move. Every screen result states the threshold it was judged against. No thousand-compound screen
 has run, so there is no data to fit against in any case.
 
+### 7.12 HTTP cache lifetimes — `genomics.cache.CACHE_TTL_S`, `pathways.REACTOME_CACHE_TTL_S`
+
+How long a cached HTTP response body from an external source is served before it is fetched again. Until
+these existed, the on-disk cache never expired, so a body fetched once was served as current indefinitely —
+a year-old ClinicalTrials.gov record read as today's.
+
+| Source | Lifetime | |
+|---|---|---|
+| `ctgov` | 86,400 s (24 h) | Trial status, enrolment and completion dates change on no fixed schedule. |
+| `chembl`, `opentargets`, `string`, `variants`, `gnomad` | 604,800 s (7 days) | Release-based sources; a week bounds the staleness without refetching constantly. |
+| `reactome` | 604,800 s (7 days) | Pre-existing (`pathways.REACTOME_CACHE_TTL_S`), not new. |
+
+**Uncalibrated.** The values are conservative choices, not measurements: nobody has measured how often each
+source actually changes, nor what a stale body costs an answer. Calibrating them means sampling each source
+over time and recording when a body's content changes — cheap to do, and nobody has done it.
+
+Three caches deliberately keep bodies forever, which is a decision rather than an omission: `identity`,
+agent 6's structure cache, and agent 8's transcripts cache. Each is either a static reference or keyed so
+that the key changes when the data does.
+
 ### Summary
 
 | Threshold | Value | Status |
@@ -357,6 +380,7 @@ has run, so there is no data to fit against in any case.
 | Wave 5 variant / transcript / single-cell cutoffs | published defaults | Should stay at the conventions (§7.9) |
 | `DEFAULT_FDR_THRESHOLD` | 0.05 | Should stay at the convention (§7.10) |
 | `screen.py` control constants | see §7.11 | Uncalibrated by design; a tunable control is not a control |
+| HTTP cache lifetimes | 24 h / 7 days | Conservative choices, never measured against how often each source changes (§7.12) |
 
 ---
 
