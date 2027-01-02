@@ -2374,3 +2374,49 @@ argument. Both limiters satisfy one `Limiter` protocol. Production mode selects 
 to be measured on the live index after re-embedding. Deployment needs **pgvector 0.8+**, not 0.5+:
 `retrieval/search.py` sets `hnsw.iterative_scan` before every vector search, and nothing checks the
 version in code.
+
+## 23. A composed written answer, and bibliography exports
+
+### 23.1 `CitedAnswer.answer_markdown`
+
+`CitedAnswer` carries `answer_markdown: str`, the run's answer as readable prose. It is built in code by
+`agents/compose.py`, never by a model call, so every sentence traces to a claim that survived citation
+verification. The paragraph is the verified claims' own statements, each followed by the `[n]` markers its
+`ref_numbers` name, filtered to numbers that exist in `references`: a marker can never name a reference
+that is not listed. Statements are escaped for markdown and HTML specials, because the text is
+model-written and is rendered in a browser.
+
+Dropped claims are never read by the composer. Their count appears as one code-written line; their wording
+does not appear at all.
+
+### 23.2 Composition runs after verification
+
+`citation.cite()` delegates to `_verified_answer(...)` and returns `with_composed_answer(...)` of its
+result, so composition happens on every return path and only ever sees verified claims. The order is the
+guarantee: composing first and verifying second would leave prose citing evidence that was then dropped.
+
+`CitedAnswer.message` is model-written on some paths and is deliberately not copied into the prose. An
+answer with no verified claims gets one code-written sentence saying so.
+
+### 23.3 `ChartSpec.supports_claim_ids`
+
+`ChartSpec` carries `supports_claim_ids: list[int]`, holding `VerifiedClaim.citation_ids` entries — the
+database `citations.id` values, not positions in `CitedAnswer.claims`, which shift. A figure names the
+claims it is evidence for. Nothing populates the field yet.
+
+### 23.4 `bioagents.export`
+
+`to_markdown`, `to_bibtex`, `to_ris` and `bibtex_keys`. One record per `Reference`. BibTeX keys are
+`bioagents-doc<document_id>`, stable across runs because they key on the document rather than the
+reference number, with numeric suffixes if a document appears twice.
+
+`Reference` holds only the formatted Nature-style string, not separate author, title and journal fields,
+so the exports carry that whole string as the title plus whatever DOI, PMID and year can be read from it
+unambiguously. Splitting a journal abbreviation from a title that contains a full stop is a guess, and is
+not made. Making these real bibliographic records means keeping the structured fields on `Reference` that
+`format_reference` already has in hand.
+
+### 23.5 Not settled
+
+Nothing wires `bioagents.export` into the HTTP API or the CLI. `answer_markdown` already reaches clients,
+because `api/runner._payload_of` dumps the whole result.
