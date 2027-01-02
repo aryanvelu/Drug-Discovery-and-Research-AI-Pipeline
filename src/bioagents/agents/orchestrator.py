@@ -60,9 +60,11 @@ import logging
 import math
 import re
 import threading
+import time
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -94,7 +96,11 @@ from bioagents.orchestrator.models import (
     _rates_for_prompt,
     call_cost_usd,
 )
+from bioagents.router.classify import select_specialists
+from bioagents.router.models import SpecialistShortlist
 from bioagents.singlecell.tools import round_for_display
+from bioagents.sources.cache import install_source_caches, pooled_source_cache
+from bioagents.sources.prefetch import MAX_PREFETCH_GENES, PREFETCH_SOURCES, GenePrefetch
 from bioagents.steplog import MemorySink, StepLogger
 from bioagents.steplog.record import utcnow
 from bioagents.tools import Tool, ToolContext, ToolRegistry
@@ -503,6 +509,16 @@ class OrchestratorReport(BaseModel):
     # Agent 18's items when its review completed (contract 19.13), blocker first; [] for an unreviewed report.
     # Each: statement_index, statement, check, severity, finding, required_fix, origin.
     review_items: list[dict[str, Any]] = []
+    # How long this run took, measured rather than asserted: the whole run, and the phases inside it
+    # (route, shortlist, plan, specialists, draft, review, render), longest first. A phase that did not
+    # run is absent rather than zero, and the phases do not add up to the whole: they are the parts worth
+    # naming, the specialists' phase covers several that overlap, and the prefetch has no phase at all
+    # because nothing waits for it.
+    wall_clock_s: float = 0.0
+    phase_seconds: dict[str, float] = {}
+    # The specialists the router proposed for this question, and why; [] when the plan was not narrowed.
+    specialist_shortlist: list[str] = []
+    shortlist_reason: str = ""
 
 
 # ================================================================== routing
@@ -655,8 +671,13 @@ def specialist_calls_that_fit(settings: Settings) -> int:
     return max(1, min(plan_task_cap(settings), room // TYPICAL_SPECIALIST_STEPS))
 
 
-def make_submit_plan_tool(sink: list[list[PlannedTask]]) -> Tool:
-    """Build `submit_plan`: check every task in code, store a passing plan, return the failures otherwise."""
+def make_submit_plan_tool(sink: list[list[PlannedTask]], allowed: frozenset[str] | None = None) -> Tool:
+    """Build `submit_plan`: check every task in code, store a passing plan, return the failures otherwise.
+
+    `allowed` is the shortlist the router proposed for this question, or None for every plannable agent
+    (which is what `PlanTaskInput.agent` already allows, so nothing is checked then). A task naming a
+    specialist outside the shortlist is a failure the planner is asked to fix, like any other.
+    """
 
     def run(args: BaseModel, ctx: ToolContext) -> dict[str, Any]:
         assert isinstance(args, SubmitPlanInput)
@@ -666,8 +687,16 @@ def make_submit_plan_tool(sink: list[list[PlannedTask]]) -> Tool:
             task, problem = check_plan_task(item)
             if problem is not None:
                 failures.append(f"task {index} ({item.agent}): {problem}")
-            elif task is not None:
-                planned.append(task)
+                continue
+            if task is None:
+                continue
+            # A refused task (it needs a cloud GPU) starts nothing, and the prompt asks for it to be listed
+            # so the report says so, so the shortlist does not apply to it -- only to work that would run.
+            if allowed is not None and task.refusal is None and item.agent not in allowed:
+                failures.append(f"task {index} ({item.agent}): this question needs "
+                                f"{', '.join(sorted(allowed))}; plan tasks only for those specialists")
+                continue
+            planned.append(task)
         if failures:
             return {"accepted": False, "failures": failures[:20], "note": "Nothing was stored. Fix and submit again."}
         sink.append(planned)
@@ -719,8 +748,36 @@ listed as not completed.
 - There is no cloud GPU. A task needing structure prediction (AlphaFold-Multimer, ColabFold and similar), \
 molecular dynamics or any GPU gets needs_cloud_gpu true and will be refused; still list it so the report says so.
 - topic is a short heading for the report section the task's findings go under.
+- When the user message names `specialists_you_may_use`, plan tasks only for those specialists: they are \
+the ones this question was judged to need, and submit_plan refuses any other.
 - If submit_plan returns accepted false, fix the failures and call it again; if accepted true, end your turn.
 """
+
+
+def _plan_specialists(prompt: str) -> dict[str, str]:
+    """The specialists PLAN_SYSTEM lists, each with the line that describes it to the planner.
+
+    Read out of the prompt rather than written again beside it: the shortlist call offers the planner's
+    own catalogue, so a specialist cannot be described one way to the model that chooses it and another
+    way to the model that plans it. The assert below is what makes that safe -- a specialist added to
+    `PlannableAgent` but not to the prompt (or renamed in one place) fails at import, loudly.
+    """
+    block = prompt.split("Specialists (agent field)", 1)[1].split("\nRules:", 1)[0]
+    catalogue: dict[str, str] = {}
+    for chunk in block.split("\n- ")[1:]:
+        head, _, described = chunk.partition(":")
+        catalogue[head.split(" ", 1)[0].strip()] = " ".join(described.split())
+    return catalogue
+
+
+# Every plannable specialist with its one-line description, for the shortlist call (contract 21.4's
+# router, used here for "which specialists", not "which kind of work").
+SPECIALIST_CATALOGUE: dict[str, str] = _plan_specialists(PLAN_SYSTEM)
+assert set(SPECIALIST_CATALOGUE) == PLANNABLE, (
+    "PLAN_SYSTEM must describe exactly the plannable specialists; "
+    f"missing {sorted(PLANNABLE - set(SPECIALIST_CATALOGUE))}, "
+    f"extra {sorted(set(SPECIALIST_CATALOGUE) - PLANNABLE)}"
+)
 
 
 # ================================================================== drafting
@@ -1230,11 +1287,52 @@ class _Run:
     blockers: list[str] = field(default_factory=list)
     review_verdict: str | None = None  # set only when agent 18's review completed (status ok)
     review_items: list[dict[str, Any]] = field(default_factory=list)
+    shortlist: SpecialistShortlist | None = None
+    source_db: Any = None  # the Postgres source cache this run installed, if it installed one
+    # Wall clock, in seconds: the whole run against `clock`, and one entry per phase (see `phase`).
+    clock: Callable[[], float] = time.monotonic
+    started_at: float = 0.0
+    timings: dict[str, float] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.started_at = self.clock()
+
+    @contextmanager
+    def phase(self, name: str) -> Iterator[None]:
+        """Add the seconds spent in this block to the phase called `name` (rule 6: measured, not asserted).
+
+        Timing only: an exception passes straight through, with the time up to it still recorded, because
+        a phase that failed after 30 s is exactly what a latency report needs to show.
+        """
+        started = self.clock()
+        try:
+            yield
+        finally:
+            self.timings[name] = self.timings.get(name, 0.0) + (self.clock() - started)
+
+    def with_timings(self, report: OrchestratorReport) -> OrchestratorReport:
+        """`report` with the wall clock and the phases as they stand now.
+
+        A report is built at the moment a phase ends, so the phase that produced it -- and the rendering
+        that saved it -- is not in its own numbers. This is applied once, where the run finishes, so the
+        report a caller sees carries every phase.
+        """
+        return report.model_copy(update={"wall_clock_s": round(self.clock() - self.started_at, 3),
+                                         "phase_seconds": self.phase_seconds()})
+
+    def phase_seconds(self) -> dict[str, float]:
+        """The phases measured so far, longest first, rounded to milliseconds."""
+        return {name: round(seconds, 3)
+                for name, seconds in sorted(self.timings.items(), key=lambda kv: -kv[1])}
 
     def report(self, status: ReportStatus, message: str, *, path: Path | None = None,
                ledger_ids: Sequence[int] = ()) -> OrchestratorReport:
         """The OrchestratorReport for the run's current state."""
         return OrchestratorReport(
+            wall_clock_s=round(self.clock() - self.started_at, 3),
+            phase_seconds=self.phase_seconds(),
+            specialist_shortlist=list(self.shortlist.agents) if self.shortlist is not None else [],
+            shortlist_reason=self.shortlist.reason if self.shortlist is not None else "",
             run_id=self.run_id, question=self.question, status=status, message=message, route=self.route,
             markdown_path=path, finalised=status == "ok" and path is not None, ledger_ids=list(ledger_ids),
             specialist_results=list(self.results), cost_usd=self.budget.cost_usd(), steps_used=self.budget.steps,
@@ -1499,6 +1597,24 @@ def _run_planned_concurrently(run: _Run, runnable: Sequence[PlannedTask]) -> boo
     return False
 
 
+def _log_prefetch(run: _Run, prefetch: GenePrefetch | None) -> None:
+    """Record what the prefetch managed while the report was planning and running (rule 6).
+
+    Read at the end rather than waited for: a job still running has simply not warmed its cache, and the
+    specialist that wanted it has already fetched for itself.
+    """
+    if prefetch is None:
+        return
+    outcomes = prefetch.outcomes
+    counts: dict[str, int] = {}
+    for outcome in outcomes:
+        counts[outcome.status] = counts.get(outcome.status, 0) + 1
+    run.log.log("guard", "prefetch", {"jobs": len(outcomes)},
+                output={"counts": counts,
+                        "sources": [f"{o.gene}/{o.source}: {o.status}" for o in outcomes]},
+                duration_ms=sum(o.duration_ms for o in outcomes))
+
+
 def _note_incomplete(run: _Run, topic: str, result: AgentResult) -> None:
     if result.error and "BudgetExceeded" in result.error:
         run.not_completed.append(f"{topic} ({result.agent}): stopped by the budget during the run")
@@ -1525,6 +1641,14 @@ def _verified_entries(run: _Run, ids: Iterable[int]) -> dict[int, LedgerEntry]:
 def _finish(run: _Run, status: ReportStatus, message: str, kept: Sequence[KeptSentence],
             entries: dict[int, LedgerEntry], *, banner: str | None, summary_fallback: str) -> OrchestratorReport:
     """Render and save the markdown for `status`; a failure to save is status error (logged)."""
+    with run.phase("render"):
+        return _render_and_save(run, status, message, kept, entries, banner=banner,
+                                summary_fallback=summary_fallback)
+
+
+def _render_and_save(run: _Run, status: ReportStatus, message: str, kept: Sequence[KeptSentence],
+                     entries: dict[int, LedgerEntry], *, banner: str | None,
+                     summary_fallback: str) -> OrchestratorReport:
     cited = {i for s in kept for i in s.ledger_ids}
     cited_entries = [entries[i] for i in sorted(cited)]
     chunk_docs, documents = load_reference_documents(run.env.conn_factory, cited_entries)
@@ -1591,7 +1715,8 @@ def _retraction_review(run: _Run, kept: Sequence[KeptSentence], entries: dict[in
 def _literature_route(run: _Run) -> OrchestratorReport:
     """Agent 2 alone: no plan, no synthesis; the report is agent 2's own verified claims."""
     task = SpecialistTask(agent="literature_qa", question=run.question)
-    result = _run_task(run, task, "Literature")
+    with run.phase("specialists"):
+        result = _run_task(run, task, "Literature")
     if result is None:
         run.not_completed.append("Literature (literature_qa): not started, the budget was reached")
         return _budget_stop(run, None, {})
@@ -1623,14 +1748,23 @@ def _literature_route(run: _Run) -> OrchestratorReport:
                    banner=banner, summary_fallback=fallback)
 
 
-def _plan(run: _Run) -> tuple[list[PlannedTask] | None, str]:
-    """(the checked plan, '') or (None, the loop's status: refused / budget / error)."""
+def _plan(run: _Run, shortlist: SpecialistShortlist | None = None) -> tuple[list[PlannedTask] | None, str]:
+    """(the checked plan, '') or (None, the loop's status: refused / budget / error).
+
+    A narrowed `shortlist` is both offered to the planner and enforced by `submit_plan`, and it caps the
+    number of tasks: planning four tasks over three shortlisted specialists would mean asking one of them
+    twice, which the plan has never allowed.
+    """
+    narrowed = shortlist.agents if shortlist is not None and shortlist.narrowed else ()
     cap = plan_task_cap(run.settings)
+    if narrowed:
+        cap = min(cap, len(narrowed))
     sink: list[list[PlannedTask]] = []
     registry = ToolRegistry()
-    registry.register(make_submit_plan_tool(sink))
+    registry.register(make_submit_plan_tool(sink, frozenset(narrowed) if narrowed else None))
     payload = round_for_display({
         "question": run.question, "max_tasks": cap,
+        **({"specialists_you_may_use": list(narrowed)} if narrowed else {}),
         "specialist_calls_that_fit": specialist_calls_that_fit(run.settings),
         "review_reserve_model_calls": run.settings.report_review_reserve_steps,
         "budget": {"max_usd": run.settings.report_max_usd, "max_model_calls": run.settings.report_max_steps,
@@ -1678,9 +1812,111 @@ def _review(run: _Run, kept: Sequence[KeptSentence], entries: dict[int, LedgerEn
     return _run_task(run, task, "Review")
 
 
+def genes_in_question(text: str, limit: int = MAX_PREFETCH_GENES) -> tuple[str, ...]:
+    """The gene-like symbols a question names, in the order it names them, at most `limit`.
+
+    The same `_GENE_LIKE` the sentence guard uses, so "gene-like" means one thing in this module. An
+    acronym that is not a gene (DNA, ALS) matches too, and costs one HGNC lookup that resolves nothing:
+    the prefetch is an optimisation, and a wrong candidate slows nothing down and claims nothing.
+    """
+    seen: list[str] = []
+    for token in _GENE_LIKE.findall(text):
+        if token not in seen:
+            seen.append(token)
+        if len(seen) >= max(0, limit):
+            break
+    return tuple(seen)
+
+
+def _install_source_cache(run: _Run) -> Any:
+    """Put the Postgres source cache behind this process's source clients; the cache, or None.
+
+    Called before the first specialist (and before the prefetch), because the client pool builds each
+    client once: a slot already filled keeps the client it was built with.
+    """
+    try:
+        db = pooled_source_cache(run.env.deps, run.env.conn_factory)
+        if db is None:
+            return None
+        slots = install_source_caches(run.env.deps, db)
+    except Exception as exc:  # noqa: BLE001 - the disk cache alone is the behaviour this replaces
+        _log.warning("the Postgres source cache was not installed (%s)", type(exc).__name__)
+        return None
+    # `installed_now` is empty for the second report of one process: the first one filled those slots, and
+    # the clients in them already read through this cache.
+    run.source_db = db
+    run.log.log("guard", "source_cache", {"slots": len(slots)},
+                output={"installed_now": list(slots), "available": db.available, "ttl_s": db.ttl_s})
+    return db
+
+
+def _purge_source_cache(run: _Run) -> None:
+    """Delete the source-cache rows past their lifetime, once, when the run is over (rule 6 logs it).
+
+    Nothing else deletes a row -- the lifetime only hides one from a read -- so without a caller the table
+    keeps every body ever fetched. The run that filled it is that caller: one indexed DELETE at the end,
+    after the report is saved, and `purge_expired` answers 0 rather than raising when the database is off.
+    """
+    db = run.source_db
+    if db is None:
+        return
+    deleted = db.purge_expired()
+    run.log.log("guard", "source_cache_purge", {"ttl_s": db.ttl_s}, output={"rows_deleted": deleted})
+
+
+def _start_prefetch(run: _Run, db: Any) -> GenePrefetch | None:
+    """Start fetching the sources of the genes the question names; the prefetch, or None if none started.
+
+    Returns at once: the fetching runs on its own threads while the shortlist and plan calls are made.
+
+    A run with no shared client pool prefetches nothing, which is why `db` (which the pool holds) decides
+    it. Every client the prefetch would build would then be a connection pool of its own that nothing
+    closes -- the leak ticket T8 exists to prevent -- and the specialists would not be reading through
+    the same clients anyway. The CLI and the API both own a pool; a test or a benchmark that builds
+    `Deps` without one therefore reaches no network here.
+    """
+    genes = genes_in_question(run.question)
+    if db is None or not genes:
+        return None
+    prefetch = GenePrefetch(run.env.deps, db=db)
+    started = prefetch.start(genes)
+    if not started:
+        return None
+    run.log.log("guard", "prefetch", {"genes": list(started)},
+                output={"sources": list(PREFETCH_SOURCES), "outcome": "started"})
+    return prefetch
+
+
+def _shortlist(run: _Run) -> SpecialistShortlist:
+    """Ask the router which specialists this question needs, and record what it answered."""
+    with run.phase("shortlist"):
+        shortlist = select_specialists(
+            run.question, run.llm, run.settings,
+            catalogue=SPECIALIST_CATALOGUE,
+            limit=specialist_calls_that_fit(run.settings),
+            step_logger=run.log,
+        )
+    run.shortlist = shortlist
+    run.log.log("guard", "shortlist", {"question": run.question},
+                output={"agents": list(shortlist.agents), "decided_by": shortlist.decided_by,
+                        "reason": shortlist.reason, "rejected": shortlist.rejected})
+    if shortlist.narrowed:
+        # The reader of the saved report has to know the fleet was narrowed: a specialist that was never
+        # planned produces no findings and no "not started" line of its own, so without this the report
+        # reads as the whole fleet's answer. Listed by name, with the reason the narrowing was made on.
+        rest = [name for name in SPECIALIST_CATALOGUE if name not in shortlist.agents]
+        run.not_completed.append(
+            f"Not planned ({', '.join(rest)}): this report was narrowed to "
+            f"{', '.join(shortlist.agents)} before planning. {_clip(shortlist.reason, 300)}")
+    return shortlist
+
+
 def _orchestrate(run: _Run) -> OrchestratorReport:
     """Plan, run the planned specialists (independent ones together, see `_waves`), draft, guard, review, save."""
-    plan, problem = _plan(run)
+    prefetch = _start_prefetch(run, _install_source_cache(run))
+    shortlist = _shortlist(run)
+    with run.phase("plan"):
+        plan, problem = _plan(run, shortlist)
     if plan is None:
         if problem == "budget":
             run.not_completed.append("Planning: stopped by the budget")
@@ -1695,10 +1931,12 @@ def _orchestrate(run: _Run) -> OrchestratorReport:
     if not runnable:
         return run.report("refused", "every planned task needs a cloud GPU, and none exists")
     stopped = False
-    if run.max_parallel > 1 and len(runnable) > 1:
-        stopped = _run_planned_concurrently(run, runnable)
-    else:
-        stopped = _run_planned_serially(run, runnable)
+    with run.phase("specialists"):
+        if run.max_parallel > 1 and len(runnable) > 1:
+            stopped = _run_planned_concurrently(run, runnable)
+        else:
+            stopped = _run_planned_serially(run, runnable)
+    _log_prefetch(run, prefetch)
     entries = _verified_entries(run, (i for r in run.results for i in r.ledger_ids))
     if stopped:
         run.not_completed += ["Synthesis by the report writer: not started, the budget was reached",
@@ -1709,7 +1947,8 @@ def _orchestrate(run: _Run) -> OrchestratorReport:
                        banner="No specialist produced verified evidence for this question; nothing is claimed.",
                        summary_fallback="No verified evidence was found for this question in the sources the "
                                         "specialists searched.")
-    draft, problem = _draft(run, entries, [p.topic for p in runnable])
+    with run.phase("draft"):
+        draft, problem = _draft(run, entries, [p.topic for p in runnable])
     if draft is None:
         if problem == "budget":
             run.not_completed += ["Synthesis by the report writer: stopped by the budget",
@@ -1724,7 +1963,8 @@ def _orchestrate(run: _Run) -> OrchestratorReport:
         return run.report("error", "every drafted sentence failed the citation guard; nothing could be reported")
     if not any(s.ledger_ids for s in kept):
         return run.report("error", "no kept sentence cites a ledger entry; nothing could be reported")
-    review = _review(run, kept, entries)
+    with run.phase("review"):
+        review = _review(run, kept, entries)
     if review is None:
         run.not_completed.append("Review by agent 18: not started, the budget was reached")
         return _budget_stop(run, kept, entries)
@@ -1808,14 +2048,17 @@ def write_report(
         return run.report("error", "the run id is not a UUID")
     try:
         with log.timed("guard", "report", {"question": text}) as step:
-            outcome = _route_and_run(run)
+            outcome = run.with_timings(_route_and_run(run))
             step.set_output({"status": outcome.status, "route": outcome.route, "cost_usd": outcome.cost_usd,
                              "steps": outcome.steps_used, "specialist_calls": outcome.specialist_calls,
+                             "wall_clock_s": outcome.wall_clock_s, "phase_seconds": outcome.phase_seconds,
+                             "shortlist": outcome.specialist_shortlist,
                              "path": str(outcome.markdown_path) if outcome.markdown_path else None})
+        _purge_source_cache(run)
         return outcome
     except Exception as exc:  # noqa: BLE001 - last-resort net: the type only, so a DSN cannot leak
         _log.exception("agent 19 failed unexpectedly")
-        return run.report("error", f"agent 19 failed ({type(exc).__name__})")
+        return run.with_timings(run.report("error", f"agent 19 failed ({type(exc).__name__})"))
 
 
 def _route_and_run(run: _Run) -> OrchestratorReport:
@@ -1824,7 +2067,8 @@ def _route_and_run(run: _Run) -> OrchestratorReport:
                                  "none exists, so it is refused")
         return run.report("refused", "the question needs a cloud GPU, and none exists")
     try:
-        route, why = route_question(run.question, llm=run.llm, settings=run.settings, log=run.log)
+        with run.phase("route"):
+            route, why = route_question(run.question, llm=run.llm, settings=run.settings, log=run.log)
     except BudgetExceeded:
         run.not_completed.append("Routing: stopped by the budget")
         return _budget_stop(run, None, {})

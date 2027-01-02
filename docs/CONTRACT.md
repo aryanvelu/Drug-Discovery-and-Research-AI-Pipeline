@@ -2749,3 +2749,110 @@ answer rather than the recovery path.
 one machine a caller can be refused by a busy one while another sits idle. It is retryable and nothing
 was started, and the wording says "this server" rather than "this service"; a front end that retried on
 it would close the gap, and none does.
+
+## 26. A faster report: a second source cache, per-gene prefetch, and a shortlist
+
+The aim is a report a researcher does not walk away from. Three changes, each measurable on its own, and
+one measurement so the claim is a number rather than an adjective.
+
+### 26.1 `source_cache` (migration 0013): the second cache, beside the first
+
+The owner's decision, in their words: "you can do two caches". `source_cache` does **not** replace the
+on-disk `HttpCache`; it sits behind it.
+
+* One row per (`source`, `cache_key`): `source` is the cache directory the body belongs to (`ctgov`,
+  `chembl`, `opentargets`, `string`, `reactome`, `variants`, `gnomad`, `genomics`, `identity`) and
+  `cache_key` is the same SHA-256 of the request URL that names the file on disk, credential and contact
+  parameters removed before hashing. A row and a file are the same body under the same name.
+* `gene` is the gene a prefetch was fetching when the body arrived, for reading the table, not for lookup.
+* `sources.cache.TieredCache` is what a client is given in place of an `HttpCache`: `read` asks the disk,
+  then the database, and writes a body the database answered back to the disk; `write` stores in both.
+* Mutable, like the rate-limit tables of 0011: no `forbid_change()`. Nothing in it is evidence -- a claim
+  still cites a chunk -- so it can be truncated without losing a fact.
+* **Lifetime 24 h, uncalibrated** (`SOURCE_CACHE_TTL_S`, `docs/ACCURACY.md` §7.13). It is the shortest of
+  the on-disk lifetimes of §7.12 on purpose, so the database cannot serve a body the disk cache would have
+  expired. Nobody has measured how often these sources change.
+* `install_source_caches` fills the HTTP client pool's slots with tiered-cached clients before the first
+  specialist asks for one. The pool builds each client once, so a slot an earlier command already filled
+  keeps its own client: the cache underneath a live client is never swapped.
+* A run with no pool keeps the disk cache alone, and so does a run whose database cannot be reached: a
+  **connect** that fails switches the cache off for the process after one logged warning, rather than
+  paying the connect timeout again on every request.
+* A failing **statement** is not the same thing, because this object outlives a run -- on the API it lives
+  as long as the process, and the ordinary reason a statement fails is a connection that died while the
+  machine idled. So a statement is retried once on a fresh connection, and only a second failure pauses
+  the cache, for `FAILURE_PAUSE_S` (60 s), after which it tries again by itself. A cache that gave up on
+  the first dead connection would be off for the life of the machine with nothing but `available: false`
+  in a step log to say so.
+* The connection is opened outside the data lock, and a caller that finds another thread already opening
+  one takes a cache miss instead of queueing behind it: a connect is a network round trip, and a report
+  with several specialists in flight must not have them all waiting on one.
+* `purge_expired()` is called once by every report, after it is saved: the lifetime only hides a row from
+  a read, so without a caller the table keeps every body ever fetched. A body over `MAX_CACHED_BODY_BYTES`
+  (8 MiB) is not stored at all.
+
+### 26.2 Per-gene prefetch
+
+`sources.prefetch.GenePrefetch` starts fetching the gene-keyed sources of the genes a question names
+(`orchestrator.genes_in_question`, at most `MAX_PREFETCH_GENES` = 3) as the orchestrated route begins, on
+one daemon thread per gene, and the report never waits for it. Each job is the specialist's own call made
+early: same pooled client, same data-layer function, same guards, and the result thrown away -- the cache
+entry is the product. `identity` resolves first because the other four need its identifiers
+(`opentargets`, `reactome`, `chembl`, `string`).
+
+ClinicalTrials.gov (keyed by a spelled-out disease), gnomAD and the variant normalisers (keyed by a
+variant) and GEO/GTEx (keyed by a dataset) are **not** prefetched: a gene symbol does not supply their
+arguments. They read and write `source_cache` like everything else, so a second question about the same
+gene still reuses what the first one fetched for itself.
+
+A prefetch runs only when the run owns a shared client pool. Without one, every client it built would be
+a connection pool nothing closes (the leak T8 exists to prevent) and the specialists would not be reading
+through those clients anyway.
+
+### 26.3 The router chooses the specialists (`router.select_specialists`)
+
+Agent 19 used to hand its planner all twelve plannable specialists and a budget that fits about three.
+Now one triage call on `Settings.agent_model` -- the routing model, not the report model -- returns the
+specialists the question needs, from the planner's **own** catalogue (`SPECIALIST_CATALOGUE`, parsed out of
+`PLAN_SYSTEM` so a specialist cannot be described one way to the model that chooses it and another way to
+the model that plans it).
+
+* Every name is checked against the candidates the caller offered. **One invented name makes the whole
+  reply unusable** and the plan is not narrowed: keeping the rest would narrow a plan on the strength of
+  an answer code has already judged wrong, with the model's own ranking disturbed. A repeat is named once,
+  and a list longer than the limit is trimmed in code.
+* The limit is `specialist_calls_that_fit(settings)` -- 3 at the default budget.
+* A shortlist is both given to the planner (`specialists_you_may_use`) and enforced by `submit_plan`,
+  which returns a task naming anyone else as a failure to fix. It also caps `max_tasks` at the shortlist's
+  length: planning more would ask one specialist twice. A task that needs a cloud GPU is exempt: it starts
+  nothing, and the prompt asks for it to be listed so the report discloses it.
+* A narrowed report **says so in the report**: the specialists that were never planned are listed under
+  Not completed with the router's reason. A specialist that was never planned produces no findings and no
+  line of its own, so without that the file reads as the whole fleet's answer.
+* **Code never narrows on its own.** A refusal, a missing tool call, only invented names or a failed call
+  all leave the plan unnarrowed -- every plannable specialist, exactly as before -- because narrowing is
+  the direction that can drop the specialist that mattered.
+
+### 26.4 Per-run timing
+
+`OrchestratorReport.wall_clock_s` and `phase_seconds` (`route`, `shortlist`, `plan`, `specialists`,
+`draft`, `review`, `render`; longest first) are measured by `_Run.phase` and logged on the run's `report`
+step. They are measurements of one run, not a benchmark: the phases do not add up to the whole, and the
+`specialists` phase covers several that overlap.
+
+`python -m bioagents.bench.report_latency --routing` runs two full reports through the real agent 19 -- one
+whose plan the router narrowed and one it did not -- against a fake model that waits a fixed time before
+each call, and prints each one's wall clock against a target and where it went. No network, no database,
+no model, no money.
+
+### 26.5 What this did not reach
+
+The owner asked for a full report in under 45 s. It is not reachable by these three changes, and the
+measurement says why: a report's wall clock is a chain of sequential model calls, and at the ~8 s a call
+that `docs/BENCHMARKS.md` §14.1 derives, the calls that cannot overlap -- the shortlist, two planning
+calls, two drafting calls and the review, before any specialist runs -- already come to about 48 s. The
+specialists themselves add at least two waves of 6-11 calls each, because the budget's first wave is one
+specialist alone by design (20.8). The shortlist cuts model calls and cost; with 9-call specialists the
+step reserve was already stopping the report at two specialists, so what the shortlist changes there is
+*which* two, and that the report no longer lists four planned tasks as never started. The numbers are in
+`docs/BENCHMARKS.md` §15.
