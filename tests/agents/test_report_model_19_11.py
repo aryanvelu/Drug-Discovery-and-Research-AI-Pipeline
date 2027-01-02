@@ -211,7 +211,8 @@ def test_an_unknown_report_model_fails_closed_before_any_request(tmp_path, monke
     report = w.run()
     assert w.fake.requests == [] and w.agents_called == []
     assert report.status == "budget_stopped" and "cost unknown" in (report.budget_stop_reason or "")
-    assert report.cost_usd == 0.0 and report.steps_used == 0
+    # One step: the shortlist call, which runs on the agent model. Nothing was sent on the unpriced one.
+    assert report.cost_usd == 0.0 and report.steps_used == 1
 
 
 def test_removing_sonnet_from_the_price_table_fails_closed(tmp_path, monkeypatch) -> None:
@@ -231,7 +232,8 @@ def test_removing_sonnet_from_the_price_table_fails_closed(tmp_path, monkeypatch
     # refused for the right reason: the planner's own model has no price, not some later limit
     reason = report.budget_stop_reason or ""
     assert "cost unknown" in reason and SONNET in reason
-    assert report.cost_usd == 0.0 and report.steps_used == 0
+    # One step: the shortlist call on the agent model, which is still priced. Nothing on Sonnet.
+    assert report.cost_usd == 0.0 and report.steps_used == 1
 
 
 def test_removing_only_the_superseded_sonnet_price_changes_nothing(tmp_path, monkeypatch) -> None:

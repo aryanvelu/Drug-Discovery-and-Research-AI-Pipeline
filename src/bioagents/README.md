@@ -13,6 +13,8 @@ The application code. Run it with `python -m bioagents <command>` (see the top-l
 | `steplog/` | Logs every step (tool, inputs, duration, output) and hides secrets in the log |
 | `dossier/` | The append-only gene dossier and per-gene evidence graph |
 | `db/` | Postgres connection and SQL migrations |
+| `sources/` | The Postgres cache of external source responses, and per-gene prefetch |
+| `router/` | Which kind of work a question needs, and which specialists a report needs |
 | `config.py`, `cli.py` | Settings from `.env`; the command-line interface |
 
 **Agents** (`agents/` holds each agent's loop; the data layer it calls is its own package)

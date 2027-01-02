@@ -106,9 +106,10 @@ def test_the_fourth_specialist_is_skipped_and_drafting_and_review_still_run(tmp_
     assert any(item.startswith("Targets (targets): not started") and "step reserve" in item
                and "drafting and review" in item for item in report.not_completed), report.not_completed
     assert report.status == "ok" and report.finalised and report.budget_stop_reason is None
-    assert report.steps_used == 2 + 3 * STEPS_EACH + 2 + STEPS_EACH  # planning, three specialists, draft, review
+    # the shortlist, planning, three specialists, the draft and the review
+    assert report.steps_used == 1 + 2 + 3 * STEPS_EACH + 2 + STEPS_EACH
     assert report.steps_used <= 40
-    assert len(w.fake.requests) == report.steps_used
+    assert len(w.fake.requests) == report.steps_used - 1  # the shortlist call is answered off-script
 
 
 def test_without_the_step_reserve_the_review_is_starved(tmp_path, monkeypatch) -> None:
