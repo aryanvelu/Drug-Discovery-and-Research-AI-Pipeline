@@ -107,6 +107,8 @@ class CitedAnswer(BaseModel):
     claims: list[VerifiedClaim] = []
     dropped: list[DroppedClaim] = []
     references: list[Reference] = []
+    #: The answer as prose, built in code from `claims` alone by `bioagents.agents.compose`.
+    answer_markdown: str = ""
 
 
 class Entity(BaseModel):
