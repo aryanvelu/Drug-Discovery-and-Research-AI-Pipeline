@@ -5,7 +5,7 @@ import Link from "next/link";
  *
  * It exists because of a plain complaint: a visitor could not tell what the product was. The page is
  * prose and a table. It imports no fixture, calls no API and attaches no key, which is why
- * `lib/session.ts` lists it as an open path — requiring a password to read "here is what this does"
+ * `lib/routes.ts` lists it as an open path — requiring an account to read "here is what this does"
  * is friction in front of something free. `tests/demo-mode.test.ts` holds it to that exemption
  * rather than granting it: the page walk asserts this file contains no `callApi`, no `ResultView`
  * and no fixture import, so the exemption is checked instead of trusted.

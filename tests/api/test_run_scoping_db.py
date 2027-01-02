@@ -2,8 +2,12 @@
 
 Ticket T19. The access control is a predicate in SQL, not a branch in Python:
 
-    app.py:_RUN_SQL   SELECT ... FROM runs WHERE id = %s::uuid AND config->>'api_caller' = %s
-    runner.py         UPDATE runs SET config = config || %s WHERE id = %s::uuid
+    app.py:_RUN_BY_KEY_SQL  SELECT ... WHERE id = %s::uuid AND user_id IS NULL AND config->>'api_caller' = %s
+    runner.py               UPDATE runs SET config = config || %s, user_id = %s WHERE id = %s::uuid
+
+`user_id IS NULL` is the half that keeps a machine key out of a signed-in person's runs: a key reads
+only rows that belong to no person. The person's own half is `_RUN_BY_USER_SQL`, whose isolation is
+proved in `test_run_user_scoping_db.py` -- in the database's own row-level security as well as here.
 
 Until this file existed that SQL had never been executed by a database. Reading the schema and
 concluding that `config` is JSONB and `->>` is valid is reasoning, not a run: an access control that
@@ -398,8 +402,8 @@ def test_a_malformed_run_id_is_refused_by_the_endpoint_before_any_sql_runs(
 # ------------------------------------------------------------------------------- the mutation harness
 #
 # Proof that the checks above bite. The predicate is replaced with `monkeypatch.setattr` rather than by
-# editing app.py, which a test-writer may not do; `read_run` reads `_RUN_SQL` from its module globals at
-# call time, so patching that name is exactly as effective as editing the line.
+# editing app.py, which a test-writer may not do; `read_run` reads `_RUN_BY_KEY_SQL` from its module
+# globals at call time, so patching that name is exactly as effective as editing the line.
 
 #: A failing pytest assertion arrives as AssertionError (or Failed, from pytest.raises).
 FAILURES = (AssertionError, pytest.fail.Exception)
@@ -407,7 +411,7 @@ FAILURES = (AssertionError, pytest.fail.Exception)
 # MUTATION 1: the caller predicate is gone. `%s::text IS NOT NULL` is always true and consumes the
 # second parameter, which is what makes it the behaviour of a query with no predicate at all:
 #
-#   - FROM runs WHERE id = %s::uuid AND config->>'api_caller' = %s
+#   - FROM runs WHERE id = %s::uuid AND user_id IS NULL AND config->>'api_caller' = %s
 #   + FROM runs WHERE id = %s::uuid AND %s::text IS NOT NULL
 UNSCOPED_SQL = (
     "SELECT id::text AS id, agent, model, status, started_at, finished_at, output "
@@ -417,10 +421,11 @@ UNSCOPED_SQL = (
 # MUTATION 2: the plausible "be kind to CLI runs" change -- show a run nobody owns to anyone who asks.
 # It is the exact change the owner declined on 2026-12-29, and it leaves assertion 1 passing.
 #
-#   + FROM runs WHERE id = %s::uuid AND (config->>'api_caller' = %s OR config->>'api_caller' IS NULL)
+#   + ... AND user_id IS NULL AND (config->>'api_caller' = %s OR config->>'api_caller' IS NULL)
 FAIL_OPEN_SQL = (
     "SELECT id::text AS id, agent, model, status, started_at, finished_at, output "
-    "FROM runs WHERE id = %s::uuid AND (config->>'api_caller' = %s OR config->>'api_caller' IS NULL)"
+    "FROM runs WHERE id = %s::uuid AND user_id IS NULL "
+    "AND (config->>'api_caller' = %s OR config->>'api_caller' IS NULL)"
 )
 
 
@@ -428,7 +433,7 @@ def test_dropping_the_caller_predicate_is_caught(
     client: TestClient, seeded: SeededRuns, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Unscope the query and both access-control checks must fail, while the twin still passes."""
-    monkeypatch.setattr(app_module, "_RUN_SQL", UNSCOPED_SQL)
+    monkeypatch.setattr(app_module, "_RUN_BY_KEY_SQL", UNSCOPED_SQL)
 
     with pytest.raises(FAILURES) as foreign:
         assert_another_keys_run_is_indistinguishable_from_an_unknown_id(client, seeded)
@@ -450,7 +455,7 @@ def test_showing_an_unowned_run_to_everyone_is_caught(
     If assertion 3 were really just a restatement of assertion 1, this mutation would break both or
     neither, and the fail-closed rule would have no test of its own.
     """
-    monkeypatch.setattr(app_module, "_RUN_SQL", FAIL_OPEN_SQL)
+    monkeypatch.setattr(app_module, "_RUN_BY_KEY_SQL", FAIL_OPEN_SQL)
 
     with pytest.raises(FAILURES) as untagged:
         assert_a_row_with_no_api_caller_is_invisible_to_everyone(client, seeded)
@@ -462,7 +467,8 @@ def test_showing_an_unowned_run_to_everyone_is_caught(
 
 def test_the_mutation_harness_restored_the_real_query(client: TestClient, seeded: SeededRuns) -> None:
     """After the mutations, the shipped predicate must be back -- or this file poisons the suite."""
-    assert "config->>'api_caller' = %s" in app_module._RUN_SQL
+    assert "config->>'api_caller' = %s" in app_module._RUN_BY_KEY_SQL
+    assert "user_id IS NULL" in app_module._RUN_BY_KEY_SQL
     assert_another_keys_run_is_indistinguishable_from_an_unknown_id(client, seeded)
     assert_a_row_with_no_api_caller_is_invisible_to_everyone(client, seeded)
     assert client.get(f"/v1/runs/{seeded.owned_by_a}", headers=AUTH).status_code == 200

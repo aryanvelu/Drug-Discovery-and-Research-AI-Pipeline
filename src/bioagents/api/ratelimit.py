@@ -330,6 +330,18 @@ DELETE FROM rate_limit_run_slots
 USER_BUCKET_PREFIX: Final = "clerk:"
 
 
+def user_label(user_id: str | None) -> str:
+    """How a signed-in person is written in a log line and in `runs.config.api_caller`.
+
+    The same spelling as their bucket key, but a separate function on purpose: the run row is a record
+    and the bucket is a counter, and a change made to the prefix for the limiter's sake must not
+    silently rewrite what past and future run rows say.
+    """
+    if user_id is None or not user_id.strip():
+        raise ValueError("a user label needs a user id")
+    return f"{USER_BUCKET_PREFIX}{user_id.strip()}"
+
+
 def bucket_key(*, api_key_name: str | None, user_id: str | None) -> str:
     """The key this caller's allowance is counted under: the signed-in person, or else the API key.
 
@@ -568,6 +580,7 @@ __all__ = [
     "ENV_RATE_PER_MINUTE",
     "UNAVAILABLE_RETRY_AFTER_S",
     "USER_BUCKET_PREFIX",
+    "user_label",
     "bucket_key",
     "Limiter",
     "PostgresRateLimiter",

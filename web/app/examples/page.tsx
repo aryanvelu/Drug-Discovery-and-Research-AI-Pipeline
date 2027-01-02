@@ -14,7 +14,7 @@ import { isArray, isClaim, isRecord } from "@/lib/types";
  * following a link gets the gallery, a researcher at the workbench never sees a word about fixtures.
  * A `demoMode()` call here could only make the page lie in one of the two modes.
  *
- * It reaches no API, attaches no key and can spend nothing, which is why `lib/session.ts` lists it as
+ * It reaches no API, attaches no key and can spend nothing, which is why `lib/routes.ts` lists it as
  * an open path alongside `/api/health`. `tests/routes-guarded.test.ts` asserts the no-`callApi`,
  * no-`BIOAGENTS_API_KEY` half of that claim structurally, so it stays true rather than being merely
  * stated here.

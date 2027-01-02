@@ -1,18 +1,21 @@
+import { ClerkProvider, Show, SignInButton, SignUpButton, UserButton } from "@clerk/nextjs";
 import type { Metadata } from "next";
 import { Inter } from "next/font/google";
-import { cookies } from "next/headers";
+import { Suspense } from "react";
 import { SiteFooter } from "@/components/brand/SiteFooter";
 import { SiteHeader } from "@/components/brand/SiteHeader";
 import { demoMode } from "@/lib/demo";
-import { SESSION_COOKIE, sessionConfig, verifyToken } from "@/lib/session";
 import "./globals.css";
 
 /**
  * The shell every page is rendered inside.
  *
- * It is a server component, which is what lets it ask two questions once, on the server, and hand
- * the answers down as props: whether anyone is signed in (so the header shows sign-out only when
- * there is something to sign out of), and whether this deployment has a backend at all.
+ * It is a server component, which is what lets `<ClerkProvider>` wrap the app and the account
+ * controls decide for themselves what to show: `<Show when="signed-out">` offers sign-in and sign-up,
+ * `<Show when="signed-in">` shows Clerk's own account menu. Nothing here reads the session by hand.
+ *
+ * `<Suspense>` around them is what Clerk's documentation asks for: `<Show>` reads the request, and in
+ * an app using Cache Components an unwrapped read fails the build.
  *
  * **There is no demonstration banner here, and that is deliberate.** An earlier version put a
  * standing "sample output" band above the fold of every page, including the live one. It was the
@@ -61,34 +64,47 @@ export const metadata: Metadata = {
   },
 };
 
-/** Whether the request carries a valid session. Read here so the header never guesses. */
-async function signedIn(): Promise<boolean> {
-  const config = sessionConfig();
-  if (!config.ok) return false;
-  const token = (await cookies()).get(SESSION_COOKIE)?.value;
-  if (!token) return false;
-  // (secret, token), in that order. Both parameters are strings, so passing them the wrong way
-  // round type-checks cleanly and fails silently: a real secret contains no ".", so the token
-  // split yields one part, every session reads as invalid, and the sign-out button never appears
-  // for anyone who is in fact signed in.
-  const checked = await verifyToken(config.secret, token);
-  return checked.ok;
+/**
+ * Sign-in and sign-up, or the account menu: Clerk picks which from the request's own session.
+ *
+ * In demo mode there is nothing to sign in to -- no route can reach the agent API or spend a cent --
+ * so the header carries no account controls at all rather than offering a sign-in that buys nothing.
+ */
+function AccountControls() {
+  if (demoMode().demo) return null;
+  return (
+    <Suspense>
+      <Show when="signed-out">
+        <SignInButton>
+          <button type="button" className="btn btn-secondary px-2.5 py-1.5 text-xs">
+            Sign in
+          </button>
+        </SignInButton>
+        <SignUpButton>
+          <button type="button" className="btn btn-primary px-2.5 py-1.5 text-xs">
+            Create account
+          </button>
+        </SignUpButton>
+      </Show>
+      <Show when="signed-in">
+        <UserButton />
+      </Show>
+    </Suspense>
+  );
 }
 
-export default async function RootLayout({ children }: { children: React.ReactNode }) {
-  // In demo mode nothing is signed in to, so the header's sign-out would have nothing to clear.
-  const demo = demoMode().demo;
-  const authed = demo ? false : await signedIn();
-
+export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en" className={inter.variable}>
       <body className="min-h-screen bg-page">
-        <a href="#main" className="visually-hidden">
-          Skip to the main content
-        </a>
-        <SiteHeader signedIn={authed} />
-        <main id="main">{children}</main>
-        <SiteFooter />
+        <ClerkProvider>
+          <a href="#main" className="visually-hidden">
+            Skip to the main content
+          </a>
+          <SiteHeader accountControls={<AccountControls />} />
+          <main id="main">{children}</main>
+          <SiteFooter />
+        </ClerkProvider>
       </body>
     </html>
   );

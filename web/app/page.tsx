@@ -24,19 +24,18 @@ export const dynamic = "force-dynamic";
  *
  * **Who sees this page with no session, and what they are shown.**
  *
- * This was decided by reading `middleware.ts` and `lib/session.ts` rather than by guessing, because
+ * This was decided by reading `proxy.ts` and `lib/routes.ts` rather than by guessing, because
  * the answer is narrower than it looks:
  *
- *  * `middleware.ts` matches everything except Next's static output, so a browser navigation to `/`
+ *  * `proxy.ts` matches everything except Next's static output, so a browser navigation to `/`
  *    goes through it.
- *  * With demo mode **off**, the middleware calls `authorize({pathname: "/"})`. `isOpenPath("/")` is
- *    false — `/` is not in `OPEN_PATHS`, which holds `/api/health`, the two auth routes, `/login`,
- *    `/about` and `/examples` — so a request with no valid session cookie is **redirected to
- *    `/login`** (the non-API branch of the refusal). Whether the deployment is unconfigured or merely
- *    unauthenticated, the visitor never reaches this component.
- *  * With demo mode **on**, the middleware returns `NextResponse.next()` before it asks anything, so
- *    every visitor reaches this page, and none of them is signed in: `app/layout.tsx` hands the header
- *    `signedIn: false` unconditionally in demo mode, because there is nothing to sign in to.
+ *  * With demo mode **off**, the middleware asks `isOpenPath("/")`, which is false — `/` is not in
+ *    `OPEN_PATHS`, which holds `/api/health`, the sign-in and sign-up pages, `/about` and
+ *    `/examples` — so a request from nobody is **redirected to `/sign-in`** (the non-API branch of
+ *    the refusal) and the visitor never reaches this component.
+ *  * With demo mode **on**, the middleware returns before it asks anything, so every visitor reaches
+ *    this page, and none of them is signed in: `app/layout.tsx` renders no account controls at all in
+ *    demo mode, because there is nothing to sign in to.
  *
  * So "a visitor with no session" and "a visitor to the demo deployment" are the same person, and the
  * live deployment has no signed-out state for `/` at all. The landing introduction below is therefore

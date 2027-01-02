@@ -116,7 +116,8 @@ class GatedRunner(AgentRunner):
                          embedder_factory=_no_embedder, curate=False)
         self.ran: list[str] = []
 
-    def _create_run_row(self, agent: str, inputs: dict[str, Any], caller: str) -> str | None:
+    def _create_run_row(self, agent: str, inputs: dict[str, Any], caller: str,
+                        user_id: str | None = None) -> str | None:
         return "00000000-0000-0000-0000-000000000001"
 
     def _finish_run_row(self, run_id: str, status: str, output: dict[str, Any]) -> None:
@@ -128,7 +129,8 @@ class GatedRunner(AgentRunner):
         memory = MemorySink()
         return StepLogger(run_id=run_id or "stub", sinks=[memory]), memory, None
 
-    def _run_ask(self, payload: Any, *, caller: str, on_run_id: Any) -> Any:
+    def _run_ask(self, payload: Any, *, caller: str, user_id: str | None = None,
+                 on_run_id: Any = None) -> Any:
         self.ran.append("ask")
         return runner_module.RunOutcome(agent="ask", status="ok", result={}, usage=self._empty_usage(),
                                         run_id=None)

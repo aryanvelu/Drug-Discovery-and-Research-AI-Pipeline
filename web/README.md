@@ -30,20 +30,19 @@ fixture generator `src/bioagents/bench/demo_fixtures.py`, which writes `web/demo
 ```bash
 cd web
 npm ci
-cp .env.example .env.local      # then fill in every value, including the two UI_* secrets
-npm run dev                     # http://localhost:3000, then sign in at /login
+cp .env.example .env.local      # then fill in every value, including the two Clerk keys
+npm run dev                     # http://localhost:3000, then sign in at /sign-in
 ```
 
 For the **whole stack** on one machine — Postgres in Docker, the migrations, the FastAPI service and
-this UI calling the real agents through a real session — follow [`docs/LOCAL_DEV.md`](../docs/LOCAL_DEV.md),
+this UI calling the real agents as a real signed-in account — follow [`docs/LOCAL_DEV.md`](../docs/LOCAL_DEV.md),
 which also states the one blocker that stops a run finishing today.
 
 `npm run build` produces the production build, `npm run typecheck` runs `tsc --noEmit`, and
 `npm test` runs the suite (see [Tests](#tests)).
 
-`npm run dev` serves a non-`Secure` session cookie so sign-in works over plain http on localhost. A
-production build (`npm run start`) always marks it `Secure`, so signing in against `http://localhost`
-with `next start` will not work in a browser — use `npm run dev` locally, or a real https origin.
+A Clerk **development** instance (`pk_test_` / `sk_test_` keys) is the one to use on localhost: it
+accepts `http://localhost:3000` as an origin. The production instance expects your real https domain.
 
 ## Configuration
 
@@ -52,21 +51,23 @@ with `next start` will not work in a browser — use `npm run dev` locally, or a
 | `NEXT_PUBLIC_API_BASE_URL` | server (route handlers) | Origin of the FastAPI service. Public by design — it is a URL, not a secret. |
 | `API_BASE_URL` | server only, optional | Overrides the above, so a deployment can point the server at a private hostname the browser never sees. |
 | `BIOAGENTS_API_KEY` | server only | Sent as `Authorization: Bearer <key>`. **Never** prefix this with `NEXT_PUBLIC_`: that prefix inlines a value into JavaScript served to every visitor. |
-| `UI_ACCESS_PASSWORD` | server only | The shared password a person types on `/login`. Required: with it unset, every paid route answers 503. |
-| `UI_SESSION_SECRET` | server only | HMAC key the session cookie is signed with. Required. Not the same value as the password; changing it signs everyone out. |
+| `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` | server and browser | Identifies the Clerk instance. Public by design. Required: with it unset, nobody can sign in and every paid route refuses. |
+| `CLERK_SECRET_KEY` | server only | Clerk's secret key. Required. **Never** prefix it with `NEXT_PUBLIC_`. |
+| `NEXT_PUBLIC_CLERK_SIGN_IN_URL` / `..._SIGN_UP_URL` | server and browser | `/sign-in` and `/sign-up`, so Clerk sends people to this app's own pages rather than Clerk-hosted ones. |
+| `NEXT_PUBLIC_CLERK_SIGN_IN_FALLBACK_REDIRECT_URL` / `..._SIGN_UP_...` | server and browser | Where to land after signing in when the request carried no return URL. |
+| `CLERK_AUTHORIZED_PARTIES` | server only, optional | Comma-separated origins allowed to mint session tokens for this app, passed to `clerkMiddleware` as `authorizedParties`. Set the same value on the Python API. |
 | `DEMO_MODE` | server only | `1` turns on [demo mode](#demo-mode-the-0-deployment): committed sample outputs, no backend call, no sign-in, no spend. `0` forces the live mode even with nothing configured. Unset means "demo if there is no backend to call". |
 
-In demo mode **none of the four variables above is used**: no API URL, no key, no password, no
-session secret. That is the whole point — there is nothing to protect, because nothing can be spent.
+In demo mode **none of the variables above is used**: no API URL, no key and no Clerk instance.
+That is the whole point — there is nothing to protect, because nothing can be spent.
 
 On Vercel, set all of them under Project → Settings → Environment Variables. Only the
-`NEXT_PUBLIC_` one is exposed to the browser. Generate the two secrets with
-`python3 -c "import secrets; print(secrets.token_urlsafe(32))"`; each must be at least 16
-characters or the app refuses to let anyone in.
+`NEXT_PUBLIC_` ones are exposed to the browser; `CLERK_SECRET_KEY` must never be given that prefix.
+Both Clerk keys come from the Clerk dashboard's API keys page — `pk_test_`/`sk_test_` for a
+development instance, `pk_live_`/`sk_live_` for a production one.
 
-> Middleware on Vercel reads these at request time, but the edge bundle is built per deployment:
-> after **changing** either value in the project settings, redeploy so the running middleware picks
-> it up.
+> The proxy on Vercel reads these at request time, but its bundle is built per deployment: after
+> **changing** any of them in the project settings, redeploy so the running proxy picks them up.
 
 ## Deploying to Vercel
 
@@ -100,9 +101,8 @@ previews to work the same way):
 DEMO_MODE = 1
 ```
 
-Set **none** of `NEXT_PUBLIC_API_BASE_URL`, `API_BASE_URL`, `BIOAGENTS_API_KEY`,
-`UI_ACCESS_PASSWORD` or `UI_SESSION_SECRET`. There is no backend to point at, no key to attach and
-nothing to sign in to. **It costs nothing**: Vercel's free tier serves it, there is no Postgres, no
+Set **none** of `NEXT_PUBLIC_API_BASE_URL`, `API_BASE_URL`, `BIOAGENTS_API_KEY` or the Clerk keys.
+There is no backend to point at, no key to attach and nothing to sign in to. **It costs nothing**: Vercel's free tier serves it, there is no Postgres, no
 embedding model and no Anthropic call, and no request from it can spend a cent. Deploy and open the
 URL — `/examples` lists the six sample runs with the notice that says what they are, and `/about`
 explains what the pipeline does. Neither needs a sign-in.
@@ -113,21 +113,21 @@ if someone later adds an API URL without meaning to make the deployment live.
 
 ### Option B — live, against a real backend
 
-Set `NEXT_PUBLIC_API_BASE_URL` (or `API_BASE_URL`), `BIOAGENTS_API_KEY`, `UI_ACCESS_PASSWORD` and
-`UI_SESSION_SECRET` as described under [Configuration](#configuration), and leave `DEMO_MODE` unset.
+Set `NEXT_PUBLIC_API_BASE_URL` (or `API_BASE_URL`), `BIOAGENTS_API_KEY` and the Clerk variables as
+described under [Configuration](#configuration), and leave `DEMO_MODE` unset.
 Read the release blocker in `docs/DEPLOY.md` section 6 first: the spend ceiling on the Anthropic key
 is still the owner's to set and nothing in this repository substitutes for it.
 
-Changing `DEMO_MODE` (like changing either secret) needs a **redeploy**, because the middleware
-bundle is built per deployment.
+Changing `DEMO_MODE` (like changing any Clerk key) needs a **redeploy**, because the proxy bundle is
+built per deployment.
 
 The Python service is deployed separately (Fly.io / Render) and only needs to accept requests from
 this app's server, not from browsers — all traffic to it originates server-side.
 
 Keeping the key server-side is a statement about where the key lives, not on its own a security
 control: it stops the key being *stolen*, not a stranger *spending* it. The door that stops the
-spending is described in [Access control](#access-control) below, and it is why
-`UI_ACCESS_PASSWORD` and `UI_SESSION_SECRET` are not optional.
+spending is described in [Access control](#access-control) below, and it is why the Clerk keys are
+not optional.
 
 Access control is one half of the release blocker in `docs/DEPLOY.md` section 6. **The other half
 is still open and only the owner can do it: set a spend ceiling and a billing alert on the
@@ -215,15 +215,15 @@ front of a portfolio piece that cannot spend anything is friction, not security.
 
 The door is not weakened, and that is checked rather than asserted:
 
-* `requireSession()` is still called in **every** paid route handler. The demo branch sits *in front
+* `requireUser()` is still called in **every** paid route handler. The demo branch sits *in front
   of* it and returns early; it never replaces it. With `DEMO_MODE` off and a backend configured, the
   behaviour is exactly what it was before demo mode existed — `curl` still gets `401`.
 * `tests/routes-guarded.test.ts` enumerates `app/api/` on disk and fails if a route that can reach
   `callApi` loses its guard, **and** if a route that can serve a fixture stops asking `demoMode()` or
   stops branching on its answer. It reads the source with comments stripped, because an earlier
-  version of that check passed a mutated middleware whose doc comment still described the guard.
-* The middleware's one bypass must be `if (demoMode().demo) return NextResponse.next();`, and every
-  `NextResponse.next()` in the file must be conditional.
+  version of that check passed a mutated proxy whose doc comment still described the guard.
+* The proxy's one bypass must be `if (demoMode().demo) return;`, and every bare `return;` in the
+  file — which is how a `clerkMiddleware` handler says "let this through" — must be conditional.
 * The same test asserts that `/about`, `/examples` and `/examples/[runId]` — the three pages that are
   open in **both** modes — reach no `callApi`, name no `BIOAGENTS_API_KEY` and import no
   `lib/server-api.ts`, paired with the twin that they really are on the open list. Without that
@@ -231,52 +231,59 @@ The door is not weakened, and that is checked rather than asserted:
   it is for.
 
 Five mutations were run against these tests — switch stuck off, switch stuck on, a paid route's
-`requireSession` deleted, a demo branch ungated, and the middleware's bypass made unconditional — and
+`requireUser` deleted, a demo branch ungated, and the proxy's bypass made unconditional — and
 each one fails the suite. Five more were run on 2026-12-30 against the restructure: `DemoNotice`
 deleted from a page that still reads the fixtures, `/about` grown a `callApi`, `/about` grown a
 fixture import, `isExampleRun` widened to a `startsWith`, and the two pages dropped off `OPEN_PATHS`.
-Each one fails the suite too.
+Each one fails the suite too. `tests/routes.test.ts` carries the path-policy half of those checks, which
+moved out of the deleted cookie tests along with `isOpenPath` itself.
 
 ## Access control
 
 **In live mode, nothing that can spend money is reachable without signing in.** (In demo mode nothing
 can spend money at all; see [Demo mode](#demo-mode-the-0-deployment) for why its routes are open.) A `curl` against
 `/api/agents/report/run` with no credential gets `401`, and so does one with a forged or expired
-cookie. CORS is not the control — it is browser-only and `curl` ignores it.
+session token. CORS is not the control — it is browser-only and `curl` ignores it.
 
-How it works, in three moving parts and no dependencies:
+Accounts are **Clerk's**, one per person. How it works, in three moving parts:
 
-1. **`/login`** takes `UI_ACCESS_PASSWORD` in a POST **body** — never a query string, which would
-   land in server logs, browser history and the `Referer` of every later request.
-2. **`/api/auth/login`** compares it in constant time (as SHA-256 digests, so neither the characters
-   nor the length leak) and, on success, sets an `HttpOnly; SameSite=Lax; Secure` cookie holding
-   `v1.<expiry>.<HMAC-SHA256>` signed with `UI_SESSION_SECRET`. Page JavaScript cannot read it;
-   neither secret is in the bundle.
-3. **`middleware.ts` and every paid route handler** both call `authorize()` in `lib/session.ts`.
-   Two layers, one implementation: a wrong matcher cannot by itself reopen a paid endpoint, and
+1. **`/sign-in` and `/sign-up`** render Clerk's own `<SignIn />` and `<SignUp />` components on this
+   app's pages (optional catch-all routes, as Clerk's Next.js documentation asks, so the deeper steps
+   of the flow resolve). No password ever reaches this application.
+2. **`proxy.ts`** wraps `clerkMiddleware()` and refuses any path that is not on the open list in
+   `lib/routes.ts`: a JSON `401` for `/api/*`, a redirect to `/sign-in` for a page.
+3. **Every paid route handler** calls `requireUser()` in `lib/auth.ts` as well. Two layers, one
+   decision: a wrong matcher cannot by itself reopen a paid endpoint, and
    `tests/routes-guarded.test.ts` walks `app/api/` on disk so a route added later without the guard
    fails the suite.
 
+A signed-in request carries **two** credentials to the Python API: the machine key in
+`Authorization`, which says the call is allowed, and the person's Clerk session token in
+`X-Bioagents-User-Token`, which says who is behind it. The API verifies that token against Clerk's
+published signing keys, writes the person's id on the run row, and scopes `GET /v1/runs/{id}` to it.
+So one researcher cannot read another's runs even though both arrive on the UI's single key.
+
 Properties worth naming:
 
-* **Stateless.** Verifying a cookie needs the secret and nothing else — no session store, no
-  filesystem, no process memory. Any Vercel lambda verifies any cookie.
-* **Short-lived.** 12 hours, and the expiry is inside the signature, so a holder cannot extend it.
-* **Fails closed.** With either variable unset or shorter than 16 characters, every paid route
-  answers `503` and `/login` explains which value is missing. A misconfiguration cannot silently
-  remove the door.
+* **Per person, not per deployment.** Rate limits and concurrency slots are counted against the
+  signed-in user, so one person running two reports does not lock everyone else out.
+* **No password here.** This app never sees, stores or compares one. Sessions, resets, verification
+  and multi-factor are Clerk's to handle.
+* **Fails closed.** With the Clerk keys unset, nobody can sign in and every paid route refuses.
+  A misconfiguration cannot silently remove the door.
 * **`/api/health`, `/about` and `/examples` stay open**, because none of them costs anything.
   `/api/health` never calls `callApi`, sends no API key and reduces the service's answer to
   `{reachable, status}`. The two pages render prose and committed JSON; neither imports
   `lib/server-api.ts`, the one module that attaches the key. `/examples/<id>` is open through an
   exact three-segment rule with a character class on the id, not a `startsWith` — so
   `/examples-internal`, `/examples/..`, `/examples/../api/agents` and `/examples/a/b` all stay
-  closed, each asserted in `tests/session.test.ts` alongside the twin that must stay open.
+  closed, each asserted in `tests/routes.test.ts` alongside the twin that must stay open.
 
-It is a shared secret, not an identity system, and deliberately so: no auth SaaS, no database, ~300
-reviewable lines. The per-researcher version — one password each, mapped to its own API key so the
-Python side's per-key rate limits mean something again — fits behind the same `authorize()` call
-whenever the owner wants it.
+Because the backend learns who the researcher is from Clerk's signature rather than from this app's
+say-so, the Python side's rate limits are per person rather than per deployment, and a run is recorded
+against whoever started it. **Who may create an account is a Clerk dashboard setting, not a code path**
+— an instance left open to self-service sign-up is open to anyone who finds the URL, and each new
+account brings its own allowance.
 
 ## Limits on a run
 
@@ -334,14 +341,15 @@ browser. The build output under `.next/static/` contains neither the key nor the
 | `/api/agents` | route handler | Proxy for `GET /v1/agents`. |
 | `/api/agents/[agent]/run` | route handler | Proxy for `POST /v1/agents/{agent}/run`. `maxDuration = 300`. |
 | `/api/runs/[runId]` | route handler | Proxy for `GET /v1/runs/{run_id}`. |
-| `/api/health` | route handler | Liveness, reduced to `{reachable, status}`. **The only *route handler* that needs no session** — it costs nothing and sends no key. |
-| `/login` | page | The sign-in form. Open, and says so plainly when the deployment has no access control configured. |
-| `/api/auth/login` | route handler | Exchanges the access password (in the request **body**) for a signed session cookie. |
-| `/api/auth/logout` | route handler | Clears the session cookie. |
+| `/api/health` | route handler | Liveness, reduced to `{reachable, status}`. **The only *route handler* that needs no account** — it costs nothing and sends no key. |
+| `/sign-in/[[...sign-in]]` | page | Clerk's sign-in flow on this app's page. Open, and says plainly when there is nothing to sign in to. |
+| `/sign-up/[[...sign-up]]` | page | Clerk's sign-up flow. Who may create an account is a Clerk dashboard setting, not a code path. |
 
-In demo mode the three proxy routes answer from `web/demo/*.json` and return before the session check
+Signing out is Clerk's `<UserButton />` in the header; there is no route handler of our own for it.
+
+In demo mode the three proxy routes answer from `web/demo/*.json` and return before the account check
 and before `callApi`, `/api/health` reports `{reachable: false, demo: true}` with the reason, and
-`/login` says there is nothing to sign in to. Everything else is unchanged.
+`/sign-in` says there is nothing to sign in to. Everything else is unchanged.
 
 ### Long runs on Vercel
 

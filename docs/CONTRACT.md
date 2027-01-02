@@ -256,6 +256,7 @@ CREATE TABLE runs (
   started_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
   finished_at TIMESTAMPTZ
 );
+-- Migration 0012 adds `user_id TEXT` (NULL = belongs to no person) and row-level security; see 24.3.
 
 CREATE TABLE run_steps (
   id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -2420,3 +2421,104 @@ not made. Making these real bibliographic records means keeping the structured f
 
 Nothing wires `bioagents.export` into the HTTP API or the CLI. `answer_markdown` already reaches clients,
 because `api/runner._payload_of` dumps the whole result.
+
+## 24. Real user accounts (owner chose Clerk, 2027-01-01)
+
+The shared UI password is gone. `UI_ACCESS_PASSWORD` and `UI_SESSION_SECRET`, the signed cookie in
+`web/lib/session.ts`, `/api/auth/login`, `/api/auth/logout`, `/login`, `LoginForm` and `SignOutButton` are
+deleted: one secret shared by everyone could not say *who* asked, so no run could be attributed, no
+allowance could be per-person, and revoking one reader meant rotating the password for all of them.
+
+### 24.1 Who a request is: `api/auth.Principal`
+
+`require_principal` replaces `require_api_key` on every route and resolves one of three callers:
+
+| Credential | `api_key_name` | `user_id` | Who |
+|---|---|---|---|
+| `Authorization: Bearer <machine key>` | the key's label | `None` | CLI, `curl`, any server-to-server caller |
+| a machine key **plus** `X-Bioagents-User-Token: <session token>` | the key's label | the token's `sub` | the Next.js UI acting for a signed-in researcher |
+| `Authorization: Bearer <session token>` | `None` | the token's `sub` | a Clerk-signed-in client calling the API directly |
+
+`Principal` refuses to be built as nobody. `name` is what the run row records (the key's label when there
+is one, so "which deployment asked" survives); `user_id` is who it is for; `rate_limit_key` is what the
+limiter spends from. The machine-key path is byte-for-byte unchanged, including its 401 body — a wrong key
+and an unverifiable token are one indistinguishable refusal, so a prober learns nothing from the
+difference. An **empty** `X-Bioagents-User-Token` means nobody is signed in; a **present but invalid** one
+is a 401, because a UI bug must not quietly bill a run to no one.
+
+### 24.2 Verifying a session token: `api/clerk.py`
+
+No new Python dependency. Clerk signs session tokens RS256 and publishes the public keys at
+`<CLERK_ISSUER>/.well-known/jwks.json`; `ClerkVerifier` fetches that document (timeout and
+backoff from `llm.retry`, rule 3), caches it for 10 minutes, and checks the signature with
+`rsa_pkcs1_sha256_verify` — RFC 8017 §8.2.2 in `pow()` and `hmac.compare_digest`, written in the
+reconstruct-and-compare form so a forged block with the digest moved is refused. `alg` is taken from this
+module, never from the token, so `alg: none` and the HMAC families cannot be substituted. Then `iss` must
+match, `exp` must not have passed (a small leeway for clock skew), `nbf` must not be in the future, `azp`
+must be in `CLERK_AUTHORIZED_PARTIES` when any are configured, and `sub` must be a non-empty string.
+
+An unknown `kid` is what a key rotation looks like, so it prompts one refetch — throttled from the last
+refetch an unknown id *prompted*, not from the last fetch of any kind, so the first token after a rotation
+is not refused for the whole window while a stream of invented key ids still costs one request.
+
+**`CLERK_ISSUER` unset means no accounts**: `from_env` returns `None`, nothing can present a user, and a
+deployment that has never heard of Clerk behaves exactly as before. A session token presented to such a
+deployment is refused rather than trusted — it has no keys to check it with. `CLERK_SECRET_KEY` is **not**
+read by the Python API; it verifies against the public JWKS only.
+
+### 24.3 `0012_run_user.sql`: `runs.user_id` and row-level security
+
+Additive and NULLable, with no backfill: every existing row keeps `user_id IS NULL`, which is exactly
+"belongs to no person". A partial index covers the non-null rows. `create_run` takes `user_id`;
+`_tag_run_caller` writes it alongside the caller tag.
+
+`GET /v1/runs/{id}` splits in two. A person runs `set_config('bioagents.user_id', ..., true)` and then
+`WHERE id = %s::uuid AND user_id = %s`; a machine key runs `WHERE id = %s::uuid AND user_id IS NULL AND
+config->>'api_caller' = %s`. That `user_id IS NULL` is load-bearing and not redundant: the UI presents one
+key for every researcher, so without it, holding that key would read every researcher's runs.
+
+Underneath, `runs` has `ENABLE` **and** `FORCE ROW LEVEL SECURITY` (FORCE because the migration's own role
+owns the table and an owner ignores policies otherwise), with two permissive policies:
+
+* `runs_service_access` — everything, while `bioagents.user_id` is unset. Every write path (the runner, the
+  step logger, the migrations) names no person, so without this the API could not record a run at all.
+* `runs_own_rows` — SELECT, where `user_id = current_setting('bioagents.user_id', true)`.
+
+So a transaction that names a person sees only that person's rows **even from a query with no predicate at
+all** — the floor under a future endpoint that forgets the `WHERE`. The setting is transaction-local, so a
+pooled connection cannot leak one person's scope into the next request that borrows it. Two caveats, both
+tested and both real: a **superuser bypasses RLS unconditionally** (local Docker's `postgres` sees
+everything; Neon's application role is not a superuser), and a scoped transaction may not INSERT, because
+the SELECT policy carries no `WITH CHECK` — which also means it cannot forge a row under another person's
+id. `run_steps` has no policy; it is only reached through a run id already authorised.
+
+### 24.4 Per-person rate limits
+
+`ratelimit.bucket_key` returns `clerk:<user id>` when there is a user and the API key's label otherwise.
+The prefix cannot collide with a key name, because `auth`'s name pattern forbids `:`. Two researchers
+behind one UI key therefore have one allowance each, and a bare machine key keeps its own.
+
+### 24.5 The web app
+
+`@clerk/nextjs`. `middleware.ts` is renamed `proxy.ts` (Next 16 deprecated the old filename and warns on
+build); it wraps `clerkMiddleware`, returns early in demo mode, lets `isOpenPath` through, and otherwise
+redirects a browser to `/sign-in` or refuses an `/api/` call with a 401. The path policy lives in
+`web/lib/routes.ts` with no framework imports, so the plain Node test loader can read it;
+`web/lib/auth.ts` holds `requireUser()`, which every route handler calls and which forwards the person's
+token to the Python API as `X-Bioagents-User-Token`. Sign-in and sign-up are optional catch-all routes
+(`app/sign-in/[[...sign-in]]/page.tsx`). Clerk's `<SignedIn>`/`<SignedOut>` throw in v7; `<Show when=...>`
+replaces them.
+
+### 24.6 Environment variables
+
+Python API: `CLERK_ISSUER` (the Clerk Frontend API URL — it cannot be derived from the publishable key, so
+it is asked for) and optional `CLERK_AUTHORIZED_PARTIES`. Web: `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`,
+`CLERK_SECRET_KEY`, and the four `NEXT_PUBLIC_CLERK_SIGN_{IN,UP}_{URL,FALLBACK_REDIRECT_URL}`. Names only
+in `.env.example` and `web/.env.example`, never values.
+
+### 24.7 Not verified
+
+No Clerk account exists yet, so **no token minted by Clerk itself has ever been verified end to end**. The
+tests sign with a throwaway RSA key (`tests/api/clerk_key.py`) against a fake JWKS endpoint, which proves
+the algorithm and every claim check but not the shape of a real Clerk instance's JWKS or issuer. RLS was
+proved on Postgres 16 in Docker as a purpose-made non-superuser role, not against Neon.

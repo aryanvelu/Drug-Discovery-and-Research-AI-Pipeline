@@ -156,9 +156,13 @@ class RunOutcome:
 class Runner(Protocol):
     """What `app.py` needs from a runner, so a test can hand `create_app` a fake one."""
 
-    def run(self, agent: str, payload: StrictModel, *, caller: str,
+    def run(self, agent: str, payload: StrictModel, *, caller: str, user_id: str | None = None,
             on_run_id: Callable[[str], None] | None = None) -> RunOutcome:
-        """Run one agent for one request and return its outcome."""
+        """Run one agent for one request and return its outcome.
+
+        `caller` is the label the run is logged under; `user_id` is the Clerk user id of the person it
+        belongs to, or None when a machine key called with nobody signed in.
+        """
         ...
 
     def unavailable_reason(self, agent: str) -> str | None:
@@ -372,7 +376,7 @@ class AgentRunner:
 
     # --------------------------------------------------------------------------- the run, start to finish
 
-    def run(self, agent: str, payload: StrictModel, *, caller: str,
+    def run(self, agent: str, payload: StrictModel, *, caller: str, user_id: str | None = None,
             on_run_id: Callable[[str], None] | None = None) -> RunOutcome:
         """Run one agent and return its outcome: status, payload, usage and run id.
 
@@ -387,9 +391,10 @@ class AgentRunner:
             raise KeyError(agent)
         self._check_available(agent)
         with self._http_lease():
-            return self._run_checked(agent, payload, caller=caller, on_run_id=on_run_id)
+            return self._run_checked(agent, payload, caller=caller, user_id=user_id,
+                                     on_run_id=on_run_id)
 
-    def _run_checked(self, agent: str, payload: StrictModel, *, caller: str,
+    def _run_checked(self, agent: str, payload: StrictModel, *, caller: str, user_id: str | None,
                      on_run_id: Callable[[str], None] | None) -> RunOutcome:
         """One run of an agent this deployment can serve: run row, step log, curation and usage."""
         inputs = payload.model_dump(mode="json")
@@ -397,9 +402,9 @@ class AgentRunner:
         if agent == "ask":
             # Agents 1-4 create and finish their own run row and curate inside the pipeline (contract 12.6),
             # so this layer only supplies the logger and reads the run id back off the result.
-            return self._run_ask(payload, caller=caller, on_run_id=on_run_id)
+            return self._run_ask(payload, caller=caller, user_id=user_id, on_run_id=on_run_id)
 
-        run_id = self._create_run_row(agent, inputs, caller)
+        run_id = self._create_run_row(agent, inputs, caller, user_id)
         if run_id is None and agent == "report":
             # Agent 19's ledger entries reference this row; without it an empty report would read as
             # "nothing found" (the CLI stops here too, with `require_run`).
@@ -481,7 +486,7 @@ class AgentRunner:
                                                                      "reason": reason})
         return {"charts_excluded": reason}
 
-    def _run_ask(self, payload: StrictModel, *, caller: str,
+    def _run_ask(self, payload: StrictModel, *, caller: str, user_id: str | None,
                  on_run_id: Callable[[str], None] | None) -> RunOutcome:
         """Agents 1-4 through the pipeline, which owns its own run row and curation."""
         from bioagents.literature.ncbi import NCBIClient
@@ -500,7 +505,8 @@ class AgentRunner:
             """Tag the pipeline's brand-new row with this caller and publish its id. Never raises."""
             try:
                 seen["run_id"] = run_id
-                self._tag_run_caller(run_id, caller)  # still fail-closed: a failed tag leaves it unreadable
+                # Still fail-closed: a failed tag leaves the run unreadable rather than public.
+                self._tag_run_caller(run_id, caller, user_id)
                 if on_run_id is not None:
                     on_run_id(run_id)
             except Exception as exc:  # noqa: BLE001 - this runs inside the pipeline; never break the run
@@ -584,7 +590,8 @@ class AgentRunner:
         logger_cls = StepLogger if announce is None else _announcing_logger(StepLogger, announce)
         return logger_cls(run_id=run_id or str(uuid.uuid4()), sinks=sinks), memory, postgres
 
-    def _create_run_row(self, agent: str, inputs: dict[str, Any], caller: str) -> str | None:
+    def _create_run_row(self, agent: str, inputs: dict[str, Any], caller: str,
+                        user_id: str | None = None) -> str | None:
         """Create the `runs` row and return its id, or None when the database cannot record it.
 
         The row's `config` carries `api_caller`, the name of the key that asked for the run. That is the
@@ -602,7 +609,7 @@ class AgentRunner:
             conn = self._conn_factory()
             try:
                 return create_run(conn, agent, self._settings.agent_model,
-                                  {"entry": "api", "api_caller": caller}, inputs)
+                                  {"entry": "api", "api_caller": caller}, inputs, user_id=user_id)
             finally:
                 _close_quietly(conn)
         except Exception as exc:  # noqa: BLE001 - reported by type; the run goes on unrecorded
@@ -610,7 +617,7 @@ class AgentRunner:
                          "curated", agent, type(exc).__name__)
             return None
 
-    def _tag_run_caller(self, run_id: str, caller: str) -> None:
+    def _tag_run_caller(self, run_id: str, caller: str, user_id: str | None = None) -> None:
         """Record on an existing `runs` row which API key started it, for `/v1/runs/{run_id}`'s scoping.
 
         `GET /v1/runs/{run_id}` shows a run only to the key named in `config.api_caller`, and for every
@@ -629,8 +636,8 @@ class AgentRunner:
             conn = self._conn_factory()
             try:
                 with conn.cursor() as cur:
-                    cur.execute("UPDATE runs SET config = config || %s WHERE id = %s::uuid",
-                                (Jsonb({"entry": "api", "api_caller": caller}), run_id))
+                    cur.execute("UPDATE runs SET config = config || %s, user_id = %s WHERE id = %s::uuid",
+                                (Jsonb({"entry": "api", "api_caller": caller}), user_id, run_id))
                 conn.commit()
             finally:
                 _close_quietly(conn)

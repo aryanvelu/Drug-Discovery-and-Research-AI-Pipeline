@@ -153,6 +153,8 @@ YAML.
 | `NCBI_EMAIL` | treat as private | not a credential, but it is a personal address and does not belong in git |
 | `NCBI_API_KEY` | yes | optional; raises NCBI's rate limit |
 | `OPENAI_API_KEY` | yes | only if `EMBEDDER=openai` |
+| `CLERK_ISSUER` | no | the Clerk instance's Frontend API URL. Optional: unset means no user accounts and the API-key path alone. Session tokens are verified against Clerk's **public** signing keys, so `CLERK_SECRET_KEY` is not read by this service and must not be set on it |
+| `CLERK_AUTHORIZED_PARTIES` | no | the origins allowed to mint tokens for this API; usually the same value as `BIOAGENTS_CORS_ORIGINS` |
 | everything `BIOAGENTS_*` else, `EMBEDDER` | no | public configuration, lives in `fly.toml` / `render.yaml` |
 
 ## 4. Migrations
@@ -268,39 +270,47 @@ fly logs                                  # watch the boot line: "API ready in p
 >
 > **Of the live blocker, half is now closed in code; the other half is still yours alone.**
 >
-> ~~**The UI is an unauthenticated proxy to a paid endpoint.**~~ Fixed 2026-12-30. `web/middleware.ts`
-> plus `requireSession()` in every paying route handler refuse an unauthenticated request with 401,
-> and with `UI_ACCESS_PASSWORD` or `UI_SESSION_SECRET` unset or under 16 characters every paid route
-> answers 503 — it fails closed rather than open. A test that walks `web/app/api/` on disk fails if a
-> paid route is ever added without a guard, so this cannot rot quietly. Proven with `curl`, which
-> ignores CORS: every paying route 401s without a credential, with a forged cookie, with a garbage
-> cookie, and with the password offered as a bearer token.
+> ~~**The UI is an unauthenticated proxy to a paid endpoint.**~~ Fixed 2026-12-30 with a shared
+> password; replaced with real per-user accounts (Clerk) since. `web/proxy.ts` plus `requireUser()` in
+> every paying route handler refuse a request from nobody with 401, and with the Clerk keys unset
+> nobody can sign in and every paid route refuses — it fails closed rather than open. A test that
+> walks `web/app/api/` on disk fails if a paid route is ever added without a guard, so this cannot rot
+> quietly.
 >
 > Keeping the key out of the browser stops the key being *stolen*; the sign-in is what stops a
 > stranger *spending* it. You now have both. What you do not have is a ceiling.
 >
 > If the Vercel URL is shared, guessed or indexed, anyone who finds it can POST
 > `/api/agents/report/run` in a loop. At roughly **$0.44 a reviewed report**, two concurrently,
-> that bill grows until someone notices. The Python limiter buckets per *key name*, and the whole
-> UI is one key, so `BIOAGENTS_RATE_PER_MINUTE=20` and `BIOAGENTS_MAX_CONCURRENT_RUNS=2` are shared
-> by the entire internet rather than applied per person. **Nothing in this repo imposes a
-> cumulative spend ceiling**: agent 19's `$1.00` cap is per report, and the other 13 agents have no
+> that bill grows until someone notices. The Python limiter now buckets per *signed-in person* when
+> `CLERK_ISSUER` is set, so `BIOAGENTS_RATE_PER_MINUTE=20` and `BIOAGENTS_MAX_CONCURRENT_RUNS=2` are
+> applied per account rather than shared by everyone behind the UI's one key — but a limit per person
+> is not a limit in total, and anyone who can create an account gets their own allowance. **Nothing
+> in this repo imposes a cumulative spend ceiling**: agent 19's `$1.00` cap is per report, and the other 13 agents have no
 > dollar cap at all.
 >
 > **Before the UI is reachable by anyone but you:**
 >
-> 1. ~~**Put access control in front of it.**~~ **Done in code, 2026-12-30.** Set `UI_ACCESS_PASSWORD`
->    and `UI_SESSION_SECRET` in the Vercel project (each at least 16 characters, generated with
->    `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`, and **not** the same value as
->    each other). Both are server-side only; neither carries a `NEXT_PUBLIC_` prefix, so neither
->    reaches the browser bundle. After *changing* either value, redeploy: the middleware bundle is
->    built per deployment. Vercel Deployment Protection on top of this is belt-and-braces, not a
->    substitute, and it is still the easier option if you only ever open the URL yourself.
+> 1. ~~**Put access control in front of it.**~~ **Done in code.** Create a Clerk application and set
+>    `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` and `CLERK_SECRET_KEY` in the Vercel project, plus the four
+>    sign-in URL variables listed in `web/.env.example`. Only the publishable key carries a
+>    `NEXT_PUBLIC_` prefix; the secret key must never be given one. After changing any of them,
+>    redeploy: the proxy bundle is built per deployment. **Decide in the Clerk dashboard who may
+>    create an account** — an open sign-up is an open door to a paid endpoint, just a politer one.
+>    Restrict it to invitation-only unless you mean the URL to be public.
+>
+>    Per-person accounts make this *more* urgent than the shared password did, not less. The limits
+>    are now per person, so where everyone behind the old password shared one allowance (20 requests
+>    a minute, 2 concurrent runs), each new account brings its own — ten self-registered accounts are
+>    ten times the concurrency and ten times the rate, against one funded key. Who may sign up is a
+>    Clerk dashboard setting, not a code path: nothing in this repository checks it, and nothing will
+>    warn you if it is left open. Vercel Deployment Protection on top of this is belt-and-braces, not
+>    a substitute, and it is still the easier option if you only ever open the URL yourself.
 > 2. **Set a spend ceiling you can enforce. STILL OPEN — only you can do this.** Anthropic's Console
 >    has usage limits and billing alerts, per API key. Set one for the key this deployment uses.
 >    That is the only control here that fails closed, and no amount of code in this repo substitutes
->    for it: the sign-in stops a stranger spending your money, it does not stop *you* — or anyone you
->    give the password to — spending more than you meant to. Until this is set, treat the deployment
+>    for it: the sign-in stops a stranger spending your money, it does not stop *you* — or anyone who
+>    holds an account — spending more than you meant to. Until this is set, treat the deployment
 >    as still blocked.
 >
 > This is not hypothetical and not a style preference: a public URL plus a funded key is a stranger
@@ -456,19 +466,19 @@ Two facts worth keeping, because neither is in Vercel's own docs where you would
   triggered). Redeploying an existing deployment rebuilds that deployment's own commit, which after a
   repoint is the stale one — it will appear to do nothing.
 
-### 11.2 `DEMO_MODE=1` is the only variable, and the password is deliberately not set
+### 11.2 `DEMO_MODE=1` is the only variable, and the Clerk keys are deliberately not set
 
-Do **not** set `UI_ACCESS_PASSWORD` or `UI_SESSION_SECRET` on this deployment, and do **not** set
-`API_BASE_URL`, `NEXT_PUBLIC_API_BASE_URL` or `BIOAGENTS_API_KEY`.
+Do **not** set the Clerk keys on this deployment, and do **not** set `API_BASE_URL`,
+`NEXT_PUBLIC_API_BASE_URL` or `BIOAGENTS_API_KEY`.
 
-A password here would protect nothing, and shipping one would be worse than shipping none. The reason is
-structural, not a judgement call — read `web/middleware.ts` and the route handlers:
+A sign-in here would protect nothing, and shipping one would be worse than shipping none. The reason is
+structural, not a judgement call — read `web/proxy.ts` and the route handlers:
 
-* `middleware.ts` returns `NextResponse.next()` for every path when `demoMode().demo` is true, before
-  the session check is reached.
+* `proxy.ts` returns without a decision for every path when `demoMode().demo` is true, before the
+  account check is reached.
 * Every paid route (`app/api/agents/route.ts`, `app/api/agents/[agent]/run/route.ts`,
   `app/api/runs/[runId]/route.ts`) takes its demo branch and returns committed JSON **before** its
-  `requireSession()` call. The guard is not removed; there is simply no paid call left to guard.
+  `requireUser()` call. The guard is not removed; there is simply no paid call left to guard.
 * With no API base URL and no API key, `callApi` could not reach the Python service even if it were
   called. There is nothing on this deployment that can spend a cent.
 
@@ -476,7 +486,7 @@ So the demo is **open on purpose**, for the same reason `/api/health` has always
 release blocker is about a stranger spending the owner's money; a deployment that cannot spend money is
 not what that blocker is about. Setting the two variables anyway would put a sign-in in front of a free
 page, and — because `sessionConfig()` fails closed — it would be a sign-in that no password can ever
-open, since `middleware.ts` returns before ever asking for one. A door with no handle is worse than no
+open, since `proxy.ts` returns before ever asking for one. A door with no handle is worse than no
 door: a visitor reads it as the product being broken.
 
 `DEMO_MODE=1` is strictly speaking optional — with no API base URL and no API key, `demoMode()` already
@@ -486,57 +496,46 @@ come back here and change `DEMO_MODE` deliberately.
 
 ### 11.3 When the backend does go live
 
-Then, and only then: set `DEMO_MODE=0`, `NEXT_PUBLIC_API_BASE_URL`, `BIOAGENTS_API_KEY`,
-`UI_ACCESS_PASSWORD` and `UI_SESSION_SECRET` (see section 6 for the generator command and the spend
-ceiling that is still open), and redeploy — the proxy bundle is built per deployment, so a changed
+Then, and only then: set `DEMO_MODE=0`, `NEXT_PUBLIC_API_BASE_URL`, `BIOAGENTS_API_KEY` and the Clerk
+variables (see section 6 for who may sign up and the spend ceiling that is still open), and redeploy — the proxy bundle is built per deployment, so a changed
 secret needs a new build. Make the origin Vercel serves from exactly what `BIOAGENTS_CORS_ORIGINS`
 names.
 
-### 11.4 On the `middleware` → `proxy` deprecation warning
+### 11.4 The proxy file is `web/proxy.ts`
 
-`next build` prints `The "middleware" file convention is deprecated. Please use "proxy" instead.`
-**It is advisory and `middleware.ts` is deliberately kept.** Two reasons, both checked:
-
-1. Next.js's own migration page says *"If your Middleware relies on the Edge runtime, keep using
-   `middleware` instead of migrating to `proxy`"*, and that *"Proxy always runs on the Node.js runtime,
-   and you can't configure it to use a different runtime."* No removal version is published. The
-   codemod renames the file and the exported function and removes the `runtime` config key; it changes
-   no behaviour this app depends on.
-2. `web/tests/routes-guarded.test.ts` asserts the access guards by reading `middleware.ts` **by
-   filename** — that the file asks `authorize()`, that its matcher is wider than the `/api` prefix, and
-   that its only bypass is the demo switch and is conditional. Renaming the file would mean editing a
-   load-bearing security test on the way to a cosmetic warning. Not worth it. Migrate when the warning
-   becomes an error, and update that test in the same change.
-
-The runtime question that warning raises was settled directly: **nothing in the proxy's import graph
-uses a Node-only API.** `web/lib/session.ts` signs and verifies with Web Crypto — `crypto.subtle.importKey`,
-`crypto.subtle.sign`, `crypto.subtle.digest` and `btoa` — which exist on both the Edge and the Node.js
-runtime. There is no `node:crypto` import anywhere under `web/app`, `web/lib`, `web/components` or
-`web/middleware.ts`. This was then proved by running it, not by reading it: see below.
+It used to be `web/middleware.ts`, kept deliberately while the sign-in was a hand-rolled HMAC cookie
+that needed the Edge runtime. That argument ended with the Clerk change: `clerkMiddleware()` is
+documented for `proxy.ts` on Next.js 16 and above, and nothing in the file needs Edge any more. The
+file was renamed, `web/tests/routes-guarded.test.ts` — which reads it **by filename** to assert the
+access guards — was updated in the same change, and `next build` no longer prints the deprecation
+warning it used to.
 
 ### 11.5 What was actually run, and what it proved
 
 Against a real `next build` output served by `next start` on this machine, Next.js 16.5.3, Node 24.16.0:
 
-**With no `API_BASE_URL`, no `BIOAGENTS_API_KEY`, no `DEMO_MODE`, no `UI_ACCESS_PASSWORD` and no
-`UI_SESSION_SECRET` — i.e. exactly what Vercel will have:**
+**With no `API_BASE_URL`, no `BIOAGENTS_API_KEY`, no `DEMO_MODE` and no Clerk keys — i.e. exactly what
+Vercel will have.** Recorded against the shared-password build this section was written for; the paths
+named below are unchanged by the move to Clerk except that `/login` is now `/sign-in`:
 
 * `next build` succeeds. `next/font/google` fetched Inter at build time with no network failure.
   `/about` and `/examples` prerender as static; the rest are server-rendered on demand.
-* `/`, `/about`, `/examples`, `/examples/demo-trials-landscape`, `/examples/<unknown id>`, `/login`,
-  `/runs/demo-trials-landscape` and `/api/health` all return **200**. Nothing throws for want of a
-  backend.
+* `/`, `/about`, `/examples`, `/examples/demo-trials-landscape`, `/examples/<unknown id>`, the
+  sign-in page, `/runs/demo-trials-landscape` and `/api/health` all return **200**. Nothing throws
+  for want of a backend.
 * `GET /api/agents` returns the 14 committed descriptors; `POST /api/agents/ask/run` returns the demo's
   own 404 explaining there is no sample for that agent. Neither attaches a key or reaches the service.
 
-**With a backend configured and `DEMO_MODE=0`, using throwaway local values — i.e. the sign-in path:**
+**With a backend configured and `DEMO_MODE=0`, using throwaway local values — i.e. the sign-in path.**
+Recorded against the shared-password build. The shape of the result is what carried over; the
+mechanism underneath it is now Clerk's, and **the equivalent transcript against a real Clerk instance
+has not been taken, because no Clerk account exists yet:**
 
-* A signed-out browser navigation to `/` returns **307** to `/login`; a signed-out `GET /api/agents`
-  returns **401** JSON. `/about`, `/examples`, `/login` and `/api/health` stay 200.
-* `POST /api/auth/login` mints the HMAC-SHA256 cookie (`HttpOnly; SameSite=Lax; Secure`), the proxy
-  verifies it on the next request (`/` returns 200, no redirect), and the paid route then passes the
-  guard and fails only on the unreachable upstream (502). **The Web Crypto path works end to end in a
-  production build.**
+* A signed-out browser navigation to `/` returned **307** to the sign-in page; a signed-out
+  `GET /api/agents` returned **401** JSON. `/about`, `/examples`, the sign-in page and `/api/health`
+  stayed 200.
+* Signing in let the proxy through on the next request (`/` returned 200, no redirect), and the paid
+  route then passed the guard and failed only on the unreachable upstream (502).
 * The four security headers set in `web/next.config.ts` are present on both a dynamic and a static
   route.
 
@@ -552,8 +551,8 @@ the dashboard was never touched, which stood for one day and was wrong the momen
   ("the middleware 'middleware.ts' uses the node runtime, but the app uses the python runtime") — the
   Framework Preset was still Python/FastAPI after the Root Directory was corrected. **Fixing the Root
   Directory does not reset the Preset**; both have to be set, and the second error names
-  `middleware.ts` in a way that reads like a code problem when it is not. 11.4 is unaffected: the
-  deprecation warning and this error are unrelated, and `middleware.ts` stays.
+  `middleware.ts` in a way that reads like a code problem when it is not. The file is now `proxy.ts`
+  (11.4), which does not change that diagnosis: the Preset is what has to be set.
 
 **Not verified, and only the owner can:**
 
