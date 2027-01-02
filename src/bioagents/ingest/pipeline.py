@@ -14,6 +14,7 @@ import psycopg
 from psycopg import Connection
 from pydantic import BaseModel
 
+from bioagents.config import MAX_RESULTS_CAP, MIN_PUB_YEAR
 from bioagents.ingest.chunker import chunk_sections
 from bioagents.ingest.store import document_has_chunks, insert_chunks, upsert_document
 from bioagents.ingest.tagger import GeneTerm, load_gene_terms, tag_genes
@@ -31,7 +32,6 @@ from bioagents.steplog.logger import StepHandle
 
 _log = logging.getLogger(__name__)
 
-MAX_RESULTS_CAP = 10  # the owner's cap on papers per ingest call
 _MAX_FAILURE_DETAIL_CHARS = 200
 _ABSTRACT_SECTION = "abstract"
 
@@ -171,13 +171,21 @@ def _load_genes(conn: Connection[Any], report: IngestReport) -> list[GeneTerm] |
         return None
 
 
-def _search(ncbi: NCBIClient, query: str, max_results: int, report: IngestReport, logger: StepLogger | None) -> list[Article]:
+def _search(
+    ncbi: NCBIClient,
+    query: str,
+    max_results: int,
+    min_year: int,
+    report: IngestReport,
+    logger: StepLogger | None,
+) -> list[Article]:
     """Search and fetch metadata; a failure is reported, so it cannot be mistaken for "no papers found"."""
     try:
-        with _step(logger, "pubmed_search", {"query": query, "max_results": max_results}) as handle:
-            pmids = search_pubmed(ncbi, query, max_results=max_results)
+        inputs = {"query": query, "max_results": max_results, "min_year": min_year}
+        with _step(logger, "pubmed_search", inputs) as handle:
+            pmids = search_pubmed(ncbi, query, max_results=max_results, min_year=min_year)
             report.found = len(pmids)
-            articles = fetch_articles(ncbi, pmids) if pmids else []
+            articles = fetch_articles(ncbi, pmids, min_year=min_year) if pmids else []
             handle.set_output({"pmids": pmids, "articles": len(articles)})
         return articles
     except Exception as exc:  # noqa: BLE001
@@ -192,10 +200,12 @@ def ingest_query(
     query: str,
     *,
     max_results: int = 10,
+    min_year: int = MIN_PUB_YEAR,
     logger: StepLogger | None = None,
 ) -> IngestReport:
-    """Ingest up to `max_results` (1..10) papers matching a PubMed query; each paper commits or fails on its own.
+    """Ingest up to `max_results` papers matching a PubMed query; each paper commits or fails on its own.
 
+    `max_results` is 1..MAX_RESULTS_CAP and `min_year` the publication-date floor (`Settings.min_pub_year`).
     `conn` must not hold uncommitted work: it is committed and rolled back here. Bad arguments raise ValueError;
     NCBI, embedding and database failures are listed in the report's `failures`.
     """
@@ -206,7 +216,7 @@ def ingest_query(
     genes = _load_genes(conn, report)
     if genes is None:
         return report
-    for article in _search(ncbi, query, max_results, report, logger):
+    for article in _search(ncbi, query, max_results, min_year, report, logger):
         try:
             with _step(logger, "ingest_document", {"pmid": article.pmid, "pmcid": article.pmcid}) as handle:
                 _index_article(conn, ncbi, embedder, article, genes, report)
@@ -233,6 +243,7 @@ def ingest_gene(
     symbol_or_hgnc: str,
     *,
     max_results: int = 10,
+    min_year: int = MIN_PUB_YEAR,
     logger: StepLogger | None = None,
 ) -> IngestReport:
     """Ingest papers for a gene in the `genes` table, named by exact symbol or HGNC id; unknown -> ValueError."""
@@ -241,4 +252,4 @@ def ingest_gene(
     if gene is None:
         raise ValueError(f"unknown gene: {symbol_or_hgnc!r}")
     query = build_gene_query(gene["symbol"], gene["aliases"])
-    return ingest_query(conn, ncbi, embedder, query, max_results=max_results, logger=logger)
+    return ingest_query(conn, ncbi, embedder, query, max_results=max_results, min_year=min_year, logger=logger)

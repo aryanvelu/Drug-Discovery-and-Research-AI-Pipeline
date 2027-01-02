@@ -18,13 +18,12 @@ import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from datetime import date
 
-from bioagents.config import MIN_PUB_YEAR
+from bioagents.config import EARLIEST_PUB_YEAR, MAX_RESULTS_CAP, MIN_PUB_YEAR
 from bioagents.literature.models import Article, Author, Section
 from bioagents.literature.ncbi import NCBIClient, xml_text
 
 logger = logging.getLogger(__name__)
 
-MAX_RESULTS_CAP = 10  # the owner's cap on papers per ingest call
 _MAX_DATE = "3000"  # upper end of the publication-date range: effectively "up to now and beyond"
 _FETCH_BATCH = 50  # PMIDs per efetch request (keeps the GET URL short)
 _MAX_QUERY_CHARS = 1000
@@ -38,9 +37,9 @@ _MONTHS = {m: i for i, m in enumerate(
 
 
 def search_pubmed(client: NCBIClient, query: str, *, max_results: int = 10, min_year: int = MIN_PUB_YEAR) -> list[str]:
-    """Return up to `max_results` (1..10) PMIDs matching `query`, published in `min_year` (>= 2020) or later."""
+    """Return up to `max_results` (1..MAX_RESULTS_CAP) PMIDs matching `query`, published in `min_year` or later."""
     _check_int("max_results", max_results, 1, MAX_RESULTS_CAP)
-    _check_int("min_year", min_year, MIN_PUB_YEAR, 3000)
+    _check_int("min_year", min_year, EARLIEST_PUB_YEAR, 3000)
     if not isinstance(query, str) or not query.strip():
         raise ValueError("query must be a non-empty string")
     query = query.strip()
@@ -62,8 +61,8 @@ def search_pubmed(client: NCBIClient, query: str, *, max_results: int = 10, min_
 
 
 def fetch_articles(client: NCBIClient, pmids: Sequence[str], *, min_year: int = MIN_PUB_YEAR) -> list[Article]:
-    """Fetch and parse PubMed records for `pmids`; articles published before `min_year` (>= 2020) are dropped."""
-    _check_int("min_year", min_year, MIN_PUB_YEAR, 3000)
+    """Fetch and parse PubMed records for `pmids`; articles published before `min_year` are dropped."""
+    _check_int("min_year", min_year, EARLIEST_PUB_YEAR, 3000)
     wanted: list[str] = []
     for pmid in pmids:
         if not isinstance(pmid, str) or not _PMID_RE.fullmatch(pmid):
