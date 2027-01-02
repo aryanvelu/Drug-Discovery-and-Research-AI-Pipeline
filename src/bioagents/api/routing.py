@@ -26,10 +26,11 @@ other authenticated endpoint spends from, because it makes a model call.
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Callable
 from typing import Any, Final
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import Field, field_validator
 
@@ -45,6 +46,14 @@ from bioagents.router.models import MAX_RUN_ID_CHARS
 _log = logging.getLogger(__name__)
 
 ROUTE_PATH: Final = "/v1/route"
+
+# How many routing calls may be inside the model call at once. A routing call blocks one of the server's
+# request threads for as long as the model takes, and a retried call can hold one for minutes, so without
+# a bound enough of them in flight leave no thread for `/health` or for starting a run. Four is far more
+# than a question box needs -- the whole deployment allows two concurrent runs per caller -- and leaves
+# the rest of the threadpool to the paths that cost real money.
+ROUTING_SLOTS: Final = 4
+BUSY_DETAIL: Final = "too many questions are being routed right now; try again in a moment"
 
 
 class RouteRequest(StrictModel):
@@ -120,18 +129,52 @@ def add_routing_routes(
     """
     resolved = settings if settings is not None else load_settings()
     make_client = llm_factory if llm_factory is not None else _default_llm_factory
+    client = _SharedClient(make_client, resolved)
+    slots = threading.BoundedSemaphore(ROUTING_SLOTS)
 
     @app.post(ROUTE_PATH, tags=["agents"], response_model=None,
               summary="Decide which agent a question needs, without running one.")
     def route_question(payload: RouteRequest, request: Request, caller: Caller) -> Response:
         """Route one question. One model call, no run, nothing dispatched."""
         _meter(request, caller)
-        query = RoutingQuery(question=payload.question, run_id=payload.run_id)
-        decision = classify_query(query, make_client(resolved), resolved)
+        # Claimed before the model call and given back in `finally`, so at most `ROUTING_SLOTS` of
+        # this process's request threads can ever be inside one. Non-blocking on purpose: a caller
+        # waiting in a queue for a thread learns nothing, while a 503 is an answer they can act on.
+        if not slots.acquire(blocking=False):
+            _log.warning("caller %s asked for a route while all %d routing slots were busy",
+                         caller.describe(), ROUTING_SLOTS)
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=BUSY_DETAIL)
+        try:
+            query = RoutingQuery(question=payload.question, run_id=payload.run_id)
+            decision = classify_query(query, client.get(), resolved)
+        finally:
+            slots.release()
         _log.info("caller %s routed a question to %s (%s, decided by %s)", caller.describe(),
                   decision.agent or decision.choice, decision.choice, decision.decided_by)
         envelope = RunEnvelope(status="ok", result=describe_route(decision))
         return JSONResponse(envelope.model_dump(mode="json"))
+
+
+class _SharedClient:
+    """One model client for the whole process, built on first use.
+
+    A client owns an `httpx` connection pool and nothing closes it, so building one per request leaks a
+    pool per request in a server that runs for weeks -- the failure the shared HTTP pool exists to stop.
+    Built lazily rather than in `add_routing_routes` so that registering the route needs no key, and
+    behind a lock so two simultaneous first requests cannot build two.
+    """
+
+    def __init__(self, factory: Callable[[Settings], LLMClient], settings: Settings) -> None:
+        self._factory = factory
+        self._settings = settings
+        self._lock = threading.Lock()
+        self._client: LLMClient | None = None
+
+    def get(self) -> LLMClient:
+        with self._lock:
+            if self._client is None:
+                self._client = self._factory(self._settings)
+            return self._client
 
 
 def _default_llm_factory(settings: Settings) -> LLMClient:
